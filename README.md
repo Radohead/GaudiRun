@@ -113,10 +113,10 @@ Running vision on host AVX-512 cores works smoothly for interactive single-image
 ### Prerequisites
 
 - **Accelerators and OS**: 4x or 8x Intel Gaudi2 HL-225 (`96 GiB` HBM/card), Ubuntu 22.04 or 24.04 with Intel SynapseAI 1.24.1 (`habanalabs-graph`, `habanalabs-dkms`, `/opt/habanalabs/bin/tpc-clang`). Source builds also need GCC 13+ (C++20), CMake 3.20+, Ninja, `zlib`, and `libzstd`.
-- **Host RAM and Automatic NVMe Engram Offload**:
-  - `64 GiB` minimum: `.g2w` weight shards and the `190 GiB` Engram embedding tables stream straight from local NVMe via native `pread()` plus an asynchronous prefetch thread (no full host-RAM copy required).
-  - `128-256 GiB` recommended: Headroom for 4-card 1M-context host-RAM KV offload, `/dev/shm` radix prefix caching, and the host-CPU vision sidecar.
-  - `512 GiB+` optimal: Keeps full Engram tables and `.g2w` shards hot in Linux Page Cache or `/dev/shm` for peak `C=64` to `128` serving concurrency.
+- **Host RAM, Residency Protection, and Low-RAM NVMe Engram Tiering**:
+  - `64 GiB` minimum (`16–64 GiB` Engram cache): Pack the `~203 GiB` Engram tables once into a `188.83 GiB` single-file `G2EP0001` archive (`g2m_pack_engram`) and stream misses from local NVMe through a `MAP_SHARED` TinyLFU row cache + cross-rank singleflight + `io_uring` `ReadFixed` `512 B` `O_DIRECT` (halving NVMe reads per miss, zero duplicate TP4 reads).
+  - `128–256 GiB` recommended (NVMe sweet spot): `--engram-cache-gb 128` automatically promotes the full L1 table (`94.42 GiB`) into RAM and dedicates `33.58 GiB` (`127.7M` packed 264B rows) to L14 `O_DIRECT` caching, keeping Decode within `99.6%` of full-RAM speed (`C1 135.6` vs `136.1 tok/s`) with exact PPL.
+  - `512 GiB+` optimal (zero-degradation RAM residency): Default `--engram-residency auto` prewarms and locks 2 MiB chunks while preserving `--engram-residency-reserve-gb 32` headroom, monitored by a background `mincore()` watchdog; optional `g2m_engram_keeper` keeps tables pinned across restarts for `0s` re-prewarm.
 - **KV Accuracy**: Hardware-native block-wise `MXFP4` (`V41-FP4`) KV compression matches the BF16 oracle within `+0.000052` perplexity (`PPL 1.656315` vs `1.656263`, `0` argmax flips across `C=3` to `128`).
 - **One-Time MME Descriptors (`mme_descs/`)**: The `~40 MiB` directory (`500` GEMM shapes, `4,478` SynapseAI text dumps) is not committed to git and cannot be generated during `docker build` (it requires 1 live Gaudi2 card). Generate it once per Gaudi2 node via `g2m_direct_tool capture ./mme_descs 0`, then keep it at `./mme_descs` or mount it read-only into Docker.
 
@@ -234,6 +234,35 @@ export HABANA_VISIBLE_MODULES="0,1,2,3"
 ```
 
 For lower-latency 4-card interactive serving up to 128K with more MoE layers kept in HBM, change `--max-seq-len` to `131072`.
+
+### Engram RAM Residency & Low-RAM NVMe Tiered Cache
+
+For low-RAM hosts that cannot hold all `~203 GiB` of Engram tables in RAM, pack the raw `safetensors` tables once into a compact `188.83 GiB` `G2EP0001` archive (fusing each 256B INT8 weight + 8B FP16 scale into a single 264B row, halving NVMe reads per miss with 0-bit-diff AVX-512 dequantization):
+
+```bash
+./build/g2m_pack_engram \
+  --ckpt /mnt/models/DeepSeek-V4.1-Flash \
+  --engram-meta /dev/shm/g2m/engram_meta.bin \
+  --out /mnt/nvme/dsv41_engram.g2ep
+```
+
+Then append the flags matching your available host RAM to any launch preset above:
+
+| Available Host RAM | Recommended Flags | Behavior |
+| :--- | :--- | :--- |
+| **>= 512 GiB** (full RAM) | *(default)* `--engram-residency auto` | Auto-prewarms and 2 MiB-`mlock`s tables (keeps `32 GiB` reserve) with background `mincore()` rewarm watchdog. Run `./build/g2m_engram_keeper --ckpt ... --engram-meta ...` as a daemon for `0s` re-prewarm across restarts. |
+| **~128 GiB Engram budget** (NVMe sweet spot) | `--engram-pack /mnt/nvme/dsv41_engram.g2ep --engram-cache-gb 128 --engram-residency prewarm --engram-io-qd 0` | Automatically promotes full **L1** (`94.42 GiB`) into RAM and dedicates **`33.58 GiB`** (`127.7M` 264B rows) exclusively to **L14** (`MAP_SHARED` TinyLFU + cross-rank singleflight + `io_uring` `ReadFixed` `512 B` `O_DIRECT`). |
+| **16–64 GiB Engram budget** (small RAM) | `--engram-pack /mnt/nvme/dsv41_engram.g2ep --engram-cache-gb 64 --engram-residency off --engram-io-qd 0` | Adjust `--engram-cache-gb` (`16`–`64`) to fit free RAM; `--engram-io-qd 0` auto-aligns per-rank queue depth to the NVMe device `nr_requests` (e.g. `256`). |
+
+**Verified 8-card Gaudi2 silicon results** (`O_DIRECT`, prefix cache disabled, `0` I/O errors, `0` singleflight timeouts):
+
+| Configuration | Track B Decode (`C1` / `C64`) | Track B HTTP 32K Prefill (`empty` → `warmed unseen` → `repeat`) | Track A Decode (`C1` / `C64`) | Accuracy & HBM |
+| :--- | :---: | :---: | :---: | :---: |
+| **Full RAM hot baseline** | `136.1` / `3,220.2 tok/s` | `31.8K tok/s` | `168.7` / `1,811.5 tok/s` | `PPL 1.656315` |
+| **128 GiB NVMe** (`L1` RAM + `L14` `33.6G` `O_DIRECT`) | **`135.6`** (`99.6%`) / **`2,196.4 tok/s`** | `3.46K` → `10.8K` (light warmup)* → **`32.5K`** (`102.1%`) | **`169.3`** (`100.4%`) / **`1,707.7`** (`94.3%`) | `PPL 1.656315` (`+0.000052`), 4c 1M `C64` HBM `+0 B` (`1.53 GiB` free) |
+| **64 GiB NVMe** (full-cold `O_DIRECT`) | **`125.8`** (`92.4%`) / **`1,305.7 tok/s`** | `1.88K` → — → **`32.2K`** (`101.4%`) | — | `0` I/O errors, `0` timeouts |
+
+> *In the 8-card HTTP E2E run, `10.8K tok/s` used only `62.6K` warmup tokens before feeding a brand-new unseen `32K` prompt; in CPU-only `bench_engram_io` after a `6M`-token warmup (`8` ranks `SP8`, `O_DIRECT`), unseen `32K` reached `40.7K tok/s` (`41.93 MiB` disk read). Cross-rank singleflight eliminates `4×` duplicate TP4 NVMe reads (`1.00×` actual I/O). `/health` and `/metrics` expose `resident_ratio`, cache hit rate, `sf_coalesced`, and `io_uring` counters. See [`docs/engram_residency_nvme_empirical_report.md`](docs/engram_residency_nvme_empirical_report.md) for the full methodology and breakdown.
 
 ### OpenAI-Compatible API Examples
 

@@ -1,14 +1,21 @@
-// Host-mmap read-only Engram table reader + exact n-gram hashing (layers 1 & 14 of DeepSeek-V4.1-Flash).
-// Zero duplication of the 203 GiB safetensors shards (model-00047/00048); gathers 24x256 E4M3FN+E8M0 rows
-// directly on CPU into pinned BF16 staging buffers (< 15 us/token) for Direct PDMA upload.
+// Host-mmap / pread / io_uring Engram table reader + exact n-gram hashing (layers 1 & 14 of DeepSeek-V4.1-Flash).
+// Supports:
+//   - Raw safetensors (model-00047/00048) and compact single-file G2EP0001 (P1 dense264 & P2 block4k).
+//   - Scenario A (cache_gb == 0): lock-free-hint 32 MiB/shard BF16 cache + batch dedup + runtime AVX-512 dequant.
+//   - Scenario B (cache_gb > 0): 64-shard TinyLFU+Clock 264B compact cache (optional MAP_SHARED cross-rank)
+//     + zero-dependency Linux io_uring high-QD batch reader + auto O_DIRECT (prevents double RAM caching).
 #pragma once
 
+#include "g2m/engram_pack_format.hpp"
 #include "g2m/numeric.hpp"
+#include "g2m/tinylfu_row_cache.hpp"
+#include "g2m/uring_batch_reader.hpp"
 
 #include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -33,9 +40,69 @@ struct EngramMeta {
     int64_t multipliers[2][4]{};             // [2][max_ngram]
 };
 
+struct EngramConfig {
+    std::string pack_path;                                   // optional G2EP0001 path (empty = raw safetensors)
+    double cache_gb = 0.0;                                   // total host cache budget in GiB (0 = Scenario A fast path)
+    bool cache_share = true;                                 // share MAP_SHARED TinyLfuRowCache across ranks
+    std::string io_engine = "auto";                          // auto | uring | pread
+    std::string direct_io = "auto";                          // auto | on | off
+    int io_qd = 0;                                           // per-worker io_uring queue depth (0 = auto align to 256)
+    int io_world_size = 1;                                   // co-running rank count for auto-QD scaling
+    bool fill_empty_slots = true;                            // admit 1-shot rows with meta=0 while cache has free slots
+    bool whole_table_promote = true;                         // promote whole shard into host mmap when budget allows (P0-3)
+    bool async_admit = true;                                 // defer TinyLFU admission off the critical path (P0-2)
+    TinyLfuRowCache* shared_caches[2] = {nullptr, nullptr};  // optional non-owning parent-owned caches (pre-fork)
+};
+
+// Single source of truth for Scenario B tier planning: either promote a whole shard into
+// host-resident mmap (MADV_RANDOM, zero cache/IO) or split the byte budget across TinyLFU caches.
+struct EngramTierPlan {
+    bool promote[2] = {false, false};
+    uint64_t shard_bytes[2] = {0, 0};
+    uint64_t cache_budget[2] = {0, 0};
+};
+EngramTierPlan plan_engram_tiers(uint64_t budget_bytes, uint64_t l1_bytes, uint64_t l14_bytes,
+                                 bool allow_promote = true) noexcept;
+
+struct EngramRuntimeStats {
+    bool packed_format = false;
+    uint32_t layout_kind = 0;
+    bool using_tinylfu = false;
+    bool cache_shared = false;
+    uint64_t cache_slots = 0;
+    uint64_t cache_bytes = 0;
+    uint64_t cache_hits = 0;
+    uint64_t cache_misses = 0;
+    uint64_t cache_cold_skips = 0;
+    uint64_t cache_admissions = 0;
+    uint64_t cache_evictions = 0;
+    uint64_t cache_rejections = 0;
+    uint64_t sf_coalesced = 0;
+    uint64_t sf_timeouts = 0;
+    uint64_t async_admit_batches = 0;
+    bool shard_resident[2] = {false, false};
+    uint64_t promoted_bytes = 0;
+    uint64_t dedup_saved_rows = 0;
+    uint64_t io_reads = 0;
+    uint64_t io_bytes = 0;
+    uint64_t io_errors = 0;
+    bool using_uring = false;
+    bool using_fixed_buffers = false;
+    bool using_fixed_files = false;
+    uint64_t io_coalesced_reqs = 0;
+    bool direct_io = false;
+    uint32_t direct_align = 0;
+    int effective_io_qd = 0;
+    int effective_io_threads = 0;
+    bool using_avx512 = false;
+    double gather_p50_us = 0.0;
+    double gather_p99_us = 0.0;
+};
+
 class EngramTable {
 public:
     EngramTable(const std::string& meta_bin_path, const std::string& ckpt_dir);
+    EngramTable(const std::string& meta_bin_path, const std::string& ckpt_dir, const EngramConfig& cfg);
     ~EngramTable();
     EngramTable(const EngramTable&) = delete;
     EngramTable& operator=(const EngramTable&) = delete;
@@ -43,7 +110,16 @@ public:
     static constexpr int32_t kImageTokenId = 129264;
     static constexpr int32_t kDeadToken = -1;
 
+    static bool cpu_supports_avx512_dequant() noexcept;
+
     const EngramMeta& meta() const { return meta_; }
+    const EngramConfig& config() const { return cfg_; }
+    EngramRuntimeStats runtime_stats() const noexcept;
+
+    // Bit-exact dequant helpers (256 E4M3FN bytes + 8 E8M0 scale bytes -> 256 BF16 values).
+    void dequant_row_scalar(const uint8_t* w256, const uint8_t* s8, uint16_t* dst256) const noexcept;
+    void dequant_row_avx512(const uint8_t* w256, const uint8_t* s8, uint16_t* dst256) const noexcept;
+    void dequant_row_best(const uint8_t* w256, const uint8_t* s8, uint16_t* dst256) const noexcept;
 
     // Compress a single raw token id; image spans (129264) map to DEAD (-1) per official engram.py.
     int32_t compress_token(int32_t tid) const {
@@ -64,10 +140,13 @@ public:
     // Append raw token_ids to compressed history starting at start_pos (resizing if needed).
     void push_tokens(std::vector<int32_t>& comp_hist, int start_pos, const int32_t* token_ids, int seqlen) const;
 
-    // Issue async NVMe readahead (MADV_WILLNEED) for all (seqlen * 24) rows without faulting yet.
+    // Block until all queued P0-2 async TinyLFU admission jobs have completed (no-op when disabled).
+    void flush_pending_admits() const;
+
+    // Issue async NVMe readahead (kept as no-op when use_madvise_ == false to avoid fadvise storms).
     void prefetch_bf16(int layer_idx, const int64_t* hashes, int seqlen) const;
 
-    // Dequantize (seqlen * 24) rows of 256 dims -> BF16 [seqlen, 6144] (call after prefetch_bf16).
+    // Dequantize (seqlen * 24) rows of 256 dims -> BF16 [seqlen, 6144].
     void gather_bf16(int layer_idx, const int64_t* hashes, int seqlen, uint16_t* dst_bf16) const;
 
     // Gather & dequantize (seqlen * 24) rows of 256 dims -> BF16 [seqlen, 6144] directly into dst_bf16.
@@ -90,15 +169,21 @@ public:
 private:
     struct MmapShard {
         int fd = -1;
+        int direct_fd = -1;
+        uint32_t direct_align = 1;
+        bool is_direct = false;
         void* map = nullptr;
         size_t size = 0;
-        uint64_t w_off = 0;              // file byte offset of embed.weight
-        uint64_t s_off = 0;              // file byte offset of embed.scale
+        uint64_t w_off = 0;              // file byte offset of embed.weight (raw) OR shard_offset (G2EP)
+        uint64_t s_off = 0;              // file byte offset of embed.scale (raw)
         const uint8_t* w_ptr = nullptr;  // [num_embeddings, 256] E4M3FN
         const uint8_t* s_ptr = nullptr;  // [num_embeddings, 8]   E8M0
+        bool is_packed = false;
+        uint32_t layout_kind = 0;
+        std::string path;                // backing file path (direct_fd is opened lazily for non-resident shards only)
     };
 
-    static constexpr size_t kCacheEntries = 65536;  // 32 MiB host RAM per shard (read-only weight cache)
+    static constexpr size_t kCacheEntries = 65536;  // 32 MiB host RAM per shard (Scenario A fast path)
     static constexpr size_t kCacheMask = kCacheEntries - 1;
     static constexpr size_t kLockStripes = 1024;
     struct RowCacheEntry {
@@ -107,20 +192,64 @@ private:
     };
 
     EngramMeta meta_;
+    EngramConfig cfg_;
     MmapShard shards_[2];
-    float e4m3_lut_[256]{};
-    float e8m0_lut_[256]{};
-    bool use_madvise_ = true;
+    alignas(64) float e4m3_lut_[256]{};
+    alignas(64) float e8m0_lut_[256]{};
+    bool use_madvise_ = false;
     bool use_pread_ = true;
+    bool use_avx512_ = false;
+    bool packed_mode_ = false;
+    uint32_t pack_layout_kind_ = 0;
+    bool using_tinylfu_ = false;
+    bool cache_shared_ = false;
+    bool using_direct_io_ = false;
+    int effective_io_qd_ = 0;
+    int effective_io_threads_ = 0;
+
+    // Scenario A fast path (32 MiB/shard BF16 cache)
     mutable std::vector<RowCacheEntry> cache_[2];
     mutable std::unique_ptr<std::atomic<uint64_t>[]> cache_hint_[2];
     mutable std::array<std::atomic_flag, kLockStripes> cache_locks_[2];
+
+    // Scenario B tiered cache + io_uring batch reader
+    std::unique_ptr<TinyLfuRowCache> owned_caches_[2];
+    mutable TinyLfuRowCache* active_caches_[2] = {nullptr, nullptr};
+    mutable UringBatchReader io_reader_;
+    bool shard_resident_[2] = {false, false};
+    uint64_t promoted_bytes_ = 0;
+
+    // P0-2: bounded async admission queue (post-signal, off the gather critical path)
+    struct PendingAdmitJob {
+        int layer_idx = 0;
+        std::vector<TinyLfuMiss> claims;
+        std::vector<uint8_t> compact_rows;
+    };
+    mutable std::mutex admit_mu_;
+    mutable std::condition_variable admit_cv_;
+    mutable std::condition_variable admit_done_cv_;
+    std::thread admit_worker_;
+    mutable std::deque<PendingAdmitJob> admit_queue_;
+    mutable bool admit_in_flight_ = false;
+    bool admit_stop_ = false;
+    mutable std::atomic<uint64_t> async_admit_batches_{0};
+
+    // Telemetry
+    mutable std::atomic<uint64_t> dedup_saved_rows_{0};
+    mutable std::atomic<uint64_t> legacy_hits_{0};
+    mutable std::atomic<uint64_t> legacy_misses_{0};
+    mutable std::atomic<uint64_t> legacy_io_reads_{0};
+    mutable std::atomic<uint64_t> legacy_io_bytes_{0};
+    mutable std::mutex lat_mu_;
+    mutable std::array<double, 1024> lat_ring_{};
+    mutable size_t lat_pos_ = 0;
+    mutable size_t lat_count_ = 0;
 
     static size_t cache_slot(uint64_t rid) {
         return size_t((rid * 11400714819323198485ull) >> 48) & kCacheMask;
     }
 
-    // Persistent lightweight 8-thread pool (zero per-step pthread_create + zero mmap_lock!)
+    // Persistent lightweight 8-thread pool
     mutable std::mutex pool_call_mu_;
     mutable std::mutex pool_mu_;
     mutable std::condition_variable pool_cv_;
@@ -131,7 +260,7 @@ private:
     mutable int pool_active_ = 0;
     bool pool_stop_ = false;
 
-    // Persistent 1-thread async dispatcher for overlapped C1 L1->L14 Engram gathers (0 pthread_create/step)
+    // Persistent 1-thread async dispatcher for overlapped C1 L1->L14 Engram gathers
     mutable std::mutex async_mu_;
     mutable std::condition_variable async_cv_;
     mutable std::condition_variable async_done_cv_;
@@ -147,6 +276,11 @@ private:
     bool async_stop_ = false;
 
     void open_shard(int idx, const std::string& path, int layer_id);
+    void open_packed(const std::string& pack_path);
+    void gather_legacy_dedup(int layer_idx, const int64_t* hashes, int seqlen, uint16_t* dst_bf16) const;
+    void gather_resident_dedup(int layer_idx, const int64_t* hashes, int seqlen, uint16_t* dst_bf16) const;
+    void gather_tinylfu_uring(int layer_idx, const int64_t* hashes, int seqlen, uint16_t* dst_bf16) const;
+    void record_gather_us(double us) const noexcept;
     void run_parallel(int n_tasks, const std::function<void(int, int)>& fn) const;
 };
 

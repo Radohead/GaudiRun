@@ -163,6 +163,15 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
                 "  --ckpt DIR                     Model checkpoint directory (tokenizer + Engram safetensors)\n"
                 "  --weights DIR                  Packed .g2w weight shards (default: /dev/shm/g2m/dsv41_ep8)\n"
                 "  --engram-meta FILE             Engram metadata binary (default: /dev/shm/g2m/engram_meta.bin)\n"
+                "  --engram-pack PATH             Optional compact single-file lookup table (G2EP0001)\n"
+                "  --engram-residency MODE        Host RAM residency: auto|off|prewarm|mlock|mlock-strict (default: auto)\n"
+                "  --engram-residency-reserve-gb N  Reserve host RAM headroom in GiB (default: 32)\n"
+                "  --engram-min-residency F       Watchdog mincore() rewarm threshold [0..1] (default: 0.95)\n"
+                "  --engram-cache-gb F            Tiered row cache total host RAM budget in GiB (default: 0)\n"
+                "  --engram-cache-share 0|1       Share tiered row cache across ranks via MAP_SHARED (default: 1)\n"
+                "  --engram-io-engine MODE        NVMe IO engine: auto|uring|pread (default: auto)\n"
+                "  --engram-direct-io MODE        O_DIRECT mode: auto|on|off (default: auto)\n"
+                "  --engram-io-qd N               Per-worker io_uring queue depth [0..256] (0=auto, default: 0)\n"
                 "  --mme-desc DIR                 Captured MME descriptor directory (default: ./mme_descs)\n"
                 "  --scal-cfg FILE                SCAL config JSON (auto-discovers tools/scal-g2m.json)\n"
                 "  --tpc-dir DIR                  Compiled TPC .o directory (auto-discovers ../tpc, ./tpc, build/tpc)\n"
@@ -200,6 +209,74 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
         else if (a == "--weights" && i + 1 < argc) args.weight_dir = argv[++i];
         else if (a == "--ckpt" && i + 1 < argc) args.ckpt_dir = argv[++i];
         else if (a == "--engram-meta" && i + 1 < argc) args.engram_meta = argv[++i];
+        else if (a == "--engram-pack" && i + 1 < argc) args.engram_pack_path = argv[++i];
+        else if (a == "--engram-residency" && i + 1 < argc) {
+            std::string v = argv[++i];
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v != "auto" && v != "off" && v != "prewarm" && v != "mlock" && v != "mlock-strict" && v != "mlock_strict") {
+                std::fprintf(stderr, "FATAL: invalid --engram-residency '%s'\n", v.c_str());
+                exit_code = 2;
+                return false;
+            }
+            args.engram_residency = v;
+        }
+        else if (a == "--engram-residency-reserve-gb" && i + 1 < argc) {
+            const int v = std::atoi(argv[++i]);
+            if (v < 0) {
+                std::fprintf(stderr, "FATAL: --engram-residency-reserve-gb must be >= 0\n");
+                exit_code = 2;
+                return false;
+            }
+            args.engram_residency_reserve_gb = v;
+        }
+        else if (a == "--engram-min-residency" && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            if (v < 0.0 || v > 1.0) {
+                std::fprintf(stderr, "FATAL: --engram-min-residency must be in [0, 1]\n");
+                exit_code = 2;
+                return false;
+            }
+            args.engram_min_residency = v;
+        }
+        else if (a == "--engram-cache-gb" && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            if (v < 0.0) {
+                std::fprintf(stderr, "FATAL: --engram-cache-gb must be >= 0\n");
+                exit_code = 2;
+                return false;
+            }
+            args.engram_cache_gb = v;
+        }
+        else if (a == "--engram-cache-share" && i + 1 < argc) args.engram_cache_share = (std::atoi(argv[++i]) != 0);
+        else if (a == "--engram-io-engine" && i + 1 < argc) {
+            std::string v = argv[++i];
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v != "auto" && v != "uring" && v != "pread") {
+                std::fprintf(stderr, "FATAL: invalid --engram-io-engine '%s'\n", v.c_str());
+                exit_code = 2;
+                return false;
+            }
+            args.engram_io_engine = v;
+        }
+        else if (a == "--engram-direct-io" && i + 1 < argc) {
+            std::string v = argv[++i];
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v != "auto" && v != "on" && v != "off") {
+                std::fprintf(stderr, "FATAL: invalid --engram-direct-io '%s'\n", v.c_str());
+                exit_code = 2;
+                return false;
+            }
+            args.engram_direct_io = v;
+        }
+        else if (a == "--engram-io-qd" && i + 1 < argc) {
+            const int v = std::atoi(argv[++i]);
+            if (v < 0 || v > 256) {
+                std::fprintf(stderr, "FATAL: --engram-io-qd must be in [0, 256] (0 = auto)\n");
+                exit_code = 2;
+                return false;
+            }
+            args.engram_io_qd = v;
+        }
         else if ((a == "--mme-desc" || a == "--mme-desc-dir") && i + 1 < argc) args.mme_desc_dir = argv[++i];
         else if (a == "--scal-cfg" && i + 1 < argc) args.scal_cfg = argv[++i];
         else if (a == "--tpc-dir" && i + 1 < argc) args.tpc_obj_dir = argv[++i];

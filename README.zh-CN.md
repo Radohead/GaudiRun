@@ -115,10 +115,10 @@ GaudiRun 把图像与视频编码放在宿主机 CPU 上，没有塞进 Gaudi2 �
 ### 环境要求
 
 - **硬件与驱动**：4 卡或 8 卡 Intel Gaudi2 HL-225（单卡 `96 GiB` HBM），Ubuntu 22.04 / 24.04 与 Intel SynapseAI 1.24.1（含 `habanalabs-graph`、`habanalabs-dkms` 及 `/opt/habanalabs/bin/tpc-clang`）。源码编译额外需要 GCC 13+（C++20）、CMake 3.20+、Ninja、`zlib` 与 `libzstd`。
-- **宿主机内存与自动 NVMe Engram 卸载**：
-  - `64 GiB` 起步：`.g2w` 权重分片与 `190 GiB` Engram 词表可直接从本地 NVMe 通过原生 `pread()` 与异步预取线程按需流式读取，无需整份拷贝进内存。
-  - `128~256 GiB` 推荐：为 4 卡 1M 上下文主机内存 KV 分页卸载、`/dev/shm` 前缀缓存与宿主机 CPU 视觉侧车留出充足余量。
-  - `512 GiB+` 最佳：可将完整 Engram 词表与 `.g2w` 分片常驻 Linux Page Cache 或 `/dev/shm`，充分释放 64 到 128 并发吞吐。
+- **宿主机内存、防驱逐驻留与小内存 NVMe Engram 分级缓存**：
+  - `64 GiB` 起步（`16~64 GiB` 缓存预算）：用 `g2m_pack_engram` 一次性将 `~203 GiB` Engram 词表打包为 `188.83 GiB` 单文件 `G2EP0001`，通过跨进程共享（`MAP_SHARED`）TinyLFU 抗扫描行缓存 + 跨卡 singleflight 去重 + `io_uring` `ReadFixed` `512 B` `O_DIRECT` 从 NVMe 按需流式读取（冷 miss 读次数减半，TP4 无重复盘读）。
+  - `128~256 GiB` 推荐（NVMe 甜点档）：`--engram-cache-gb 128` 自动将完整 **L1**（`94.42 GiB`）晋升常驻内存，并将剩余 `33.58 GiB`（`1.277 亿` 行 264B 紧凑行）专供 **L14** `O_DIRECT` 缓存，单流解码达满内存热态 **`99.6%`**，困惑度逐位一致。
+  - `512 GiB+` 最佳（大内存零退化驻留）：默认 `--engram-residency auto` 自动预热并按 2 MiB 粗粒度 `mlock` 锁定（预留 `--engram-residency-reserve-gb 32`），后台 `mincore()` 线程巡检防回收；可选常驻守护进程 `g2m_engram_keeper` 实现服务重启 `0s` 免重读。
 - **KV 精度口径**：硬件原生分块 `MXFP4`（`V41-FP4`）KV 压缩在 8 卡上实测困惑度为 `1.656315`，对比 BF16 参考值 `1.656263` 偏差仅 `+0.000052`，3 到 128 并发零 argmax 翻转。
 - **一次性 MME 描述符（`mme_descs/`）**：约 `40 MiB`（`500` 个 GEMM 算子形状、`4,478` 份 SynapseAI 文本转储），不随源码提交，也无法在无卡的 `docker build` 阶段离线生成。每台 Gaudi2 节点仅需占用 1 张空闲卡执行一次 `g2m_direct_tool capture ./mme_descs 0`，之后留存于 `./mme_descs` 或只读挂载进容器即可。
 
@@ -242,6 +242,35 @@ export HABANA_VISIBLE_MODULES="0,1,2,3"
 ```
 
 如果 4 卡上主要跑 128K 以内的低延迟交互，把 `--max-seq-len` 改为 `131072` 可在显存里常驻更多 MoE 层。
+
+### Engram 内存防退化与小内存 NVMe 分级缓存
+
+宿主机内存装不下完整 `~203 GiB` Engram 词表时，先用离线工具一次性将原始 `safetensors` 打包为紧凑单文件 `G2EP0001`（`188.83 GiB`，把 256B INT8 权重与 8B FP16 缩放合并为 264B 连续行，冷 miss NVMe 随机读次数减半，AVX-512 运行时反量化逐比特 0 误差）：
+
+```bash
+./build/g2m_pack_engram \
+  --ckpt /mnt/models/DeepSeek-V4.1-Flash \
+  --engram-meta /dev/shm/g2m/engram_meta.bin \
+  --out /mnt/nvme/dsv41_engram.g2ep
+```
+
+随后按可用内存，在上方任意启动预设中追加对应参数即可：
+
+| 可用宿主机内存 | 推荐参数 | 生效机制 |
+| :--- | :--- | :--- |
+| **>= 512 GiB**（大内存常驻） | *(默认)* `--engram-residency auto` | 自动预热并按 2 MiB `mlock` 锁定（默认预留 `32 GiB` 余量），后台 `mincore()` 巡检防页缓存被悄悄回收。常驻运行 `./build/g2m_engram_keeper --ckpt ... --engram-meta ...` 可实现重启 `0s` 免重预热。 |
+| **~128 GiB Engram 预算**（NVMe 甜点档） | `--engram-pack /mnt/nvme/dsv41_engram.g2ep --engram-cache-gb 128 --engram-residency prewarm --engram-io-qd 0` | 自动将 **L1 整表**（`94.42 GiB`）晋升常驻 RAM，剩余 **`33.58 GiB`**（`127.7M` 行 264B 紧凑行）专供 **L14**（`MAP_SHARED` TinyLFU + 跨卡 singleflight + `io_uring` `ReadFixed` `512 B` `O_DIRECT`）。 |
+| **16~64 GiB Engram 预算**（小内存档） | `--engram-pack /mnt/nvme/dsv41_engram.g2ep --engram-cache-gb 64 --engram-residency off --engram-io-qd 0` | 按空闲内存将 `--engram-cache-gb` 设为 `16`~`64`；保持 `--engram-io-qd 0` 可自动对齐 NVMe `nr_requests` 队列深度，防止多进程互相挤爆磁盘队列。 |
+
+**8 卡 Gaudi2 实机实测效果**（严格 `O_DIRECT`、关闭前缀缓存、`0` I/O 错误、`0` 超时）：
+
+| 配置档位 | Track B 解码（`C1` / `C64`） | Track B HTTP 32K 预填（`空缓存` → `预热后新冷文` → `复读命中`） | Track A 解码（`C1` / `C64`） | 精度与 HBM |
+| :--- | :---: | :---: | :---: | :---: |
+| **全内存热态基线** | `136.1` / `3,220.2 tok/s` | `31.8K tok/s` | `168.7` / `1,811.5 tok/s` | `PPL 1.656315` |
+| **128 GiB NVMe**（`L1` 常驻 + `L14` `33.6G` `O_DIRECT`） | **`135.6`**（`99.6%`） / **`2,196.4 tok/s`** | `3.46K` → `10.8K`（轻预热）* → **`32.5K`**（`102.1%`） | **`169.3`**（`100.4%`） / **`1,707.7`**（`94.3%`） | `PPL 1.656315`（`+0.000052`），4 卡 1M `C64` HBM `+0 B`（剩余 `1.53 GiB`） |
+| **64 GiB NVMe**（全冷 `O_DIRECT`） | **`125.8`**（`92.4%`） / **`1,305.7 tok/s`** | `1.88K` → — → **`32.2K`**（`101.4%`） | — | `0` I/O 错误、`0` 超时 |
+
+> *8 卡 HTTP 端到端实测中，`10.8K tok/s` 仅用了 `62.6K` 预热 token 即喂入全新未见 `32K` 冷文；在纯 CPU 基准 `bench_engram_io` 中经 `6M` token 预热后（8 进程 `SP8`、`O_DIRECT`），全新未见 `32K` 预填可达 `40.7K tok/s`（盘读仅 `41.93 MiB`）。跨卡 singleflight 将 TP4 下 `4×` 重复盘读压降至 `1.00×`；`/health` 与 `/metrics` 实时导出驻留率、命中率、合并计数及 `io_uring` 状态。完整方法与分阶段数据见 [`docs/engram_residency_nvme_empirical_report.md`](docs/engram_residency_nvme_empirical_report.md)。
 
 ### OpenAI 协议调用示例
 

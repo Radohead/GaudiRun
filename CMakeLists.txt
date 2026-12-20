@@ -62,6 +62,9 @@ add_library(g2m_serving STATIC
   src/host_kv_offload.cpp
   src/kv_trace.cpp
   src/prefix_radix_cache.cpp
+  src/host_table_residency.cpp
+  src/tinylfu_row_cache.cpp
+  src/uring_batch_reader.cpp
 )
 target_include_directories(g2m_serving PUBLIC include)
 target_include_directories(g2m_serving SYSTEM PRIVATE third_party)
@@ -180,3 +183,47 @@ target_compile_definitions(tpc_sim_check PRIVATE
   G2M_TPC_OBJ_DIR="${CMAKE_BINARY_DIR}/tpc"
 )
 add_dependencies(tpc_sim_check g2m_tpc_objects)
+
+# Standalone CPU-only Engram I/O and gather microbenchmark (zero SynapseAI dependency)
+add_executable(bench_engram_io tools/bench_engram_io.cpp src/engram.cpp src/tinylfu_row_cache.cpp src/uring_batch_reader.cpp)
+target_include_directories(bench_engram_io PRIVATE include third_party)
+target_link_libraries(bench_engram_io PRIVATE Threads::Threads rt)
+target_compile_options(bench_engram_io PRIVATE -Wall -Wextra)
+
+# Standalone offline Engram packer: safetensors -> G2EP0001 (zero SynapseAI dependency)
+add_executable(g2m_pack_engram apps/g2m_pack_engram.cpp)
+target_include_directories(g2m_pack_engram PRIVATE include third_party)
+target_link_libraries(g2m_pack_engram PRIVATE Threads::Threads rt)
+target_compile_options(g2m_pack_engram PRIVATE -Wall -Wextra)
+
+# Standalone host table residency keeper daemon (zero SynapseAI dependency)
+add_executable(g2m_engram_keeper apps/g2m_engram_keeper.cpp src/host_table_residency.cpp)
+target_include_directories(g2m_engram_keeper PRIVATE include third_party)
+target_link_libraries(g2m_engram_keeper PRIVATE Threads::Threads rt)
+target_compile_options(g2m_engram_keeper PRIVATE -Wall -Wextra)
+
+# L0 CPU unit tests (zero SynapseAI dependency)
+add_executable(test_host_table_residency tools/test_host_table_residency.cpp src/host_table_residency.cpp)
+target_include_directories(test_host_table_residency PRIVATE include third_party)
+target_link_libraries(test_host_table_residency PRIVATE Threads::Threads rt)
+target_compile_options(test_host_table_residency PRIVATE -Wall -Wextra)
+
+add_executable(test_tinylfu_row_cache tools/test_tinylfu_row_cache.cpp src/tinylfu_row_cache.cpp)
+target_include_directories(test_tinylfu_row_cache PRIVATE include third_party)
+target_link_libraries(test_tinylfu_row_cache PRIVATE Threads::Threads rt)
+target_compile_options(test_tinylfu_row_cache PRIVATE -Wall -Wextra)
+
+add_executable(test_uring_batch_reader tools/test_uring_batch_reader.cpp src/uring_batch_reader.cpp)
+target_include_directories(test_uring_batch_reader PRIVATE include third_party)
+target_link_libraries(test_uring_batch_reader PRIVATE Threads::Threads rt)
+target_compile_options(test_uring_batch_reader PRIVATE -Wall -Wextra)
+
+add_executable(test_engram_pack_and_avx512 tools/test_engram_pack_and_avx512.cpp src/engram.cpp src/tinylfu_row_cache.cpp src/uring_batch_reader.cpp)
+target_include_directories(test_engram_pack_and_avx512 PRIVATE include third_party)
+target_link_libraries(test_engram_pack_and_avx512 PRIVATE Threads::Threads rt)
+target_compile_options(test_engram_pack_and_avx512 PRIVATE -Wall -Wextra)
+
+add_executable(test_engram_tiered tools/test_engram_tiered.cpp src/engram.cpp src/tinylfu_row_cache.cpp src/uring_batch_reader.cpp)
+target_include_directories(test_engram_tiered PRIVATE include third_party)
+target_link_libraries(test_engram_tiered PRIVATE Threads::Threads rt)
+target_compile_options(test_engram_tiered PRIVATE -Wall -Wextra)

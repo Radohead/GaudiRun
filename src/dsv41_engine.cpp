@@ -1062,8 +1062,18 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         }
     }
 
-    // 3. Open read-only host-mmap Engram tables (layers 1 & 14)
-    engram_ = std::make_unique<EngramTable>(cfg_.engram_meta_path, cfg_.ckpt_dir);
+    // 3. Open read-only host Engram tables (layers 1 & 14; raw safetensors or G2EP0001, Scenario A/B)
+    EngramConfig ecfg;
+    ecfg.pack_path = cfg_.engram_pack_path;
+    ecfg.cache_gb = cfg_.engram_cache_gb;
+    ecfg.cache_share = cfg_.engram_cache_share;
+    ecfg.io_engine = cfg_.engram_io_engine;
+    ecfg.direct_io = cfg_.engram_direct_io;
+    ecfg.io_qd = cfg_.engram_io_qd;
+    ecfg.io_world_size = cfg_.world_size;
+    ecfg.shared_caches[0] = cfg_.engram_shared_caches[0];
+    ecfg.shared_caches[1] = cfg_.engram_shared_caches[1];
+    engram_ = std::make_unique<EngramTable>(cfg_.engram_meta_path, cfg_.ckpt_dir, ecfg);
 
     // 4. Upload optional DFly2 fixed weights, RoPE tables, and fixed pre-dequantized weights FIRST
     //    so AdaptiveHbmBudgetSolver observes exact live HBM free headroom before committing KV/offload/R_dec/hbmL!

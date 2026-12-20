@@ -8,6 +8,7 @@
 //   - apps/g2m_server_sched.cpp  : Continuous-batching scheduler loop, async token delivery + rolling ITL capture
 //   - apps/g2m_server_rpc.cpp    : Collective multi-rank RPC execution, stochastic verification, Guided FSM hooks
 #include "g2m_server_state.hpp"
+#include "g2m/host_table_residency.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <memory>
 #include <poll.h>
 #include <stdexcept>
@@ -70,7 +72,8 @@ void install_signal_handler(int sig, void (*handler)(int), int flags = 0) {
 
 int run_worker(const ServerArgs& args, int rank, int world_size, int module_id,
                const std::string& shm_name, const std::string& pfx_shm_name, ServerRpcBoard* rpc,
-               const Tokenizer* shared_tok, const GuidedVocabIndex* guided_vocab) {
+               const Tokenizer* shared_tok, const GuidedVocabIndex* guided_vocab,
+               TinyLfuRowCache* shared_ec0, TinyLfuRowCache* shared_ec1) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     // Catch SIGINT/SIGTERM early on worker ranks (SA_RESTART so Synapse ioctl teardown is never EINTR'd!).
     if (rank > 0) {
@@ -119,6 +122,14 @@ int run_worker(const ServerArgs& args, int rank, int world_size, int module_id,
     cfg.weight_dir = args.weight_dir;
     cfg.ckpt_dir = args.ckpt_dir;
     cfg.engram_meta_path = args.engram_meta;
+    cfg.engram_pack_path = args.engram_pack_path;
+    cfg.engram_cache_gb = args.engram_cache_gb;
+    cfg.engram_cache_share = args.engram_cache_share;
+    cfg.engram_io_engine = args.engram_io_engine;
+    cfg.engram_direct_io = args.engram_direct_io;
+    cfg.engram_io_qd = args.engram_io_qd;
+    cfg.engram_shared_caches[0] = shared_ec0;
+    cfg.engram_shared_caches[1] = shared_ec1;
     cfg.mme_desc_dir = args.mme_desc_dir;
     cfg.tpc_obj_dir = args.tpc_obj_dir;
     cfg.world_size = world_size;
@@ -558,6 +569,218 @@ int main(int argc, char** argv) {
     }
     auto* rpc = new (rpc_mem) ServerRpcBoard();
 
+    // Stage 1: Single parent-owned HostTableResidency (POSIX mlock is NOT inherited across fork,
+    // so 4/8 workers share 1 locked Page Cache copy with 0 extra VMAs and 0x RAM duplication!).
+    auto publish_residency = [&](const g2m::HostTableResidencyStats& st) {
+        auto store_d = [](std::atomic<uint64_t>& a, double d) {
+            uint64_t bits = 0;
+            std::memcpy(&bits, &d, sizeof(bits));
+            a.store(bits, std::memory_order_relaxed);
+        };
+        rpc->engram_total_bytes.store(st.total_bytes, std::memory_order_relaxed);
+        rpc->engram_locked_bytes.store(st.locked_bytes, std::memory_order_relaxed);
+        rpc->engram_reused_locked_bytes.store(st.reused_locked_bytes, std::memory_order_relaxed);
+        rpc->engram_prewarmed_bytes.store(st.prewarmed_bytes, std::memory_order_relaxed);
+        rpc->engram_rewarm_count.store(st.rewarm_count, std::memory_order_relaxed);
+        rpc->engram_mlock_failures.store(st.mlock_failures, std::memory_order_relaxed);
+        store_d(rpc->engram_resident_ratio_bits, st.resident_ratio);
+        store_d(rpc->engram_l1_ratio_bits, st.extent_ratio[0]);
+        store_d(rpc->engram_l14_ratio_bits, st.extent_ratio[1]);
+        store_d(rpc->engram_prewarm_sec_bits, st.prewarm_seconds);
+        rpc->engram_keeper_detected.store(st.keeper_detected ? 1u : 0u, std::memory_order_relaxed);
+        rpc->engram_active_residency_mode.store(uint32_t(st.active_mode), std::memory_order_relaxed);
+        rpc->engram_residency_ready.store(1u, std::memory_order_release);
+    };
+
+    std::unique_ptr<g2m::HostTableResidency> engram_residency;
+    std::vector<g2m::HostTableExtent> engram_exts;
+    std::string engram_rerr;
+    if (args.engram_residency != "off" || args.engram_cache_gb > 0.0) {
+        auto pread_all_fn = [](int fd, void* dst, size_t n, uint64_t off) -> bool {
+            auto* p = static_cast<uint8_t*>(dst);
+            size_t got = 0;
+            while (got < n) {
+                const ssize_t r = ::pread(fd, p + got, n - got, off_t(off + got));
+                if (r < 0) { if (errno == EINTR) continue; return false; }
+                if (r == 0) return false;
+                got += size_t(r);
+            }
+            return true;
+        };
+        if (!args.engram_pack_path.empty()) {
+            const int fd = ::open(args.engram_pack_path.c_str(), O_RDONLY);
+            if (fd < 0) {
+                engram_rerr = "cannot open --engram-pack " + args.engram_pack_path + ": " + std::strerror(errno);
+            } else {
+                uint8_t hdr[4096]{};
+                if (!pread_all_fn(fd, hdr, sizeof(hdr), 0) || std::memcmp(hdr, "G2EP0001", 8) != 0) {
+                    engram_rerr = "invalid G2EP0001 header in " + args.engram_pack_path;
+                } else {
+                    uint32_t lids[2]{};
+                    uint64_t soffs[2]{}, sbytes[2]{};
+                    std::memcpy(lids, hdr + 24, 8);
+                    std::memcpy(soffs, hdr + 48, 16);
+                    std::memcpy(sbytes, hdr + 64, 16);
+                    for (int i = 0; i < 2; ++i) {
+                        engram_exts.push_back(g2m::HostTableExtent{args.engram_pack_path, soffs[i], sbytes[i], "l" + std::to_string(lids[i])});
+                    }
+                }
+                ::close(fd);
+            }
+        } else {
+            uint32_t lids[2] = {1, 14};
+            {
+                const int mfd = ::open(args.engram_meta.c_str(), O_RDONLY);
+                if (mfd >= 0) {
+                    char magic[8]{};
+                    uint32_t hdr[6]{};
+                    uint32_t mlids[2]{};
+                    if (pread_all_fn(mfd, magic, 8, 0) && std::memcmp(magic, "G2EM0001", 8) == 0 &&
+                        pread_all_fn(mfd, hdr, sizeof(hdr), 8) && pread_all_fn(mfd, mlids, sizeof(mlids), 32)) {
+                        lids[0] = mlids[0];
+                        lids[1] = mlids[1];
+                    }
+                    ::close(mfd);
+                }
+            }
+            std::ifstream idx_f(args.ckpt_dir + "/model.safetensors.index.json");
+            if (!idx_f) {
+                engram_rerr = "cannot open model.safetensors.index.json in " + args.ckpt_dir;
+            } else {
+                try {
+                    nlohmann::json idx_j;
+                    idx_f >> idx_j;
+                    const auto& wm = idx_j.at("weight_map");
+                    for (int i = 0; i < 2; ++i) {
+                        const std::string wkey = "layers." + std::to_string(lids[i]) + ".engram.embed.weight";
+                        const std::string skey = "layers." + std::to_string(lids[i]) + ".engram.embed.scale";
+                        const std::string sh_path = args.ckpt_dir + "/" + wm.at(wkey).get<std::string>();
+                        const int sfd = ::open(sh_path.c_str(), O_RDONLY);
+                        if (sfd < 0) { engram_rerr = "cannot open " + sh_path; break; }
+                        uint64_t hlen = 0;
+                        if (!pread_all_fn(sfd, &hlen, 8, 0) || hlen == 0 || hlen > (64ull << 20)) {
+                            ::close(sfd); engram_rerr = "bad safetensors header len in " + sh_path; break;
+                        }
+                        std::string hstr(size_t(hlen), '\0');
+                        if (!pread_all_fn(sfd, hstr.data(), size_t(hlen), 8)) {
+                            ::close(sfd); engram_rerr = "short read safetensors header in " + sh_path; break;
+                        }
+                        ::close(sfd);
+                        const auto j = nlohmann::json::parse(hstr);
+                        const uint64_t base = 8 + hlen;
+                        const uint64_t w0 = base + j.at(wkey).at("data_offsets").at(0).get<uint64_t>();
+                        const uint64_t w1 = base + j.at(wkey).at("data_offsets").at(1).get<uint64_t>();
+                        const uint64_t s0 = base + j.at(skey).at("data_offsets").at(0).get<uint64_t>();
+                        const uint64_t s1 = base + j.at(skey).at("data_offsets").at(1).get<uint64_t>();
+                        const uint64_t lo = std::min(w0, s0);
+                        const uint64_t hi = std::max(w1, s1);
+                        engram_exts.push_back(g2m::HostTableExtent{sh_path, lo, hi - lo, "l" + std::to_string(lids[i])});
+                    }
+                } catch (const std::exception& e) {
+                    engram_rerr = e.what();
+                }
+            }
+        }
+    }
+
+    // P0-3: Compute tier plan for Scenario B (whole-table promotion when budget covers L1 + min L14 cache).
+    g2m::EngramTierPlan tier_plan{};
+    if (args.engram_cache_gb > 0.0) {
+        const uint64_t total_b = uint64_t(args.engram_cache_gb * double(1ull << 30));
+        if (engram_exts.size() == 2) {
+            tier_plan = g2m::plan_engram_tiers(total_b, engram_exts[0].length, engram_exts[1].length, true);
+        } else {
+            tier_plan = g2m::plan_engram_tiers(total_b, 0, 0, false);
+        }
+    }
+
+    if (args.engram_residency != "off") {
+        g2m::ResidencyMode rmode = g2m::ResidencyMode::kAuto;
+        (void)g2m::parse_residency_mode(args.engram_residency, rmode);
+        std::vector<g2m::HostTableExtent> res_exts;
+        if (args.engram_cache_gb <= 0.0) {
+            res_exts = engram_exts;
+        } else if (engram_exts.size() == 2) {
+            for (int i = 0; i < 2; ++i) {
+                if (tier_plan.promote[i]) res_exts.push_back(engram_exts[i]);
+            }
+        }
+        if (engram_rerr.empty() && !res_exts.empty()) {
+            g2m::HostTableResidencyConfig rcfg{};
+            rcfg.mode = rmode;
+            rcfg.reserve_bytes = uint64_t(std::max(0, args.engram_residency_reserve_gb)) << 30;
+            rcfg.min_residency = args.engram_min_residency;
+            engram_residency = std::make_unique<g2m::HostTableResidency>();
+            const auto t_res0 = std::chrono::steady_clock::now();
+            if (!engram_residency->start(res_exts, rcfg, &engram_rerr)) {
+                if (rmode == g2m::ResidencyMode::kMlockStrict) {
+                    std::fprintf(stderr, "FATAL [engram-residency]: %s\n", engram_rerr.c_str());
+                    ::munmap(rpc_mem, sizeof(ServerRpcBoard));
+                    return 1;
+                }
+                std::fprintf(stderr, "[engram-residency] WARNING: %s (continuing without lock protection)\n", engram_rerr.c_str());
+                engram_residency.reset();
+            } else {
+                const auto st = engram_residency->stats();
+                publish_residency(st);
+                const double res_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_res0).count();
+                std::printf("[engram-residency] mode=%s extents=%zu total=%.2fGiB locked=%.2fGiB reused=%.2fGiB resident=%.4f keeper=%d prewarm=%.2fs init=%.1fms\n",
+                            g2m::residency_mode_name(st.active_mode),
+                            res_exts.size(),
+                            double(st.total_bytes) / double(1ull << 30),
+                            double(st.locked_bytes) / double(1ull << 30),
+                            double(st.reused_locked_bytes) / double(1ull << 30),
+                            st.resident_ratio, int(st.keeper_detected), st.prewarm_seconds, res_ms);
+            }
+        } else if (!engram_rerr.empty() && args.engram_cache_gb <= 0.0) {
+            if (rmode == g2m::ResidencyMode::kMlockStrict) {
+                std::fprintf(stderr, "FATAL [engram-residency]: %s\n", engram_rerr.c_str());
+                ::munmap(rpc_mem, sizeof(ServerRpcBoard));
+                return 1;
+            }
+            std::fprintf(stderr, "[engram-residency] WARNING: %s\n", engram_rerr.c_str());
+        }
+    }
+
+    // Stage 2B: Pre-fork MAP_SHARED TinyLfuRowCache for non-promoted Scenario B shards.
+    TinyLfuRowCache shared_engram_caches[2];
+    struct SharedEngramCacheGuard {
+        TinyLfuRowCache* c;
+        ~SharedEngramCacheGuard() {
+            c[0].destroy();
+            c[1].destroy();
+        }
+    } shared_ec_guard{shared_engram_caches};
+    TinyLfuRowCache* shared_ec_ptrs[2] = {nullptr, nullptr};
+    if (args.engram_cache_gb > 0.0 && args.engram_cache_share) {
+        bool ok = true;
+        uint64_t total_alloc = 0;
+        for (int i = 0; i < 2; ++i) {
+            if (tier_plan.promote[i] || tier_plan.cache_budget[i] == 0) continue;
+            if (!shared_engram_caches[i].init(tier_plan.cache_budget[i], kG2epRowBytes,
+                                              /*process_shared=*/true, /*fill_empty_slots=*/true)) {
+                ok = false;
+                break;
+            }
+            shared_ec_ptrs[i] = &shared_engram_caches[i];
+            total_alloc += shared_engram_caches[i].total_bytes();
+        }
+        if (ok) {
+            if (shared_ec_ptrs[0] || shared_ec_ptrs[1]) {
+                std::printf("[engram-cache] MAP_SHARED TinyLFU ready: %.2f GiB total (%llu + %llu slots, promoted=[%d,%d], 264B packed)\n",
+                            double(total_alloc) / double(1ull << 30),
+                            static_cast<unsigned long long>(shared_ec_ptrs[0] ? shared_ec_ptrs[0]->total_slots() : 0ull),
+                            static_cast<unsigned long long>(shared_ec_ptrs[1] ? shared_ec_ptrs[1]->total_slots() : 0ull),
+                            int(tier_plan.promote[0]), int(tier_plan.promote[1]));
+            }
+        } else {
+            std::fprintf(stderr, "FATAL: failed to allocate MAP_SHARED TinyLfuRowCache (%.2f GiB)\n", args.engram_cache_gb);
+            if (engram_residency) engram_residency->stop();
+            ::munmap(rpc_mem, sizeof(ServerRpcBoard));
+            return 1;
+        }
+    }
+
     // Post-9 L3-B: Load Tokenizer & build immutable GuidedVocabIndex ONCE before fork()
     // so all W worker processes share it zero-dup via Linux Copy-on-Write (+0 B HBM!).
     std::unique_ptr<Tokenizer> shared_tok;
@@ -587,13 +810,17 @@ int main(int argc, char** argv) {
             for (pid_t p : pids) {
                 if (p > 0) ::kill(p, SIGTERM);
             }
+            if (engram_residency) {
+                engram_residency->stop();
+                engram_residency.reset();
+            }
             ::munmap(rpc_mem, sizeof(ServerRpcBoard));
             return 1;
         }
         if (pid == 0) {
             try {
                 const int rc = run_worker(args, r, W, args.modules[size_t(r)], shm_name, pfx_shm_name, rpc,
-                                          shared_tok.get(), guided_vocab.get());
+                                          shared_tok.get(), guided_vocab.get(), shared_ec_ptrs[0], shared_ec_ptrs[1]);
                 ::_exit(rc);
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "FATAL [rank %d mod %d]: %s\n", r, args.modules[size_t(r)], e.what());
@@ -651,9 +878,17 @@ int main(int argc, char** argv) {
         }
     };
 
+    auto last_res_pub = std::chrono::steady_clock::now();
     while (alive_cnt > 0) {
         reap_nonblocking();
         if (alive_cnt == 0) break;
+        if (engram_residency) {
+            const auto now_tp = std::chrono::steady_clock::now();
+            if (now_tp - last_res_pub >= std::chrono::seconds(1)) {
+                last_res_pub = now_tp;
+                publish_residency(engram_residency->stats());
+            }
+        }
 
         if (g_parent_sig_num != 0 && !shutdown_started) {
             shutdown_started = true;
@@ -727,6 +962,10 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     }
 
+    if (engram_residency) {
+        engram_residency->stop();
+        engram_residency.reset();
+    }
     ::munmap(rpc_mem, sizeof(ServerRpcBoard));
     if (forced_sigkill) return 137;
     return worst_rc;

@@ -30,6 +30,13 @@ struct Dsv41Config {
     std::string weight_dir = "/dev/shm/g2m/dsv41_ep8";
     std::string ckpt_dir = "/mnt/dsv41/DeepSeek-V4.1-Flash";
     std::string engram_meta_path = "/dev/shm/g2m/engram_meta.bin";
+    std::string engram_pack_path;
+    double engram_cache_gb = 0.0;
+    bool engram_cache_share = true;
+    std::string engram_io_engine = "auto";
+    std::string engram_direct_io = "auto";
+    int engram_io_qd = 0;
+    TinyLfuRowCache* engram_shared_caches[2] = {nullptr, nullptr};
     std::string mme_desc_dir = "./mme_descs";
     std::string tpc_obj_dir;   // empty = auto-resolve (<exe>/../tpc, <exe>/tpc, ./tpc, ./build/tpc, G2M_TPC_OBJ_DIR)
     int world_size = 8;

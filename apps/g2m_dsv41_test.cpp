@@ -124,6 +124,12 @@ struct TestArgs {
     std::string bias_vl_path;            // Phase 9A opt-in CLI (--bias-vl PATH): 60 KiB [40,384] F32 VL router bias
     std::string vl_golden_dir;           // Phase 9A-M1 Golden Logits parity gate (--vl-golden-dir DIR)
     int ep8_dyn_replicas = -1;           // Phase 9C-3 CLI (--ep8-dyn-replicas -1/0/4/8): -1=auto on 8c Track B
+    std::string engram_pack_path;
+    double engram_cache_gb = 0.0;
+    bool engram_cache_share = true;
+    std::string engram_io_engine = "auto";
+    std::string engram_direct_io = "auto";
+    int engram_io_qd = 0;
 };
 
 int run_worker(const TestArgs& args, int rank, int world_size, int module_id, const std::string& shm_name) {
@@ -155,6 +161,12 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
     cfg.weight_dir = args.weight_dir;
     cfg.ckpt_dir = args.ckpt_dir;
     cfg.engram_meta_path = args.engram_meta;
+    cfg.engram_pack_path = args.engram_pack_path;
+    cfg.engram_cache_gb = args.engram_cache_gb;
+    cfg.engram_cache_share = args.engram_cache_share;
+    cfg.engram_io_engine = args.engram_io_engine;
+    cfg.engram_direct_io = args.engram_direct_io;
+    cfg.engram_io_qd = args.engram_io_qd;
     cfg.mme_desc_dir = args.mme_desc_dir;
     cfg.world_size = world_size;
     cfg.rank = rank;
@@ -5504,6 +5516,12 @@ int main(int argc, char** argv) {
         else if (a == "--weights" && i + 1 < argc) args.weight_dir = argv[++i];
         else if (a == "--ckpt" && i + 1 < argc) args.ckpt_dir = argv[++i];
         else if (a == "--engram-meta" && i + 1 < argc) args.engram_meta = argv[++i];
+        else if (a == "--engram-pack" && i + 1 < argc) args.engram_pack_path = argv[++i];
+        else if (a == "--engram-cache-gb" && i + 1 < argc) args.engram_cache_gb = std::max(0.0, std::atof(argv[++i]));
+        else if (a == "--engram-cache-share" && i + 1 < argc) args.engram_cache_share = (std::atoi(argv[++i]) != 0);
+        else if (a == "--engram-io-engine" && i + 1 < argc) args.engram_io_engine = argv[++i];
+        else if (a == "--engram-direct-io" && i + 1 < argc) args.engram_direct_io = argv[++i];
+        else if (a == "--engram-io-qd" && i + 1 < argc) args.engram_io_qd = std::clamp(std::atoi(argv[++i]), 0, 256);
         else if ((a == "--mme-desc" || a == "--mme-desc-dir") && i + 1 < argc) args.mme_desc_dir = argv[++i];
         else if (a == "--oracle" && i + 1 < argc) args.oracle_dir = argv[++i];
         else if (a == "--scal-cfg" && i + 1 < argc) args.scal_cfg = argv[++i];

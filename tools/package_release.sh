@@ -136,6 +136,14 @@ install -m 0755 "${BUILD_DIR}/g2m_direct_tool" "${STAGE_DIR}/bin/g2m_direct_tool
 if [[ "${DO_STRIP}" -eq 1 ]] && command -v strip >/dev/null 2>&1; then
     strip --strip-unneeded "${STAGE_DIR}/bin/g2m_server" "${STAGE_DIR}/bin/g2m_direct_tool"
 fi
+for opt_bin in g2m_pack_engram g2m_engram_keeper; do
+    if [[ -x "${BUILD_DIR}/${opt_bin}" ]]; then
+        install -m 0755 "${BUILD_DIR}/${opt_bin}" "${STAGE_DIR}/bin/${opt_bin}"
+        if [[ "${DO_STRIP}" -eq 1 ]] && command -v strip >/dev/null 2>&1; then
+            strip --strip-unneeded "${STAGE_DIR}/bin/${opt_bin}"
+        fi
+    fi
+done
 
 cat > "${STAGE_DIR}/bin/gaudirun" <<'WRAPPER'
 #!/usr/bin/env bash

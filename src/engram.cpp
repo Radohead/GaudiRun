@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -15,9 +17,15 @@
 #include <unistd.h>
 #include <vector>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define G2M_ENGRAM_X86_SIMD 1
+#endif
+
 namespace g2m {
 
 namespace {
+
 void read_exact_stream(std::ifstream& f, void* dst, size_t n) {
     if (!f.read(static_cast<char*>(dst), static_cast<std::streamsize>(n)))
         throw std::runtime_error("engram: unexpected EOF reading metadata");
@@ -35,9 +43,205 @@ void pread_exact(int fd, void* dst, size_t n, off_t off) {
         got += size_t(r);
     }
 }
+
+inline uint64_t splitmix64_e(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+struct UniqueReq {
+    uint32_t rid = 0;
+    uint32_t first_pos = 0;  // index in [0, seqlen*24)
+    uint32_t count = 1;
+};
+
+// Deduplicate `total = seqlen * 24` row IDs, zeroing DEAD (< 0) destinations immediately.
+// Uses stack open-addressed table for total <= 64 (0 heap alloc on C1 decode!).
+void deduplicate_batch(const int64_t* hashes, int total, uint64_t max_rows, uint16_t* dst_bf16,
+                       std::vector<UniqueReq>& uniques, std::vector<int32_t>& dup_head,
+                       std::vector<int32_t>& dup_next, uint64_t& saved_rows) {
+    uniques.clear();
+    uniques.reserve(size_t(total));
+    dup_head.assign(size_t(total), -1);
+    dup_next.assign(size_t(total), -1);
+    saved_rows = 0;
+
+    if (total <= 64) {
+        uint32_t keys[128];
+        int32_t vals[128];
+        std::memset(vals, 0xff, sizeof(vals));  // -1 = empty
+        for (int pos = 0; pos < total; ++pos) {
+            const int64_t raw = hashes[pos];
+            if (raw < 0) {
+                std::memset(dst_bf16 + size_t(pos) * 256, 0, 256 * sizeof(uint16_t));
+                continue;
+            }
+            const uint64_t rid64 = uint64_t(raw);
+            if (rid64 >= max_rows) throw std::out_of_range("engram: hash row out of range");
+            const uint32_t rid = uint32_t(rid64);
+            size_t slot = size_t(splitmix64_e(rid) & 127u);
+            while (vals[slot] >= 0 && keys[slot] != rid) slot = (slot + 1u) & 127u;
+            if (vals[slot] >= 0) {
+                const int32_t u_idx = vals[slot];
+                uniques[size_t(u_idx)].count += 1;
+                dup_next[size_t(pos)] = dup_head[size_t(u_idx)];
+                dup_head[size_t(u_idx)] = pos;
+                ++saved_rows;
+            } else {
+                const int32_t u_idx = int32_t(uniques.size());
+                keys[slot] = rid;
+                vals[slot] = u_idx;
+                uniques.push_back(UniqueReq{rid, uint32_t(pos), 1u});
+            }
+        }
+        return;
+    }
+
+    size_t cap = 256;
+    while (cap < size_t(total) * 2u) cap <<= 1;
+    const size_t mask = cap - 1;
+    std::vector<uint32_t> keys(cap, 0);
+    std::vector<int32_t> vals(cap, -1);
+
+    for (int pos = 0; pos < total; ++pos) {
+        const int64_t raw = hashes[pos];
+        if (raw < 0) {
+            std::memset(dst_bf16 + size_t(pos) * 256, 0, 256 * sizeof(uint16_t));
+            continue;
+        }
+        const uint64_t rid64 = uint64_t(raw);
+        if (rid64 >= max_rows) throw std::out_of_range("engram: hash row out of range");
+        const uint32_t rid = uint32_t(rid64);
+        size_t slot = size_t(splitmix64_e(rid) & mask);
+        while (vals[slot] >= 0 && keys[slot] != rid) slot = (slot + 1u) & mask;
+        if (vals[slot] >= 0) {
+            const int32_t u_idx = vals[slot];
+            uniques[size_t(u_idx)].count += 1;
+            dup_next[size_t(pos)] = dup_head[size_t(u_idx)];
+            dup_head[size_t(u_idx)] = pos;
+            ++saved_rows;
+        } else {
+            const int32_t u_idx = int32_t(uniques.size());
+            keys[slot] = rid;
+            vals[slot] = u_idx;
+            uniques.push_back(UniqueReq{rid, uint32_t(pos), 1u});
+        }
+    }
+}
+
+#if defined(G2M_ENGRAM_X86_SIMD)
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+void dequant_row_avx512_impl(const uint8_t* w256, const uint8_t* s8,
+                             const float* e4m3_lut, const float* e8m0_lut,
+                             uint16_t* dst256) noexcept {
+    // LUT entries contain zero NaN/Inf (E4M3FN NaN mapped to 0.0f, E8M0 0/255 mapped to 0.0f).
+    // Exact RNE matching g2m::to_bf16: u += 0x7fffu + ((u >> 16) & 1u); return u >> 16;
+    const __m512i v_bias = _mm512_set1_epi32(0x7fff);
+    const __m512i v_one = _mm512_set1_epi32(1);
+    for (int blk = 0; blk < 8; ++blk) {
+        const __m512 v_sc = _mm512_set1_ps(e8m0_lut[s8[blk]]);
+        const uint8_t* wb = w256 + blk * 32;
+        uint16_t* db = dst256 + blk * 32;
+
+        // First 16 elements
+        const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wb));
+        const __m512i i0 = _mm512_cvtepu8_epi32(b0);
+        const __m512 f0 = _mm512_mul_ps(_mm512_i32gather_ps(i0, e4m3_lut, 4), v_sc);
+        __m512i u0 = _mm512_castps_si512(f0);
+        const __m512i r0 = _mm512_and_si512(_mm512_srli_epi32(u0, 16), v_one);
+        u0 = _mm512_srli_epi32(_mm512_add_epi32(u0, _mm512_add_epi32(v_bias, r0)), 16);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(db), _mm512_cvtepi32_epi16(u0));
+
+        // Second 16 elements
+        const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wb + 16));
+        const __m512i i1 = _mm512_cvtepu8_epi32(b1);
+        const __m512 f1 = _mm512_mul_ps(_mm512_i32gather_ps(i1, e4m3_lut, 4), v_sc);
+        __m512i u1 = _mm512_castps_si512(f1);
+        const __m512i r1 = _mm512_and_si512(_mm512_srli_epi32(u1, 16), v_one);
+        u1 = _mm512_srli_epi32(_mm512_add_epi32(u1, _mm512_add_epi32(v_bias, r1)), 16);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(db + 16), _mm512_cvtepi32_epi16(u1));
+    }
+}
+#endif
+
 }  // namespace
 
-EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ckpt_dir) {
+bool EngramTable::cpu_supports_avx512_dequant() noexcept {
+#if defined(G2M_ENGRAM_X86_SIMD)
+    return __builtin_cpu_supports("avx512f") &&
+           __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512vl");
+#else
+    return false;
+#endif
+}
+
+void EngramTable::dequant_row_scalar(const uint8_t* w256, const uint8_t* s8, uint16_t* dst256) const noexcept {
+    for (int blk = 0; blk < 8; ++blk) {
+        const float sc = e8m0_lut_[s8[blk]];
+        const uint8_t* wblk = w256 + blk * 32;
+        uint16_t* dblk = dst256 + blk * 32;
+        for (int k = 0; k < 32; ++k) {
+            dblk[k] = to_bf16(e4m3_lut_[wblk[k]] * sc);
+        }
+    }
+}
+
+void EngramTable::dequant_row_avx512(const uint8_t* w256, const uint8_t* s8, uint16_t* dst256) const noexcept {
+#if defined(G2M_ENGRAM_X86_SIMD)
+    if (use_avx512_) {
+        dequant_row_avx512_impl(w256, s8, e4m3_lut_, e8m0_lut_, dst256);
+        return;
+    }
+#endif
+    dequant_row_scalar(w256, s8, dst256);
+}
+
+void EngramTable::dequant_row_best(const uint8_t* w256, const uint8_t* s8, uint16_t* dst256) const noexcept {
+#if defined(G2M_ENGRAM_X86_SIMD)
+    if (use_avx512_) {
+        dequant_row_avx512_impl(w256, s8, e4m3_lut_, e8m0_lut_, dst256);
+        return;
+    }
+#endif
+    dequant_row_scalar(w256, s8, dst256);
+}
+
+EngramTierPlan plan_engram_tiers(uint64_t budget_bytes, uint64_t l1_bytes, uint64_t l14_bytes,
+                                 bool allow_promote) noexcept {
+    EngramTierPlan plan{};
+    plan.shard_bytes[0] = l1_bytes;
+    plan.shard_bytes[1] = l14_bytes;
+    if (allow_promote && l1_bytes > 0 && l14_bytes > 0) {
+        if (budget_bytes >= l1_bytes + l14_bytes) {
+            plan.promote[0] = true;
+            plan.promote[1] = true;
+            return plan;
+        }
+        const uint64_t min_l14 = std::min<uint64_t>(4ull << 30, std::max<uint64_t>(1ull << 20, l14_bytes / 4ull));
+        if (budget_bytes >= l1_bytes + min_l14) {
+            plan.promote[0] = true;
+            plan.promote[1] = false;
+            plan.cache_budget[0] = 0;
+            plan.cache_budget[1] = budget_bytes - l1_bytes;
+            return plan;
+        }
+    }
+    const uint64_t per = std::max<uint64_t>(budget_bytes / 2ull, 1ull << 20);
+    plan.cache_budget[0] = per;
+    plan.cache_budget[1] = per;
+    return plan;
+}
+
+EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ckpt_dir)
+    : EngramTable(meta_bin_path, ckpt_dir, EngramConfig{}) {}
+
+EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ckpt_dir, const EngramConfig& cfg)
+    : cfg_(cfg) {
+    use_avx512_ = cpu_supports_avx512_dequant();
+
     // 1. Precompute exact OCP E4M3FN and E8M0 lookup tables
     for (int code = 0; code < 256; ++code) {
         const float s = (code & 0x80) ? -1.0f : 1.0f;
@@ -83,37 +287,173 @@ EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ck
     read_exact_stream(f, meta_.offsets, sizeof(meta_.offsets));
     read_exact_stream(f, meta_.multipliers, sizeof(meta_.multipliers));
 
-    // 3. Locate shard filenames from model.safetensors.index.json and open read-only
-    std::ifstream idx_f(ckpt_dir + "/model.safetensors.index.json");
-    if (!idx_f) throw std::runtime_error("engram: cannot open model.safetensors.index.json in " + ckpt_dir);
-    nlohmann::json idx_j;
-    idx_f >> idx_j;
-    const auto& wm = idx_j.at("weight_map");
-    for (int i = 0; i < 2; ++i) {
-        const int lid = int(meta_.layer_ids[i]);
-        const std::string key = "layers." + std::to_string(lid) + ".engram.embed.weight";
-        const std::string shard = wm.at(key).get<std::string>();
-        open_shard(i, ckpt_dir + "/" + shard, lid);
+    // 3. Open compact G2EP0001 pack if configured, else raw safetensors shards
+    if (!cfg_.pack_path.empty()) {
+        open_packed(cfg_.pack_path);
+    } else {
+        std::ifstream idx_f(ckpt_dir + "/model.safetensors.index.json");
+        if (!idx_f) throw std::runtime_error("engram: cannot open model.safetensors.index.json in " + ckpt_dir);
+        nlohmann::json idx_j;
+        idx_f >> idx_j;
+        const auto& wm = idx_j.at("weight_map");
+        for (int i = 0; i < 2; ++i) {
+            const int lid = int(meta_.layer_ids[i]);
+            const std::string key = "layers." + std::to_string(lid) + ".engram.embed.weight";
+            const std::string shard = wm.at(key).get<std::string>();
+            open_shard(i, ckpt_dir + "/" + shard, lid);
+        }
     }
 
-    // pread() bypasses MAP_SHARED mmap_lock minor page faults across 8 concurrent ranks (5x faster at C64!).
-    // Skip per-row posix_fadvise() storms by default (18K+ concurrent syscalls/step across 64 threads at C64).
     use_madvise_ = false;
     use_pread_ = true;
 
-    // Initialize per-shard read-only dequantized BF16 row cache (32 MiB/shard, 100% exact immutable weights).
-    for (int i = 0; i < 2; ++i) {
-        cache_[i].resize(kCacheEntries);
-        cache_hint_[i] = std::make_unique<std::atomic<uint64_t>[]>(kCacheEntries);
-        for (size_t s = 0; s < kCacheEntries; ++s) {
-            cache_hint_[i][s].store(~uint64_t(0), std::memory_order_relaxed);
+    // 4. Configure Scenario A (32 MiB/shard BF16 fast path) vs Scenario B (TinyLFU + io_uring + P0-3 promotion)
+    if (cfg_.cache_gb > 0.0) {
+        const uint64_t total_bytes = uint64_t(cfg_.cache_gb * double(1ull << 30));
+        const EngramTierPlan plan = plan_engram_tiers(total_bytes, shards_[0].size, shards_[1].size,
+                                                      cfg_.whole_table_promote);
+        cache_shared_ = false;
+        for (int i = 0; i < 2; ++i) {
+            if (plan.promote[i]) {
+                shard_resident_[i] = true;
+                promoted_bytes_ += shards_[i].size;
+                active_caches_[i] = nullptr;
+                if (shards_[i].is_packed && shards_[i].map == nullptr) {
+                    void* m = ::mmap(nullptr, shards_[i].size, PROT_READ, MAP_SHARED,
+                                     shards_[i].fd, off_t(shards_[i].w_off));
+                    if (m == MAP_FAILED) {
+                        throw std::runtime_error("engram: mmap failed for promoted shard " +
+                                                 std::to_string(i) + ": " + std::strerror(errno));
+                    }
+                    shards_[i].map = m;
+                    (void)::madvise(m, shards_[i].size, MADV_RANDOM);
+                }
+            } else {
+                shard_resident_[i] = false;
+                if (cfg_.shared_caches[i] != nullptr && cfg_.shared_caches[i]->ready()) {
+                    active_caches_[i] = cfg_.shared_caches[i];
+                    cache_shared_ = cache_shared_ || active_caches_[i]->process_shared();
+                } else {
+                    owned_caches_[i] = std::make_unique<TinyLfuRowCache>();
+                    if (!owned_caches_[i]->init(plan.cache_budget[i], kG2epRowBytes, false, cfg_.fill_empty_slots)) {
+                        throw std::runtime_error("engram: failed to allocate TinyLfuRowCache budget=" +
+                                                 std::to_string(plan.cache_budget[i]));
+                    }
+                    active_caches_[i] = owned_caches_[i].get();
+                }
+            }
         }
-        for (size_t l = 0; l < kLockStripes; ++l) {
-            cache_locks_[i][l].clear(std::memory_order_relaxed);
+
+        // Open direct_fd ONLY for non-resident shards.
+        if (!shard_resident_[0] || !shard_resident_[1]) {
+            DirectIoMode dmode = DirectIoMode::kAuto;
+            (void)parse_direct_io_mode(cfg_.direct_io, dmode);
+            if (packed_mode_) {
+                std::string note;
+                uint32_t d_align = 1;
+                bool is_direct = false;
+                const int dfd = UringBatchReader::open_read_fd(cfg_.pack_path, dmode, /*prefer_direct_auto=*/true,
+                                                               d_align, is_direct, &note);
+                if (!note.empty()) std::fprintf(stderr, "[engram] %s\n", note.c_str());
+                for (int i = 0; i < 2; ++i) {
+                    if (!shard_resident_[i]) {
+                        shards_[i].direct_fd = dfd;
+                        shards_[i].direct_align = d_align;
+                        shards_[i].is_direct = is_direct;
+                    }
+                }
+            } else {
+                for (int i = 0; i < 2; ++i) {
+                    if (shard_resident_[i]) continue;
+                    std::string note;
+                    shards_[i].direct_fd = UringBatchReader::open_read_fd(shards_[i].path, dmode,
+                                                                          /*prefer_direct_auto=*/true,
+                                                                          shards_[i].direct_align,
+                                                                          shards_[i].is_direct, &note);
+                    if (!note.empty()) std::fprintf(stderr, "[engram] %s\n", note.c_str());
+                }
+            }
+        }
+
+        using_tinylfu_ = (active_caches_[0] != nullptr || active_caches_[1] != nullptr);
+        if (using_tinylfu_) {
+            BatchIoEngine eng = BatchIoEngine::kAuto;
+            (void)parse_batch_io_engine(cfg_.io_engine, eng);
+            uint32_t max_align = 1;
+            bool all_direct = true;
+            for (int i = 0; i < 2; ++i) {
+                if (shard_resident_[i]) continue;
+                max_align = std::max(max_align, shards_[i].direct_align);
+                all_direct = all_direct && shards_[i].is_direct && (shards_[i].direct_fd >= 0);
+            }
+            using_direct_io_ = all_direct;
+            const int ws = std::max(1, cfg_.io_world_size);
+            if (cfg_.io_qd <= 0) {
+                effective_io_threads_ = (ws >= 4) ? 2 : 4;
+                effective_io_qd_ = std::clamp(256 / (ws * effective_io_threads_), 4, 256);
+            } else {
+                effective_io_threads_ = 4;
+                effective_io_qd_ = std::clamp(cfg_.io_qd, 1, 256);
+            }
+            io_reader_.init(eng, uint32_t(effective_io_qd_), effective_io_threads_,
+                            max_align >= 512 ? max_align : 512);
+            int reg_fds[2] = {-1, -1};
+            size_t n_reg = 0;
+            for (int i = 0; i < 2; ++i) {
+                if (shard_resident_[i]) continue;
+                const int fd_use = (shards_[i].direct_fd >= 0) ? shards_[i].direct_fd : shards_[i].fd;
+                if (fd_use >= 0) reg_fds[n_reg++] = fd_use;
+            }
+            if (n_reg > 0) io_reader_.register_files(reg_fds, n_reg);
+
+            if (cfg_.async_admit) {
+                admit_worker_ = std::thread([this]() {
+                    while (true) {
+                        PendingAdmitJob job;
+                        {
+                            std::unique_lock<std::mutex> lk(admit_mu_);
+                            admit_cv_.wait(lk, [&]() { return admit_stop_ || !admit_queue_.empty(); });
+                            if (admit_queue_.empty()) {
+                                if (admit_stop_) return;
+                                continue;
+                            }
+                            job = std::move(admit_queue_.front());
+                            admit_queue_.pop_front();
+                            admit_in_flight_ = true;
+                        }
+                        if (job.layer_idx >= 0 && job.layer_idx < 2 && active_caches_[job.layer_idx]) {
+                            active_caches_[job.layer_idx]->admit_batch(
+                                job.claims.data(), job.claims.size(), job.compact_rows.data(), /*packed_fetched=*/true);
+                            async_admit_batches_.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(admit_mu_);
+                            admit_in_flight_ = false;
+                        }
+                        admit_done_cv_.notify_all();
+                    }
+                });
+            }
+        } else {
+            using_direct_io_ = false;
+        }
+    } else {
+        using_tinylfu_ = false;
+        cache_shared_ = false;
+        using_direct_io_ = false;
+        for (int i = 0; i < 2; ++i) {
+            cache_[i].resize(kCacheEntries);
+            cache_hint_[i] = std::make_unique<std::atomic<uint64_t>[]>(kCacheEntries);
+            for (size_t s = 0; s < kCacheEntries; ++s) {
+                cache_hint_[i][s].store(~uint64_t(0), std::memory_order_relaxed);
+            }
+            for (size_t l = 0; l < kLockStripes; ++l) {
+                cache_locks_[i][l].clear(std::memory_order_relaxed);
+            }
         }
     }
 
-    // Persistent 8-worker pool (zero per-step pthread_create overhead; 128 host cores / 8 ranks = 16 cores/rank!)
+    // 5. Persistent 8-worker pool + 1-thread async dispatcher
     constexpr int kPoolWorkers = 8;
     pool_workers_.reserve(kPoolWorkers);
     for (int w = 0; w < kPoolWorkers; ++w) {
@@ -202,6 +542,55 @@ void EngramTable::open_shard(int idx, const std::string& path, int layer_id) {
     sh.s_off = data_base + j.at(skey).at("data_offsets").at(0).get<uint64_t>();
     sh.w_ptr = base + sh.w_off;
     sh.s_ptr = base + sh.s_off;
+    sh.is_packed = false;
+    sh.path = path;
+}
+
+void EngramTable::open_packed(const std::string& pack_path) {
+    const int fd = ::open(pack_path.c_str(), O_RDONLY);
+    if (fd < 0)
+        throw std::runtime_error("engram: cannot open pack " + pack_path + ": " + std::strerror(errno));
+    G2epHeader hdr{};
+    pread_exact(fd, &hdr, sizeof(hdr), 0);
+    if (!g2ep_valid_header(hdr)) {
+        ::close(fd);
+        throw std::runtime_error("engram: invalid G2EP0001 header in " + pack_path);
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (hdr.layer_ids[i] != meta_.layer_ids[i] || hdr.num_embeddings[i] != meta_.num_embeddings[i]) {
+            ::close(fd);
+            throw std::runtime_error("engram: G2EP0001 metadata mismatch with engram_meta.bin in " + pack_path);
+        }
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        ::close(fd);
+        throw std::runtime_error("engram: fstat failed for pack " + pack_path);
+    }
+    const uint64_t fsz = uint64_t(st.st_size);
+    for (int i = 0; i < 2; ++i) {
+        if (hdr.shard_offset[i] + hdr.shard_bytes[i] > fsz) {
+            ::close(fd);
+            throw std::runtime_error("engram: truncated G2EP0001 file " + pack_path);
+        }
+    }
+    packed_mode_ = true;
+    pack_layout_kind_ = hdr.layout_kind;
+
+    for (int i = 0; i < 2; ++i) {
+        auto& sh = shards_[i];
+        sh.fd = fd;
+        sh.direct_fd = -1;
+        sh.direct_align = 1;
+        sh.is_direct = false;
+        sh.map = nullptr;
+        sh.size = size_t(hdr.shard_bytes[i]);
+        sh.w_off = hdr.shard_offset[i];
+        sh.s_off = hdr.shard_offset[i];
+        sh.is_packed = true;
+        sh.layout_kind = hdr.layout_kind;
+        sh.path = pack_path;
+    }
 }
 
 EngramTable::~EngramTable() {
@@ -217,9 +606,25 @@ EngramTable::~EngramTable() {
     }
     pool_cv_.notify_all();
     for (auto& t : pool_workers_) if (t.joinable()) t.join();
-    for (auto& sh : shards_) {
+    flush_pending_admits();
+    if (admit_worker_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(admit_mu_);
+            admit_stop_ = true;
+        }
+        admit_cv_.notify_all();
+        admit_worker_.join();
+    }
+    io_reader_.shutdown();
+    for (int i = 0; i < 2; ++i) {
+        auto& sh = shards_[i];
         if (sh.map) ::munmap(sh.map, sh.size);
-        if (sh.fd >= 0) ::close(sh.fd);
+        if (sh.direct_fd >= 0 && (i == 0 || sh.direct_fd != shards_[0].direct_fd)) {
+            ::close(sh.direct_fd);
+        }
+        if (sh.fd >= 0 && (i == 0 || sh.fd != shards_[0].fd)) {
+            ::close(sh.fd);
+        }
     }
 }
 
@@ -240,6 +645,84 @@ void EngramTable::run_parallel(int n_tasks, const std::function<void(int, int)>&
         std::unique_lock<std::mutex> lk(pool_mu_);
         pool_done_cv_.wait(lk, [&]() { return pool_active_ == 0; });
     }
+}
+
+void EngramTable::record_gather_us(double us) const noexcept {
+    std::lock_guard<std::mutex> lk(lat_mu_);
+    lat_ring_[lat_pos_] = us;
+    lat_pos_ = (lat_pos_ + 1u) & (lat_ring_.size() - 1u);
+    if (lat_count_ < lat_ring_.size()) ++lat_count_;
+}
+
+EngramRuntimeStats EngramTable::runtime_stats() const noexcept {
+    EngramRuntimeStats st{};
+    st.packed_format = packed_mode_;
+    st.layout_kind = pack_layout_kind_;
+    st.using_tinylfu = using_tinylfu_;
+    st.cache_shared = cache_shared_;
+    st.using_avx512 = use_avx512_;
+    st.shard_resident[0] = shard_resident_[0];
+    st.shard_resident[1] = shard_resident_[1];
+    st.promoted_bytes = promoted_bytes_;
+    st.async_admit_batches = async_admit_batches_.load(std::memory_order_relaxed);
+    st.dedup_saved_rows = dedup_saved_rows_.load(std::memory_order_relaxed);
+    if (using_tinylfu_) {
+        uint32_t max_align = 1;
+        for (int i = 0; i < 2; ++i) {
+            if (!shard_resident_[i]) {
+                max_align = std::max(max_align, shards_[i].direct_align);
+            }
+            if (!active_caches_[i]) continue;
+            st.cache_slots += active_caches_[i]->total_slots();
+            st.cache_bytes += active_caches_[i]->total_bytes();
+            const auto cs = active_caches_[i]->stats();
+            st.cache_hits += cs.hits;
+            st.cache_misses += cs.misses;
+            st.cache_cold_skips += cs.cold_skips;
+            st.cache_admissions += cs.admissions;
+            st.cache_evictions += cs.evictions;
+            st.cache_rejections += cs.rejections;
+            st.sf_coalesced += cs.sf_coalesced;
+            st.sf_timeouts += cs.sf_timeouts;
+        }
+        const auto io = io_reader_.stats();
+        st.io_reads = io.reads;
+        st.io_bytes = io.bytes;
+        st.io_errors = io.errors;
+        st.using_uring = io_reader_.using_uring();
+        st.using_fixed_buffers = io_reader_.using_fixed_buffers();
+        st.using_fixed_files = io_reader_.using_fixed_files();
+        st.io_coalesced_reqs = io.coalesced_reqs;
+        st.direct_io = using_direct_io_;
+        st.direct_align = max_align;
+        st.effective_io_qd = effective_io_qd_;
+        st.effective_io_threads = effective_io_threads_;
+    } else if (shard_resident_[0] && shard_resident_[1]) {
+        st.cache_slots = 0;
+        st.cache_bytes = 0;
+        st.cache_hits = legacy_hits_.load(std::memory_order_relaxed);
+        st.using_uring = false;
+        st.direct_io = false;
+    } else {
+        st.cache_slots = kCacheEntries * 2;
+        st.cache_bytes = uint64_t(kCacheEntries * 2) * sizeof(RowCacheEntry);
+        st.cache_hits = legacy_hits_.load(std::memory_order_relaxed);
+        st.cache_misses = legacy_misses_.load(std::memory_order_relaxed);
+        st.io_reads = legacy_io_reads_.load(std::memory_order_relaxed);
+        st.io_bytes = legacy_io_bytes_.load(std::memory_order_relaxed);
+        st.using_uring = false;
+        st.direct_io = false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(lat_mu_);
+        if (lat_count_ > 0) {
+            std::vector<double> tmp(lat_ring_.begin(), lat_ring_.begin() + ptrdiff_t(lat_count_));
+            std::sort(tmp.begin(), tmp.end());
+            st.gather_p50_us = tmp[(tmp.size() - 1) / 2];
+            st.gather_p99_us = tmp[std::min(tmp.size() - 1, (tmp.size() - 1) * 99 / 100)];
+        }
+    }
+    return st;
 }
 
 void EngramTable::push_tokens(std::vector<int32_t>& comp_hist, int start_pos,
@@ -264,7 +747,6 @@ void EngramTable::compute_hashes(int layer_idx,
         const int pos = start_pos + s;
         int64_t* out = hashes_out + size_t(s) * 24;
         if (comp_hist[size_t(pos)] < 0) {
-            // DEAD image-span position: skip Engram contribution (gather_bf16 zeros row, 0 NVMe reads).
             for (int col = 0; col < 24; ++col) out[col] = -1;
             continue;
         }
@@ -292,98 +774,281 @@ void EngramTable::compute_hashes(int layer_idx,
 
 void EngramTable::prefetch_bf16(int layer_idx, const int64_t* hashes, int seqlen) const {
     if (!use_madvise_) return;
-    const auto& sh = shards_[layer_idx];
-    const uint64_t max_rows = meta_.num_embeddings[layer_idx];
-    const auto* hints = cache_hint_[layer_idx].get();
-    auto work = [&](int tid, int nthr) {
-        const int s0 = (seqlen * tid) / nthr;
-        const int s1 = (seqlen * (tid + 1)) / nthr;
-        for (int s = s0; s < s1; ++s) {
-            const int64_t* row_ids = hashes + size_t(s) * 24;
-            if (row_ids[0] < 0) continue;
-            for (int col = 0; col < 24; ++col) {
-                if (row_ids[col] < 0) continue;
-                const uint64_t rid = uint64_t(row_ids[col]);
-                if (rid >= max_rows)
-                    throw std::out_of_range("engram: hash row out of range");
-                if (hints[cache_slot(rid)].load(std::memory_order_relaxed) == rid) continue;
-                (void)::posix_fadvise(sh.fd, off_t(sh.w_off + rid * 256), 256, POSIX_FADV_WILLNEED);
-                (void)::posix_fadvise(sh.fd, off_t(sh.s_off + rid * 8), 8, POSIX_FADV_WILLNEED);
-            }
-        }
-    };
-    if (seqlen < 6) {
-        work(0, 1);
-    } else {
-        run_parallel(int(pool_workers_.size()), work);
-    }
+    (void)layer_idx;
+    (void)hashes;
+    (void)seqlen;
 }
 
-void EngramTable::gather_bf16(int layer_idx, const int64_t* hashes, int seqlen, uint16_t* dst_bf16) const {
+void EngramTable::gather_legacy_dedup(int layer_idx, const int64_t* hashes, int seqlen, uint16_t* dst_bf16) const {
     const auto& sh = shards_[layer_idx];
     auto& entries = cache_[layer_idx];
     auto* hints = cache_hint_[layer_idx].get();
     auto& locks = cache_locks_[layer_idx];
+    const int total = seqlen * 24;
+
+    std::vector<UniqueReq> uniques;
+    std::vector<int32_t> dup_head, dup_next;
+    uint64_t saved = 0;
+    deduplicate_batch(hashes, total, meta_.num_embeddings[layer_idx], dst_bf16,
+                      uniques, dup_head, dup_next, saved);
+    if (saved) dedup_saved_rows_.fetch_add(saved, std::memory_order_relaxed);
+
+    const int n_u = int(uniques.size());
+    if (n_u == 0) return;
+
+    std::atomic<uint64_t> hits_l{0}, misses_l{0}, reads_l{0}, bytes_l{0};
     auto work = [&](int tid, int nthr) {
-        const int total_items = seqlen * 24;
-        const int i0 = (total_items * tid) / nthr;
-        const int i1 = (total_items * (tid + 1)) / nthr;
-        uint8_t wbuf[256];
-        uint8_t sbuf[8];
-        for (int item = i0; item < i1; ++item) {
-            const int s = item / 24;
-            const int col = item - s * 24;
-            const int64_t raw_id = hashes[size_t(s) * 24 + size_t(col)];
-            uint16_t* dst = dst_bf16 + size_t(s) * 6144 + size_t(col) * 256;
-            if (raw_id < 0) {
-                std::memset(dst, 0, 256 * sizeof(uint16_t));
-                continue;
-            }
-            const uint64_t rid = uint64_t(raw_id);
+        const int i0 = (n_u * tid) / nthr;
+        const int i1 = (n_u * (tid + 1)) / nthr;
+        uint8_t row264[264];
+        uint64_t lh = 0, lm = 0, lr = 0, lb = 0;
+        for (int ui = i0; ui < i1; ++ui) {
+            const UniqueReq& u = uniques[size_t(ui)];
+            const uint64_t rid = uint64_t(u.rid);
+            uint16_t* dst = dst_bf16 + size_t(u.first_pos) * 256;
             const size_t slot = cache_slot(rid);
             const size_t stripe = slot & (kLockStripes - 1);
+            bool hit = false;
             if (hints[slot].load(std::memory_order_relaxed) == rid) {
                 while (locks[stripe].test_and_set(std::memory_order_acquire)) {}
                 if (entries[slot].rid == rid) {
                     std::memcpy(dst, entries[slot].bf16, 256 * sizeof(uint16_t));
-                    locks[stripe].clear(std::memory_order_release);
-                    continue;
+                    hit = true;
                 }
                 locks[stripe].clear(std::memory_order_release);
             }
-
-            const uint8_t* wp;
-            const uint8_t* sp;
-            if (use_pread_) {
-                pread_exact(sh.fd, wbuf, 256, off_t(sh.w_off + rid * 256));
-                pread_exact(sh.fd, sbuf, 8, off_t(sh.s_off + rid * 8));
-                wp = wbuf;
-                sp = sbuf;
+            if (hit) {
+                ++lh;
             } else {
-                wp = sh.w_ptr + rid * 256;
-                sp = sh.s_ptr + rid * 8;
-            }
-            for (int blk = 0; blk < 8; ++blk) {
-                const float sc = e8m0_lut_[sp[blk]];
-                const uint8_t* wblk = wp + blk * 32;
-                uint16_t* dblk = dst + blk * 32;
-                for (int k = 0; k < 32; ++k) {
-                    dblk[k] = to_bf16(e4m3_lut_[wblk[k]] * sc);
+                ++lm;
+                if (sh.is_packed) {
+                    const uint64_t off = g2ep_row_offset(sh.layout_kind, sh.w_off, rid);
+                    pread_exact(sh.fd, row264, 264, off_t(off));
+                    ++lr;
+                    lb += 264;
+                } else {
+                    pread_exact(sh.fd, row264, 256, off_t(sh.w_off + rid * 256));
+                    pread_exact(sh.fd, row264 + 256, 8, off_t(sh.s_off + rid * 8));
+                    lr += 2;
+                    lb += 264;
                 }
+                dequant_row_best(row264, row264 + 256, dst);
+                while (locks[stripe].test_and_set(std::memory_order_acquire)) {}
+                entries[slot].rid = rid;
+                std::memcpy(entries[slot].bf16, dst, 256 * sizeof(uint16_t));
+                locks[stripe].clear(std::memory_order_release);
+                hints[slot].store(rid, std::memory_order_relaxed);
             }
-
-            while (locks[stripe].test_and_set(std::memory_order_acquire)) {}
-            entries[slot].rid = rid;
-            std::memcpy(entries[slot].bf16, dst, 256 * sizeof(uint16_t));
-            locks[stripe].clear(std::memory_order_release);
-            hints[slot].store(rid, std::memory_order_relaxed);
+            // Scatter duplicate positions from first_pos
+            int32_t dpos = dup_head[size_t(ui)];
+            while (dpos >= 0) {
+                std::memcpy(dst_bf16 + size_t(dpos) * 256, dst, 256 * sizeof(uint16_t));
+                dpos = dup_next[size_t(dpos)];
+            }
         }
+        hits_l.fetch_add(lh, std::memory_order_relaxed);
+        misses_l.fetch_add(lm, std::memory_order_relaxed);
+        reads_l.fetch_add(lr, std::memory_order_relaxed);
+        bytes_l.fetch_add(lb, std::memory_order_relaxed);
     };
-    if (seqlen < 2) {
+
+    if (seqlen < 2 || n_u < 24) {
         work(0, 1);
     } else {
         run_parallel(int(pool_workers_.size()), work);
     }
+    if (hits_l) legacy_hits_.fetch_add(hits_l, std::memory_order_relaxed);
+    if (misses_l) legacy_misses_.fetch_add(misses_l, std::memory_order_relaxed);
+    if (reads_l) legacy_io_reads_.fetch_add(reads_l, std::memory_order_relaxed);
+    if (bytes_l) legacy_io_bytes_.fetch_add(bytes_l, std::memory_order_relaxed);
+}
+
+void EngramTable::flush_pending_admits() const {
+    if (!admit_worker_.joinable()) return;
+    std::unique_lock<std::mutex> lk(admit_mu_);
+    admit_done_cv_.wait(lk, [&]() { return admit_queue_.empty() && !admit_in_flight_; });
+}
+
+void EngramTable::gather_resident_dedup(int layer_idx, const int64_t* hashes, int seqlen, uint16_t* dst_bf16) const {
+    const auto& sh = shards_[layer_idx];
+    const int total = seqlen * 24;
+
+    std::vector<UniqueReq> uniques;
+    std::vector<int32_t> dup_head, dup_next;
+    uint64_t saved = 0;
+    deduplicate_batch(hashes, total, meta_.num_embeddings[layer_idx], dst_bf16,
+                      uniques, dup_head, dup_next, saved);
+    if (saved) dedup_saved_rows_.fetch_add(saved, std::memory_order_relaxed);
+
+    const size_t n_u = uniques.size();
+    if (n_u == 0) return;
+
+    const auto* map_base = static_cast<const uint8_t*>(sh.map);
+    auto work = [&](int tid, int nthr) {
+        const size_t i0 = (n_u * size_t(tid)) / size_t(nthr);
+        const size_t i1 = (n_u * size_t(tid + 1)) / size_t(nthr);
+        for (size_t ui = i0; ui < i1; ++ui) {
+            const uint64_t rid = uint64_t(uniques[ui].rid);
+            uint16_t* dst = dst_bf16 + size_t(uniques[ui].first_pos) * 256;
+            if (sh.is_packed) {
+                const uint8_t* p = map_base + g2ep_row_offset(sh.layout_kind, 0, rid);
+                dequant_row_best(p, p + 256, dst);
+            } else {
+                dequant_row_best(sh.w_ptr + rid * 256, sh.s_ptr + rid * 8, dst);
+            }
+            int32_t dpos = dup_head[ui];
+            while (dpos >= 0) {
+                std::memcpy(dst_bf16 + size_t(dpos) * 256, dst, 256 * sizeof(uint16_t));
+                dpos = dup_next[size_t(dpos)];
+            }
+        }
+    };
+    if (seqlen < 2 || n_u < 24) {
+        work(0, 1);
+    } else {
+        run_parallel(int(pool_workers_.size()), work);
+    }
+    if (!using_tinylfu_) legacy_hits_.fetch_add(uint64_t(n_u), std::memory_order_relaxed);
+}
+
+void EngramTable::gather_tinylfu_uring(int layer_idx, const int64_t* hashes, int seqlen, uint16_t* dst_bf16) const {
+    const auto& sh = shards_[layer_idx];
+    TinyLfuRowCache* cache = active_caches_[layer_idx];
+    const int total = seqlen * 24;
+
+    std::vector<UniqueReq> uniques;
+    std::vector<int32_t> dup_head, dup_next;
+    uint64_t saved = 0;
+    deduplicate_batch(hashes, total, meta_.num_embeddings[layer_idx], dst_bf16,
+                      uniques, dup_head, dup_next, saved);
+    if (saved) dedup_saved_rows_.fetch_add(saved, std::memory_order_relaxed);
+
+    const size_t n_u = uniques.size();
+    if (n_u == 0) return;
+
+    auto read_miss_list = [&](const std::vector<TinyLfuMiss>& list, uint8_t* dst_base) {
+        const size_t nm = list.size();
+        if (nm == 0) return;
+        const int rfd = (sh.direct_fd >= 0) ? sh.direct_fd : sh.fd;
+        const bool use_direct = sh.is_direct && (sh.direct_fd >= 0);
+        if (sh.is_packed) {
+            std::vector<BatchReadReq> io_reqs(nm);
+            for (size_t i = 0; i < nm; ++i) {
+                const uint64_t off = g2ep_row_offset(sh.layout_kind, sh.w_off, list[i].rid);
+                io_reqs[i] = BatchReadReq{rfd, off, kG2epRowBytes,
+                                          dst_base + size_t(list[i].out_idx) * kG2epRowBytes,
+                                          sh.direct_align, false};
+            }
+            const size_t fails = io_reader_.read_batch(io_reqs.data(), nm, use_direct);
+            if (fails > 0) throw std::runtime_error("engram: packed batch read failed");
+        } else {
+            std::vector<BatchReadReq> io_reqs(nm * 2);
+            for (size_t i = 0; i < nm; ++i) {
+                uint8_t* dst = dst_base + size_t(list[i].out_idx) * kG2epRowBytes;
+                const uint64_t rid = list[i].rid;
+                io_reqs[i * 2] = BatchReadReq{rfd, sh.w_off + rid * 256, 256, dst, sh.direct_align, false};
+                io_reqs[i * 2 + 1] = BatchReadReq{rfd, sh.s_off + rid * 8, 8, dst + 256, sh.direct_align, false};
+            }
+            const size_t fails = io_reader_.read_batch(io_reqs.data(), nm * 2, use_direct);
+            if (fails > 0) throw std::runtime_error("engram: raw batch read failed");
+        }
+    };
+
+    // Phase 1: Batch TinyLFU lookup + cross-rank singleflight claim (ZERO I/O under lock!).
+    std::vector<TinyLfuReq> reqs(n_u);
+    for (size_t i = 0; i < n_u; ++i) {
+        reqs[i] = TinyLfuReq{uniques[i].rid, uint32_t(i), uniques[i].count};
+    }
+    std::vector<uint8_t> packed_rows(n_u * kG2epRowBytes);
+    std::vector<TinyLfuMiss> claims;
+    std::vector<TinyLfuWait> waits;
+    cache->lookup_and_claim_batch(reqs.data(), n_u, packed_rows.data(), claims, waits);
+
+    // Phase 2: Offset-sorted high-QD io_uring read of claimed misses ONLY, with RAII fail-publish guard!
+    if (!claims.empty()) {
+        struct PublishFailGuard {
+            TinyLfuRowCache* c;
+            const std::vector<TinyLfuMiss>* cl;
+            const uint8_t* buf;
+            bool armed = true;
+            ~PublishFailGuard() noexcept {
+                if (armed && c && !cl->empty()) {
+                    std::vector<uint8_t> fail_flags(cl->size(), 0);
+                    c->publish_singleflight_batch(cl->data(), cl->size(), buf, false, fail_flags.data());
+                }
+            }
+        } guard{cache, &claims, packed_rows.data(), true};
+        read_miss_list(claims, packed_rows.data());
+        guard.armed = false;
+        // Immediately wake waiting sibling ranks before our own dequant/admit!
+        cache->publish_singleflight_batch(claims.data(), claims.size(), packed_rows.data(), /*packed_fetched=*/false);
+    }
+
+    // Phase 3: Wait for sibling-owned singleflight rows (+ fallback read on crash/timeout).
+    if (!waits.empty()) {
+        std::vector<TinyLfuMiss> fallbacks;
+        cache->wait_singleflight_batch(waits.data(), waits.size(), packed_rows.data(), fallbacks);
+        if (!fallbacks.empty()) {
+            read_miss_list(fallbacks, packed_rows.data());
+        }
+    }
+
+    // Phase 4 (CRITICAL PATH FIRST): Parallel AVX-512 bit-exact dequant + duplicate scatter copy!
+    auto work = [&](int tid, int nthr) {
+        const size_t i0 = (n_u * size_t(tid)) / size_t(nthr);
+        const size_t i1 = (n_u * size_t(tid + 1)) / size_t(nthr);
+        for (size_t ui = i0; ui < i1; ++ui) {
+            const uint8_t* p = packed_rows.data() + ui * kG2epRowBytes;
+            uint16_t* dst = dst_bf16 + size_t(uniques[ui].first_pos) * 256;
+            dequant_row_best(p, p + 256, dst);
+            int32_t dpos = dup_head[ui];
+            while (dpos >= 0) {
+                std::memcpy(dst_bf16 + size_t(dpos) * 256, dst, 256 * sizeof(uint16_t));
+                dpos = dup_next[size_t(dpos)];
+            }
+        }
+    };
+    if (seqlen < 2 || n_u < 24) {
+        work(0, 1);
+    } else {
+        run_parallel(int(pool_workers_.size()), work);
+    }
+
+    // Phase 5 (P0-2 Post-Signal Deferred Admit): enqueue cache insertion off the critical path!
+    if (!claims.empty()) {
+        if (cfg_.async_admit && admit_worker_.joinable()) {
+            std::vector<uint8_t> compact(claims.size() * kG2epRowBytes);
+            for (size_t i = 0; i < claims.size(); ++i) {
+                std::memcpy(compact.data() + i * kG2epRowBytes,
+                            packed_rows.data() + size_t(claims[i].out_idx) * kG2epRowBytes,
+                            kG2epRowBytes);
+            }
+            {
+                std::unique_lock<std::mutex> lk(admit_mu_);
+                admit_done_cv_.wait(lk, [&]() { return admit_stop_ || admit_queue_.size() < 2; });
+                if (!admit_stop_) {
+                    admit_queue_.push_back(PendingAdmitJob{layer_idx, std::move(claims), std::move(compact)});
+                }
+            }
+            admit_cv_.notify_one();
+        } else {
+            cache->admit_batch(claims.data(), claims.size(), packed_rows.data(), /*packed_fetched=*/false);
+        }
+    }
+}
+
+void EngramTable::gather_bf16(int layer_idx, const int64_t* hashes, int seqlen, uint16_t* dst_bf16) const {
+    if (seqlen <= 0) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (shard_resident_[layer_idx]) {
+        gather_resident_dedup(layer_idx, hashes, seqlen, dst_bf16);
+    } else if (active_caches_[layer_idx] != nullptr) {
+        gather_tinylfu_uring(layer_idx, hashes, seqlen, dst_bf16);
+    } else {
+        gather_legacy_dedup(layer_idx, hashes, seqlen, dst_bf16);
+    }
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    record_gather_us(us);
 }
 
 void EngramTable::lookup_bf16(int layer_idx, const int64_t* hashes, int seqlen, uint16_t* dst_bf16) const {

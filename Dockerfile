@@ -57,6 +57,7 @@ COPY tools/scal-g2m.json \
      tools/extract_dsv41_vision.py \
      ./tools/
 COPY tools/test_*.cpp \
+     tools/bench_engram_io.cpp \
      tools/tpc_sim_check.cpp \
      tools/kv_abi_v2_suites.hpp \
      tools/check_direct_kernels.sh \
@@ -65,11 +66,13 @@ COPY tools/test_*.cpp \
 COPY tools/vision_sidecar/ ./tools/vision_sidecar/
 
 RUN cmake -S /src -B /src/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build /src/build --target g2m_server g2m_direct_tool g2m_tpc_objects -j"$(nproc)"
+    && cmake --build /src/build --target g2m_server g2m_direct_tool g2m_pack_engram g2m_engram_keeper g2m_tpc_objects -j"$(nproc)"
 
 RUN mkdir -p /opt/gaudirun/bin /opt/gaudirun/tpc /opt/gaudirun/tools/vision_sidecar /opt/gaudirun/deploy \
     && install -m 0755 /src/build/g2m_server /opt/gaudirun/bin/g2m_server \
     && install -m 0755 /src/build/g2m_direct_tool /opt/gaudirun/bin/g2m_direct_tool \
+    && install -m 0755 /src/build/g2m_pack_engram /opt/gaudirun/bin/g2m_pack_engram \
+    && install -m 0755 /src/build/g2m_engram_keeper /opt/gaudirun/bin/g2m_engram_keeper \
     && cp /src/build/tpc/*.o /opt/gaudirun/tpc/ \
     && test "$(find /opt/gaudirun/tpc -maxdepth 1 -name '*.o' | wc -l)" -ge 181 \
     && cp /src/tools/scal-g2m.json \

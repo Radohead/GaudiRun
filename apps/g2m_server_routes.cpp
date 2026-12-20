@@ -1,6 +1,7 @@
 // g2m_server_routes.cpp: HTTP/OpenAI API routes (/v1/chat/completions, /v1/completions, /v1/models, /tokenize)
 // and L6 7x24 telemetry endpoints (/health, /metrics, /g2m/flight-recorder).
 #include "g2m_server_state.hpp"
+#include "g2m/host_table_residency.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -577,6 +578,67 @@ void handle_health(ServerRuntimeContext& ctx, httplib::Response& res) {
             j["roce_uncorrectable_delta"] = roce.uncorrectable_delta;
             j["roce_degraded"] = roce.degraded;
         }
+        if (rpc) {
+            auto load_d = [](const std::atomic<uint64_t>& a) {
+                const uint64_t bits = a.load(std::memory_order_relaxed);
+                double d = 0.0;
+                std::memcpy(&d, &bits, sizeof(d));
+                return d;
+            };
+            const auto amode = static_cast<g2m::ResidencyMode>(rpc->engram_active_residency_mode.load(std::memory_order_relaxed));
+            ojson ej;
+            ej["format"] = args.engram_pack_path.empty() ? "safetensors" : "g2ep0001";
+            ej["residency_mode"] = g2m::residency_mode_name(amode);
+            ej["residency_ready"] = (rpc->engram_residency_ready.load(std::memory_order_relaxed) != 0);
+            ej["keeper_detected"] = (rpc->engram_keeper_detected.load(std::memory_order_relaxed) != 0);
+            ej["table_bytes"] = rpc->engram_total_bytes.load(std::memory_order_relaxed);
+            ej["locked_bytes"] = rpc->engram_locked_bytes.load(std::memory_order_relaxed);
+            ej["reused_locked_bytes"] = rpc->engram_reused_locked_bytes.load(std::memory_order_relaxed);
+            ej["prewarmed_bytes"] = rpc->engram_prewarmed_bytes.load(std::memory_order_relaxed);
+            ej["rewarm_count"] = rpc->engram_rewarm_count.load(std::memory_order_relaxed);
+            ej["mlock_failures"] = rpc->engram_mlock_failures.load(std::memory_order_relaxed);
+            ej["resident_ratio"] = load_d(rpc->engram_resident_ratio_bits);
+            ej["resident_ratio_l1"] = load_d(rpc->engram_l1_ratio_bits);
+            ej["resident_ratio_l14"] = load_d(rpc->engram_l14_ratio_bits);
+            ej["prewarm_seconds"] = load_d(rpc->engram_prewarm_sec_bits);
+            ej["cache_mode"] = (args.engram_cache_gb > 0.0) ? "tinylfu" : "legacy_32m";
+            ej["cache_budget_bytes"] = uint64_t(args.engram_cache_gb * double(1ull << 30));
+            ej["cache_share"] = args.engram_cache_share;
+            const auto est = engine.engram().runtime_stats();
+            ej["cache_slots"] = est.cache_slots;
+            ej["cache_bytes"] = est.cache_bytes;
+            ej["cache_hits"] = est.cache_hits;
+            ej["cache_misses"] = est.cache_misses;
+            const uint64_t tot_lk = est.cache_hits + est.cache_misses;
+            ej["cache_hit_rate"] = tot_lk > 0 ? double(est.cache_hits) / double(tot_lk) : 0.0;
+            ej["cache_cold_skips"] = est.cache_cold_skips;
+            ej["cache_admissions"] = est.cache_admissions;
+            ej["cache_evictions"] = est.cache_evictions;
+            ej["cache_rejections"] = est.cache_rejections;
+            ej["sf_coalesced"] = est.sf_coalesced;
+            ej["sf_timeouts"] = est.sf_timeouts;
+            ej["async_admit_batches"] = est.async_admit_batches;
+            ej["shard_resident_l1"] = est.shard_resident[0];
+            ej["shard_resident_l14"] = est.shard_resident[1];
+            ej["promoted_bytes"] = est.promoted_bytes;
+            ej["dedup_saved_rows"] = est.dedup_saved_rows;
+            ej["io_engine"] = est.using_uring ? "uring" : "pread";
+            ej["fixed_buffers"] = est.using_fixed_buffers;
+            ej["fixed_files"] = est.using_fixed_files;
+            ej["io_coalesced_reqs"] = est.io_coalesced_reqs;
+            ej["direct_io"] = est.direct_io;
+            ej["direct_align"] = est.direct_align;
+            ej["io_reads"] = est.io_reads;
+            ej["io_bytes"] = est.io_bytes;
+            ej["io_errors"] = est.io_errors;
+            ej["avx512_dequant"] = est.using_avx512;
+            ej["gather_p50_us"] = est.gather_p50_us;
+            ej["gather_p99_us"] = est.gather_p99_us;
+            ej["io_qd"] = args.engram_io_qd;
+            ej["effective_io_qd"] = est.effective_io_qd;
+            ej["effective_io_threads"] = est.effective_io_threads;
+            j["engram"] = std::move(ej);
+        }
         j["model"] = args.served_name;
         res.set_content(j.dump(), "application/json");
 
@@ -884,6 +946,40 @@ void handle_metrics(ServerRuntimeContext& ctx, httplib::Response& res) {
             add_u64("g2m_park_resumes_total", "counter", park_resumes_total.load(std::memory_order_relaxed));
             add_u64("g2m_park_evictions_total", "counter", park_evictions_total.load(std::memory_order_relaxed));
             add_u64("g2m_park_compacts_total", "counter", park_compacts_total.load(std::memory_order_relaxed));
+        }
+        if (rpc) {
+            auto load_d = [](const std::atomic<uint64_t>& a) {
+                const uint64_t bits = a.load(std::memory_order_relaxed);
+                double d = 0.0;
+                std::memcpy(&d, &bits, sizeof(d));
+                return d;
+            };
+            add_u64("g2m_engram_table_bytes", "gauge", rpc->engram_total_bytes.load(std::memory_order_relaxed));
+            add_u64("g2m_engram_locked_bytes", "gauge", rpc->engram_locked_bytes.load(std::memory_order_relaxed));
+            add_u64("g2m_engram_reused_locked_bytes", "gauge", rpc->engram_reused_locked_bytes.load(std::memory_order_relaxed));
+            add_u64("g2m_engram_keeper_detected", "gauge", uint64_t(rpc->engram_keeper_detected.load(std::memory_order_relaxed)));
+            add_u64("g2m_engram_rewarms_total", "counter", rpc->engram_rewarm_count.load(std::memory_order_relaxed));
+            add_u64("g2m_engram_mlock_failures_total", "counter", rpc->engram_mlock_failures.load(std::memory_order_relaxed));
+            add_f64("g2m_engram_resident_ratio", "gauge", load_d(rpc->engram_resident_ratio_bits));
+            char rbuf[64];
+            std::snprintf(rbuf, sizeof(rbuf), "%.6f", load_d(rpc->engram_l1_ratio_bits));
+            m += "g2m_engram_layer_resident_ratio{layer=\"l1\"} " + std::string(rbuf) + "\n";
+            std::snprintf(rbuf, sizeof(rbuf), "%.6f", load_d(rpc->engram_l14_ratio_bits));
+            m += "g2m_engram_layer_resident_ratio{layer=\"l14\"} " + std::string(rbuf) + "\n";
+            const auto est = engine.engram().runtime_stats();
+            add_u64("g2m_engram_cache_hits_total", "counter", est.cache_hits);
+            add_u64("g2m_engram_cache_misses_total", "counter", est.cache_misses);
+            add_u64("g2m_engram_cache_cold_skips_total", "counter", est.cache_cold_skips);
+            add_u64("g2m_engram_cache_admissions_total", "counter", est.cache_admissions);
+            add_u64("g2m_engram_cache_evictions_total", "counter", est.cache_evictions);
+            add_u64("g2m_engram_dedup_saved_rows_total", "counter", est.dedup_saved_rows);
+            add_u64("g2m_engram_io_reads_total", "counter", est.io_reads);
+            add_u64("g2m_engram_io_bytes_total", "counter", est.io_bytes);
+            add_u64("g2m_engram_io_errors_total", "counter", est.io_errors);
+            std::snprintf(rbuf, sizeof(rbuf), "%.3f", est.gather_p50_us);
+            m += "g2m_engram_gather_us{quantile=\"0.5\"} " + std::string(rbuf) + "\n";
+            std::snprintf(rbuf, sizeof(rbuf), "%.3f", est.gather_p99_us);
+            m += "g2m_engram_gather_us{quantile=\"0.99\"} " + std::string(rbuf) + "\n";
         }
         append_l6_prometheus_telemetry(m, ctx.collect_per_rank_hbm(), ctx.itl_tracker.snapshot(),
                                        ctx.roce_monitor.snapshot());
