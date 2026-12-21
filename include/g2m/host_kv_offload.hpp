@@ -67,6 +67,8 @@ struct HostKvStatsV2 {
     uint64_t ingest_d2h_us = 0;
     uint64_t subbatch_overflow_count = 0;
     uint64_t stage_upgrades = 0;
+    uint64_t stage_upload_us = 0;
+    uint64_t stage_borrows = 0;
     uint64_t async_ingest_fallbacks = 0;
     uint64_t pcie_map_calls = 0;
     uint64_t pcie_map_2m_hits = 0;

@@ -1203,10 +1203,17 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
         ScopedVlSpans vl_guard(engine, bind_rpc_vl_spans(vl_mm, 0, rpc->pf_n_tokens, /*map_data=*/true));
         engine.reset_slot(slot);
         int rmin = 0;
+        const auto hk0 = engine.host_kv_stats_v2();
         auto res = engine.prefill_slot_range(slot, rpc->pf_tokens, rpc->pf_n_tokens, 0, rpc->pf_n_tokens, rmin,
                                              /*dp_mode=*/false, /*copy_logits=*/copy_lg, nullptr,
                                              (any_plp && in_owner_group) ? &prompt_lps : nullptr,
                                              /*disable_replay=*/any_plp);
+        const auto hk1 = engine.host_kv_stats_v2();
+        if (rpc->pf_replicate_slot0 ? (rank == 0) : is_owner) {
+            rpc->pf_stage_upload_us =
+                (hk1.stage_upload_us >= hk0.stage_upload_us) ? (hk1.stage_upload_us - hk0.stage_upload_us) : 0ull;
+            rpc->pf_stage_used = (hk1.stage_borrows > hk0.stage_borrows) ? 1 : 0;
+        }
         if (is_owner) {
             const int own_slot = rpc->pf_target_slot;
             slot_hist[own_slot].reset_with_prompt(rpc->pf_tokens, rpc->pf_n_tokens);
@@ -1261,13 +1268,20 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                 for (int k = 0; k < rpc->pf_interior_cnt && k < 4; ++k) ipos.push_back(rpc->pf_interior_pos[k]);
                 engine.arm_interior_swa_capture(ipos);
             }
+            const auto hk0 = engine.host_kv_stats_v2();
             int rmin = rpc->pf_replay_min_pos;
             auto res = engine.prefill_slot_range(slot, rpc->pf_tokens, rpc->pf_n_tokens,
                                                  rpc->pf_start_off, rpc->pf_end_off, rmin,
                                                  /*dp_mode=*/dp_resume, /*copy_logits=*/copy_lg,
                                                  nullptr, nullptr, /*disable_replay=*/false,
                                                  /*allow_cross_slice_ov128=*/allow_cross_ov128);
-            if (dp_resume ? is_owner : (rank == 0)) rpc->pf_replay_min_pos = rmin;
+            const auto hk1 = engine.host_kv_stats_v2();
+            if (dp_resume ? is_owner : (rank == 0)) {
+                rpc->pf_stage_upload_us =
+                    (hk1.stage_upload_us >= hk0.stage_upload_us) ? (hk1.stage_upload_us - hk0.stage_upload_us) : 0ull;
+                rpc->pf_stage_used = (hk1.stage_borrows > hk0.stage_borrows) ? 1 : 0;
+                rpc->pf_replay_min_pos = rmin;
+            }
             if (is_final && is_owner) {
                 const int own_slot = rpc->pf_target_slot;
                 slot_hist[own_slot].reset_with_prompt(rpc->pf_tokens, rpc->pf_n_tokens);

@@ -140,6 +140,8 @@ struct alignas(64) ServerRpcBoard {
     uint8_t pf_reset_slot = 0;
     uint8_t pf_use_dummy = 0;
     uint8_t pf_is_final_slice = 0;
+    uint64_t pf_stage_upload_us = 0;
+    uint8_t pf_stage_used = 0;
     int32_t pf_interior_cnt = 0;
     int32_t pf_interior_pos[4]{};
     int32_t pf_prompt_lp_count = 0;
@@ -530,6 +532,21 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
 // ---- L6 Decomposed Server Helpers (g2m_server_cli.cpp) ----
 using ojson = nlohmann::ordered_json;
 
+// Issue #5 P0-4: per-request prompt-cache source classification for [req #...] logs & usage.prompt_cache_timing.
+enum class PromptCacheSource : uint8_t {
+    None = 0,
+    Parked = 1,
+    Radix = 2,
+};
+
+inline const char* prompt_cache_source_str(uint8_t src) noexcept {
+    switch (static_cast<PromptCacheSource>(src)) {
+        case PromptCacheSource::Parked: return "parked";
+        case PromptCacheSource::Radix:  return "radix";
+        default:                        return "none";
+    }
+}
+
 struct RequestState {
     uint64_t id = 0;
     std::vector<int32_t> prompt_ids;
@@ -607,6 +624,11 @@ struct RequestState {
     std::atomic<bool> cancelled{false};
     std::atomic<bool> stop_keep_cache{false};
     std::atomic<int> cached_prompt_tokens{0};
+    std::atomic<uint64_t> restore_us{0};
+    std::atomic<uint64_t> stage_upload_us{0};
+    std::atomic<uint64_t> tail_prefill_us{0};
+    std::atomic<uint8_t> cache_source{0};
+    std::atomic<bool> prefill_stage_used{false};
 
     ~RequestState() { release_vl_shm(); }
 

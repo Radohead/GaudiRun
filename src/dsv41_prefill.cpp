@@ -5590,6 +5590,50 @@ Dsv41StepResult Dsv41Engine::prefill_slot_range(int slot,
                 n = kWinSize;
             }
         }
+        // Issue #5 P0-3 (Option A): Final tail overlap-pf256(40L) on PrefillStage (>64K) reuses 8K MME idx tiles
+        // (+0 B HBM, +0 B code_pool), strictly guarded by (off - s0) <= kWinSize so win_kv[s0-127..s0-1] is 100% intact.
+        if (!force_dyn_no_stage_256 && fast_pf256 && end_off == total && total > 65536 && in_stage &&
+            rem_slice >= 8 && rem_slice < kWinCap &&
+            (!dp_mode || start_off == 0) && !disable_replay && !out_prompt_logprobs && (!dbg || !dbg->enabled) &&
+            (off > start_off || allow_cross_slice_ov128)) {
+            const int s0 = (total - kWinCap) & ~1;
+            const bool win_ok = (s0 <= off) && ((off - s0) <= kWinSize);
+            const bool base_ok = (s0 >= start_off) ||
+                                 (allow_cross_slice_ov128 && s0 >= 0 && (start_off - s0) <= kWinSize);
+            if (win_ok && base_ok && s0 >= replay_min_pos) {
+                const bool is_last_ov = (s0 + kWinCap == total);
+                drain_pf_lookahead();
+                set_next_lookahead(s0 + kWinCap);
+                std::vector<int32_t> slice(token_ids + s0, token_ids + s0 + kWinCap);
+                last_res = run_prefill_chunk(pf256_, kWinCap, slot, slice, /*start_pos=*/s0, /*dp_mode=*/dp_mode,
+                                             is_last_ov && copy_logits, /*compute_logits=*/is_last_ov,
+                                             /*seed_dspark=*/true, &lookahead, nullptr, 0, nullptr,
+                                             /*max_layers=*/40, /*replay_min_pos=*/replay_min_pos);
+                off = s0 + kWinCap;
+                continue;
+            }
+        }
+        // Issue #5 P0-3 (Option A): When total > 64K on PrefillStage and off sits [2..127] tokens before
+        // s0 = (total - 256) & ~1 (e.g. delta=1038 leaving rem_slice=270), advance one encoder-only pf128_(21L)
+        // step so the next iteration enters safe overlap-pf256_(40L) with (off' - s0) < 128 and win_kv 100% intact.
+        if (!force_dyn_no_stage_256 && !force_dyn_no_stage && fast_pf256 && fast_pf128 &&
+            end_off == total && total > 65536 && in_stage &&
+            !dp_mode && !disable_replay && !out_prompt_logprobs && (!dbg || !dbg->enabled) &&
+            (replay_tail > 0) && ((off & 1) == 0)) {
+            const int s0 = (total - kWinCap) & ~1;
+            if (off < s0 && s0 <= tail_start && (off + kWinSize) > s0 && (off + kWinSize) < total &&
+                s0 >= start_off && s0 >= replay_min_pos) {
+                drain_pf_lookahead();
+                replay_min_pos = s0;
+                set_next_lookahead(s0);
+                std::vector<int32_t> slice(token_ids + off, token_ids + off + kWinSize);
+                last_res = run_prefill_chunk(pf128_, kWinSize, slot, slice, /*start_pos=*/off, /*dp_mode=*/false,
+                                             /*copy_logits=*/false, /*compute_logits=*/false, /*seed_dspark=*/false,
+                                             &lookahead, nullptr, 0, nullptr, /*max_layers=*/21, /*replay_min_pos=*/0);
+                off += kWinSize;
+                continue;
+            }
+        }
         // Final tail overlap-pf128(40L): replaces slow run_forward_dynamic(8..127, 40L) (~1-2s TPC GEMV)
         // with fast MME pf128_(40L) (~65ms) on [s0..s0+127] where s0=(total-128)&~1 (leaves 0 or 1 tok for MME T=1)!
         // Must guard `!disable_replay` (not only `!out_prompt_logprobs`) because non-owner ranks pass

@@ -540,10 +540,10 @@ void test_phase4a_w2_three_region() {
               "W2 B.3: cold > R_dec borrows PrefillStage");
         check(BorrowAndParkPolicy::should_borrow_prefill_stage_w2(0, 131072, 4096, 131072),
               "W2 B.3: cold 128K borrows PrefillStage");
-        check(!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(32768, 512, 4096, 131072),
-              "W2 B.3: short continuation (512 < 2048) uses Decode remap");
-        check(!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(32768, 2047, 4096, 131072),
-              "W2 B.3: continuation boundary 2047 uses Decode remap");
+        check(BorrowAndParkPolicy::should_borrow_prefill_stage_w2(32768, 512, 4096, 131072),
+              "W2 B.3: wrapped continuation (start>R_dec, delta=512>=128) borrows PrefillStage (Issue #5 P0)");
+        check(BorrowAndParkPolicy::should_borrow_prefill_stage_w2(32768, 2047, 4096, 131072),
+              "W2 B.3: wrapped continuation boundary 2047 (>=128) borrows PrefillStage (Issue #5 P0)");
         check(BorrowAndParkPolicy::should_borrow_prefill_stage_w2(32768, 2048, 4096, 131072),
               "W2 B.3: long continuation (>=2048) borrows PrefillStage");
         check(!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(130000, 4096, 4096, 131072),
@@ -566,6 +566,167 @@ void test_phase4a_w2_three_region() {
               "W2 B.3: short continuation <= stage_max_seq stays on Decode remap + in-place PrefillStage upgrade");
         check(!BorrowAndParkPolicy::should_force_dyn_no_stage_w2(true, true, true, 131072, 131072, 65536, 128, 4096, 4096, true),
               "W2 B.3: in PrefillStage never forces dyn_cap");
+    }
+
+    // 4b. Issue #5 P0: should_borrow_prefill_stage_w2 wrapped-resume rule + P0-1 multi-DP park/radix policy
+    {
+        // R_dec = 4096: wrapped continuation (start_pos=32768 > R_dec) borrows PrefillStage iff delta >= 128.
+        const int wr_false_deltas[] = {2, 16, 127};
+        bool wr_false_ok = true;
+        for (int d : wr_false_deltas) {
+            if (BorrowAndParkPolicy::should_borrow_prefill_stage_w2(32768, d, 4096, 1048576)) wr_false_ok = false;
+        }
+        check(wr_false_ok,
+              "P0 R_dec=4096: start_pos=32768 with delta=2/16/127 (<128) stays in wrapped Decode remap");
+
+        const int wr_true_deltas[] = {128, 512, 1038, 2047, 2048};
+        bool wr_true_ok = true;
+        for (int d : wr_true_deltas) {
+            if (!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(32768, d, 4096, 1048576)) wr_true_ok = false;
+        }
+        check(wr_true_ok,
+              "P0 R_dec=4096: start_pos=32768 with delta=128/512/1038/2047/2048 borrows PrefillStage");
+
+        // start_pos=4000 <= R_dec starts linear inside Decode: short delta uses Decode remap, >=2048 borrows.
+        check(!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(4000, 512, 4096, 1048576),
+              "P0 R_dec=4096: linear start_pos=4000, delta=512 (total=4512 > R_dec) stays in Decode remap");
+        check(BorrowAndParkPolicy::should_borrow_prefill_stage_w2(4000, 2048, 4096, 1048576),
+              "P0 R_dec=4096: linear start_pos=4000, delta=2048 (>=2048) borrows PrefillStage");
+
+        // R_dec = 65536, stage_max_seq = 1048576 (Issue #5 64K regression boundary matrix)
+        check(!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(60000, 1038, 65536, 1048576),
+              "P0 R_dec=65536: start_pos=60000, delta=1038 (total=61038 <= R_dec) stays in Decode");
+        check(!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(65536, 1038, 65536, 1048576),
+              "P0 R_dec=65536: start_pos=65536 (==R_dec), delta=1038 stays in Decode remap (not past R_dec)");
+        check(!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(65538, 127, 65536, 1048576),
+              "P0 R_dec=65536: start_pos=65538, delta=127 (<128) stays in wrapped Decode remap");
+        check(BorrowAndParkPolicy::should_borrow_prefill_stage_w2(65538, 128, 65536, 1048576),
+              "P0 R_dec=65536: start_pos=65538, delta=128 borrows PrefillStage");
+        check(!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(753316, 2, 65536, 1048576),
+              "P0 R_dec=65536: start_pos=753316, delta=2 (<128) stays in wrapped Decode remap");
+        check(BorrowAndParkPolicy::should_borrow_prefill_stage_w2(753316, 1038, 65536, 1048576),
+              "P0 R_dec=65536: start_pos=753316, delta=1038 borrows PrefillStage");
+        check(!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(1048000, 1038, 65536, 1048576),
+              "P0 R_dec=65536: start_pos=1048000, delta=1038 (total=1049038 > stage_max_seq) stays in Decode");
+
+        // P0-1 dp_resume_slice_cap: clamp((R_dec / 512) & ~1, 2, 16)
+        check(BorrowAndParkPolicy::dp_resume_slice_cap(0) == 2 &&
+              BorrowAndParkPolicy::dp_resume_slice_cap(1024) == 2 &&
+              BorrowAndParkPolicy::dp_resume_slice_cap(4096) == 8 &&
+              BorrowAndParkPolicy::dp_resume_slice_cap(65536) == 16,
+              "P0-1 dp_resume_slice_cap: 0->2, 1024->2, 4096->8, 65536->16");
+
+        // P0-1 should_prefer_radix_over_multi_dp_park: prefer Radix over multi-DP ResumeParked when
+        // park_delta > dp_resume_slice_cap AND radix hit >= max(park_resume_pos - 64, min_radix_block).
+        constexpr int kRdec16 = 65536;  // dp_resume_slice_cap == 16
+        constexpr int kPrompt = 754354;
+        constexpr int kParkPos = 753316;  // prompt_len - park_resume_pos == 1038
+        check(!BorrowAndParkPolicy::should_prefer_radix_over_multi_dp_park(
+                  /*single_dp=*/true, true, true, kPrompt, kParkPos, 753316, kRdec16, 256),
+              "P0-1 park-vs-radix: single_dp=true never prefers Radix (in-place ResumeParked stays 0 ms)");
+        check(!BorrowAndParkPolicy::should_prefer_radix_over_multi_dp_park(
+                  false, /*host_kv=*/false, true, kPrompt, kParkPos, 753316, kRdec16, 256),
+              "P0-1 park-vs-radix: host_kv_offload_enabled=false never prefers Radix");
+        check(!BorrowAndParkPolicy::should_prefer_radix_over_multi_dp_park(
+                  false, true, /*park_found=*/false, kPrompt, kParkPos, 753316, kRdec16, 256),
+              "P0-1 park-vs-radix: park_found=false never prefers Radix");
+        check(!BorrowAndParkPolicy::should_prefer_radix_over_multi_dp_park(
+                  false, true, true, 753318, 753316, 753316, kRdec16, 256) &&
+              !BorrowAndParkPolicy::should_prefer_radix_over_multi_dp_park(
+                  false, true, true, 753332, 753316, 753316, kRdec16, 256),
+              "P0-1 park-vs-radix: park_delta=2/16 (<= dp_resume_slice_cap=16) keeps ResumeParked");
+        check(BorrowAndParkPolicy::should_prefer_radix_over_multi_dp_park(
+                  false, true, true, 753333, 753316, 753316, kRdec16, 256) &&
+              BorrowAndParkPolicy::should_prefer_radix_over_multi_dp_park(
+                  false, true, true, kPrompt, kParkPos, 753316, kRdec16, 256),
+              "P0-1 park-vs-radix: park_delta=17/1038 with Radix hit == resume_pos prefers Radix");
+        check(BorrowAndParkPolicy::should_prefer_radix_over_multi_dp_park(
+                  false, true, true, kPrompt, kParkPos, 753316 - 64, kRdec16, 256),
+              "P0-1 park-vs-radix: Radix hit == resume_pos-64 (exact slack boundary) still prefers Radix");
+        check(!BorrowAndParkPolicy::should_prefer_radix_over_multi_dp_park(
+                  false, true, true, kPrompt, kParkPos, 753316 - 65, kRdec16, 256) &&
+              !BorrowAndParkPolicy::should_prefer_radix_over_multi_dp_park(
+                  false, true, true, kPrompt, kParkPos, 0, kRdec16, 256) &&
+              !BorrowAndParkPolicy::should_prefer_radix_over_multi_dp_park(
+                  false, true, true, kPrompt, kParkPos, 200, kRdec16, 256),
+              "P0-1 park-vs-radix: Radix hit resume_pos-65 / 0 / 200 (<256) keeps ResumeParked");
+    }
+
+    // 4c. Issue #5 P0-2: LazyParkTable::plan_reclaim_for high-concurrency stage-frame reclaim ordering
+    {
+        constexpr uint64_t kMs2 = 1000000ull;
+        constexpr uint64_t kSec2 = 1000ull * kMs2;
+        auto make_parked_meta = [](int pages, uint64_t parked_since, uint64_t last_use) {
+            ParkedSlotMeta m;
+            m.phase = SlotPhase::Parked;
+            m.committed_tokens.assign(256, 7);
+            m.committed_len = 256;
+            m.pages_reserved = pages;
+            m.est_private_bytes = uint64_t(pages) * 1024ull;
+            m.parked_since_ns = parked_since;
+            m.last_use_ns = last_use;
+            return m;
+        };
+        const uint64_t t_now = 20 * kSec2;
+        LazyParkTable lp;
+        lp.init(/*num_slots=*/8, /*throughput_profile=*/false);
+        lp.mark_active(0, 10 * kSec2);                                                        // Active: NEVER evicted
+        lp.slot_meta_mut(1) = make_parked_meta(4, t_now - 5 * kSec2, t_now - 5 * kSec2);      // Tier 1 (LRU #3)
+        lp.slot_meta_mut(2) = make_parked_meta(4, t_now - 4 * kSec2, t_now - 4 * kSec2);      // Tier 1 (LRU #4)
+        lp.slot_meta_mut(3) = make_parked_meta(4, t_now - 1 * kSec2, t_now - 1 * kSec2);      // Tier 2 (<2s protected)
+        ParkedSlotMeta pend;
+        pend.pages_reserved = 4;
+        pend.est_private_bytes = 4096ull;
+        pend.committed_tokens.assign(256, 9);
+        lp.enter_park_pending(4, std::move(pend), t_now - 500 * kMs2);                        // Tier 3 (ParkPending)
+        // slot 5: Free (never a victim); slots 6/7: oldest Tier 1 but passed as protect/pinned -> NEVER evicted.
+        lp.slot_meta_mut(6) = make_parked_meta(4, t_now - 9 * kSec2, t_now - 9 * kSec2);
+        lp.slot_meta_mut(7) = make_parked_meta(4, t_now - 8 * kSec2, t_now - 8 * kSec2);
+
+        // (a) Stage-frame reclaim deficit (need_stage=8, 4 frames/slot) -> exact 2 Tier-1 victims [1, 2]
+        //     (protect_slot=6, pinned_prefill_slot=7, Active slot 0 and Free slot 5 all excluded).
+        const auto v_stage = lp.plan_reclaim_for(
+            /*cur_free=*/64, /*cur_pages=*/4096, /*cur_host=*/1ull << 40, /*cur_stage=*/0,
+            /*need_slots=*/0, /*need_pages=*/0, /*need_host=*/0ull, /*need_stage=*/8,
+            t_now, /*protect_slot=*/6, /*pinned=*/7);
+        check(v_stage.size() == 2 && v_stage[0] == 1 && v_stage[1] == 2,
+              "P0-2 stage-frame reclaim: evicts exactly 2 LRU Tier-1 (>=2s) slots [1,2], never Active(0)/Free(5)");
+        bool no_protected = true;
+        for (int v : v_stage) {
+            if (v == 0 || v == 5 || v == 6 || v == 7) no_protected = false;
+        }
+        check(no_protected,
+              "P0-2 stage-frame reclaim: Active, protect_slot and pinned_prefill_slot are NEVER evicted");
+
+        // (b) protect_slot=6 alone excludes the oldest Tier-1 slot -> next oldest evictable is slot 7.
+        const auto v_prot = lp.plan_reclaim_for(
+            64, 4096, 1ull << 40, 0, 0, 0, 0ull, 4, t_now, /*protect_slot=*/6, /*pinned=*/-1);
+        check(v_prot.size() == 1 && v_prot[0] == 7,
+              "P0-2 stage-frame reclaim: protect_slot=6 skips oldest slot 6 and evicts next LRU Tier-1 slot 7");
+
+        // (c) Without protect/pinned, the oldest Tier-1 slots 6/7 are evicted first (LRU order).
+        const auto v_lru = lp.plan_reclaim_for(
+            64, 4096, 1ull << 40, 0, 0, 0, 0ull, 8, t_now);
+        check(v_lru.size() == 2 && v_lru[0] == 6 && v_lru[1] == 7,
+              "P0-2 stage-frame reclaim: unprotected LRU evicts slots 6,7 first");
+
+        // (d) Exhaustion: huge deficit drains Tier 1 [1,2] -> Tier 2 [3] -> Tier 3 ParkPending [4], then stops
+        //     cleanly (Active 0 / Free 5 / protect 6 / pinned 7 remain untouched; deficit stays unmet).
+        const auto v_all = lp.plan_reclaim_for(
+            /*cur_free=*/0, /*cur_pages=*/0, /*cur_host=*/0ull, /*cur_stage=*/0,
+            /*need_slots=*/100, /*need_pages=*/100000, /*need_host=*/1ull << 40, /*need_stage=*/100000,
+            t_now, /*protect_slot=*/6, /*pinned=*/7);
+        check(v_all.size() == 4 && v_all[0] == 1 && v_all[1] == 2 && v_all[2] == 3 && v_all[3] == 4,
+              "P0-2 stage-frame reclaim: Tier1[1,2] then Tier2[3] then Tier3 ParkPending[4], stops when none evictable");
+
+        // (e) Active-only table: deficit with zero evictable slots returns an empty victim list immediately.
+        LazyParkTable act_only;
+        act_only.init(4, false);
+        for (int s = 0; s < 4; ++s) act_only.mark_active(s, 10 * kSec2);
+        const auto v_none = act_only.plan_reclaim_for(
+            0, 0, 0ull, 0, 1, 1000, 1ull << 40, 1000, t_now, /*protect=*/-1, /*pinned=*/-1);
+        check(v_none.empty(),
+              "P0-2 stage-frame reclaim: Active-only table stops cleanly with 0 victims");
     }
 
     // 5. C1 SoloRegion deferred r2 commit-ingest row range [sp>>1 .. (sp+comm)>>1) vs brute-force odd pos

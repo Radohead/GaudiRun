@@ -1307,7 +1307,11 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             }
                         }
                     }
-                    const bool use_park_resume = pm.found && (pm.resume_pos >= hit_len);
+                    const bool avoid_multi_dp_park = BorrowAndParkPolicy::should_prefer_radix_over_multi_dp_park(
+                        single_dp, engine.host_kv_offload_enabled(), pm.found,
+                        int(req->prompt_ids.size()), pm.resume_pos, hit_len,
+                        engine.decode_linear_token_cap(), PrefixKvLayout::kBlockTokens);
+                    const bool use_park_resume = pm.found && (pm.resume_pos >= hit_len) && !avoid_multi_dp_park;
                     bool has_peer_park_match = false;
                     if (use_park_resume) {
                         for (size_t bj = bi + 1; bj < batch_admit.size(); ++bj) {
@@ -1654,6 +1658,11 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             pl.req->replay_min_pos = rmin;
                             pl.req->last_saved_pfx_len = pl.resume_last_saved_pfx_len;
                             pl.req->cached_prompt_tokens.store(start_off, std::memory_order_relaxed);
+                            pl.req->cache_source.store(uint8_t(PromptCacheSource::Parked), std::memory_order_relaxed);
+                            pl.req->restore_us.store(0ull, std::memory_order_relaxed);
+                            pl.req->stage_upload_us.store(0ull, std::memory_order_relaxed);
+                            pl.req->tail_prefill_us.store(0ull, std::memory_order_relaxed);
+                            pl.req->prefill_stage_used.store(false, std::memory_order_relaxed);
                             pl.req->c1_replicated = false;
                             pl.saved_park_meta = ParkedSlotMeta{};
                             slots[pl.r][pl.s] = pl.req;
@@ -1741,6 +1750,11 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             pl.req->replay_min_pos = radix_hit.replay_min_pos;
                             pl.req->last_saved_pfx_len = radix_hit.prefix_len;
                             pl.req->cached_prompt_tokens.store(radix_hit.prefix_len, std::memory_order_relaxed);
+                            pl.req->cache_source.store(uint8_t(PromptCacheSource::Radix), std::memory_order_relaxed);
+                            pl.req->restore_us.store(rst_us, std::memory_order_relaxed);
+                            pl.req->stage_upload_us.store(0ull, std::memory_order_relaxed);
+                            pl.req->tail_prefill_us.store(0ull, std::memory_order_relaxed);
+                            pl.req->prefill_stage_used.store(false, std::memory_order_relaxed);
                             pl.req->c1_replicated = false;
                             slots[pl.r][pl.s] = pl.req;
                             ++active_count;
@@ -1768,6 +1782,11 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                         pl.req->pf_need_reset = need_reset_in_dp;
                         pl.req->pos = 0;
                         pl.req->replay_min_pos = 0;
+                        pl.req->cache_source.store(uint8_t(PromptCacheSource::None), std::memory_order_relaxed);
+                        pl.req->restore_us.store(0ull, std::memory_order_relaxed);
+                        pl.req->stage_upload_us.store(0ull, std::memory_order_relaxed);
+                        pl.req->tail_prefill_us.store(0ull, std::memory_order_relaxed);
+                        pl.req->prefill_stage_used.store(false, std::memory_order_relaxed);
                         pl.req->c1_replicated = false;
                         slots[pl.r][pl.s] = pl.req;
                         ++active_count;
@@ -1869,13 +1888,21 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                 for (size_t k = 0; k < plen; ++k) rpc->dp_pf_tokens[r][k] = bos_id;
                             }
                         }
+                        const auto t_dp_pf0 = std::chrono::steady_clock::now();
                         dispatch_cmd(CMD_PREFILL_DP);
+                        const uint64_t dp_pf_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - t_dp_pf0).count());
                         for (int r = 0; r < sched_world; ++r) {
                             if (wave_idx[r] >= 0) {
                                 const auto& pl = placed[size_t(wave_idx[r])];
                                 pl.req->release_vl_shm();
                                 const int rmin = rpc->out_rmin[pl.r][pl.s];
                                 pl.req->replay_min_pos = rmin;
+                                pl.req->cache_source.store(uint8_t(PromptCacheSource::None), std::memory_order_relaxed);
+                                pl.req->restore_us.store(0ull, std::memory_order_relaxed);
+                                pl.req->stage_upload_us.store(0ull, std::memory_order_relaxed);
+                                pl.req->tail_prefill_us.store(dp_pf_us, std::memory_order_relaxed);
+                                pl.req->prefill_stage_used.store(false, std::memory_order_relaxed);
                                 // Save DP-prefilled prompt from owning rank r into shared Radix cache BEFORE deliver_first_token!
                                 if (pfx_enabled && pfx_radix_en && pfx_shm_share_en && plen >= PrefixKvLayout::kBlockTokens) {
                                     const int p_save = strict_prompt_save_pos(int(plen));
@@ -2001,6 +2028,11 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             active_prefill->use_dummy = false;
                             pl.req->last_saved_pfx_len = pl.resume_last_saved_pfx_len;
                             pl.req->cached_prompt_tokens.store(pl.resume_start_off, std::memory_order_relaxed);
+                            pl.req->cache_source.store(uint8_t(PromptCacheSource::Parked), std::memory_order_relaxed);
+                            pl.req->restore_us.store(0ull, std::memory_order_relaxed);
+                            pl.req->stage_upload_us.store(0ull, std::memory_order_relaxed);
+                            pl.req->tail_prefill_us.store(0ull, std::memory_order_relaxed);
+                            pl.req->prefill_stage_used.store(false, std::memory_order_relaxed);
                             park_resumes_total.fetch_add(1, std::memory_order_relaxed);
                             if (pfx_enabled) {
                                 pfx_prompt_toks_gauge.fetch_add(uint64_t(plen), std::memory_order_relaxed);
@@ -2076,7 +2108,19 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             if (glen > 0) std::memcpy(rpc->pf_guided_spec, pl.req->guided_wire_spec.data(), glen);
                             std::memcpy(rpc->pf_tokens, pl.req->prompt_ids.data(), plen * sizeof(int32_t));
                             set_rpc_vl_spans(pl.req->vl_rpc_spans);
+                            rpc->pf_stage_upload_us = 0;
+                            rpc->pf_stage_used = 0;
+                            const auto t_pf_wall0 = std::chrono::steady_clock::now();
                             dispatch_cmd(CMD_PREFILL_SINGLE);
+                            const uint64_t pf_wall_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - t_pf_wall0).count());
+                            const uint64_t pf_up_us = rpc->pf_stage_upload_us;
+                            pl.req->cache_source.store(uint8_t(PromptCacheSource::None), std::memory_order_relaxed);
+                            pl.req->restore_us.store(0ull, std::memory_order_relaxed);
+                            pl.req->stage_upload_us.store(pf_up_us, std::memory_order_relaxed);
+                            pl.req->prefill_stage_used.store(rpc->pf_stage_used != 0, std::memory_order_relaxed);
+                            pl.req->tail_prefill_us.store((pf_wall_us > pf_up_us) ? (pf_wall_us - pf_up_us) : 0ull,
+                                                          std::memory_order_relaxed);
                             pl.req->release_vl_shm();
                             const int rmin = rpc->out_rmin[pl.r][pl.s];
                             pl.req->replay_min_pos = rmin;
@@ -2177,6 +2221,11 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                 pfx_restore_count_gauge.fetch_add(1, std::memory_order_relaxed);
                                 active_prefill->need_reset = false;
                                 pl.req->cached_prompt_tokens.store(active_prefill->off, std::memory_order_relaxed);
+                                pl.req->cache_source.store(uint8_t(PromptCacheSource::Radix), std::memory_order_relaxed);
+                                pl.req->restore_us.store(rst_us, std::memory_order_relaxed);
+                                pl.req->stage_upload_us.store(0ull, std::memory_order_relaxed);
+                                pl.req->tail_prefill_us.store(0ull, std::memory_order_relaxed);
+                                pl.req->prefill_stage_used.store(false, std::memory_order_relaxed);
                                 pfx_hits_gauge.fetch_add(1, std::memory_order_relaxed);
                                 pfx_saved_toks_gauge.fetch_add(uint64_t(active_prefill->off), std::memory_order_relaxed);
                             } else {
@@ -2184,6 +2233,11 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                 active_prefill->replay_min_pos = 0;
                                 active_prefill->need_reset = true;
                                 if (pfx_enabled) pfx_misses_gauge.fetch_add(1, std::memory_order_relaxed);
+                                pl.req->cache_source.store(uint8_t(PromptCacheSource::None), std::memory_order_relaxed);
+                                pl.req->restore_us.store(0ull, std::memory_order_relaxed);
+                                pl.req->stage_upload_us.store(0ull, std::memory_order_relaxed);
+                                pl.req->tail_prefill_us.store(0ull, std::memory_order_relaxed);
+                                pl.req->prefill_stage_used.store(false, std::memory_order_relaxed);
                             }
                             // Reclaim Parked slots AFTER CMD_PREFIX_LOAD so dummy_slot mapped pages don't starve PrefillStage!
                             active_prefill->initial_off = active_prefill->off;
@@ -2289,7 +2343,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                     if (!single_dp && !ap.use_dummy && engine.host_kv_offload_enabled()) {
                         // Keep multi-DP ResumeParked under host_kv strictly inside dynamic chunk size (<128)
                         // so owner (pos=ap.off) and non-owner dummy (pos=0) always execute lockstep collective sizes!
-                        const int dp_res_cap = std::max(2, std::min(16, (engine.decode_linear_token_cap() / 512) & ~1));
+                        const int dp_res_cap = BorrowAndParkPolicy::dp_resume_slice_cap(engine.decode_linear_token_cap());
                         slice_limit = std::min(slice_limit, ap.off + dp_res_cap);
                     } else {
                         const int absorb_cap = (cur_slice_toks >= 1024) ? 256 : 64;
@@ -2369,7 +2423,17 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                 armed_interior = (cnt > 0);
                             }
                             ap.interior_pos.clear();
+                            rpc->pf_stage_upload_us = 0;
+                            rpc->pf_stage_used = 0;
+                            const auto t_slice0 = std::chrono::steady_clock::now();
                             dispatch_cmd(CMD_PREFILL_SLICE);
+                            const uint64_t slice_exec_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - t_slice0).count());
+                            const uint64_t up_us = rpc->pf_stage_upload_us;
+                            ap.req->stage_upload_us.fetch_add(up_us, std::memory_order_relaxed);
+                            ap.req->tail_prefill_us.fetch_add((slice_exec_us > up_us) ? (slice_exec_us - up_us) : 0ull,
+                                                              std::memory_order_relaxed);
+                            if (rpc->pf_stage_used != 0) ap.req->prefill_stage_used.store(true, std::memory_order_relaxed);
                             rpc->pf_interior_cnt = 0;
                             ap.off = sub_end;
                             ap.need_reset = false;
@@ -3311,7 +3375,10 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             rpc->dp_target_k = k_ver_dp;
                             rpc->dp_use_batch_tree = 0;
                         }
+                        const auto t_dp_pf0 = std::chrono::steady_clock::now();
                         dispatch_cmd(CMD_DSPARK_DP);
+                        const uint64_t dp_step_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - t_dp_pf0).count());
                         const double dk_step_ms =
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
                         if (!rpc->dp_all_prefill && B >= 64 && !use_f2_dp && rpc->dp_f2_split != 0) {
@@ -3352,6 +3419,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                 if (!slots[r][s]) continue;
                                 if (rpc->dp_is_prefill[r][s]) {
                                     auto& req = slots[r][s];
+                                    req->tail_prefill_us.fetch_add(dp_step_us, std::memory_order_relaxed);
                                     req->pf_off += rpc->dp_pf_take[r][s];
                                     req->pos = req->pf_off;
                                     if (rpc->dp_pf_final[r][s]) {
@@ -3388,10 +3456,20 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             }
                         }
                     } else {
+                        const bool dp_pf_time = any_prefill;
+                        const auto t_dp_step0 = dp_pf_time ? std::chrono::steady_clock::now()
+                                                           : std::chrono::steady_clock::time_point{};
                         dispatch_cmd(CMD_DECODE_DP);
+                        const uint64_t dp_step_us = dp_pf_time
+                            ? uint64_t(std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(
+                                  std::chrono::steady_clock::now() - t_dp_step0).count()))
+                            : 0ull;
                         for (int r = 0; r < sched_world; ++r) {
                             for (int s = 0; s < B; ++s) {
                                 if (!slots[r][s]) continue;
+                                if (rpc->dp_is_prefill[r][s]) {
+                                    slots[r][s]->tail_prefill_us.fetch_add(dp_step_us, std::memory_order_relaxed);
+                                }
                                 const int32_t nt = rpc->out_tokens[r][s];
                                 const float lp = rpc->out_logprobs[r][s];
                                 deliver_burst(r, s, &nt, &lp, 1, false);

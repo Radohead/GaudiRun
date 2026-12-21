@@ -421,6 +421,11 @@ bool HostKvOffloadStore::ensure_slot_region(DirectRuntime& rt, const Stream& st,
     if (target == KvHbmRegion::PrefillStage) stage_owner_slot_ = slot;
     else if (target == KvHbmRegion::Solo) solo_owner_slot_ = slot;
 
+    // Issue #5 P0-4: count actual PrefillStage borrows + measure linear upload time for prompt_cache_timing telemetry.
+    const bool count_stage_borrow = (target == KvHbmRegion::PrefillStage) && entered_requested;
+    uint64_t stage_upload_us = 0ull;
+    if (count_stage_borrow) ++stats_v2_.stage_borrows;
+
     for (int s = 0; s < 4; ++s) {
         auto& tbl = table(s, slot);
         const int saved_valid = tbl.valid_len;
@@ -434,7 +439,14 @@ bool HostKvOffloadStore::ensure_slot_region(DirectRuntime& rt, const Stream& st,
             tbl.linear_filled = 0;
         } else if (saved_valid <= new_hcap) {
             // Linearly populate target HBM so cb < 3 and identity_resident fast paths are 100% valid!
-            upload_linear_rows(rt, st, kv, s, slot, saved_valid);
+            if (count_stage_borrow) {
+                const auto t_up0 = std::chrono::steady_clock::now();
+                upload_linear_rows(rt, st, kv, s, slot, saved_valid);
+                stage_upload_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t_up0).count());
+            } else {
+                upload_linear_rows(rt, st, kv, s, slot, saved_valid);
+            }
             for (int i = 0; i < saved_valid; ++i) {
                 tbl.hbm_to_logical[size_t(i)] = i;
                 tbl.logical_to_hbm[size_t(i)] = i;
@@ -447,6 +459,7 @@ bool HostKvOffloadStore::ensure_slot_region(DirectRuntime& rt, const Stream& st,
             tbl.linear_filled = 0;
         }
     }
+    if (count_stage_borrow) stats_v2_.stage_upload_us += stage_upload_us;
     return entered_requested;
 }
 

@@ -131,7 +131,9 @@ size_t find_earliest_stop(const std::string& s, const std::vector<std::string>& 
 
 void record_request_done(ServerRuntimeContext& ctx, uint64_t rid, bool is_stream, size_t prompt_n, int cached_n,
                          int gen_n, int reason_n, bool has_ft, double ttft_s, double dec_tok_s, double wall_s,
-                         const std::string& fr, bool aborted) {
+                         const std::string& fr, bool aborted,
+                         uint8_t cache_src, bool stage_used, uint64_t restore_us, uint64_t stage_upload_us,
+                         uint64_t tail_prefill_us) {
     ctx.wall_us_sum.fetch_add(uint64_t(std::max(0.0, wall_s) * 1e6), std::memory_order_relaxed);
     ctx.wall_count.fetch_add(1, std::memory_order_relaxed);
     if (has_ft) {
@@ -144,11 +146,14 @@ void record_request_done(ServerRuntimeContext& ctx, uint64_t rid, bool is_stream
     else ctx.req_done_stop.fetch_add(1, std::memory_order_relaxed);
 
     if (ctx.log_requests) {
-        std::printf("[req #%llu stream=%d] prompt=%zu(cached=%d) gen=%d(reason=%d) ttft=%.2fs dec=%.1f tok/s wall=%.2fs fr=%s active=%d\n",
+        std::printf("[req #%llu stream=%d] prompt=%zu(cached=%d) gen=%d(reason=%d) ttft=%.2fs dec=%.1f tok/s wall=%.2fs fr=%s active=%d src=%s stage=%d rst=%.1fms up=%.1fms pf=%.1fms\n",
                     (unsigned long long)rid, is_stream ? 1 : 0, prompt_n, cached_n, gen_n, reason_n,
                     has_ft ? ttft_s : -1.0, dec_tok_s, wall_s,
                     aborted ? "abort" : fr.c_str(),
-                    ctx.active_gauge.load(std::memory_order_relaxed));
+                    ctx.active_gauge.load(std::memory_order_relaxed),
+                    prompt_cache_source_str(cache_src), stage_used ? 1 : 0,
+                    double(restore_us) / 1000.0, double(stage_upload_us) / 1000.0,
+                    double(tail_prefill_us) / 1000.0);
         std::fflush(stdout);
     }
 }
@@ -1577,7 +1582,9 @@ void handle_gen(ServerRuntimeContext& ctx, const httplib::Request& req, httplib:
         total_prompt_tokens.fetch_add(uint64_t(st->prompt_ids.size()), std::memory_order_relaxed);
         q_cv.notify_one();
 
-        auto make_usage_json = [](int prompt_toks, int comp_toks, int cached_toks, int reasoning_toks) -> ojson {
+        auto make_usage_json = [](int prompt_toks, int comp_toks, int cached_toks, int reasoning_toks,
+                                  uint8_t cache_src, bool stage_used, uint64_t restore_us,
+                                  uint64_t stage_upload_us, uint64_t tail_prefill_us) -> ojson {
             const int clamped_cached = std::clamp(cached_toks, 0, std::max(0, prompt_toks));
             const int clamped_reason = std::clamp(reasoning_toks, 0, std::max(0, comp_toks));
             return ojson{
@@ -1588,6 +1595,13 @@ void handle_gen(ServerRuntimeContext& ctx, const httplib::Request& req, httplib:
                 {"prompt_cache_hit_tokens", clamped_cached},
                 {"prompt_cache_miss_tokens", prompt_toks - clamped_cached},
                 {"completion_tokens_details", {{"reasoning_tokens", clamped_reason}}},
+                {"prompt_cache_timing", {
+                    {"cache_source", prompt_cache_source_str(cache_src)},
+                    {"prefill_stage_used", stage_used},
+                    {"restore_ms", std::round(double(restore_us) / 100.0) / 10.0},
+                    {"stage_upload_ms", std::round(double(stage_upload_us) / 100.0) / 10.0},
+                    {"tail_prefill_ms", std::round(double(tail_prefill_us) / 100.0) / 10.0},
+                }},
             };
         };
 
@@ -1687,7 +1701,12 @@ void handle_gen(ServerRuntimeContext& ctx, const httplib::Request& req, httplib:
                 record_request_done(ctx, rid, /*is_stream=*/false, st->prompt_ids.size(),
                                     st->cached_prompt_tokens.load(std::memory_order_relaxed),
                                     gen_count, reasoning_toks, has_ft, ttft_s, dec_tok_s, wall_s,
-                                    finish_reason, /*aborted=*/true);
+                                    finish_reason, /*aborted=*/true,
+                                    st->cache_source.load(std::memory_order_relaxed),
+                                    st->prefill_stage_used.load(std::memory_order_relaxed),
+                                    st->restore_us.load(std::memory_order_relaxed),
+                                    st->stage_upload_us.load(std::memory_order_relaxed),
+                                    st->tail_prefill_us.load(std::memory_order_relaxed));
                 return;
             }
             if (!hit_stop) {
@@ -1750,7 +1769,12 @@ void handle_gen(ServerRuntimeContext& ctx, const httplib::Request& req, httplib:
                 record_request_done(ctx, rid, /*is_stream=*/false, st->prompt_ids.size(),
                                     st->cached_prompt_tokens.load(std::memory_order_relaxed),
                                     gen_count, reasoning_toks, has_ft, ttft_s, dec_tok_s, wall_s,
-                                    finish_reason, /*aborted=*/false);
+                                    finish_reason, /*aborted=*/false,
+                                    st->cache_source.load(std::memory_order_relaxed),
+                                    st->prefill_stage_used.load(std::memory_order_relaxed),
+                                    st->restore_us.load(std::memory_order_relaxed),
+                                    st->stage_upload_us.load(std::memory_order_relaxed),
+                                    st->tail_prefill_us.load(std::memory_order_relaxed));
             }
             if (st->req_logprobs > 0) {
                 ojson tok_strs = ojson::array();
@@ -1790,7 +1814,12 @@ void handle_gen(ServerRuntimeContext& ctx, const httplib::Request& req, httplib:
             out["choices"] = ojson::array({std::move(choice0)});
             out["usage"] = make_usage_json(int(st->prompt_ids.size()), gen_count,
                                            st->cached_prompt_tokens.load(std::memory_order_relaxed),
-                                           reasoning_toks);
+                                           reasoning_toks,
+                                           st->cache_source.load(std::memory_order_relaxed),
+                                           st->prefill_stage_used.load(std::memory_order_relaxed),
+                                           st->restore_us.load(std::memory_order_relaxed),
+                                           st->stage_upload_us.load(std::memory_order_relaxed),
+                                           st->tail_prefill_us.load(std::memory_order_relaxed));
             res.set_content(
                 out.dump(-1, ' ', /*ensure_ascii=*/false, nlohmann::json::error_handler_t::replace),
                 "application/json");
@@ -2138,7 +2167,12 @@ void handle_gen(ServerRuntimeContext& ctx, const httplib::Request& req, httplib:
                             uch["choices"] = ojson::array();
                             uch["usage"] = make_usage_json(int(st->prompt_ids.size()), gen_count,
                                                            st->cached_prompt_tokens.load(std::memory_order_relaxed),
-                                                           reasoning_toks);
+                                                           reasoning_toks,
+                                                           st->cache_source.load(std::memory_order_relaxed),
+                                                           st->prefill_stage_used.load(std::memory_order_relaxed),
+                                                           st->restore_us.load(std::memory_order_relaxed),
+                                                           st->stage_upload_us.load(std::memory_order_relaxed),
+                                                           st->tail_prefill_us.load(std::memory_order_relaxed));
                             const std::string uframe = "data: " + uch.dump(-1, ' ', /*ensure_ascii=*/true) + "\n\n";
                             if (!write_sse(uframe.data(), uframe.size())) alive = false;
                         }
@@ -2158,7 +2192,12 @@ void handle_gen(ServerRuntimeContext& ctx, const httplib::Request& req, httplib:
                     record_request_done(ctx, rid, /*is_stream=*/true, st->prompt_ids.size(),
                                         st->cached_prompt_tokens.load(std::memory_order_relaxed),
                                         gen_count, reasoning_toks, has_ft, ttft_s, dec_tok_s, wall_s,
-                                        finish_reason, /*aborted=*/!alive);
+                                        finish_reason, /*aborted=*/!alive,
+                                        st->cache_source.load(std::memory_order_relaxed),
+                                        st->prefill_stage_used.load(std::memory_order_relaxed),
+                                        st->restore_us.load(std::memory_order_relaxed),
+                                        st->stage_upload_us.load(std::memory_order_relaxed),
+                                        st->tail_prefill_us.load(std::memory_order_relaxed));
                 }
                 sink.done();
                 return true;

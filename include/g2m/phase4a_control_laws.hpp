@@ -357,6 +357,8 @@ struct BorrowAndParkPolicy {
     static constexpr double kStageQueueTimeoutSec      = 10.0;
     static constexpr int    kShortResumeDeltaCap       = 2048;
     static constexpr int    kCompactRemapMinTotal      = 16384;
+    static constexpr int    kWrappedResumeStageMinDelta = 128;
+    static constexpr int    kMultiDpParkRadixSlack      = 64;
 
     // Dual-mode continuation prefill predicate (ICD-1 §3 / RFC P1-1):
     //   - Short continuation (start_pos > 0 && delta_len < 2048 && total > 16384) -> compact remap (0 big page borrow)
@@ -368,17 +370,40 @@ struct BorrowAndParkPolicy {
         return true;
     }
 
-    // Phase 4A W2 three-region prefill staging predicate:
+    // Issue #5 P0-1 (Option A): zero-Synapse pure helpers for bounded multi-DP resume slices and for
+    // preferring Radix restore over multi-DP ResumeParked when park_delta would need many small slices.
+    static constexpr int dp_resume_slice_cap(int decode_linear_cap) {
+        const int raw = (decode_linear_cap / 512) & ~1;
+        return (raw < 2) ? 2 : ((raw > 16) ? 16 : raw);
+    }
+
+    static constexpr bool should_prefer_radix_over_multi_dp_park(
+        bool single_dp, bool host_kv_offload_enabled, bool park_found,
+        int prompt_len, int park_resume_pos, int radix_hit_len,
+        int decode_linear_cap, int min_radix_block = 256) {
+        if (single_dp || !host_kv_offload_enabled || !park_found) return false;
+        const int park_delta = prompt_len - park_resume_pos;
+        if (park_delta <= dp_resume_slice_cap(decode_linear_cap)) return false;
+        const int slack_min = park_resume_pos - kMultiDpParkRadixSlack;
+        const int min_hit = (slack_min > min_radix_block) ? slack_min : min_radix_block;
+        return radix_hit_len >= min_hit;
+    }
+
+    // Phase 4A W2 three-region prefill staging predicate (Issue #5 P0 fast-fix Option A):
     //   - Cold/resume fitting inside Decode HBM cap (total <= decode_hbm_cap): stays in Decode (0 borrow, 0 remap)
     //   - Exceeds PrefillStage capacity (total > stage_max_seq): stays in Decode remap (cannot fit stage)
-    //   - Cold prefill > decode_hbm_cap OR long continuation (delta_len >= 2048): borrows PrefillStage
-    //   - Short continuation (start_pos > 0 && delta_len < 2048): stays in Decode remap (auto-upgrades on overflow)
+    //   - Cold prefill > decode_hbm_cap (start_pos == 0): borrows PrefillStage
+    //   - Wrapped continuation past R_dec (start_pos > decode_hbm_cap && delta_len >= 128): borrows PrefillStage
+    //   - Short continuation starting linear inside Decode cap (start_pos <= decode_hbm_cap && delta_len < 2048):
+    //     stays in Decode remap (auto-upgrades on overflow)
+    //   - Long continuation (delta_len >= 2048): borrows PrefillStage
     static constexpr bool should_borrow_prefill_stage_w2(int start_pos, int delta_len,
                                                          int decode_hbm_cap, int stage_max_seq) {
         if (stage_max_seq <= 0 || delta_len <= 0) return false;
         const int total = start_pos + delta_len;
         if (total <= decode_hbm_cap || total > stage_max_seq) return false;
         if (start_pos == 0) return true;
+        if (start_pos > decode_hbm_cap && delta_len >= kWrappedResumeStageMinDelta) return true;
         return delta_len >= kShortResumeDeltaCap;
     }
 
