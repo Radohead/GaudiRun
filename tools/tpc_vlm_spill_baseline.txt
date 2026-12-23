@@ -154,7 +154,7 @@ dsv41_route_pkt_f8_eplb_gaudi2 0 0
 dsv41_route_pkt_f8_gaudi2 0 0
 dsv41_route_pkt_gaudi2 0 0
 dsv41_sh_swiglu_f8_gaudi2 1 5
-dsv41_sinkhorn_64lane_gaudi2 13 13
+dsv41_sinkhorn_64lane_gaudi2 5 5
 dsv41_sk_rmsnorm_gaudi2 1 1
 dsv41_tp4_unpack_wqb_gaudi2 0 0
 dsv41_win_unpack_f8_gaudi2 0 0

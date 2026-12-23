@@ -1367,21 +1367,8 @@ void Dsv41Engine::emit_layer_pre_moe(DirectPlan& pl, int l, int T, bool is_prefi
             sob.add_tpc(pl, k_.f8_col_gemm, t_wob, s_inv, uint32_t(kDim / 256) * tb4, /*is_final=*/use_tp4_dense_);
             if (use_tp4_dense_) return;
         } else if (dedup_shared_hbm_) {
-            if (T == 1 && mme_woa_s8_t4_.signal_count > 0) {
-                const int s_woa = sob.next_sob++;
-                constexpr uint64_t kWoaGrpW = uint64_t(kOLora) * 4096ull * 2ull;
-                for (int gr = 0; gr < int(G_loc); ++gr) {
-                    pl.add_mme(mme_woa_s8_t4_,
-                               sc_.o + uint64_t(gr) * 4096ull * 2ull,
-                               bf16_woa_addr_[l] + uint64_t(gr) * kWoaGrpW,
-                               sc_.o_proj + uint64_t(gr) * uint64_t(kOLora) * 2ull,
-                               0,
-                               (gr == 0) ? sob.last_sob : -1,
-                               (gr == 0) ? sob.last_credits : 0u,
-                               s_woa);
-                }
-                sob.last_sob = s_woa;
-                sob.last_credits = mme_woa_s8_t4_.signal_count * G_loc;
+            if (T == 1 && mme_woa_v4b_t1_.signal_count > 0) {
+                sob.add_mme(pl, mme_woa_v4b_t1_, sc_.o, bf16_woa_addr_[l], sc_.o_proj);
             } else {
                 const uint32_t tb4 = uint32_t((T + 3) / 4);
                 DirectTpcTensor t_woa[3] = {
@@ -3105,30 +3092,10 @@ void Dsv41Engine::emit_layer_dp_pre_attn(DirectPlan& pl, int l, int B, bool emit
                 sob.add_tpc(pl, k_.wob_rescale_bf16, t_wr, s_wr, 40u * UB, /*is_final=*/true);
                 return;
             }
-        } else if (use_hbm_bf16_dense_ && (B == 4 || B == 8 || (B == 16 && mme_woa_t16_.signal_count > 0))) {
-            // Zero-dequant Direct BF16 MME for wo_a (G_loc groups) + wo_b
-            DirectTpcTensor t_tr0[2] = {
-                t3(sc_.o, DType::BF16, 4096, G_loc, UB),
-                t3(sc_.o_grp, DType::BF16, 4096, UB, G_loc),
-            };
-            sob.add_tpc(pl, k_.woa_transpose, t_tr0, {}, uint32_t(4096 / 128) * G_loc * UB);
-
-            const MmeTemplate& tmpl_woa = (B == 4) ? mme_woa_s8_t4_ : ((B == 8) ? mme_woa_s8_t8_ : mme_woa_s8_t16_);
-            const int s_woa = sob.next_sob++;
-            constexpr uint64_t kWoaGrpW = uint64_t(kOLora) * 4096 * 2;
-            const uint64_t a_grp_bytes = uint64_t(B) * 4096 * 2;
-            for (int gr = 0; gr < int(G_loc); ++gr) {
-                pl.add_mme(tmpl_woa,
-                           sc_.o_grp + uint64_t(gr) * a_grp_bytes,
-                           bf16_woa_addr_[l] + uint64_t(gr) * kWoaGrpW,
-                           sc_.o_proj + uint64_t(gr) * uint64_t(kOLora) * 2ull,
-                           0,
-                           (gr == 0) ? sob.last_sob : -1,
-                           (gr == 0) ? sob.last_credits : 0u,
-                           s_woa);
-            }
-            sob.last_sob = s_woa;
-            sob.last_credits = tmpl_woa.signal_count * G_loc;
+        } else if (use_hbm_bf16_dense_ && (B == 4 || B == 8 || (B == 16 && mme_woa_v4b_t16_.signal_count > 0))) {
+            // Track S S4: V4B dual row-interleaved BF16 MME eliminates woa_transpose + G_loc loop (100% lossless).
+            const MmeTemplate& tmpl_woa = (B == 4) ? mme_woa_v4b_t4_ : ((B == 8) ? mme_woa_v4b_t8_ : mme_woa_v4b_t16_);
+            sob.add_mme(pl, tmpl_woa, sc_.o, bf16_woa_addr_[l], sc_.o_proj);
 
             const MmeTemplate& tmpl_wob = use_tp4_dense_
                                               ? ((B == 4) ? mme_wob_tp4_t4_ : ((B == 8) ? mme_wob_tp4_t8_ : mme_wob_tp4_t16_))

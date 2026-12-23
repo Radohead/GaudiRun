@@ -3273,28 +3273,10 @@ void Dsv41Engine::emit_mtp_layer_pre(DirectPlan& pl, int m, int B_local, bool in
             sob.add_tpc(pl, k_.dspark_attn, t_da, s_da, (H_loc / 4u) * UT, false, -2, 0, 24, t_da_tags);
 
             if (use_hbm_bf16_dense_) {
-                DirectTpcTensor t_tr0[2] = {
-                    t3(sc_.o, DType::BF16, 4096, G_loc, UT),
-                    t3(sc_.o_grp, DType::BF16, 4096, UM, G_loc),
-                };
-                sob.add_tpc(pl, k_.woa_transpose, t_tr0, {}, uint32_t(4096 / 128) * G_loc * UT);
-
-                const MmeTemplate& tmpl_woa = pick_drf_mme(mme_woa_s8_t5_, mme_woa_s8_t12_, mme_woa_s8_t24_, mme_woa_s8_t40_, mme_woa_s8_t80_);
-                const int s_woa = sob.next_sob++;
-                constexpr uint64_t kWoaGrpW = uint64_t(kOLora) * 4096 * 2;
-                const uint64_t a_grp_bytes = uint64_t(M_mme) * 4096 * 2;
-                for (int gr = 0; gr < int(G_loc); ++gr) {
-                    pl.add_mme(tmpl_woa,
-                               sc_.o_grp + uint64_t(gr) * a_grp_bytes,
-                               bf16_mtp_woa_addr_[m] + uint64_t(gr) * kWoaGrpW,
-                               sc_.o_proj + uint64_t(gr) * uint64_t(kOLora) * 2ull,
-                               0,
-                               (gr == 0) ? sob.last_sob : -1,
-                               (gr == 0) ? sob.last_credits : 0u,
-                               s_woa);
-                }
-                sob.last_sob = s_woa;
-                sob.last_credits = tmpl_woa.signal_count * G_loc;
+                // Track S S4: V4B dual row-interleaved MME eliminates woa_transpose + G_loc loop (100% lossless).
+                const MmeTemplate& tmpl_woa = pick_drf_mme(
+                    mme_woa_v4b_t5_, mme_woa_v4b_t12_, mme_woa_v4b_t24_, mme_woa_v4b_t40_, mme_woa_v4b_t80_);
+                sob.add_mme(pl, tmpl_woa, sc_.o, bf16_mtp_woa_addr_[m], sc_.o_proj);
 
                 const MmeTemplate& tmpl_wob = use_tp4_dense_
                     ? pick_drf_mme(mme_wob_tp4_t5_, mme_wob_tp4_t12_, mme_wob_tp4_t24_, mme_wob_tp4_t40_, mme_wob_tp4_t80_)

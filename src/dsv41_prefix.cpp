@@ -299,6 +299,8 @@ PrefixHash128 Dsv41Engine::prefix_model_fingerprint() const {
     if (kv_.compact_win) flags |= (1ull << 18);
     if (use_prefix_compact_swa_) flags |= (1ull << 19);
     if (bias_vl_loaded()) flags |= (1ull << 20);
+    if (use_hbm_fp8_dense_ && (pf_hilo_mask_ & 63) != 63) flags |= (uint64_t((~pf_hilo_mask_) & 63) << 21);
+    if (use_pf_w2_1pass_) flags |= (1ull << 27);
     mix(flags);
     mix(uint64_t(hbm_fp8_layers_));
     // 3. Weight pack header JSON, sizes, and head/tail content samples (independent of rank)

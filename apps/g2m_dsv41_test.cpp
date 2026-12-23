@@ -124,6 +124,8 @@ struct TestArgs {
     std::string bias_vl_path;            // Phase 9A opt-in CLI (--bias-vl PATH): 60 KiB [40,384] F32 VL router bias
     std::string vl_golden_dir;           // Phase 9A-M1 Golden Logits parity gate (--vl-golden-dir DIR)
     int ep8_dyn_replicas = -1;           // Phase 9C-3 CLI (--ep8-dyn-replicas -1/0/4/8): -1=auto on 8c Track B
+    int pf_hilo_mask = 15;               // Track S CLI (--pf-hilo-mask 0..63): prefill selective HiLo bitmask (default 15 = wo_b+sh 1-pass)
+    bool pf_w2_1pass = false;            // Track S CLI (--pf-w2-1pass 0|1): prefill MoE W2 1-pass FP8
     std::string engram_pack_path;
     double engram_cache_gb = 0.0;
     bool engram_cache_share = true;
@@ -182,6 +184,8 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
     cfg.c1_exact_moe = args.c1_exact_moe;
     cfg.bias_vl_path = args.bias_vl_path;
     cfg.ep8_dyn_replicas = args.ep8_dyn_replicas;
+    cfg.pf_hilo_mask = args.pf_hilo_mask;
+    cfg.pf_w2_1pass = args.pf_w2_1pass;
     cfg.max_seq_len = args.max_seq_len;
     if (args.max_slots > 0) {
         cfg.max_slots = args.max_slots;
@@ -5611,6 +5615,10 @@ int main(int argc, char** argv) {
             args.vl_golden_dir = argv[++i];
         } else if (a == "--ep8-dyn-replicas" && i + 1 < argc) {
             args.ep8_dyn_replicas = std::atoi(argv[++i]);
+        } else if (a == "--pf-hilo-mask" && i + 1 < argc) {
+            args.pf_hilo_mask = std::clamp(std::atoi(argv[++i]), 0, 63);
+        } else if (a == "--pf-w2-1pass" && i + 1 < argc) {
+            args.pf_w2_1pass = (std::atoi(argv[++i]) != 0);
         }
     }
 

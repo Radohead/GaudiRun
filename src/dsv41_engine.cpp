@@ -73,6 +73,26 @@ std::filesystem::path resolve_tools_dir(const std::string& tpc_dir) {
 
 }  // namespace
 
+MmeTemplate Dsv41Engine::synth_woa_bf16_v4(uint32_t M, uint32_t G, bool dual_io) {
+    GemmParams p{};
+    p.M = M;
+    p.K = 4096u;
+    p.N = uint32_t(kOLora);
+    p.dtype_in = DType::BF16;
+    p.dtype_out = DType::BF16;
+    p.trans_a = false;
+    p.trans_b = false;
+    p.batch = G;
+    p.lda = dual_io ? (G * 4096u) : 0u;
+    p.stride_a = dual_io ? 4096ll : -1ll;
+    p.stride_b = 4096ll * int64_t(kOLora);
+    p.ldc = G * uint32_t(kOLora);
+    p.stride_c = int64_t(kOLora);
+    p.name = std::string(dual_io ? "dsv41_woa_v4b_g" : "dsv41_woa_v4a_g") +
+             std::to_string(G) + "_m" + std::to_string(M);
+    return MmeTemplate::synthesize(p);
+}
+
 Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
                          const Device& dev,
                          const Stream& syn_st,
@@ -250,14 +270,14 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
     use_sinkhorn_64lane_ = true;
     use_sp4_dev_chain_ = true;
     use_online_sram_idx_ = true;
-    use_pf_w2_1pass_ = false;
+    use_pf_w2_1pass_ = cfg_.pf_w2_1pass;
     use_pf_sp4_512_tail_ = true;
     use_pf_split_attn_ = true;
     use_pf_union_attn_ = false;
     pf_union_q_ = 64;
     use_pf_1cat_moe_ = true;
     use_pf_dense_1pass_ = true;
-    pf_hilo_mask_ = 63;
+    pf_hilo_mask_ = cfg_.pf_hilo_mask & 63;
     pf_dec_hilo_mode_ = 0;
     use_v41f_wqkv_ = true;
     use_pf_fp8_ag_ = true;
@@ -316,6 +336,20 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         mme_woa_t8_ = MmeTemplate::load_dir(cfg_.mme_desc_dir + "/d_woa_t8/mme_debug");
         mme_woa_s8_t4_ = mme_woa_t4_.with_cout_row_stride_mult(tp4_woa_grps());
         mme_woa_s8_t8_ = mme_woa_t8_.with_cout_row_stride_mult(tp4_woa_grps());
+        const uint32_t woa_g = uint32_t(tp4_woa_grps());
+        mme_woa_v4b_t1_   = synth_woa_bf16_v4(1u,   woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t4_   = synth_woa_bf16_v4(4u,   woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t5_   = synth_woa_bf16_v4(5u,   woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t6_   = synth_woa_bf16_v4(6u,   woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t8_   = synth_woa_bf16_v4(8u,   woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t12_  = synth_woa_bf16_v4(12u,  woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t16_  = synth_woa_bf16_v4(16u,  woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t24_  = synth_woa_bf16_v4(24u,  woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t40_  = synth_woa_bf16_v4(40u,  woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t48_  = synth_woa_bf16_v4(48u,  woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t80_  = synth_woa_bf16_v4(80u,  woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t96_  = synth_woa_bf16_v4(96u,  woa_g, /*dual_io=*/true);
+        mme_woa_v4b_p128_ = synth_woa_bf16_v4(128u, woa_g, /*dual_io=*/true);
         mme_wob_t4_ = MmeTemplate::load_dir(cfg_.mme_desc_dir + "/d_wob_full_t4/mme_debug");
         mme_wob_t8_ = MmeTemplate::load_dir(cfg_.mme_desc_dir + "/d_wob_full_t8/mme_debug");
         mme_sh13_t4_ = MmeTemplate::load_dir(cfg_.mme_desc_dir + "/d_sh13_full_t4/mme_debug");

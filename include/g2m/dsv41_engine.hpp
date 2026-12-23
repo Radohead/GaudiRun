@@ -61,6 +61,8 @@ struct Dsv41Config {
     bool c1_exact_moe = false;         // Phase 8 W1 diagnostic CLI (--c1-exact-moe): disable 4c kcap=8 split for bit-exactness test
     std::string bias_vl_path;          // Phase 9A opt-in CLI (--bias-vl PATH): 60 KiB [40,384] F32 VL MoE bias (empty -> +0 B HBM!)
     int ep8_dyn_replicas = -1;         // Phase 9C-3 CLI (--ep8-dyn-replicas -1/0/4/8): -1=auto on 8c Track B (0 on 4c Track C / Track A!)
+    int pf_hilo_mask = 15;             // Track S CLI (--pf-hilo-mask 0..63): prefill selective HiLo bitmask (b0=eng,b1=wqkv,b2=wqb+idx,b3=woa,b4=wob,b5=sh; default 15 = wo_b+sh 1-pass)
+    bool pf_w2_1pass = false;          // Track S CLI (--pf-w2-1pass 0|1): prefill MoE W2 single-pass FP8
 };
 
 struct KvBudgetInfo {
@@ -1454,7 +1456,7 @@ private:
     bool use_pf_1cat_moe_ = true;        // G2M_PF_1CAT_MOE: 1Cat delayed 256-col de-interleave after ReduceScatter!
     // Boost Wave 3: True M=1024 1-pass FP8 Dense + v41f Wq.A+Wkv + 5376B FP8 Packet AG + Async Engram + Overlapped MoE
     bool use_pf_dense_1pass_ = true;     // G2M_PF_DENSE_1PASS: enable M=1024/2048 big-M tiled FP8 Dense on prefill
-    int pf_hilo_mask_ = 63;              // G2M_PF_HILO_MASK: selective Hi+Lo bitmask (b0=eng,b1=wqkv,b2=wqb+idx,b3=woa,b4=wob,b5=sh; default 63=all Hi+Lo via 2x M=2048!)
+    int pf_hilo_mask_ = 15;              // Selective Hi+Lo bitmask (b0=eng,b1=wqkv,b2=wqb+idx,b3=woa,b4=wob,b5=sh; default 15 = wo_b+sh 1-pass)
     int pf_dec_hilo_mode_ = 0;           // G2M_PF_DEC_HILO: optional selective decoder Hi+Lo override (0=off; full Hi+Lo W2 enabled by default!)
     bool use_v41f_wqkv_ = true;          // G2M_V41F_WQKV: merged Wq.A+Wkv [1792, 5120] single FP8 MME on L0..19
     bool use_pf_fp8_ag_ = true;          // G2M_PF_FP8_AG: pre-AG local route + 5376B FP8 packet AllGather
@@ -1609,6 +1611,14 @@ private:
     MmeTemplate mme_woa_t4_, mme_woa_t5_, mme_woa_t6_, mme_woa_t8_, mme_woa_t12_, mme_woa_t16_, mme_woa_t24_, mme_woa_t40_, mme_woa_t48_, mme_woa_t80_, mme_woa_t96_;
     MmeTemplate mme_woa_s8_t4_, mme_woa_s8_t5_, mme_woa_s8_t6_, mme_woa_s8_t8_, mme_woa_s8_t12_, mme_woa_s8_t16_, mme_woa_s8_t24_, mme_woa_s8_t40_, mme_woa_s8_t48_, mme_woa_s8_t80_, mme_woa_s8_t96_;
     MmeTemplate mme_woa_s8_p128_, mme_woa_s8_p256_, mme_woa_s8_p512_;
+    // Track S S4: Synthesized BF16 row-interleaved V4B (dual_io_ldc, G=tp4_woa_grps()) & V4A (out_ldc, G=8 DFly2)
+    // eliminating dsv41_woa_transpose + per-group MME loop on M<=128 (verified -64..-83 us/40L at 50 MHz).
+    static MmeTemplate synth_woa_bf16_v4(uint32_t M, uint32_t G, bool dual_io);
+    MmeTemplate mme_woa_v4b_t1_, mme_woa_v4b_t4_, mme_woa_v4b_t5_, mme_woa_v4b_t6_, mme_woa_v4b_t8_;
+    MmeTemplate mme_woa_v4b_t12_, mme_woa_v4b_t16_, mme_woa_v4b_t24_, mme_woa_v4b_t40_, mme_woa_v4b_t48_;
+    MmeTemplate mme_woa_v4b_t80_, mme_woa_v4b_t96_, mme_woa_v4b_p128_;
+    MmeTemplate mme_woa_v4a_g8_t1_, mme_woa_v4a_g8_t2_, mme_woa_v4a_g8_t4_, mme_woa_v4a_g8_t6_, mme_woa_v4a_g8_t8_;
+    MmeTemplate mme_woa_v4a_g8_t12_, mme_woa_v4a_g8_t16_, mme_woa_v4a_g8_t24_, mme_woa_v4a_g8_t48_, mme_woa_v4a_g8_t96_;
     MmeTemplate mme_wob_t4_, mme_wob_t5_, mme_wob_t6_, mme_wob_t8_, mme_wob_t12_, mme_wob_t16_, mme_wob_t24_, mme_wob_t40_, mme_wob_t48_, mme_wob_t80_, mme_wob_t96_;
     MmeTemplate mme_sh13_t4_, mme_sh13_t5_, mme_sh13_t6_, mme_sh13_t8_, mme_sh13_t12_, mme_sh13_t16_, mme_sh13_t24_, mme_sh13_t40_, mme_sh13_t48_, mme_sh13_t80_, mme_sh13_t96_;
     MmeTemplate mme_sh2_t4_, mme_sh2_t5_, mme_sh2_t6_, mme_sh2_t8_, mme_sh2_t12_, mme_sh2_t16_, mme_sh2_t24_, mme_sh2_t40_, mme_sh2_t48_, mme_sh2_t80_, mme_sh2_t96_;

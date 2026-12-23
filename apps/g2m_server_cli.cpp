@@ -198,7 +198,10 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
                 "  --tpc-dir DIR                  Compiled TPC .o directory (auto-discovers ../tpc, ./tpc, build/tpc)\n"
                 "  --hcl-fp32                     FP32 MoE collectives for strict cross-rank parity\n"
                 "  --comm-backend hcl|native      Collective transport backend (default: hcl)\n"
+                "  --tp-size N                    Dense TP degree override: 0(auto), 1, 2, 4 (default: 0)\n"
                 "  --ep8-dyn-replicas N           Dynamic EP replica count: -1(auto), 0, 4, 8\n"
+                "  --pf-hilo-mask MASK            Prefill selective HiLo bitmask [0..63] (default: 15)\n"
+                "  --pf-w2-1pass 0|1              Prefill MoE W2 single-pass FP8 (default: 0)\n"
                 "\n"
                 "Host table cache (auxiliary lookup tables, model-specific, optional):\n"
                 "  --engram-pack PATH             Optional compact single-file lookup table\n"
@@ -612,6 +615,19 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
             if (!parse_int_flag("--chunk-active-slice-toks", args.chunk_active_slice_toks, 0, 1048576)) return false;
         } else if (a == "--ep8-dyn-replicas") {
             if (!parse_int_flag("--ep8-dyn-replicas", args.ep8_dyn_replicas, -1, 16)) return false;
+        } else if (a == "--tp-size") {
+            int tp = 0;
+            if (!parse_int_flag("--tp-size", tp, 0, 4)) return false;
+            if (tp != 0 && tp != 1 && tp != 2 && tp != 4) {
+                std::fprintf(stderr, "FATAL: invalid --tp-size %d (expected 0, 1, 2, or 4)\n", tp);
+                exit_code = 2;
+                return false;
+            }
+            args.tp_size = tp;
+        } else if (a == "--pf-hilo-mask") {
+            if (!parse_int_flag("--pf-hilo-mask", args.pf_hilo_mask, 0, 63)) return false;
+        } else if (a == "--pf-w2-1pass") {
+            if (!parse_bool01_flag("--pf-w2-1pass", args.pf_w2_1pass)) return false;
         } else if (a == "--prefix-cache-mb") {
             if (!parse_i64_flag("--prefix-cache-mb", args.prefix_cache_mb, 0, 16LL * 1024LL * 1024LL)) return false;
         } else if (a == "--prefix-disk-dir") {

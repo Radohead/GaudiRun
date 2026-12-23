@@ -150,6 +150,9 @@ struct ServerArgs {
     std::string smart_dyn_k_mode = "auto";
     int shutdown_timeout_sec = 30;
     std::string roce_sysfs_dir = "/sys/class/infiniband";
+    int tp_size = 0;               // --tp-size 0|1|2|4 (0 = auto)
+    int pf_hilo_mask = 15;         // --pf-hilo-mask 0..63 (prefill selective HiLo bitmask; default 15 = wo_b+sh 1-pass)
+    bool pf_w2_1pass = false;      // --pf-w2-1pass 0|1 (prefill MoE W2 1-pass FP8; default 0 = HiLo)
     HostTableCliArgs table_cache{};
 };
 

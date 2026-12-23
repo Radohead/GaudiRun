@@ -1075,7 +1075,8 @@ int run_worker(const ServerArgs& args, int rank, int world_size, int module_id,
     }
     const bool throughput_profile = (serving_profile == "throughput");
     const bool allow_dp2_tp4 = (world_size == 8) && !throughput_profile && args.dfly2_dir.empty();
-    const int req_tp_size = (world_size == 4) ? 4 : (allow_dp2_tp4 ? 4 : 1);
+    const int auto_tp_size = (world_size == 4) ? 4 : (allow_dp2_tp4 ? 4 : 1);
+    const int req_tp_size = (args.tp_size > 0) ? args.tp_size : auto_tp_size;
 
     DirectRuntime rt(dev);
     std::unique_ptr<EpCommunicator> comm, tp_comm, dp_comm;
@@ -1125,6 +1126,8 @@ int run_worker(const ServerArgs& args, int rank, int world_size, int module_id,
     cfg.fb128_force_f2 = args.fb128_force_f2;
     cfg.hcl_fp32 = args.hcl_fp32;
     cfg.ep8_dyn_replicas = args.ep8_dyn_replicas;
+    cfg.pf_hilo_mask = args.pf_hilo_mask;
+    cfg.pf_w2_1pass = args.pf_w2_1pass;
     if (!args.bias_vl_path.empty()) {
         cfg.bias_vl_path = args.bias_vl_path;
     } else if (!args.vision_endpoint.empty()) {
