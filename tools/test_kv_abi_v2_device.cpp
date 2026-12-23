@@ -1186,6 +1186,194 @@ int main(int argc, char** argv) {
             }
             std::printf("[PASS] silicon phase9c_topk_1m_parity (N=500K [use_bm=1], N=999936 & N=999939 [use_bm=2, non-mod4 tail], 4 adversarial dists x 512 exact Top-K, 0 misses, 0 dups)\n");
 
+            // P1.3: Long-Context Indexer Top-K & L20 cand_blocks Adversarial Parity (cm in {0, 1}):
+            // Verifies 0 misses, 0 dups, 0 sub-threshold on N in {122880, 500000, 999936, 999939 [3 mod 4]} across
+            // normal, heavy-tie, causal-recency p==23 overflow, and ALL-ZERO distributions + L20 Top-2048 cand_blocks!
+            {
+                const int b8_ns[4] = {122880, 500000, 999936, 999939};
+                const int b8_ratios[4] = {1, 2, 1, 1};
+                const uint32_t b8_cms[4] = {1u, 0u, 1u, 1u};
+                std::vector<float> h_bmax(size_t(kMaxB) * kT, -1.0e30f);
+                for (int ci = 0; ci < 4; ++ci) {
+                    const int N = b8_ns[ci];
+                    const int ratio = b8_ratios[ci];
+                    const uint32_t cm_val = b8_cms[ci];
+                    const int pos_val = (ratio == 2) ? (2 * N - 1) : (N - 1);
+                    std::vector<int32_t> h_pos(64, pos_val);
+                    std::fill(h_scores.begin(), h_scores.end(), -1.0e30f);
+                    std::fill(h_bmax.begin(), h_bmax.end(), -1.0e30f);
+                    for (uint32_t t = 0; t < kT; ++t) {
+                        float* row = h_scores.data() + size_t(t) * kMaxN;
+                        std::mt19937 rng(202613u + ci * 131u + t * 29u);
+                        if (t == 0) {
+                            std::normal_distribution<float> nd(5.0f, 1.2f);
+                            for (int i = 0; i < N; ++i) row[i] = nd(rng);
+                        } else if (t == 1) {
+                            // Heavy ties right at Top-512 threshold + non-mod4 tail
+                            for (int i = 0; i < N; ++i) row[i] = -2.0f + float(i % 7) * 0.1f;
+                            for (int i = 0; i < 300; ++i) row[(i * 1597) % N] = 10.0f + float(i) * 0.01f;
+                            for (int i = 0; i < 1200; ++i) row[(i * 791 + 13) % N] = 8.5f;
+                            if (N > 999936) {
+                                row[N - 7] = 12.5f;
+                                row[N - 3] = 8.5f;
+                                row[N - 2] = 8.5f;
+                                row[N - 1] = 8.5f;
+                            }
+                        } else if (t == 2) {
+                            // Skewed causal-recency overflow (>1500 hot keys inside last partition p==23 incl. partial tail -> triggers SLM binary search!)
+                            std::uniform_real_distribution<float> ud(-5.0f, 1.0f);
+                            for (int i = 0; i < N; ++i) row[i] = ud(rng);
+                            const int hot0 = std::max(0, N - 3000);
+                            for (int i = hot0; i < N; ++i) row[i] = 15.0f + float((i - hot0) % 1600) * 0.01f;
+                            if (N > 999936) {
+                                row[N - 5] = 35.0f;
+                                row[N - 1] = 36.0f;
+                            }
+                        } else {
+                            // Extreme ALL-ZERO / ALL-TIED distribution (tests ascending tie-break [0..511])
+                            for (int i = 0; i < N; ++i) row[i] = 0.0f;
+                        }
+                        const int n_blk = (N + 7) >> 3;
+                        float* brow = h_bmax.data() + size_t(t) * kMaxB;
+                        for (int b = 0; b < n_blk; ++b) {
+                            float mx = -1.0e30f;
+                            const int j1 = std::min(N, (b + 1) * 8);
+                            for (int j = b * 8; j < j1; ++j) {
+                                if (row[j] > mx) mx = row[j];
+                            }
+                            brow[b] = mx;
+                        }
+                    }
+                    std::vector<float> poison_bmax(size_t(kMaxB) * kT, -999.0f);
+                    rt.pdma_h2d_sync(h_scores.data(), buf_scores.address(), uint32_t(h_scores.size() * 4));
+                    rt.pdma_h2d_sync(poison_bmax.data(), buf_cbmx.address(), uint32_t(poison_bmax.size() * 4));
+                    rt.pdma_h2d_sync(h_pos.data(), buf_pos.address(), uint32_t(h_pos.size() * 4));
+
+                    g2m::DirectTpcTensor t_p1[8] = {
+                        mk2(buf_scores.address(), g2m::DType::F32, kMaxN, kT),
+                        mk1(buf_pos.address(), g2m::DType::I32, kT),
+                        mk2(buf_cblk.address(), g2m::DType::I32, 2048u, kT),
+                        mk2(buf_ccnt.address(), g2m::DType::I32, 64u, kT),
+                        mk2(buf_cbmx.address(), g2m::DType::F32, kMaxB, kT),
+                        mk3(buf_tval.address(), g2m::DType::F32, kTopK, 24u, kT),
+                        mk3(buf_tidx.address(), g2m::DType::I32, kTopK, 24u, kT),
+                        mk3(buf_tcnt.address(), g2m::DType::I32, 64u, 24u, kT),
+                    };
+                    g2m::DirectTpcTensor t_p2[10] = {
+                        mk1(buf_pos.address(), g2m::DType::I32, kT),
+                        mk2(buf_cblk.address(), g2m::DType::I32, 2048u, kT),
+                        mk2(buf_ccnt.address(), g2m::DType::I32, 64u, kT),
+                        mk2(buf_cbmx.address(), g2m::DType::F32, kMaxB, kT),
+                        mk3(buf_tval.address(), g2m::DType::F32, kTopK, 24u, kT),
+                        mk3(buf_tidx.address(), g2m::DType::I32, kTopK, 24u, kT),
+                        mk3(buf_tcnt.address(), g2m::DType::I32, 64u, 24u, kT),
+                        mk2(buf_cidx.address(), g2m::DType::I32, kTopK, kT),
+                        mk2(buf_sval.address(), g2m::DType::F32, kTopK, kT),
+                        mk2(buf_scvl.address(), g2m::DType::F32, 2048u, kT),
+                    };
+                    const uint32_t s0[6] = {uint32_t(ratio), 0u, cm_val, kTopK, 2048u, 0u};
+                    const uint32_t s1[6] = {uint32_t(ratio), 0u, cm_val, kTopK, 2048u, 1u};
+                    const uint32_t s0_p2[6] = {uint32_t(ratio), 0u, cm_val & 0xffu, kTopK, 2048u, 0u};
+                    const uint32_t s1_p2[6] = {uint32_t(ratio), 0u, cm_val & 0xffu, kTopK, 2048u, 1u};
+                    g2m::DirectPlan pl(rt);
+                    pl.add_tpc_grid(k_p1, t_p1, s0, {24u * kT, 1, 1, 1, 1}, 0u, 24u, -1, 0u, 0);
+                    pl.add_tpc_grid(k_p1, t_p1, s1, {24u * kT, 1, 1, 1, 1}, 0u, 24u, 0, 24u, 1);
+                    pl.add_tpc_grid(k_p2, t_p2, s0_p2, {kT, 1, 1, 1, 1}, 0u, kT, 1, 24u, 2);
+                    pl.add_tpc_grid(k_p2, t_p2, s1_p2, {kT, 1, 1, 1, 1}, 0u, kT, 2, kT, -1);
+                    pl.prepare();
+                    pl.run();
+
+                    std::vector<int32_t> got_idx(size_t(kTopK) * kT, -1);
+                    std::vector<int32_t> got_blk(size_t(2048u) * kT, -1);
+                    rt.pdma_d2h_sync(buf_cidx.address(), got_idx.data(), uint32_t(got_idx.size() * 4));
+                    if ((cm_val & 0xffu) == 1u) {
+                        rt.pdma_d2h_sync(buf_cblk.address(), got_blk.data(), uint32_t(got_blk.size() * 4));
+                    }
+                    auto f32_to_u16 = [](float x) -> uint32_t {
+                        uint32_t b; std::memcpy(&b, &x, 4);
+                        const uint32_t ord = (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
+                        return ord >> 16;
+                    };
+                    for (uint32_t t = 0; t < kT; ++t) {
+                        const float* row = h_scores.data() + size_t(t) * kMaxN;
+                        std::vector<int> ref(static_cast<size_t>(N));
+                        std::iota(ref.begin(), ref.end(), 0);
+                        std::nth_element(ref.begin(), ref.begin() + kTopK, ref.end(), [&](int a, int b) {
+                            return (row[a] != row[b]) ? (row[a] > row[b]) : (a < b);
+                        });
+                        std::sort(ref.begin(), ref.begin() + kTopK, [&](int a, int b) {
+                            return (row[a] != row[b]) ? (row[a] > row[b]) : (a < b);
+                        });
+                        const float thr = row[ref[kTopK - 1]];
+                        std::vector<int> got(got_idx.begin() + size_t(t) * kTopK, got_idx.begin() + size_t(t + 1) * kTopK);
+                        std::vector<int> got_s = got;
+                        std::sort(got_s.begin(), got_s.end());
+                        for (uint32_t k = 0; k < kTopK; ++k) {
+                            if (got_s[k] < 0 || got_s[k] >= N) {
+                                throw std::runtime_error("p13_bmax8_topk: OOB idx=" + std::to_string(got_s[k]) +
+                                                         " at N=" + std::to_string(N) + " t=" + std::to_string(t));
+                            }
+                            if (k > 0 && got_s[k] == got_s[k - 1]) {
+                                throw std::runtime_error("p13_bmax8_topk: dup idx=" + std::to_string(got_s[k]) +
+                                                         " at N=" + std::to_string(N) + " t=" + std::to_string(t));
+                            }
+                            if (t == 3 && got_s[k] != int(k)) {
+                                throw std::runtime_error("p13_bmax8_topk: all-zero tie break mismatch at k=" +
+                                                         std::to_string(k) + " got=" + std::to_string(got_s[k]));
+                            }
+                        }
+                        const uint32_t thr_u16 = f32_to_u16(thr);
+                        int strict_miss = 0, sub_thr = 0;
+                        for (uint32_t k = 0; k < kTopK; ++k) {
+                            if (row[got[k]] < thr && f32_to_u16(row[got[k]]) < thr_u16) ++sub_thr;
+                        }
+                        for (uint32_t k = 0; k < kTopK; ++k) {
+                            const int ri = ref[k];
+                            if (f32_to_u16(row[ri]) > thr_u16) {
+                                if (!std::binary_search(got_s.begin(), got_s.end(), ri)) ++strict_miss;
+                            }
+                        }
+                        if (strict_miss > 0 || sub_thr > 0) {
+                            throw std::runtime_error("p13_bmax8_topk: mismatch at N=" + std::to_string(N) + " t=" + std::to_string(t) +
+                                                     " strict_miss=" + std::to_string(strict_miss) +
+                                                     " sub_thr=" + std::to_string(sub_thr));
+                        }
+                        if ((cm_val & 0xffu) == 1u) {
+                            const int n_blk = (N + 7) >> 3;
+                            const int last_blk = (N - 1) >> 3;
+                            const float* brow = h_bmax.data() + size_t(t) * kMaxB;
+                            std::vector<int> bref;
+                            bref.reserve(size_t(n_blk - 1));
+                            for (int b = 0; b < n_blk; ++b) if (b != last_blk) bref.push_back(b);
+                            std::nth_element(bref.begin(), bref.begin() + 2047, bref.end(), [&](int a, int b) {
+                                return (brow[a] != brow[b]) ? (brow[a] > brow[b]) : (a < b);
+                            });
+                            const uint32_t bthr_u16 = f32_to_u16(brow[bref[2047]]);
+                            std::vector<int> gb(got_blk.begin() + size_t(t) * 2048u, got_blk.begin() + size_t(t + 1) * 2048u);
+                            std::sort(gb.begin(), gb.end());
+                            if (!std::binary_search(gb.begin(), gb.end(), last_blk)) {
+                                throw std::runtime_error("p13_bmax8_cand: missing pinned last_blk at N=" + std::to_string(N) + " t=" + std::to_string(t));
+                            }
+                            int b_miss = 0, b_sub = 0;
+                            for (int k = 0; k < 2048; ++k) {
+                                if (gb[k] < 0 || gb[k] >= n_blk || (k > 0 && gb[k] == gb[k - 1])) {
+                                    throw std::runtime_error("p13_bmax8_cand: bad/dup blk at N=" + std::to_string(N) + " t=" + std::to_string(t));
+                                }
+                                if (gb[k] != last_blk && f32_to_u16(brow[gb[k]]) < bthr_u16) ++b_sub;
+                            }
+                            for (int k = 0; k < 2047; ++k) {
+                                if (f32_to_u16(brow[bref[k]]) > bthr_u16 && !std::binary_search(gb.begin(), gb.end(), bref[k])) ++b_miss;
+                            }
+                            if (b_miss > 0 || b_sub > 0) {
+                                throw std::runtime_error("p13_bmax8_cand: mismatch at N=" + std::to_string(N) + " t=" + std::to_string(t) +
+                                                         " b_miss=" + std::to_string(b_miss) + " b_sub=" + std::to_string(b_sub));
+                            }
+                        }
+                    }
+                }
+                std::printf("[PASS] silicon phase9c_topk_1m_l20_parity (N=120K/500K/999936/999939 [3 mod 4], normal/ties/causal-p23-overflow/all-zero + L20 Top-2048 cand_blocks, 0 misses, 0 dups)\n");
+            }
+
             // Post-9C L4-1/L4-2: Streaming 64K-segment T in {1, 6} (24-TPC Regime 2 + 64-lane SIMD Butterfly Left-Pack)
             // verifies BOTH c_idxs (Top-512) AND cand_blocks (Top-2048 + pinned last_blk) across boundary N
             // (32897, 65536, 65537, 66048, 98433, 122886, 190003) and adversarial tie/u16-collision/subnormal dists!

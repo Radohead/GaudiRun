@@ -1893,10 +1893,7 @@ void Dsv41Engine::load_kernels() {
     k_.moe_gather_sram_f8 = ld("dsv41_moe_gather_sram_f8_gaudi2");
     k_.c1_zb_gather_qman = ld("dsv41_c1_zb_gather_qman_gaudi2");
     k_.moe_sram_swiglu_f8 = ld("dsv41_moe_sram_swiglu_f8_gaudi2");
-    k_.moe_mme_swiglu_f8 = ld("dsv41_moe_mme_swiglu_f8_gaudi2");
-    if (use_tp_w13_tb()) {
-        k_.moe_mme_swiglu_f8 = ld("dsv41_moe_mme_swiglu_f8_tp_gaudi2");
-    }
+    k_.moe_mme_swiglu_f8 = ld(use_tp_w13_tb() ? "dsv41_moe_mme_swiglu_f8_tp_gaudi2" : "dsv41_moe_mme_swiglu_f8_gaudi2");
     k_.moe_mme_reduce_f8 = ld("dsv41_moe_mme_reduce_f8_gaudi2");
     k_.bf16_swiglu = ld("dsv41_bf16_swiglu_gaudi2");
     k_.bf16_col_gemm = ld("dsv41_bf16_col_gemm_gaudi2");
@@ -1970,7 +1967,9 @@ void Dsv41Engine::load_kernels() {
     k_.idx_gather_iq = ld("dsv41_idx_gather_iq_gaudi2");
     k_.indexer_mme_reduce_shared = ld("dsv41_indexer_mme_reduce_shared_gaudi2");
     k_.idx_page_scatter = ld("dsv41_idx_page_scatter_gaudi2");
-    k_.win_unpack_f8 = ld("dsv41_win_unpack_f8_gaudi2");
+    if (use_compact_win_) {
+        k_.win_unpack_f8 = ld("dsv41_win_unpack_f8_gaudi2");
+    }
     k_.indexer_topk_p1 = ld("dsv41_indexer_topk_p1_gaudi2");
     k_.indexer_topk = ld("dsv41_indexer_topk_gaudi2");
     k_.indexer_topk_pf0 = ld("dsv41_indexer_topk_pf0_gaudi2");
@@ -1978,14 +1977,16 @@ void Dsv41Engine::load_kernels() {
     k_.indexer_topk_pf2 = ld("dsv41_indexer_topk_pf2_gaudi2");
     k_.csa2_attn = ld("dsv41_csa2_attn_gaudi2");
     k_.csa2_attn_f4 = ld("dsv41_csa2_attn_f4_gaudi2");
-    k_.csa2_attn_swa = ld("dsv41_csa2_attn_swa_gaudi2");
     k_.csa2_attn_h4 = ld("dsv41_csa2_attn_h4_gaudi2");
     k_.csa2_attn_h4_f4 = ld("dsv41_csa2_attn_h4_f4_gaudi2");
-    k_.csa2_attn_h4_swa = ld("dsv41_csa2_attn_h4_swa_gaudi2");
     k_.mme_attn_pack_kv = ld("dsv41_mme_attn_pack_kv_gaudi2");
     k_.mme_attn_pack_kv_f4 = ld("dsv41_mme_attn_pack_kv_f4_gaudi2");
     k_.mme_attn_pack_kv_f4_p1 = ld("dsv41_mme_attn_pack_kv_f4_p1_gaudi2");
-    k_.mme_attn_pack_kv_swa = ld("dsv41_mme_attn_pack_kv_swa_gaudi2");
+    if (use_compact_win_) {
+        k_.csa2_attn_swa = ld("dsv41_csa2_attn_swa_gaudi2");
+        k_.csa2_attn_h4_swa = ld("dsv41_csa2_attn_h4_swa_gaudi2");
+        k_.mme_attn_pack_kv_swa = ld("dsv41_mme_attn_pack_kv_swa_gaudi2");
+    }
     k_.mme_attn_softmax = ld("dsv41_mme_attn_softmax_gaudi2");
     k_.mme_attn_softmax_split = ld("dsv41_mme_attn_softmax_split_gaudi2");
     k_.o_invrope_tr = ld("dsv41_o_invrope_tr_gaudi2");
@@ -2019,44 +2020,47 @@ void Dsv41Engine::load_kernels() {
     k_.rmsnorm_f8_hilo = ld("dsv41_rmsnorm_f8_hilo_gaudi2");
     k_.o_invrope_f8_hilo = ld("dsv41_o_invrope_f8_hilo_gaudi2");
     k_.kv_norm_rope_commit = ld("dsv41_kv_norm_rope_commit_gaudi2");
-    k_.kv_norm_rope_commit_swa = ld("dsv41_kv_norm_rope_commit_swa_gaudi2");
     k_.hc_sinkhorn_only = ld("dsv41_hc_sinkhorn_only_gaudi2");
     k_.sh_swiglu_f8 = ld("dsv41_sh_swiglu_f8_gaudi2");
     k_.final_norm_f8_hilo = ld("dsv41_final_norm_f8_hilo_gaudi2");
     k_.rmsnorm_rescale_f8 = ld("dsv41_rmsnorm_rescale_f8_gaudi2");
     k_.kv_norm_rope_commit_f8 = ld("dsv41_kv_norm_rope_commit_f8_gaudi2");
-    k_.kv_norm_rope_commit_f8_swa = ld("dsv41_kv_norm_rope_commit_f8_swa_gaudi2");
+    if (use_compact_win_) {
+        k_.kv_norm_rope_commit_swa = ld("dsv41_kv_norm_rope_commit_swa_gaudi2");
+        k_.kv_norm_rope_commit_f8_swa = ld("dsv41_kv_norm_rope_commit_f8_swa_gaudi2");
+    }
     k_.engram_gate_f8 = ld("dsv41_engram_gate_f8_gaudi2");
     k_.iq_rescale_rope = ld("dsv41_iq_rescale_rope_gaudi2");
     k_.hc_pre_norm_s64 = ld("dsv41_hc_pre_norm_s64_gaudi2");
     k_.sinkhorn_64lane = ld("dsv41_sinkhorn_64lane_gaudi2");
-    // Phase 5: AngelSlim DFly2-B6 Direct TPC kernels
-    k_.dfly_mtp_prep = ld("dsv41_dfly_mtp_prep_gaudi2");
-    k_.dfly_embed_fuse = ld("dsv41_dfly_embed_fuse_gaudi2");
-    k_.dfly_pack_kv = ld("dsv41_dfly_pack_kv_gaudi2");
-    k_.dfly_pack_kv_f4 = ld("dsv41_dfly_pack_kv_f4_gaudi2");
-    k_.dfly_pack_kv_swa = ld("dsv41_dfly_pack_kv_swa_gaudi2");
-    k_.dfly_softmax = ld("dsv41_dfly_softmax_gaudi2");
-    k_.dfly_embed_norm = ld("dsv41_dfly_embed_norm_gaudi2");
-    k_.dfly_hc_fuse = ld("dsv41_dfly_hc_fuse_gaudi2");
-    k_.dfly_blk_attn = ld("dsv41_dfly_blk_attn_invrope_gaudi2");
+    // Phase 5: AngelSlim DFly2-B6 Direct TPC kernels (load dfly2-only ELFs only when dfly2_enabled_)
+    if (dfly2_enabled_) {
+        k_.dfly_mtp_prep = ld("dsv41_dfly_mtp_prep_gaudi2");
+        k_.dfly_embed_fuse = ld("dsv41_dfly_embed_fuse_gaudi2");
+        k_.dfly_pack_kv = ld("dsv41_dfly_pack_kv_gaudi2");
+        k_.dfly_pack_kv_f4 = ld("dsv41_dfly_pack_kv_f4_gaudi2");
+        k_.dfly_pack_kv_swa = ld("dsv41_dfly_pack_kv_swa_gaudi2");
+        k_.dfly_softmax = ld("dsv41_dfly_softmax_gaudi2");
+        k_.dfly_embed_norm = ld("dsv41_dfly_embed_norm_gaudi2");
+        k_.dfly_hc_fuse = ld("dsv41_dfly_hc_fuse_gaudi2");
+        k_.dfly_blk_attn = ld("dsv41_dfly_blk_attn_invrope_gaudi2");
+        k_.dfly_topk_cand = ld("dsv41_dfly_topk_cand_gaudi2");
+    }
     k_.dfly_add3 = ld("dsv41_dfly_add3_gaudi2");
     k_.dfly_save_state = ld("dsv41_dfly_save_state_gaudi2");
-    k_.dfly_topk_cand = ld("dsv41_dfly_topk_cand_gaudi2");
     k_.dfly_cand_lmhead = ld("dsv41_dfly_cand_lmhead_gaudi2");
     k_.moe_gather_flat_f8 = ld("dsv41_moe_gather_flat_f8_gaudi2");
-    k_.moe_swiglu_flat_f8 = ld("dsv41_moe_swiglu_flat_f8_gaudi2");
-    if (use_tp_w13_tb()) {
-        k_.moe_swiglu_flat_f8 = ld("dsv41_moe_swiglu_flat_f8_tp_gaudi2");
-    }
+    k_.moe_swiglu_flat_f8 = ld(use_tp_w13_tb() ? "dsv41_moe_swiglu_flat_f8_tp_gaudi2" : "dsv41_moe_swiglu_flat_f8_gaudi2");
     k_.moe_reduce_flat_f8 = ld("dsv41_moe_reduce_flat_f8_gaudi2");
     k_.moe_swiglu_flat_h8 = ld("dsv41_moe_swiglu_flat_h8_gaudi2");
     k_.moe_reduce_flat_h8 = ld("dsv41_moe_reduce_flat_h8_gaudi2");
     k_.zero_u8 = ld("dsv41_zero_u8_gaudi2");
-    k_.attn_union_build = ld("dsv41_attn_union_build_gaudi2");
-    k_.attn_union_pack_kv_f4 = ld("dsv41_attn_union_pack_kv_f4_gaudi2");
-    k_.attn_union_sm = ld("dsv41_attn_union_sm_gaudi2");
-    k_.attn_union_acc = ld("dsv41_attn_union_acc_gaudi2");
+    if (use_pf_union_attn_) {
+        k_.attn_union_build = ld("dsv41_attn_union_build_gaudi2");
+        k_.attn_union_pack_kv_f4 = ld("dsv41_attn_union_pack_kv_f4_gaudi2");
+        k_.attn_union_sm = ld("dsv41_attn_union_sm_gaudi2");
+        k_.attn_union_acc = ld("dsv41_attn_union_acc_gaudi2");
+    }
 }
 
 void Dsv41Engine::init_predequant_fixed_weights() {
@@ -4013,6 +4017,7 @@ void Dsv41Engine::ensure_dp_shared_idx_plans(int keep_bi) {
         emit_reduce(kSegTiles - 2);
         emit_reduce(kSegTiles - 1);
         pl.set_opt_id(-1);
+        if (rt_.device_tick_enabled()) pl.set_prof_tag("dp_idx_sh_multi");
         pl.prepare();
     }
 
@@ -4104,6 +4109,7 @@ void Dsv41Engine::ensure_dp_shared_idx_plans(int keep_bi) {
         emit_reduce(kSegTiles - 2);
         emit_reduce(kSegTiles - 1);
         pl.set_opt_id(-1);
+        if (rt_.device_tick_enabled()) pl.set_prof_tag("dp_idx_sh_reuse");
         pl.prepare();
     }
 
@@ -4238,6 +4244,7 @@ void Dsv41Engine::ensure_dp_mme_idx_plans(int k_ver, int keep_bi) {
         emit_reduce(n_tiles - 2);
         emit_reduce(n_tiles - 1);
         if (flex) pl.set_opt_id(-1);
+        if (rt_.device_tick_enabled()) pl.set_prof_tag("dp_idx_seg");
         pl.prepare();
     }
     if (cfg_.rank == 0) {
@@ -4325,6 +4332,7 @@ void Dsv41Engine::ensure_dp_cand_mme_plans(int keep_bi) {
         const int st_r[5] = {-1, -1, -1, 0, -1};
         sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, 128u * uint32_t(2 * n_tok),
                          s_md[1], acc_md[1], -1, 24, {}, st_r, 2);
+        if (rt_.device_tick_enabled()) pl.set_prof_tag("dp_idx_cand");
         pl.prepare();
     };
 

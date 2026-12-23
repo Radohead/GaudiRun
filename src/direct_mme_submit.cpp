@@ -317,25 +317,77 @@ void DirectRuntime::submit_overlap_chain_after_hcl(DirectPlan* overlap_plan, uin
     if (!s.hcl_bridge_enabled) throw std::runtime_error("direct_mme: HCL bridge not enabled (use scal-g2m.json)");
     std::vector<DirectPlan*> active;
     active.reserve(post_plans.size());
-    std::vector<DirectPlan*> dirty_all;
+    bool post_any_dirty = false;
     if (overlap_plan) {
         if (!overlap_plan->impl().prepared) overlap_plan->prepare();
-        if (overlap_plan->impl().any_dirty) dirty_all.push_back(overlap_plan);
+        if (overlap_plan->impl().any_dirty) {
+            DirectPlan* ptrs[1] = {overlap_plan};
+            if (s.chain_enabled && s.opt.pdma_patches) flush_patches_fence63(std::span<DirectPlan* const>(ptrs, 1));
+            else flush_patches(std::span<DirectPlan* const>(ptrs, 1));
+        }
     }
     for (DirectPlan* pl : post_plans) {
         if (!pl) continue;
         if (!pl->impl().prepared) pl->prepare();
-        if (pl->impl().any_dirty) dirty_all.push_back(pl);
+        if (pl->impl().any_dirty) post_any_dirty = true;
         active.push_back(pl);
     }
     if (active.empty()) throw std::invalid_argument("direct_mme: submit_overlap_chain_after_hcl needs >=1 post plan");
-    if (!dirty_all.empty()) flush_patches(dirty_all);
+
+    // Overlap dirty post_plans PDMA_TX patches concurrently with overlap_plan + HCL (zero extra fence63/submission!).
+    std::vector<sched_arc_pdma_commands_params_t> nf_xfers;
+    if (post_any_dirty && s.chain_enabled && s.opt.pdma_patches) {
+        size_t nf_total = 0;
+        for (DirectPlan* pl : active) {
+            auto& p = pl->impl();
+            if (!p.any_dirty) continue;
+            for (PreparedEcb* ecb : p.dirty_ecbs) nf_total += ecb->shadow.size();
+        }
+        if (nf_total > 0) {
+            const size_t aligned_total = (nf_total + 63u) & ~size_t(63u);
+            const size_t want_cap = std::max<size_t>(8192u << 10, aligned_total + 4096u);
+            if (s.pdma_f63_buf && want_cap > s.pdma_f63_cap) drain_fence63_sync();
+            s.ensure_pdma_f63_buf(want_cap);
+            if (s.pdma_tx_ring_off + aligned_total + 4096u > s.pdma_f63_cap) {
+                drain_fence63_sync();
+                s.pdma_tx_ring_off = 0;
+            }
+            size_t off = s.pdma_tx_ring_off;
+            s.pdma_tx_ring_off += aligned_total;
+            nf_xfers.reserve(32);
+            for (DirectPlan* pl : active) {
+                auto& p = pl->impl();
+                if (!p.any_dirty) continue;
+                std::sort(p.dirty_ecbs.begin(), p.dirty_ecbs.end(),
+                          [](const PreparedEcb* a, const PreparedEcb* b) { return a->code_dev_addr < b->code_dev_addr; });
+                size_t i = 0;
+                while (i < p.dirty_ecbs.size()) {
+                    const uint64_t dst0 = p.dirty_ecbs[i]->code_dev_addr;
+                    const size_t src_off0 = off;
+                    uint64_t run_bytes = 0;
+                    while (i < p.dirty_ecbs.size() && p.dirty_ecbs[i]->code_dev_addr == dst0 + run_bytes) {
+                        PreparedEcb* ecb = p.dirty_ecbs[i++];
+                        std::memcpy(static_cast<char*>(s.pdma_f63_host) + off, ecb->shadow.data(), ecb->shadow.size());
+                        off += ecb->shadow.size();
+                        run_bytes += ecb->shadow.size();
+                        ecb->dirty = false;
+                    }
+                    nf_xfers.push_back({uint32_t(run_bytes), s.pdma_f63_dev + src_off0, dst0});
+                }
+                p.dirty_ecbs.clear();
+                p.any_dirty = false;
+            }
+        }
+    } else if (post_any_dirty) {
+        flush_patches(active);
+    }
+    const uint32_t nf_sigs = uint32_t((nf_xfers.size() + 1u) / 2u);
 
     constexpr uint32_t kChunkBudget = 20480u;
     const uint64_t sm2 = mmDCORE2_SYNC_MNGR_OBJS_BASE;
     ScalRingWindow ring;
 
-    s.ensure_ring_room((overlap_plan ? est_plan_cmd_bytes(s, overlap_plan->impl()) : 0u) + 512u,
+    s.ensure_ring_room((overlap_plan ? est_plan_cmd_bytes(s, overlap_plan->impl()) : 0u) + nf_sigs * 64u + 512u,
                        "submit_overlap_chain_after_hcl_ring");
     const uint64_t ext_pending = s.ring_tracker.pending_credits();
     s.begin();
@@ -356,8 +408,22 @@ void DirectRuntime::submit_overlap_chain_after_hcl(DirectPlan* overlap_plan, uin
         std::array<uint32_t, 64> skip_o;
         const uint32_t eff_o = effective_host_credits(po, skip_o);
         s.lbw(sm2 + s.chain_sob * 4, 0);
-        s.arm_only(s.chain_mon_fence, s.chain_sob, eff_o);
+        s.arm_only(s.chain_mon_fence, s.chain_sob, eff_o + nf_sigs);
+        for (size_t i = 0; i < nf_xfers.size(); i += 2) {
+            const uint32_t cnt = (i + 2 <= nf_xfers.size()) ? 2u : 1u;
+            s.emit_pdma_batch(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, &nf_xfers[i], cnt, s.chain_sob);
+        }
         emit_plan_stages(s, po, skip_o);
+        s.emit_arm_sm3_long_monitor(hcl_long_so_idx, hcl_target);
+        s.fence_wait(Impl::kChainFenceId, 1);
+        s.fence_wait(Impl::kHclWaitFenceId, 1);
+    } else if (!nf_xfers.empty()) {
+        s.lbw(sm2 + s.chain_sob * 4, 0);
+        s.arm_only(s.chain_mon_fence, s.chain_sob, nf_sigs);
+        for (size_t i = 0; i < nf_xfers.size(); i += 2) {
+            const uint32_t cnt = (i + 2 <= nf_xfers.size()) ? 2u : 1u;
+            s.emit_pdma_batch(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, &nf_xfers[i], cnt, s.chain_sob);
+        }
         s.emit_arm_sm3_long_monitor(hcl_long_so_idx, hcl_target);
         s.fence_wait(Impl::kChainFenceId, 1);
         s.fence_wait(Impl::kHclWaitFenceId, 1);
@@ -703,7 +769,8 @@ uint64_t DirectRuntime::submit_dyn_upload_join_gather_signal_hcl(DirectDynMmeSet
     if (!pe.prepared) exec_plan.prepare();
     if (pe.any_dirty) {
         DirectPlan* ptr = &exec_plan;
-        flush_patches(std::span<DirectPlan* const>(&ptr, 1));
+        if (s.chain_enabled && s.opt.pdma_patches) flush_patches_fence63(std::span<DirectPlan* const>(&ptr, 1));
+        else flush_patches(std::span<DirectPlan* const>(&ptr, 1));
     }
     std::array<uint32_t, 64> skip_e;
     const uint32_t eff_e = effective_host_credits(pe, skip_e);
@@ -906,7 +973,10 @@ uint64_t DirectRuntime::submit_dyn_upload_join_gather_chain_signal_hcl(DirectDyn
         active.push_back(pl);
     }
     if (active.empty()) throw std::invalid_argument("direct_mme: submit_dyn_upload_join_gather_chain_signal_hcl needs >=1 plan");
-    if (any_dirty) flush_patches(active);
+    if (any_dirty) {
+        if (s.chain_enabled && s.opt.pdma_patches) flush_patches_fence63(active);
+        else flush_patches(active);
+    }
 
     constexpr size_t kMetaHostOff = Impl::kPdmaTxOff - 16384u;
     sched_arc_pdma_commands_params_t xfers[2];
@@ -1013,7 +1083,10 @@ void DirectRuntime::submit_dyn_upload_join_gather_chain_sync(DirectDynMmeSet* dy
         active.push_back(pl);
     }
     if (active.empty()) return;
-    if (any_dirty) flush_patches(active);
+    if (any_dirty) {
+        if (s.chain_enabled && s.opt.pdma_patches) flush_patches_fence63(active);
+        else flush_patches(active);
+    }
 
     constexpr size_t kMetaHostOff = Impl::kPdmaTxOff - 16384u;
     sched_arc_pdma_commands_params_t xfers[2];
@@ -1386,7 +1459,8 @@ double DirectRuntime::run_chain(std::span<DirectPlan* const> plans) {
     return now_us() - t0;
 }
 
-uint32_t DirectRuntime::submit_chain(std::span<DirectPlan* const> plans, bool also_fence63) {
+uint32_t DirectRuntime::submit_chain(std::span<DirectPlan* const> plans, bool also_fence63,
+                                     std::span<DirectPlan* const> next_flush) {
     auto& s = *impl_;
     if (plans.empty()) return 0u;
     if (!s.chain_enabled) {
@@ -1408,6 +1482,63 @@ uint32_t DirectRuntime::submit_chain(std::span<DirectPlan* const> plans, bool al
         else flush_patches(active);
     }
 
+    // Optional P1.3-1 overlapped PDMA_TX patch flush of disjoint `next_flush` plans concurrently
+    // with the final active plan's compute, joined onto the same chain_sob -> fence63 barrier!
+    std::vector<sched_arc_pdma_commands_params_t> nf_xfers;
+    if (!next_flush.empty() && also_fence63 && s.chain_enabled && s.opt.pdma_patches) {
+        auto is_in_active = [&](DirectPlan* pl) {
+            for (DirectPlan* a : active) {
+                if (a == pl) return true;
+            }
+            return false;
+        };
+        size_t nf_total = 0;
+        for (DirectPlan* pl : next_flush) {
+            if (!pl || is_in_active(pl)) continue;
+            auto& p = pl->impl();
+            if (!p.prepared) pl->prepare();
+            if (!p.any_dirty) continue;
+            for (PreparedEcb* ecb : p.dirty_ecbs) nf_total += ecb->shadow.size();
+        }
+        if (nf_total > 0) {
+            const size_t aligned_total = (nf_total + 63u) & ~size_t(63u);
+            const size_t want_cap = std::max<size_t>(8192u << 10, aligned_total + 4096u);
+            if (s.pdma_f63_buf && want_cap > s.pdma_f63_cap) drain_fence63_sync();
+            s.ensure_pdma_f63_buf(want_cap);
+            if (s.pdma_tx_ring_off + aligned_total + 4096u > s.pdma_f63_cap) {
+                drain_fence63_sync();
+                s.pdma_tx_ring_off = 0;
+            }
+            size_t off = s.pdma_tx_ring_off;
+            s.pdma_tx_ring_off += aligned_total;
+            nf_xfers.reserve(32);
+            for (DirectPlan* pl : next_flush) {
+                if (!pl || is_in_active(pl)) continue;
+                auto& p = pl->impl();
+                if (!p.any_dirty) continue;
+                std::sort(p.dirty_ecbs.begin(), p.dirty_ecbs.end(),
+                          [](const PreparedEcb* a, const PreparedEcb* b) { return a->code_dev_addr < b->code_dev_addr; });
+                size_t di = 0;
+                while (di < p.dirty_ecbs.size()) {
+                    const uint64_t dst0 = p.dirty_ecbs[di]->code_dev_addr;
+                    const size_t src_off0 = off;
+                    uint64_t run_bytes = 0;
+                    while (di < p.dirty_ecbs.size() && p.dirty_ecbs[di]->code_dev_addr == dst0 + run_bytes) {
+                        PreparedEcb* ecb = p.dirty_ecbs[di++];
+                        std::memcpy(static_cast<char*>(s.pdma_f63_host) + off, ecb->shadow.data(), ecb->shadow.size());
+                        off += ecb->shadow.size();
+                        run_bytes += ecb->shadow.size();
+                        ecb->dirty = false;
+                    }
+                    nf_xfers.push_back({uint32_t(run_bytes), s.pdma_f63_dev + src_off0, dst0});
+                }
+                p.dirty_ecbs.clear();
+                p.any_dirty = false;
+            }
+        }
+    }
+    const uint32_t nf_sigs = uint32_t((nf_xfers.size() + 1u) / 2u);
+
     struct ScopedSubmitPins {
         const std::vector<DirectPlan*>& pls;
         bool own = true;
@@ -1423,7 +1554,8 @@ uint32_t DirectRuntime::submit_chain(std::span<DirectPlan* const> plans, bool al
     constexpr uint32_t kChunkBudget = 20480u;
     const uint64_t base = mmDCORE2_SYNC_MNGR_OBJS_BASE;
     ScalRingWindow ring;
-    s.ensure_ring_room(est_plan_cmd_bytes(s, active[0]->impl()) + 256u, "submit_chain_ring");
+    s.ensure_ring_room(est_plan_cmd_bytes(s, active[0]->impl()) + ((active.size() == 1u ? nf_sigs : 0u) * 64u) + 256u,
+                       "submit_chain_ring");
     const uint64_t ext_pending = s.ring_tracker.pending_credits();
     s.begin();
     uint32_t chunk_start_pi = s.pi;
@@ -1441,8 +1573,10 @@ uint32_t DirectRuntime::submit_chain(std::span<DirectPlan* const> plans, bool al
     for (size_t i = 0; i < active.size(); ++i) {
         auto& p = active[i]->impl();
         const bool is_final = (i + 1 == active.size());
-        const uint32_t need_this = est_plan_cmd_bytes(s, p);
-        const uint32_t need_next = is_final ? 0u : est_plan_cmd_bytes(s, active[i + 1]->impl());
+        const uint32_t nf_bytes = is_final ? (nf_sigs * 64u) : 0u;
+        const uint32_t need_this = est_plan_cmd_bytes(s, p) + nf_bytes;
+        const uint32_t need_next = is_final ? 0u : (est_plan_cmd_bytes(s, active[i + 1]->impl()) +
+                                                    ((i + 2 == active.size()) ? (nf_sigs * 64u) : 0u));
         const uint32_t cur_chunk = ensure_chunk_ring_room(s, ring, chunk_start_pi, need_this, drain_fn, flush_open_fn,
                                                           "submit_chain_ring");
         const bool is_chunk_end = !is_final && (cur_chunk + need_this + need_next > kChunkBudget);
@@ -1452,7 +1586,13 @@ uint32_t DirectRuntime::submit_chain(std::span<DirectPlan* const> plans, bool al
         s.lbw(base + s.chain_sob * 4, 0);
         const uint32_t cmon = is_final ? (also_fence63 ? s.chain_mon_both : s.chain_mon_host)
                                        : (is_chunk_end ? s.chain_mon_both : s.chain_mon_fence);
-        s.arm_only(cmon, s.chain_sob, eff_host);
+        s.arm_only(cmon, s.chain_sob, eff_host + (is_final ? nf_sigs : 0u));
+        if (is_final && !nf_xfers.empty()) {
+            for (size_t xi = 0; xi < nf_xfers.size(); xi += 2) {
+                const uint32_t cnt = (xi + 2 <= nf_xfers.size()) ? 2u : 1u;
+                s.emit_pdma_batch(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, &nf_xfers[xi], cnt, s.chain_sob);
+            }
+        }
         emit_plan_stages(s, p, skip_sig);
         if (is_final || is_chunk_end) s.note_host_signal(1u);
         if (!is_final || also_fence63) s.fence_wait(Impl::kChainFenceId, 1);

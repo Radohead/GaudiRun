@@ -45,7 +45,6 @@ void Dsv41Engine::prepare_dspark_c1() {
     if (use_tp4_dense_ && !dc.use_zero_bounce) dc.use_sram_moe = false;
     const uint64_t y_moe_dst = (cfg_.world_size > 1) ? sc_.y_moe_part : sc_.y_moe_sum;
 
-    const bool zb_all_vmoe = false;
     dc.direct_shared = dc.use_zero_bounce && tp4_sh_direct();
     const int c1_sram_l0 = c1_zb_sram_start();
     const bool c1_defer_hc = use_tp4_dense_ && dc.use_zero_bounce && !use_fp8_shared_expert_;
@@ -243,7 +242,7 @@ void Dsv41Engine::prepare_dspark_c1() {
     uint64_t c1_sram_qbase = 0ull;
     uint64_t c1_sram_cfg_base = 0ull;
     uint32_t c1_sram_qman_bytes = 0u;
-    if (dc.use_zero_bounce && c1_sram_l0 < 40 && !zb_all_vmoe && use_tp4_moe_) {
+    if (dc.use_zero_bounce && c1_sram_l0 < 40 && use_tp4_moe_) {
         const uint32_t F_loc = uint32_t(moe_inter_dim());
         constexpr uint32_t k_sram = 36u;
         constexpr uint32_t n_b13  = 9u;
@@ -326,7 +325,7 @@ void Dsv41Engine::prepare_dspark_c1() {
         rt_.pdma_h2d_sync(cfg_h, c1_sram_cfg_base, sizeof(cfg_h));
     }
     const bool use_c1_pa_db = c1_cp_tight && use_t2 && dc.use_zero_bounce && rt_.chain_enabled() && use_tp4_dense_ && c1_defer_hc &&
-                              use_c1_mega_mhc_ && !zb_all_vmoe;
+                              use_c1_mega_mhc_;
     if (use_c1_pa_db) {
         if (c1_zb_mme && hbm_fp8_layers_ > 0) {
             for (int db = 0; db < 2; ++db) {
@@ -368,9 +367,9 @@ void Dsv41Engine::prepare_dspark_c1() {
         }
         if (use_tp4_dense_) {
             const bool pa_covered_mme  = use_c1_pa_db && c1_zb_mme && (l < hbm_fp8_layers_);
-            const bool pa_covered_sram = use_c1_pa_db && dc.use_zero_bounce && (l >= c1_sram_l0) && !zb_all_vmoe;
+            const bool pa_covered_sram = use_c1_pa_db && dc.use_zero_bounce && (l >= c1_sram_l0);
             if (!pa_covered_mme && !pa_covered_sram) {
-                const bool is_sram_l = dc.use_zero_bounce && l >= c1_sram_l0 && !zb_all_vmoe;
+                const bool is_sram_l = dc.use_zero_bounce && l >= c1_sram_l0;
                 const bool is_mme_l  = c1_zb_mme && (l < hbm_fp8_layers_);
                 dc.verify_post_attn[l] = std::make_unique<DirectPlan>(rt_);
                 emit_verify_layer_post_attn(*dc.verify_post_attn[l], l, /*B_local=*/1,
@@ -389,9 +388,9 @@ void Dsv41Engine::prepare_dspark_c1() {
         if (dc.use_zero_bounce) {
             if (!dc.direct_shared) {
                 dc.verify_shared_dn[l] = std::make_unique<DirectPlan>(rt_);
-                // On c1_zb_mode==1 (l<c1_sram_l0 or zb_all_vmoe), sh13 overlapped behind vMoE; on SRAM layers run full sh13+sw+sh2 behind HCL!
+                // On c1_zb_mode==1 (l<c1_sram_l0), sh13 overlapped behind vMoE; on SRAM layers run full sh13+sw+sh2 behind HCL!
                 emit_verify_layer_shared(*dc.verify_shared_dn[l], l, kVerifyK,
-                                         /*skip_sh13=*/(l < c1_sram_l0 || zb_all_vmoe));
+                                         /*skip_sh13=*/(l < c1_sram_l0));
                 if (rt_.device_tick_enabled()) dc.verify_shared_dn[l]->set_prof_tag("c1_shared_dn_L" + std::to_string(l));
                 dc.verify_shared_dn[l]->prepare();
             }
@@ -411,7 +410,7 @@ void Dsv41Engine::prepare_dspark_c1() {
         }
     }
     if (dc.use_zero_bounce) {
-        if (c1_sram_l0 < 40 && !zb_all_vmoe && use_tp4_moe_) {
+        if (c1_sram_l0 < 40 && use_tp4_moe_) {
             const int l_sram = c1_sram_l0;
             const uint32_t F_loc = uint32_t(moe_inter_dim());
             constexpr uint32_t k_sram = 36u;
@@ -533,16 +532,13 @@ void Dsv41Engine::prepare_dspark_c1() {
             }
             dc.c1_zb_w2.reset();
             dc.c1_zb_reduce_ovf.reset();
-        } else if (c1_sram_l0 < 40 && !zb_all_vmoe) {
+        } else if (c1_sram_l0 < 40) {
             const int l_sram = c1_sram_l0;
             const uint32_t k_sram = uint32_t(c1_sram_kcap_);
             const uint32_t p_sram = k_sram / 2u;
             const uint32_t m_cap = 8u;
-            const bool c1_w2_hilo = false;
             const uint32_t m_cap_w2 = 8u;
-            const uint32_t sw_hilo_bit = c1_w2_hilo ? 0x100u : 0u;
-            const uint32_t rd_hilo_bit = c1_w2_hilo ? 0x200u : 0u;
-            const MmeTemplate& tm2 = c1_w2_hilo ? mme_moe2_f8_t16_ : mme_moe2_f8_t8_;
+            const MmeTemplate& tm2 = mme_moe2_f8_t8_;
             const uint64_t sb = align4k_u(rt_.sram_base());
             constexpr uint64_t kW13Bytes = uint64_t(2 * kInterDim) * uint64_t(kDim);
             constexpr uint64_t kW2Bytes  = uint64_t(kDim) * uint64_t(kInterDim);
@@ -607,7 +603,7 @@ void Dsv41Engine::prepare_dspark_c1() {
                     t3(sc_.moe_act_exp, DType::U8, kInterDim, m_cap_w2, e_loc_u),
                     t3(sc_.moe_exp_as, DType::F32, 64u, 256u, e_loc_u),
                 };
-                const uint32_t s_f8a[4] = {f32_bits(kSwigluLimit), 0u, k_swa, 0x400u | 2u | sw_hilo_bit};
+                const uint32_t s_f8a[4] = {f32_bits(kSwigluLimit), 0u, k_swa, 0x400u | 2u};
                 pl.add_tpc_grid(k_.moe_sram_swiglu_f8, t_swa, s_f8a, {24u, 1, 1, 1, 1},
                                 0, 24, -1, 0u, s_swa);
 
@@ -654,7 +650,7 @@ void Dsv41Engine::prepare_dspark_c1() {
                             t3(sc_.moe_act_exp, DType::U8, kInterDim, m_cap_w2, e_loc_u),
                             t3(sc_.moe_exp_as, DType::F32, 64u, 256u, e_loc_u),
                         };
-                        const uint32_t s_f8b[4] = {f32_bits(kSwigluLimit), k_swa, 2u, 0x400u | 3u | sw_hilo_bit};
+                        const uint32_t s_f8b[4] = {f32_bits(kSwigluLimit), k_swa, 2u, 0x400u | 3u};
                         pl.add_tpc_grid(k_.moe_sram_swiglu_f8, t_swb, s_f8b, {24u, 1, 1, 1, 1},
                                         0, 24, -1, 0u, s_swb);
                     }
@@ -729,7 +725,7 @@ void Dsv41Engine::prepare_dspark_c1() {
                     t2(sc_.idx_glob, DType::I32, kTopK, uint32_t(kVerifyK)),
                     t1(sc_.moe_route_cnt, DType::I32, 64),
                 };
-                const uint32_t s_rd[2] = {2u | c1_rd_acc | rd_hilo_bit | 0x800u /*indirect_ge=1*/, 0u};
+                const uint32_t s_rd[2] = {2u | c1_rd_acc | 0x800u /*indirect_ge=1*/, 0u};
                 pl.add_tpc_grid(k_.moe_mme_reduce_f8_ovf, t_rd, s_rd, {uint32_t(kVerifyK) << 2, 1, 1, 1, 1},
                                 0, 24, s_w2_tail, 4u * tm2.signal_count + 24u, -1);
                 if (rt_.device_tick_enabled()) pl.set_prof_tag("c1_zb_sram_moe");

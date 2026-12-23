@@ -32,6 +32,7 @@ void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base
     const float inv_4d = g2m_srecip((float)(D << 2));
     const int sinkhorn_iters = sinkhorn_cfg & 0xff;
     const int div_h_rms = (sinkhorn_cfg >> 8) & 1;
+    const int skip_pre_norm = (sinkhorn_cfg >> 9) & 1;
     const int has_rrms = (get_dim_size(mixes, 0) > 24);
     const int need_hs = div_h_rms && !has_rrms;
 
@@ -57,6 +58,8 @@ void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base
     const float64 bm = v_f32_ld_tnsr_b(bc, hc_base);
 
     for (int t = start[0]; t < end[0]; ++t) {
+        float64 hs0 = 0.0f, hs1 = 0.0f;
+        if (!skip_pre_norm) {
         // 1. hc_pre + RMSNorm pass 1 (keeps xb_loc[40] in VLM AND accumulates h_flat^2 for FREE!)
         int5 pic = {0, t, 0, 0, 0};
         const float p0 = s_f32_ld_g((__global__ float*)gen_addr(pic, pre_in)); pic[0] = 1;
@@ -66,7 +69,6 @@ void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base
 
         const int NT_CH = NT >> 2;
         float64 ss_tot = 0.0f;
-        float64 hs0 = 0.0f, hs1 = 0.0f;
 #pragma loop_unroll(1)
         for (int ch = 0; ch < 4; ++ch) {
             const int tile_beg = ch * NT_CH;
@@ -110,6 +112,20 @@ void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base
             y.v1 = (xf.v1 * r) * wf.v1;
             y.v2 = (xf.v2 * r) * wf.v2;
             v_bf16_st_tnsr(xc, x_norm, v_convert_f32_to_bf16_all_b(y));
+        }
+        } else if (need_hs) {
+            // Wave P1.2a: skip_pre_norm=1 -> fast 128-wide v_bf16_mac_acc32_b h_flat^2 sum (0 extra spills!)
+            float128 sq = {0};
+            for (int c = 0; c < 4; ++c) {
+                int5 hc = {0, c, t, 0, 0};
+#pragma loop_unroll(1)
+                for (int tile = 0; tile < NT; ++tile) {
+                    const bfloat128 x = v_bf16_ld_tnsr_b(hc, h, SW_L0CS); hc[0] += 128;
+                    sq = v_bf16_mac_acc32_b(x, x, sq, (e_no_negation) << 1);
+                }
+            }
+            hs0 = sq.v1;
+            hs1 = sq.v2;
         }
 
         // 2. Split & 20-iteration 4x4 Sinkhorn in 16-lane SIMD

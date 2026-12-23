@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Verify Direct TPC kernels satisfy hardware safety invariants:
 #   1) ZERO hardware special-function table instructions (LOOKUP* / CALC_FP_SPECIAL)
-#   2) ZERO scalar global writes (s_*_st_g / st_g) in any multi-TPC kernel (prevents
-#      Gaudi2 non-coherent 256B scalar-L1 false sharing; only strictly 1-TPC kernels allowed)
+#   2) ZERO scalar global writes (s_*_st_g / st_g) across ALL direct TPC kernels (prevents
+#      Gaudi2 non-coherent 256B scalar-L1 false sharing; G5b eliminated the final st_g caller)
 #   3) ZERO TPC ABI mismatches & ZERO VLM spill regressions vs tpc_vlm_spill_baseline.txt
-#   4) ZERO Pitfall #24A (same-tensor st_tnsr before/with ld_tnsr) & #24B (uninitialized %SP* store predicates)
+#   4) ZERO Pitfall #24A (same-tensor st_tnsr before/with ld_tnsr), #24B (uninitialized %SP* store predicates),
+#      and #24C (tpc-clang tail-loop bypass PHI stale induction register)
 #   5) ZERO Pitfall #23.1 (same-tensor intra-kernel st_tnsr -> ld_g stale-cache hazards)
 # Usage: check_direct_kernels.sh <obj_or_asm_dir> [kernel_name...]
 set -euo pipefail
@@ -39,13 +40,6 @@ if command -v tpc-llvm-objdump >/dev/null 2>&1; then
     has_objdump=1
 fi
 
-is_single_tpc_allowlisted() {
-    case "$1" in
-        dsv41_kv_row_copy_gaudi2|dsv41_markov_sample_top192_gaudi2) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 KERN_DIR="$ROOT_DIR/tpc/kernels"
@@ -67,17 +61,15 @@ for k in "$@"; do
         echo "FAIL: $k contains $n forbidden special-function table instructions!"
         bad=1
     fi
-    if ! is_single_tpc_allowlisted "$k"; then
-        if [ "$n_stg" != "0" ]; then
-            echo "FAIL: multi-TPC kernel $k emits $n_stg scalar st_g instructions (use v_*_st_tnsr_partial)!"
+    if [ "$n_stg" != "0" ]; then
+        echo "FAIL: kernel $k emits $n_stg scalar st_g instructions (use v_*_st_tnsr_partial)!"
+        bad=1
+    fi
+    if [ -f "$KERN_DIR/$k.c" ]; then
+        src_stg=$(grep -ciE "\bs_[a-z0-9_]*_st_g\b" "$KERN_DIR/$k.c" || true)
+        if [ "$src_stg" != "0" ]; then
+            echo "FAIL: kernel source $k.c calls s_*_st_g $src_stg times!"
             bad=1
-        fi
-        if [ -f "$KERN_DIR/$k.c" ]; then
-            src_stg=$(grep -ciE "\bs_[a-z0-9_]*_st_g\b" "$KERN_DIR/$k.c" || true)
-            if [ "$src_stg" != "0" ]; then
-                echo "FAIL: multi-TPC kernel source $k.c calls s_*_st_g $src_stg times!"
-                bad=1
-            fi
         fi
     fi
 done
@@ -121,37 +113,16 @@ then
     bad=1
 fi
 
-# Verify single-TPC st_g allowlisted kernels are never launched with grid > 1
-if ! python3 - "$ROOT_DIR" <<'PY'
-import pathlib, re, sys
-root = pathlib.Path(sys.argv[1])
-allow = {"kv_row_copy": "dsv41_kv_row_copy_gaudi2", "markov_sample_top192": "dsv41_markov_sample_top192_gaudi2"}
-bad = 0
-for p in sorted((root / "src").glob("*.cpp")):
-    txt = p.read_text(encoding="utf-8", errors="ignore")
-    for field, kname in allow.items():
-        pat = re.compile(rf"(?:add_tpc_grid|sob\w*\.add_tpc)\s*\([^;]*?\bk_\.{field}\b[^;]*?;", re.S)
-        for m in pat.finditer(txt):
-            call = " ".join(m.group(0).split())
-            ok = ("{1u, 1, 1, 1, 1}" in call) or (", 1u," in call) or (", 1u)" in call)
-            if not ok:
-                ln = txt[:m.start()].count("\n") + 1
-                print(f"FAIL: allowlisted 1-TPC kernel {kname} launched with non-1 grid at {p.name}:{ln}: {call}")
-                bad = 1
-sys.exit(bad)
-PY
-then
-    bad=1
-fi
-
-# Verify Pitfall #24 (same-tensor st_tnsr reordered before/with ld_tnsr & uninitialized %SP* on stores)
+# Verify Pitfall #24 (same-tensor st_tnsr reordered before/with ld_tnsr, uninitialized %SP* on stores,
+# and tpc-clang tail-loop bypass PHI stale scalar induction register)
 # and Pitfall #23.1 (same-tensor intra-kernel st_tnsr -> ld_g) across compiled .s files.
-if ! python3 - "$dir" "$@" <<'PY'
+if ! python3 - "$dir" "$KERN_DIR" "$@" <<'PY'
 import pathlib, re, sys
 from collections import defaultdict
 
 asm_dir = pathlib.Path(sys.argv[1])
-kernels = sys.argv[2:]
+kern_dir = pathlib.Path(sys.argv[2])
+kernels = sys.argv[3:]
 
 RE_LD_TNSR = re.compile(r"\bld_tnsr(?:_\w+)?\b(.*)$")
 RE_ST_TNSR = re.compile(r"\bst_tnsr(?:_\w+)?\b(.*)$")
@@ -498,6 +469,88 @@ for k in kernels:
                 if both:
                     print(f"FAIL: Pitfall #23.1 in {k} (loop {blocks[hdr]['name']}..{blocks[end_ex-1]['name']}): st_tnsr+ld_g on tid(s) {both}")
                     bad = 1
+
+    # 4) Pitfall #24C (G5a): exact CFG must-be-defined %S0..%S29 scalar dataflow (catches missing-init / tail-loop PHI bugs)
+    RE_SREG = re.compile(r"%S(\d+)\b")
+    RE_PRED_S = re.compile(r"^(!?)%SP(\d+)$")
+    def parse_s_ops(ins):
+        toks = [t.strip() for t in ins.split(",")]
+        first = toks[0] if toks else ""
+        op = first.split()[0].lower() if first else ""
+        defs, uses = set(), []
+        mp = RE_PRED_S.match(toks[-1]) if len(toks) >= 2 else None
+        ps = toks[-1] if mp else None
+        if op == "loop":
+            for t in toks[:3]:
+                for m in RE_SREG.finditer(t):
+                    r = int(m.group(1))
+                    if r < 30: uses.append(r)
+            return defs, uses
+        no_sdef = op.startswith(("st_", "set_indx", "cmp_", "jmpr", "halt", "nop", "cache", "prefetch", "event", "fclass", "aso", "ld_tnsr", "gen_addr"))
+        fs = [int(m.group(1)) for m in RE_SREG.finditer(first) if int(m.group(1)) < 30]
+        is_v = bool(re.search(r"%(?:V|D|A|I|SP|VP|AD)\d+", first))
+        if not no_sdef and not is_v and fs:
+            dst = fs[-1]
+            defs.add(dst)
+            if op.startswith("mac"): uses.append(dst)
+            for r in fs[:-1]: uses.append(r)
+        else:
+            for r in fs: uses.append(r)
+        ei = len(toks) - 1 if ps else len(toks)
+        for t in toks[1:ei]:
+            for m in RE_SREG.finditer(t):
+                r = int(m.group(1))
+                if r < 30: uses.append(r)
+        return defs, uses
+
+    def count_scalar_params(cp, depth=0):
+        if depth > 3 or not cp.is_file():
+            return 0
+        ct = re.sub(r"//.*", "", cp.read_text(encoding="utf-8", errors="ignore"))
+        mm = re.search(r"\bvoid\s+main\s*\(([^)]*)\)", ct, re.S)
+        if mm:
+            return sum(1 for p in mm.group(1).split(",") if p.strip() and not re.match(r"^(?:const\s+)?tensor\b", p.strip()))
+        for inc in re.findall(r'#include\s+"([^"]+\.c)"', ct):
+            n_inc = count_scalar_params(cp.parent / inc, depth + 1)
+            if n_inc:
+                return n_inc
+        return 0
+
+    init_s = set(range(count_scalar_params(kern_dir / f"{k}.c")))
+    bb_sd = [set() for _ in range(n)]
+    for i, b in enumerate(blocks):
+        for bund in b["bundles"]:
+            for ins in bund:
+                d, _ = parse_s_ops(ins); bb_sd[i] |= d
+    ALL_S = set(range(30))
+    s_in = [set(ALL_S) if i != 0 else set(init_s) for i in range(n)]
+    s_out = [set(ALL_S) for _ in range(n)]
+    changed = True
+    while changed:
+        changed = False
+        for i in range(n):
+            if i not in reach: continue
+            if i == 0: nin = set(init_s)
+            else:
+                rp = [p for p in pred[i] if p in reach]
+                nin = set.intersection(*(s_out[p] for p in rp)) if rp else set(init_s)
+            nout = nin | bb_sd[i]
+            if nin != s_in[i] or nout != s_out[i]:
+                s_in[i], s_out[i] = nin, nout
+                changed = True
+    for bi, b in enumerate(blocks):
+        if bi not in reach: continue
+        cur_s = set(s_in[bi])
+        for bund in b["bundles"]:
+            bd = set()
+            for ins in bund:
+                d, uses = parse_s_ops(ins)
+                for r in uses:
+                    if r not in cur_s:
+                        print(f"FAIL: Pitfall #24C in {k} ({b['name']}): uninitialized scalar %S{r} before: {ins}")
+                        bad = 1
+                bd |= d
+            cur_s |= bd
 sys.exit(bad)
 PY
 then

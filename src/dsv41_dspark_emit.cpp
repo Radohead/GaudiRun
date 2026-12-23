@@ -82,6 +82,7 @@ void Dsv41Engine::emit_verify_layer_post_attn(DirectPlan& pl, int l, int B_local
         const int sob_xn = sob.last_sob;
         const uint32_t cred_xn = sob.last_credits;
 
+        const bool use_mme_hcmix_pa = use_hbm_bf16_dense_ && (T == 48 || T == 96 || T == 128);
         const int sob_gw = sob.next_sob++;
         uint32_t cred_gw = 0u;
         const int sob_ready = sob.next_sob++;
@@ -89,6 +90,16 @@ void Dsv41Engine::emit_verify_layer_post_attn(DirectPlan& pl, int l, int B_local
         pl.add_mme(*gt_tmpl, sc_.x_norm, shared_w_->addr(lp + ".gate.w"), sc_.gate_logits,
                    0, sob_xn, cred_xn, sob_gw, {-1, 1, -1, -1});
         cred_gw += gt_tmpl->signal_count;
+        int sob_hc = -1;
+        uint32_t cred_hc = 0u;
+        if (use_mme_hcmix_pa) {
+            pl.end_mme_stage();
+            sob_hc = sob.next_sob++;
+            const MmeTemplate& tmpl_hc_pa = pick_verify_mme_checked(
+                T, mme_hcmix_t6_, mme_hcmix_t12_, mme_hcmix_t24_, mme_hcmix_t48_, mme_hcmix_t96_, mme_p_hcmix_128_);
+            cred_hc = sob.add_mme_into(pl, tmpl_hc_pa, sc_.h, bf16_hc_ffn_fn_[l], sc_.hc_mixes,
+                                       -1, 0u, sob_hc, {-1, 3, -1, -1});
+        }
         if (overlap_sh13) {
             const MmeTemplate& t_s13 = pick_verify_mme_checked(
                 T, mme_sh13_tp4_t6_, mme_sh13_tp4_t12_, mme_sh13_tp4_t24_, mme_sh13_tp4_t48_, mme_sh13_tp4_t96_, mme_p_sh13_tp4_128_);
@@ -98,13 +109,15 @@ void Dsv41Engine::emit_verify_layer_post_attn(DirectPlan& pl, int l, int B_local
             if (dp_zb_mode > 0) cred_ready += t_s13.signal_count;
         }
 
-        DirectTpcTensor t_mp[3] = {
-            t2(sc_.h, DType::BF16, 4 * kDim, UT),
-            t2(shared_w_->addr(lp + ".hc_ffn.fn"), DType::F32, 4 * kDim, 24),
-            t2(sc_.hc_mixes, DType::F32, 24, UT),
-        };
-        const int tt_mp[3] = {-1, 3, -1};
-        cred_gw += sob.add_tpc_into(pl, k_.hc_mix_proj, t_mp, s_eps_fn, 24u * tb6, sob_h_ready, cred_h_ready, sob_gw, 24u, tt_mp);
+        if (!use_mme_hcmix_pa) {
+            DirectTpcTensor t_mp[3] = {
+                t2(sc_.h, DType::BF16, 4 * kDim, UT),
+                t2(shared_w_->addr(lp + ".hc_ffn.fn"), DType::F32, 4 * kDim, 24),
+                t2(sc_.hc_mixes, DType::F32, 24, UT),
+            };
+            const int tt_mp[3] = {-1, 3, -1};
+            cred_gw += sob.add_tpc_into(pl, k_.hc_mix_proj, t_mp, s_eps_fn, 24u * tb6, sob_h_ready, cred_h_ready, sob_gw, 24u, tt_mp);
+        }
 
         if (use_fp8_shared_expert_) {
             const uint32_t sh_hm = hilo_sh ? 2u : 1u;
@@ -143,17 +156,35 @@ void Dsv41Engine::emit_verify_layer_post_attn(DirectPlan& pl, int l, int B_local
             cred_ready += sob.add_tpc_into(pl, k_.route_gate, t_rg, s_rg, UT, sob_gw, cred_gw, sob_ready, 24u, tt_rg, st_rg);
         }
 
-        DirectTpcTensor t_sko[6] = {
-            t2(sc_.hc_mixes, DType::F32, 24, UT),
-            t1(shared_w_->addr(lp + ".hc_ffn.scale"), DType::F32, 3),
-            t1(shared_w_->addr(lp + ".hc_ffn.base"), DType::F32, 24),
-            t2(sc_.pre_mix_a, DType::F32, 4, UT),
-            t2(sc_.hc_post, DType::F32, 4, UT),
-            t2(sc_.hc_comb, DType::F32, 16, UT),
-        };
-        const uint32_t s_sko[2] = {f32_bits(kHcEps), 20u};
-        const int tt_sko[6] = {-1, 6, 7, -1, -1, -1};
-        cred_ready += sob.add_tpc_into(pl, k_.hc_sinkhorn_only, t_sko, s_sko, UT, -1, 0u, sob_ready, 24u, tt_sko);
+        if (use_mme_hcmix_pa) {
+            DirectTpcTensor t_sk[10] = {
+                t3(sc_.h, DType::BF16, kDim, 4, UT),
+                t2(sc_.pre_mix_b, DType::F32, 4, UT),
+                t2(sc_.hc_mixes, DType::F32, 24, UT),
+                t1(shared_w_->addr(lp + ".hc_ffn.scale"), DType::F32, 3),
+                t1(shared_w_->addr(lp + ".hc_ffn.base"), DType::F32, 24),
+                t1(shared_w_->addr(lp + ".ffn_norm"), DType::BF16, kDim),
+                t2(sc_.x_norm, DType::BF16, kDim, UT),
+                t2(sc_.pre_mix_a, DType::F32, 4, UT),
+                t2(sc_.hc_post, DType::F32, 4, UT),
+                t2(sc_.hc_comb, DType::F32, 16, UT),
+            };
+            const uint32_t s_sk[3] = {f32_bits(kNormEps), f32_bits(kHcEps), 20u | 0x300u};
+            const int tt_sk[10] = {-1, -1, -1, 6, 7, -1, -1, -1, -1, -1};
+            cred_ready += sob.add_tpc_into(pl, k_.hc_sinkhorn_pre_norm, t_sk, s_sk, UT, sob_hc, cred_hc, sob_ready, 24u, tt_sk);
+        } else {
+            DirectTpcTensor t_sko[6] = {
+                t2(sc_.hc_mixes, DType::F32, 24, UT),
+                t1(shared_w_->addr(lp + ".hc_ffn.scale"), DType::F32, 3),
+                t1(shared_w_->addr(lp + ".hc_ffn.base"), DType::F32, 24),
+                t2(sc_.pre_mix_a, DType::F32, 4, UT),
+                t2(sc_.hc_post, DType::F32, 4, UT),
+                t2(sc_.hc_comb, DType::F32, 16, UT),
+            };
+            const uint32_t s_sko[2] = {f32_bits(kHcEps), 20u};
+            const int tt_sko[6] = {-1, 6, 7, -1, -1, -1};
+            cred_ready += sob.add_tpc_into(pl, k_.hc_sinkhorn_only, t_sko, s_sko, UT, -1, 0u, sob_ready, 24u, tt_sko);
+        }
         sob.last_sob = sob_ready;
         sob.last_credits = cred_ready;
 
@@ -346,15 +377,24 @@ void Dsv41Engine::emit_verify_layer_post_attn(DirectPlan& pl, int l, int B_local
             };
             const uint32_t s_hp[1] = {ag_reduce ? 4u : 0u};
             sob_nb.add_tpc(pl, k_.hc_post, t_hp, s_hp, 40u * UT);
-            DirectTpcTensor t_mp[3] = {
-                t2(sc_.h, DType::BF16, 4 * kDim, UT),
-                t2(shared_w_->addr(lp + ".hc_ffn.fn"), DType::F32, 4 * kDim, 24),
-                t2(sc_.hc_mixes, DType::F32, 24, UT),
-            };
-            const uint32_t s_mp[1] = {f32_bits(kNormEps)};
-            const int tt_mp[3] = {-1, 0, -1};
-            sob_nb.add_tpc(pl, k_.hc_mix_proj, t_mp, s_mp, 24u * tb6, false, -2, 0, 24,
-                           db_patch ? std::span<const int>(tt_mp) : std::span<const int>{});
+            const bool use_mme_hcmix_nb = use_hbm_bf16_dense_ && (T == 48 || T == 96 || T == 128);
+            if (use_mme_hcmix_nb) {
+                const MmeTemplate& tmpl_hc_nb = pick_verify_mme_checked(
+                    T, mme_hcmix_t6_, mme_hcmix_t12_, mme_hcmix_t24_, mme_hcmix_t48_, mme_hcmix_t96_, mme_p_hcmix_128_);
+                const std::array<int, 4> hc_tags = db_patch ? std::array<int, 4>{-1, 0, -1, -1}
+                                                            : std::array<int, 4>{-1, -1, -1, -1};
+                sob_nb.add_mme(pl, tmpl_hc_nb, sc_.h, bf16_hc_ffn_fn_[l], sc_.hc_mixes, false, -2, 0, hc_tags);
+            } else {
+                DirectTpcTensor t_mp[3] = {
+                    t2(sc_.h, DType::BF16, 4 * kDim, UT),
+                    t2(shared_w_->addr(lp + ".hc_ffn.fn"), DType::F32, 4 * kDim, 24),
+                    t2(sc_.hc_mixes, DType::F32, 24, UT),
+                };
+                const uint32_t s_mp[1] = {f32_bits(kNormEps)};
+                const int tt_mp[3] = {-1, 0, -1};
+                sob_nb.add_tpc(pl, k_.hc_mix_proj, t_mp, s_mp, 24u * tb6, false, -2, 0, 24,
+                               db_patch ? std::span<const int>(tt_mp) : std::span<const int>{});
+            }
             DirectTpcTensor t_sk[10] = {
                 t3(sc_.h, DType::BF16, kDim, 4, UT),
                 t2(sc_.pre_mix_b, DType::F32, 4, UT),
@@ -367,7 +407,7 @@ void Dsv41Engine::emit_verify_layer_post_attn(DirectPlan& pl, int l, int B_local
                 t2(sc_.hc_post, DType::F32, 4, UT),
                 t2(sc_.hc_comb, DType::F32, 16, UT),
             };
-            const uint32_t s_sk[3] = {f32_bits(kNormEps), f32_bits(kHcEps), 20u};
+            const uint32_t s_sk[3] = {f32_bits(kNormEps), f32_bits(kHcEps), 20u | (use_mme_hcmix_nb ? 0x100u : 0u)};
             const int tt_sk[10] = {-1, -1, -1, 1, 2, 3, -1, -1, -1, -1};
             sob_nb.add_tpc(pl, k_.hc_sinkhorn_pre_norm, t_sk, s_sk, UT, /*is_final=*/!use_fp8_shared_expert_,
                            -2, 0, 24, db_patch ? std::span<const int>(tt_sk) : std::span<const int>{});
@@ -1085,7 +1125,8 @@ void Dsv41Engine::emit_verify_layer_hc_ffn(DirectPlan& pl, int l, int T_loc, boo
     const uint32_t s_eps[1] = {f32_bits(kNormEps)};
     const int tt_mp[3] = {-1, 0, -1};
     const int tt_sko[6] = {-1, 1, 2, -1, -1, -1};
-    const bool use_hc_bf16 = false;  // Keep exact F32 hc_ffn.fn (100% hidden behind HCL AG, 0 accuracy drift!)
+    const bool use_mme_hcmix_sh13 = with_sh13 && !use_tp4_dense_ && use_hbm_bf16_dense_ &&
+                                    (T_loc == 24 || T_loc == 48);
     const uint32_t hc_mix_dim0 = 24u;
     SobTracker sob;
     if (with_sh13) {
@@ -1093,15 +1134,25 @@ void Dsv41Engine::emit_verify_layer_hc_ffn(DirectPlan& pl, int l, int T_loc, boo
         const std::array<int, 4> sh13_tags = db_patch ? std::array<int, 4>{-1, 3, -1, -1}
                                                       : std::array<int, 4>{-1, -1, -1, -1};
         const int sob_hc = sob.next_sob++;
-        DirectTpcTensor t_mp[3] = {
-            t2(sc_.h, DType::BF16, 4 * kDim, UT),
-            use_hc_bf16 ? t2(bf16_hc_ffn_fn_[l], DType::BF16, 4 * kDim, 24)
-                        : t2(shared_w_->addr(lp + ".hc_ffn.fn"), DType::F32, 4 * kDim, 24),
-            t2(sc_.hc_mixes, DType::F32, hc_mix_dim0, UT),
-        };
-        const uint32_t c_hc = sob.add_tpc_into(
-            pl, use_hc_bf16 ? k_.hc_mix_proj_bf16 : k_.hc_mix_proj, t_mp, s_eps, 24u * tb6, -1, 0u, sob_hc, 24u,
-            db_patch ? std::span<const int>(tt_mp) : std::span<const int>{});
+        uint32_t c_hc = 0u;
+        if (use_mme_hcmix_sh13) {
+            const MmeTemplate& tmpl_hc = pick_verify_mme_checked(
+                T_loc, mme_hcmix_t6_, mme_hcmix_t12_, mme_hcmix_t24_, mme_hcmix_t48_, mme_hcmix_t96_, mme_p_hcmix_128_);
+            const std::array<int, 4> hc_tags = db_patch ? std::array<int, 4>{-1, 0, -1, -1}
+                                                        : std::array<int, 4>{-1, -1, -1, -1};
+            c_hc = sob.add_mme_into(pl, tmpl_hc, sc_.h, bf16_hc_ffn_fn_[l], sc_.hc_mixes,
+                                    -1, 0u, sob_hc, hc_tags);
+            pl.end_mme_stage();
+        } else {
+            DirectTpcTensor t_mp[3] = {
+                t2(sc_.h, DType::BF16, 4 * kDim, UT),
+                t2(shared_w_->addr(lp + ".hc_ffn.fn"), DType::F32, 4 * kDim, 24),
+                t2(sc_.hc_mixes, DType::F32, hc_mix_dim0, UT),
+            };
+            c_hc = sob.add_tpc_into(
+                pl, k_.hc_mix_proj, t_mp, s_eps, 24u * tb6, -1, 0u, sob_hc, 24u,
+                db_patch ? std::span<const int>(tt_mp) : std::span<const int>{});
+        }
 
         int sob_shx = -1;
         uint32_t c_shx = 0u;
@@ -1125,17 +1176,36 @@ void Dsv41Engine::emit_verify_layer_hc_ffn(DirectPlan& pl, int l, int T_loc, boo
             pl.add_mme(t_s13, sc_.x_norm, bf16_sh13_addr_[l], sc_.sh_y, 0, -1, 0u, /*sig_sob=*/-1, sh13_tags);
         }
 
-        DirectTpcTensor t_sko[6] = {
-            t2(sc_.hc_mixes, DType::F32, hc_mix_dim0, UT),
-            t1(shared_w_->addr(lp + ".hc_ffn.scale"), DType::F32, 3),
-            t1(shared_w_->addr(lp + ".hc_ffn.base"), DType::F32, 24),
-            t2(sc_.pre_mix_a, DType::F32, 4, UT),
-            t2(sc_.hc_post, DType::F32, 4, UT),
-            t2(sc_.hc_comb, DType::F32, 16, UT),
-        };
-        const uint32_t s_sko[2] = {f32_bits(kHcEps), 20u};
-        pl.add_tpc_grid(k_.hc_sinkhorn_only, t_sko, s_sko, {UT, 1, 1, 1, 1}, 0, 24, sob_hc, c_hc, /*sig_sob=*/-1,
-                        0xa, db_patch ? std::span<const int>(tt_sko) : std::span<const int>{});
+        if (use_mme_hcmix_sh13) {
+            DirectTpcTensor t_sk[10] = {
+                t3(sc_.h, DType::BF16, kDim, 4, UT),
+                t2(sc_.pre_mix_b, DType::F32, 4, UT),
+                t2(sc_.hc_mixes, DType::F32, 24u, UT),
+                t1(shared_w_->addr(lp + ".hc_ffn.scale"), DType::F32, 3),
+                t1(shared_w_->addr(lp + ".hc_ffn.base"), DType::F32, 24),
+                t1(shared_w_->addr(lp + ".ffn_norm"), DType::BF16, kDim),
+                t2(sc_.x_norm, DType::BF16, kDim, UT),
+                t2(sc_.pre_mix_a, DType::F32, 4, UT),
+                t2(sc_.hc_post, DType::F32, 4, UT),
+                t2(sc_.hc_comb, DType::F32, 16, UT),
+            };
+            const uint32_t s_sk[3] = {f32_bits(kNormEps), f32_bits(kHcEps), 20u | 0x300u};
+            const int tt_sk[10] = {-1, -1, -1, 1, 2, -1, -1, -1, -1, -1};
+            pl.add_tpc_grid(k_.hc_sinkhorn_pre_norm, t_sk, s_sk, {UT, 1, 1, 1, 1}, 0, 24, sob_hc, c_hc, /*sig_sob=*/-1,
+                            0xa, db_patch ? std::span<const int>(tt_sk) : std::span<const int>{});
+        } else {
+            DirectTpcTensor t_sko[6] = {
+                t2(sc_.hc_mixes, DType::F32, hc_mix_dim0, UT),
+                t1(shared_w_->addr(lp + ".hc_ffn.scale"), DType::F32, 3),
+                t1(shared_w_->addr(lp + ".hc_ffn.base"), DType::F32, 24),
+                t2(sc_.pre_mix_a, DType::F32, 4, UT),
+                t2(sc_.hc_post, DType::F32, 4, UT),
+                t2(sc_.hc_comb, DType::F32, 16, UT),
+            };
+            const uint32_t s_sko[2] = {f32_bits(kHcEps), 20u};
+            pl.add_tpc_grid(k_.hc_sinkhorn_only, t_sko, s_sko, {UT, 1, 1, 1, 1}, 0, 24, sob_hc, c_hc, /*sig_sob=*/-1,
+                            0xa, db_patch ? std::span<const int>(tt_sko) : std::span<const int>{});
+        }
         return;
     }
     DirectTpcTensor t_mp[3] = {
@@ -1212,18 +1282,15 @@ void Dsv41Engine::emit_verify_layer_pre_g1(DirectPlan& pl, int l, int T, bool fu
         sob.add_tpc(pl, k_.engram_gate, t_eg, s_eps, 4u * UT);
     }
 
-    const bool use_hc_bf16_g1 = false;  // Keep exact F32 hc_attn.fn on Verify G1 (matches G0 bit-for-bit!)
-    const uint32_t hc_mix_dim0_g1 = use_hc_bf16_g1 ? 32u : 24u;
     DirectTpcTensor t_mp[3] = {
         t2(sc_.h, DType::BF16, 4 * kDim, UT),
-        use_hc_bf16_g1 ? t2(bf16_hc_attn_fn_[l], DType::BF16, 4 * kDim, 24)
-                       : t2(shared_w_->addr(lp + ".hc_attn.fn"), DType::F32, 4 * kDim, 24),
-        t2(sc_.hc_mixes, DType::F32, hc_mix_dim0_g1, UT),
+        t2(shared_w_->addr(lp + ".hc_attn.fn"), DType::F32, 4 * kDim, 24),
+        t2(sc_.hc_mixes, DType::F32, 24u, UT),
     };
-    sob.add_tpc(pl, use_hc_bf16_g1 ? k_.hc_mix_proj_bf16 : k_.hc_mix_proj, t_mp, s_eps, 24u * tb6);
+    sob.add_tpc(pl, k_.hc_mix_proj, t_mp, s_eps, 24u * tb6);
 
     DirectTpcTensor t_sko[6] = {
-        t2(sc_.hc_mixes, DType::F32, hc_mix_dim0_g1, UT),
+        t2(sc_.hc_mixes, DType::F32, 24u, UT),
         t1(shared_w_->addr(lp + ".hc_attn.scale"), DType::F32, 3),
         t1(shared_w_->addr(lp + ".hc_attn.base"), DType::F32, 24),
         t2(sc_.pre_mix_b, DType::F32, 4, UT),
@@ -2810,8 +2877,7 @@ void Dsv41Engine::emit_mtp_layer_pre(DirectPlan& pl, int m, int B_local, bool in
     const bool use_bf16_hcmix = use_hbm_bf16_dense_ && (B_local == 1) && (k_.hc_mix_proj_bf16 != 0) &&
                                 (bf16_mtp_hc_attn_fn_[m] != 0);
     const bool use_mme_hcmix = !use_bf16_hcmix && use_hbm_bf16_dense_ &&
-        ((B_local == 1 && mme_hcmix_t5_.signal_count > 0) ||
-         (T > (use_tp4_dense_ ? 96 : 24)));
+        ((B_local == 1 && mme_hcmix_t5_.signal_count > 0) || (T > 24));
 
     SobTracker sob;
 
@@ -3480,8 +3546,7 @@ void Dsv41Engine::emit_mtp_layer_post_attn(DirectPlan& pl, int m, int B_local, b
     const bool use_bf16_hcmix = use_hbm_bf16_dense_ && (B_local == 1) && (k_.hc_mix_proj_bf16 != 0) &&
                                 (bf16_mtp_hc_ffn_fn_[m] != 0);
     const bool use_mme_hcmix = !use_bf16_hcmix && use_hbm_bf16_dense_ &&
-        ((B_local == 1 && mme_hcmix_t5_.signal_count > 0) ||
-         (T > (use_tp4_dense_ ? 96 : 24)));
+        ((B_local == 1 && mme_hcmix_t5_.signal_count > 0) || (T > 24));
 
     SobTracker sob;
     // 1. HC Post (attn_out is already BF16 rescaled before Attn AR/AG)

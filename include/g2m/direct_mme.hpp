@@ -283,7 +283,8 @@ public:
     void wait_patches();
 
     double run_chain(std::span<DirectPlan* const> plans);
-    uint32_t submit_chain(std::span<DirectPlan* const> plans, bool also_fence63 = false);
+    uint32_t submit_chain(std::span<DirectPlan* const> plans, bool also_fence63 = false,
+                          std::span<DirectPlan* const> next_flush = {});
     void wait_chain(uint32_t in_flight);
     double run_waves(std::span<const struct DirectWave> steps);
 

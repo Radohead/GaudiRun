@@ -1296,11 +1296,10 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
         if (p) {
             const auto& la = laddr_[l];
             const int kv_owner = Dsv41KvCache::kv_owner_slot(l);
-            const bool use_hc_bf16_pre = false;
             p->patch_addr(0, la.attn_norm);
             p->patch_addr(1, bf16_wqa_addr_[l]);
             p->patch_addr(2, bf16_wkv_addr_[l]);
-            p->patch_addr(3, use_hc_bf16_pre ? bf16_hc_attn_fn_[l] : la.hc_attn_fn);
+            p->patch_addr(3, la.hc_attn_fn);
             p->patch_addr(4, f8_wqa_scale_addr_[l]);
             p->patch_addr(5, la.q_norm);
             p->patch_addr(6, bf16_wqb_addr_[l]);
@@ -1363,8 +1362,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
         const bool is_db = p && (wb ? !wb->verify_hc_ffn[l] : !dc.verify_hc_ffn[l]);
         if (is_db) {
             const auto& la = laddr_[l];
-            const bool use_hc_bf16_ffn = false;
-            p->patch_addr(0, use_hc_bf16_ffn ? bf16_hc_ffn_fn_[l] : la.hc_ffn_fn);
+            p->patch_addr(0, la.hc_ffn_fn);
             p->patch_addr(1, la.hc_ffn_scale);
             p->patch_addr(2, la.hc_ffn_base);
             if (rt_.device_tick_enabled()) {
@@ -2043,8 +2041,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 }
             } else {
                 DirectPlan* pre_p = pl_pre(l);
-                if (wb && pre_p && !wb->verify_pre[l]) {
-                    flush_pend_post(false);
+                if (wb && pre_p && !wb->verify_pre[l] && !has_pend_post) {
                     rt_.flush_patches_fence63(std::span<DirectPlan* const>(&pre_p, 1));
                 }
                 pre_arr[np++] = pre_p;
@@ -2794,8 +2791,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                     if (DirectPlan* hcp = dc.verify_hc_ffn_for(l)) {
                         if (!dc.verify_hc_ffn[l]) {
                             const auto& la = laddr_[l];
-                            const bool use_hc_bf16_ffn = false;
-                            hcp->patch_addr(0, use_hc_bf16_ffn ? bf16_hc_ffn_fn_[l] : la.hc_ffn_fn);
+                            hcp->patch_addr(0, la.hc_ffn_fn);
                             hcp->patch_addr(1, la.hc_ffn_scale);
                             hcp->patch_addr(2, la.hc_ffn_base);
                             rt_.flush_patches_fence63(std::span<DirectPlan* const>(&hcp, 1));
@@ -2894,8 +2890,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                     if (DirectPlan* hcp = dc.verify_hc_ffn_for(l)) {
                         if (!dc.verify_hc_ffn[l]) {
                             const auto& la = laddr_[l];
-                            const bool use_hc_bf16_ffn = false;
-                            hcp->patch_addr(0, use_hc_bf16_ffn ? bf16_hc_ffn_fn_[l] : la.hc_ffn_fn);
+                            hcp->patch_addr(0, la.hc_ffn_fn);
                             hcp->patch_addr(1, la.hc_ffn_scale);
                             hcp->patch_addr(2, la.hc_ffn_base);
                         }

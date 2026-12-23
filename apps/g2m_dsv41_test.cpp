@@ -397,6 +397,8 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
         const bool is_c2 = (args.profile_tick_mode == "c2");
         const bool batch_tree = (args.profile_tick_mode.size() >= 6 &&
                                  args.profile_tick_mode.substr(args.profile_tick_mode.size() - 5) == "_tree");
+        const bool real_ctx = (args.profile_tick_mode.size() >= 6 &&
+                               args.profile_tick_mode.substr(args.profile_tick_mode.size() - 5) == "_real");
         int batch_b = 0;
         if (args.profile_tick_mode.size() >= 2 && args.profile_tick_mode[0] == 'b') {
             batch_b = std::atoi(args.profile_tick_mode.c_str() + 1);
@@ -448,15 +450,66 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
         int32_t anchor = 0;
         int npos = target_pos;
         if (batch_b > 0) {
+            std::vector<int32_t> real_corpus;
+            if (real_ctx && target_pos > 256) {
+                // P1.3 Step 2B: Load genuine non-repeating source/doc corpus for real 1M prefill (zero 256-tok periodicity!).
+                std::vector<std::filesystem::path> files;
+                for (const char* sub : {"src", "include/g2m", "tpc/kernels", "tools", "apps"}) {
+                    std::error_code ec;
+                    if (!std::filesystem::is_directory(sub, ec)) continue;
+                    for (const auto& e : std::filesystem::directory_iterator(sub, ec)) {
+                        if (e.is_regular_file(ec)) files.push_back(e.path());
+                    }
+                }
+                std::sort(files.begin(), files.end());
+                std::string buf;
+                buf.reserve(8ull << 20);
+                for (const auto& fp : files) {
+                    std::ifstream ifs(fp, std::ios::binary);
+                    if (!ifs) continue;
+                    buf += "\n// FILE: " + fp.filename().string() + "\n";
+                    std::string chunk((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    buf += chunk;
+                    if (buf.size() >= (6ull << 20)) break;
+                }
+                if (buf.size() >= 4096) {
+                    real_corpus = tok.encode(buf, false);
+                }
+                if (rank == 0) {
+                    std::printf("[P1.3_REAL_CTX] loaded real corpus: files=%zu bytes=%zu tokens=%zu\n",
+                                files.size(), buf.size(), real_corpus.size());
+                    std::fflush(stdout);
+                }
+            }
             for (int b = 0; b < batch_b; ++b) {
                 const int sid = rank * batch_b + b;
-                const std::string prompt_s = "Stream #" + std::to_string(sid) + " (topic " +
-                    std::to_string((sid * 7 + 3) % 97) + "): " + p_pool[size_t(sid) & 7u];
-                const auto pb = make_nat_256(prompt_s);
-                auto rp = engine.prefill_slot(b, pb, /*dp_mode=*/false, false, nullptr);
-                if (target_pos > 256) engine.seed_long_ctx_kv_for_bench(b, 256, target_pos);
-                anchors[size_t(b)] = rp.next_token;
-                npos_b[size_t(b)] = std::max(256, target_pos);
+                if (real_ctx && target_pos > 256 && real_corpus.size() >= 1024u) {
+                    std::vector<int32_t> pb;
+                    pb.reserve(size_t(target_pos));
+                    pb.push_back(tok.bos_id());
+                    const size_t n_c = real_corpus.size();
+                    const size_t stride_off = (size_t(b) * 97531u) % n_c;
+                    size_t cursor = stride_off;
+                    int seg_id = 0;
+                    while (int(pb.size()) < target_pos) {
+                        const int take = std::min<int>(target_pos - int(pb.size()), int(n_c - cursor));
+                        pb.insert(pb.end(), real_corpus.begin() + ptrdiff_t(cursor),
+                                  real_corpus.begin() + ptrdiff_t(cursor + size_t(take)));
+                        cursor = (cursor + size_t(take) + size_t(seg_id * 131 + b * 17)) % n_c;
+                        ++seg_id;
+                    }
+                    auto rp = engine.prefill_slot(b, pb, /*dp_mode=*/false, false, nullptr);
+                    anchors[size_t(b)] = rp.next_token;
+                    npos_b[size_t(b)] = target_pos;
+                } else {
+                    const std::string prompt_s = "Stream #" + std::to_string(sid) + " (topic " +
+                        std::to_string((sid * 7 + 3) % 97) + "): " + p_pool[size_t(sid) & 7u];
+                    const auto pb = make_nat_256(prompt_s);
+                    auto rp = engine.prefill_slot(b, pb, /*dp_mode=*/false, false, nullptr);
+                    if (target_pos > 256) engine.seed_long_ctx_kv_for_bench(b, 256, target_pos);
+                    anchors[size_t(b)] = rp.next_token;
+                    npos_b[size_t(b)] = std::max(256, target_pos);
+                }
             }
             anchor = anchors[0];
         } else if (is_c2) {

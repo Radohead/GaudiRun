@@ -233,14 +233,12 @@ void Dsv41Engine::ensure_dspark_c1_ctx(int ctx_bucket) {
     if (use_t6_mme_idx) ensure_t6_mme_idx_plans();
     const bool inc_moe = !dc.use_sram_moe;
     const bool sram_prep = dc.use_sram_moe && !dc.use_zero_bounce;
-    const bool zb_all_vmoe = false;
-    const int zb_vmoe_val = 1;
     const bool c1_mega_seam_b = use_c1_mega_mhc_ && use_hbm_bf16_dense_ && (use_hbm_fp8_dense_ || use_tp4_dense_) &&
                                 use_p4_fused_path_;
     const int c1_sram_l0 = c1_zb_sram_start();
     const bool use_solo = kv_.has_solo_region();
     for (int l = 0; l < 40; ++l) {
-        const int zb_mode = dc.use_zero_bounce ? ((l < c1_sram_l0 || zb_all_vmoe) ? zb_vmoe_val : 2) : 0;
+        const int zb_mode = dc.use_zero_bounce ? ((l < c1_sram_l0) ? 1 : 2) : 0;
         const bool skip_pre_norm = c1_mega_seam_b && (l > 0) && (l != 1) && (l != 14);
         const bool fuse_pm = dc.c1_fuse_pm_pre && skip_pre_norm;
         const int ii_raw = (ctx_bucket == 3) ? index_source_ordinal(l) : -1;
@@ -1434,9 +1432,8 @@ void Dsv41Engine::ensure_dspark_c1_t12_ctx(int ctx_bucket) {
     ensure_code_pool_headroom(ctx_need, bi2, nullptr, ctx_bucket, /*allow_pf=*/true);
     const uint64_t cp_before = rt_.code_pool_used_bytes();
     const bool pack_fp8_ag = bk.use_sram_moe && bk.use_fp8_ag;
-    const bool dp_mme_hcmix = false;
     const bool dp_mega_seam_b = use_tp4_dense_ && use_c1_mega_mhc_ && use_hbm_bf16_dense_ &&
-                                use_p4_fused_path_ && !dp_mme_hcmix;
+                                use_p4_fused_path_;
     const bool use_solo = kv_.has_solo_region();
     if (use_pre_db) {
         const bool db_skip_norm = dp_mega_seam_b;

@@ -499,6 +499,7 @@ void DirectPlan::rebind_tick_slots(const std::string& new_plan_tag) {
     for (size_t si = 0; si < p.stages.size(); ++si) {
         auto& st = p.stages[si];
         if (st.tick_slot < 0 || st.tick_locs.empty()) continue;
+        if (st.opt_id >= 0 && !((p.opt_mask >> uint32_t(st.opt_id)) & 1ull)) continue;
         DirectRuntime::Impl::TickSlotMeta m = tp->static_meta[size_t(st.tick_slot)];
         m.plan_tag = new_plan_tag;
         m.is_dyn = true;
