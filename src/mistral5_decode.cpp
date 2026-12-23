@@ -790,6 +790,9 @@ M5CachedMqaTok& Mistral5Engine::ensure_mqa_tok_plan(uint32_t mi, uint32_t t, uin
     auto entry = std::make_unique<M5CachedMqaTok>();
     entry->sb = Sb;
     entry->plan = std::make_unique<DirectPlan>(*rt_);
+    entry->plan->set_tpc_lean(true);
+    entry->plan->set_tpc_merge(true);
+    entry->plan->set_mme_merge(true);
     if (rt_->device_tick_enabled()) {
         entry->plan->set_prof_tag("m5_mqa_tok_m" + std::to_string(mi) + "_t" + std::to_string(t));
     }
@@ -814,20 +817,10 @@ M5CachedMqaTok& Mistral5Engine::ensure_mqa_tok_plan(uint32_t mi, uint32_t t, uin
     const uint32_t s_cm_nv[1] = {0u};
     pbm.tpc(k_.mqa_qkv_commit, t_cm, s_cm_nv, {mqkv_loc / 128u, 1, 1, 1, 1}, 0, std::min(mqkv_loc / 128u, 24u), SobHandle{}, s_cm, 0xa, cm_h);
 
-    const auto s_ik = pbm.alloc_sob();
-    DirectTpcTensor t_ik[4] = {
-        tpc_tensor_2d(sc_.idx_ikw + uint64_t(t) * 132ull * 2ull, DType::BF16, 128u, 1u),
-        tpc_tensor_1d(w.idx_k_norm_w, DType::BF16, 128u),
-        tpc_tensor_1d(w.idx_k_norm_b, DType::BF16, 128u),
-        tpc_tensor_2d(ik_init, DType::BF16, 128u, 1u),
-    };
-    const AddrPatchHandle ik_h[4] = {AddrPatchHandle{}, AddrPatchHandle{}, AddrPatchHandle{}, entry->h_ik};
-    pbm.tpc(k_.layernorm, t_ik, s_idx_eps, {1u, 1, 1, 1, 1}, 0, 1u, s_cm, s_ik, 0xa, ik_h);
-
     const auto s_qk = pbm.alloc_sob();
     const std::array<AddrPatchHandle, 4> qk_h = {AddrPatchHandle{}, entry->h_k, AddrPatchHandle{}, AddrPatchHandle{}};
     pbm.mme(require_mme(m5_mme_mqa_attn(tp_world_, "qk", Sb)),
-            sc_.mqa_q + uint64_t(t) * uint64_t(mq_loc) * 2ull, k_init, sc_.mqa_scores_f32, s_ik, s_qk, qk_h);
+            sc_.mqa_q + uint64_t(t) * uint64_t(mq_loc) * 2ull, k_init, sc_.mqa_scores_f32, s_cm, s_qk, qk_h);
 
     const auto s_sm = pbm.alloc_sob();
     DirectTpcTensor t_sm[3] = {
@@ -837,13 +830,264 @@ M5CachedMqaTok& Mistral5Engine::ensure_mqa_tok_plan(uint32_t mi, uint32_t t, uin
     };
     pbm.tpc(k_.mqa_softmax, t_sm, s_sm_causal, {NH_loc, 1, 1, 1, 1}, 0, NH_loc, s_qk, s_sm);
 
+    // Stage 4: MME PV || TPC layernorm(ik) overlapped (disjoint engines & disjoint tensors).
     const std::array<AddrPatchHandle, 4> pv_h = {AddrPatchHandle{}, entry->h_v, AddrPatchHandle{}, AddrPatchHandle{}};
     pbm.mme(require_mme(m5_mme_mqa_attn(tp_world_, "pv", Sb)),
             sc_.mqa_probs_bf16, v_init, sc_.mqa_o + uint64_t(t) * uint64_t(mq_loc) * 2ull, s_sm, SobHandle{}, pv_h);
 
+    DirectTpcTensor t_ik[4] = {
+        tpc_tensor_2d(sc_.idx_ikw + uint64_t(t) * 132ull * 2ull, DType::BF16, 128u, 1u),
+        tpc_tensor_1d(w.idx_k_norm_w, DType::BF16, 128u),
+        tpc_tensor_1d(w.idx_k_norm_b, DType::BF16, 128u),
+        tpc_tensor_2d(ik_init, DType::BF16, 128u, 1u),
+    };
+    const AddrPatchHandle ik_h[4] = {AddrPatchHandle{}, AddrPatchHandle{}, AddrPatchHandle{}, entry->h_ik};
+    pbm.tpc(k_.layernorm, t_ik, s_idx_eps, {1u, 1, 1, 1, 1}, 0, 1u, s_sm, SobHandle{}, 0xa, ik_h);
+
     entry->plan->prepare();
     mqa_tok_cache_[key] = std::move(entry);
     return *mqa_tok_cache_[key];
+}
+
+M5CachedMqaTokPair& Mistral5Engine::ensure_mqa_tok_pair_plan(uint32_t mi, uint32_t pair_slot, uint32_t Sb) {
+    ScopedM5PlanPin pin(this, grp_bit(kGrpMqaTok));
+    if (pair_slot >= kMaxVerifyTokens / 2u) {
+        throw std::invalid_argument("mistral5: mqa_tok_pair slot out of range");
+    }
+    const uint32_t bkt = mqa_bkt_idx(Sb);
+    const size_t key = (pair_slot < 2u)
+        ? ((size_t(mi) * 2u + size_t(pair_slot)) * 4u + size_t(bkt))
+        : (size_t(9u * 2u * 4u) + size_t(mi) * size_t(kMaxVerifyTokens / 2u - 2u) + size_t(pair_slot - 2u));
+    if (mqa_tok_pair_cache_[key] && mqa_tok_pair_cache_[key]->sb == Sb) return *mqa_tok_pair_cache_[key];
+    mqa_tok_pair_cache_[key].reset();
+
+    const auto& w = mqa_layer_weights(mi);
+    const uint32_t D = cfg_.head_dim;
+    const uint32_t NH_loc = mqa_heads_loc();
+    const uint32_t mq_loc = mqa_q_loc();
+    const uint32_t mqkv_loc = mqa_qkv_loc();
+    const uint32_t s_idx_eps[1] = {f32_bits(cfg_.indexer_norm_eps)};
+    const uint32_t s_sm_causal[2] = {f32_bits(float(1.0 / std::sqrt(double(D)))), 1u};
+
+    auto entry = std::make_unique<M5CachedMqaTokPair>();
+    entry->sb = Sb;
+    entry->plan = std::make_unique<DirectPlan>(*rt_);
+    entry->plan->set_tpc_lean(true);
+    entry->plan->set_tpc_merge(true);
+    entry->plan->set_mme_merge(true);
+    if (rt_->device_tick_enabled()) {
+        entry->plan->set_prof_tag("m5_mqa_pair_m" + std::to_string(mi) + "_p" + std::to_string(pair_slot));
+    }
+    PlanBuilder pbm(*entry->plan);
+    entry->h_qkv0 = pbm.alloc_addr_patch();
+    entry->h_pos0 = pbm.alloc_addr_patch();
+    entry->h_q0   = pbm.alloc_addr_patch();
+    entry->h_k0   = pbm.alloc_addr_patch();
+    entry->h_v0   = pbm.alloc_addr_patch();
+    entry->h_ikw0 = pbm.alloc_addr_patch();
+    entry->h_ik0  = pbm.alloc_addr_patch();
+    entry->h_o0   = pbm.alloc_addr_patch();
+    entry->h_qkv1 = pbm.alloc_addr_patch();
+    entry->h_pos1 = pbm.alloc_addr_patch();
+    entry->h_q1   = pbm.alloc_addr_patch();
+    entry->h_k1   = pbm.alloc_addr_patch();
+    entry->h_v1   = pbm.alloc_addr_patch();
+    entry->h_ikw1 = pbm.alloc_addr_patch();
+    entry->h_ik1  = pbm.alloc_addr_patch();
+    entry->h_o1   = pbm.alloc_addr_patch();
+
+    const uint64_t qkv0_i = sc_.mqa_qkv;
+    const uint64_t qkv1_i = sc_.mqa_qkv + uint64_t(mqkv_loc) * 2ull;
+    const uint64_t pos0_i = sc_.pos0;
+    const uint64_t pos1_i = sc_.pos0 + 256ull;
+    const uint64_t q0_i   = sc_.mqa_q;
+    const uint64_t q1_i   = sc_.mqa_q + uint64_t(mq_loc) * 2ull;
+    const uint64_t k_i    = k_slice_addr(dummy_slot_, mi);
+    const uint64_t v_i    = v_slice_addr(dummy_slot_, mi);
+    const uint64_t ikw0_i = sc_.idx_ikw;
+    const uint64_t ikw1_i = sc_.idx_ikw + 132ull * 2ull;
+    const uint64_t ik_i   = ik_slice_addr(dummy_slot_, mi);
+    const uint64_t o0_i   = sc_.mqa_o;
+    const uint64_t o1_i   = sc_.mqa_o + uint64_t(mq_loc) * 2ull;
+
+    const uint64_t scores0 = sc_.mqa_scores_f32;
+    const uint64_t scores1 = sc_.mqa_scores_f32 + uint64_t(Sb) * uint64_t(NH_loc) * 4ull;
+    const uint64_t probs0  = sc_.mqa_probs_bf16;
+    const uint64_t probs1  = sc_.mqa_probs_bf16 + uint64_t(Sb) * uint64_t(NH_loc) * 2ull;
+
+    // Stage 1: QKV split & KV cache commit for both tokens (parallel on TP4: 12+12=24 TPCs).
+    const auto s_cm = pbm.alloc_sob();
+    const uint32_t cm_grid = mqkv_loc / 128u;
+    const uint32_t cm_tpcs = std::min(cm_grid, 24u);
+    const uint32_t cm_tpc1_start = (cm_grid <= 12u) ? cm_grid : 0u;
+    const uint32_t s_cm_nv[1] = {0u};
+    {
+        DirectTpcTensor t_cm0[5] = {
+            tpc_tensor_2d(qkv0_i, DType::BF16, mqkv_loc, 1u),
+            tpc_tensor_1d(pos0_i, DType::I32, 1u),
+            tpc_tensor_2d(q0_i, DType::BF16, mq_loc, 1u),
+            tpc_tensor_2d(k_i, DType::BF16, D, kv_cap_),
+            tpc_tensor_2d(v_i, DType::BF16, D, kv_cap_),
+        };
+        const AddrPatchHandle h0[5] = {entry->h_qkv0, entry->h_pos0, entry->h_q0, entry->h_k0, entry->h_v0};
+        pbm.tpc(k_.mqa_qkv_commit, t_cm0, s_cm_nv, {cm_grid, 1, 1, 1, 1}, 0, cm_tpcs, SobHandle{}, s_cm, 0xa, h0, {}, -1, 0u);
+
+        DirectTpcTensor t_cm1[5] = {
+            tpc_tensor_2d(qkv1_i, DType::BF16, mqkv_loc, 1u),
+            tpc_tensor_1d(pos1_i, DType::I32, 1u),
+            tpc_tensor_2d(q1_i, DType::BF16, mq_loc, 1u),
+            tpc_tensor_2d(k_i, DType::BF16, D, kv_cap_),
+            tpc_tensor_2d(v_i, DType::BF16, D, kv_cap_),
+        };
+        const AddrPatchHandle h1[5] = {entry->h_qkv1, entry->h_pos1, entry->h_q1, entry->h_k1, entry->h_v1};
+        pbm.tpc(k_.mqa_qkv_commit, t_cm1, s_cm_nv, {cm_grid, 1, 1, 1, 1}, 0, cm_tpcs, SobHandle{}, s_cm, 0xa, h1, {}, -1, cm_tpc1_start);
+    }
+
+    // Stage 2: MME QK for both tokens — true Dual-MME mme_pair when template uses engine 0 only.
+    const auto s_qk = pbm.alloc_sob();
+    const auto& qk_t = require_mme(m5_mme_mqa_attn(tp_world_, "qk", Sb));
+    const std::array<AddrPatchHandle, 4> qk_h0 = {entry->h_q0, entry->h_k0, AddrPatchHandle{}, AddrPatchHandle{}};
+    const std::array<AddrPatchHandle, 4> qk_h1 = {entry->h_q1, entry->h_k1, AddrPatchHandle{}, AddrPatchHandle{}};
+    if (qk_t.engine_mask == 1u) {
+        pbm.mme_pair(qk_t, q0_i, k_i, scores0, q1_i, k_i, scores1, s_cm, s_qk, qk_h0, qk_h1);
+    } else {
+        pbm.mme(qk_t, q0_i, k_i, scores0, s_cm, s_qk, qk_h0);
+        pbm.mme(qk_t, q1_i, k_i, scores1, SobHandle{}, s_qk, qk_h1);
+    }
+
+    // Stage 3: Causal softmax for both tokens (parallel on TP2/TP4: NH_loc <= 12).
+    const auto s_sm = pbm.alloc_sob();
+    const uint32_t sm_tpc1_start = (NH_loc <= 12u) ? NH_loc : 0u;
+    {
+        DirectTpcTensor t_sm0[3] = {
+            tpc_tensor_3d(scores0, DType::F32, Sb, NH_loc, 1u),
+            tpc_tensor_1d(pos0_i, DType::I32, 1u),
+            tpc_tensor_3d(probs0, DType::BF16, Sb, NH_loc, 1u),
+        };
+        const AddrPatchHandle h0[3] = {AddrPatchHandle{}, entry->h_pos0, AddrPatchHandle{}};
+        pbm.tpc(k_.mqa_softmax, t_sm0, s_sm_causal, {NH_loc, 1, 1, 1, 1}, 0, NH_loc, s_qk, s_sm, 0xa, h0, {}, -1, 0u);
+
+        DirectTpcTensor t_sm1[3] = {
+            tpc_tensor_3d(scores1, DType::F32, Sb, NH_loc, 1u),
+            tpc_tensor_1d(pos1_i, DType::I32, 1u),
+            tpc_tensor_3d(probs1, DType::BF16, Sb, NH_loc, 1u),
+        };
+        const AddrPatchHandle h1[3] = {AddrPatchHandle{}, entry->h_pos1, AddrPatchHandle{}};
+        pbm.tpc(k_.mqa_softmax, t_sm1, s_sm_causal, {NH_loc, 1, 1, 1, 1}, 0, NH_loc, SobHandle{}, s_sm, 0xa, h1, {}, -1, sm_tpc1_start);
+    }
+
+    // Stage 4: Dual-MME mme_pair PV (all Sb in {256..2048}) || parallel TPC layernorm(ik0, ik1).
+    const auto& pv_t = require_mme(m5_mme_mqa_attn(tp_world_, "pv", Sb));
+    const std::array<AddrPatchHandle, 4> pv_h0 = {AddrPatchHandle{}, entry->h_v0, entry->h_o0, AddrPatchHandle{}};
+    const std::array<AddrPatchHandle, 4> pv_h1 = {AddrPatchHandle{}, entry->h_v1, entry->h_o1, AddrPatchHandle{}};
+    if (pv_t.engine_mask == 1u) {
+        pbm.mme_pair(pv_t, probs0, v_i, o0_i, probs1, v_i, o1_i, s_sm, SobHandle{}, pv_h0, pv_h1);
+    } else {
+        pbm.mme(pv_t, probs0, v_i, o0_i, s_sm, SobHandle{}, pv_h0);
+        pbm.mme(pv_t, probs1, v_i, o1_i, SobHandle{}, SobHandle{}, pv_h1);
+    }
+    {
+        DirectTpcTensor t_ik0[4] = {
+            tpc_tensor_2d(ikw0_i, DType::BF16, 128u, 1u),
+            tpc_tensor_1d(w.idx_k_norm_w, DType::BF16, 128u),
+            tpc_tensor_1d(w.idx_k_norm_b, DType::BF16, 128u),
+            tpc_tensor_2d(ik_i, DType::BF16, 128u, 1u),
+        };
+        const AddrPatchHandle h0[4] = {entry->h_ikw0, AddrPatchHandle{}, AddrPatchHandle{}, entry->h_ik0};
+        pbm.tpc(k_.layernorm, t_ik0, s_idx_eps, {1u, 1, 1, 1, 1}, 0, 1u, s_sm, SobHandle{}, 0xa, h0, {}, -1, 0u);
+
+        DirectTpcTensor t_ik1[4] = {
+            tpc_tensor_2d(ikw1_i, DType::BF16, 128u, 1u),
+            tpc_tensor_1d(w.idx_k_norm_w, DType::BF16, 128u),
+            tpc_tensor_1d(w.idx_k_norm_b, DType::BF16, 128u),
+            tpc_tensor_2d(ik_i, DType::BF16, 128u, 1u),
+        };
+        const AddrPatchHandle h1[4] = {entry->h_ikw1, AddrPatchHandle{}, AddrPatchHandle{}, entry->h_ik1};
+        pbm.tpc(k_.layernorm, t_ik1, s_idx_eps, {1u, 1, 1, 1, 1}, 0, 1u, SobHandle{}, SobHandle{}, 0xa, h1, {}, -1, 1u);
+    }
+
+    entry->plan->prepare();
+    mqa_tok_pair_cache_[key] = std::move(entry);
+    return *mqa_tok_pair_cache_[key];
+}
+
+void Mistral5Engine::emit_mqa_tok_range(uint32_t mi,
+                                        uint32_t t_begin, uint32_t t_end,
+                                        std::span<const uint32_t> slots_arr,
+                                        std::span<const uint32_t> pos_arr,
+                                        uint32_t& pair_slot,
+                                        std::vector<DirectPlan*>& cur_seg,
+                                        std::vector<TpSegment>& segs) {
+    const uint32_t mq_loc = mqa_q_loc();
+    const uint32_t mqkv_loc = mqa_qkv_loc();
+    std::array<uint8_t, kMaxVerifyTokens> done{};
+    for (uint32_t t0 = t_begin; t0 < t_end; ++t0) {
+        if (done[t0]) continue;
+        const uint32_t sl0 = slots_arr[t0];
+        const uint32_t p0 = pos_arr[t0];
+        const uint32_t avail0 = p0 + 1u;
+        if (avail0 > cfg_.index_topk) {
+            done[t0] = 1u;
+            emit_mqa_tok_dsa(sl0, mi, t0, p0, cur_seg, segs);
+            continue;
+        }
+        const uint32_t Sb = mqa_kv_bucket(avail0);
+        uint32_t pair_t1 = t_end;
+        if (sl0 != dummy_slot_ && pair_slot < kMaxVerifyTokens / 2u) {
+            for (uint32_t t1 = t0 + 1u; t1 < t_end; ++t1) {
+                if (done[t1]) continue;
+                const uint32_t sl1 = slots_arr[t1];
+                const uint32_t p1 = pos_arr[t1];
+                if (sl1 == dummy_slot_) continue;
+                bool blocked = false;
+                for (uint32_t k = t0 + 1u; k < t1; ++k) {
+                    if (!done[k] && slots_arr[k] == sl1) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (blocked) continue;
+                const uint32_t avail1 = p1 + 1u;
+                if (avail1 <= cfg_.index_topk && mqa_kv_bucket(avail1) == Sb &&
+                    (sl0 != sl1 || p0 != p1)) {
+                    pair_t1 = t1;
+                    break;
+                }
+            }
+        }
+        if (pair_t1 < t_end) {
+            const uint32_t t1 = pair_t1;
+            const uint32_t sl1 = slots_arr[t1];
+            const uint32_t p1 = pos_arr[t1];
+            done[t0] = 1u;
+            done[t1] = 1u;
+            auto& pp = ensure_mqa_tok_pair_plan(mi, pair_slot++, Sb);
+            patch_addr(*pp.plan, pp.h_qkv0, sc_.mqa_qkv + uint64_t(t0) * uint64_t(mqkv_loc) * 2ull);
+            patch_addr(*pp.plan, pp.h_pos0, sc_.pos0 + uint64_t(t0) * 256ull);
+            patch_addr(*pp.plan, pp.h_q0,   sc_.mqa_q + uint64_t(t0) * uint64_t(mq_loc) * 2ull);
+            patch_addr(*pp.plan, pp.h_k0,   k_slice_addr(sl0, mi));
+            patch_addr(*pp.plan, pp.h_v0,   v_slice_addr(sl0, mi));
+            patch_addr(*pp.plan, pp.h_ikw0, sc_.idx_ikw + uint64_t(t0) * 132ull * 2ull);
+            patch_addr(*pp.plan, pp.h_ik0,  ik_slice_addr(sl0, mi) + uint64_t(p0) * 128ull * 2ull);
+            patch_addr(*pp.plan, pp.h_o0,   sc_.mqa_o + uint64_t(t0) * uint64_t(mq_loc) * 2ull);
+            patch_addr(*pp.plan, pp.h_qkv1, sc_.mqa_qkv + uint64_t(t1) * uint64_t(mqkv_loc) * 2ull);
+            patch_addr(*pp.plan, pp.h_pos1, sc_.pos0 + uint64_t(t1) * 256ull);
+            patch_addr(*pp.plan, pp.h_q1,   sc_.mqa_q + uint64_t(t1) * uint64_t(mq_loc) * 2ull);
+            patch_addr(*pp.plan, pp.h_k1,   k_slice_addr(sl1, mi));
+            patch_addr(*pp.plan, pp.h_v1,   v_slice_addr(sl1, mi));
+            patch_addr(*pp.plan, pp.h_ikw1, sc_.idx_ikw + uint64_t(t1) * 132ull * 2ull);
+            patch_addr(*pp.plan, pp.h_ik1,  ik_slice_addr(sl1, mi) + uint64_t(p1) * 128ull * 2ull);
+            patch_addr(*pp.plan, pp.h_o1,   sc_.mqa_o + uint64_t(t1) * uint64_t(mq_loc) * 2ull);
+            cur_seg.push_back(pp.plan.get());
+        } else {
+            done[t0] = 1u;
+            auto& mp = ensure_mqa_tok_plan(mi, t0, Sb);
+            patch_addr(*mp.plan, mp.h_k, k_slice_addr(sl0, mi));
+            patch_addr(*mp.plan, mp.h_v, v_slice_addr(sl0, mi));
+            patch_addr(*mp.plan, mp.h_ik, ik_slice_addr(sl0, mi) + uint64_t(p0) * 128ull * 2ull);
+            cur_seg.push_back(mp.plan.get());
+        }
+    }
 }
 
 void Mistral5Engine::emit_mqa_tok_dsa(uint32_t sl, uint32_t mi, uint32_t t, uint32_t pos,
@@ -949,57 +1193,101 @@ void Mistral5Engine::emit_mqa_tok_dsa(uint32_t sl, uint32_t mi, uint32_t t, uint
         const std::array<AddrPatchHandle, 4> wq_h = {AddrPatchHandle{}, entry.h_wq, AddrPatchHandle{}, AddrPatchHandle{}};
         pbm->mme(require_mme("m5_t1_idx_wq"), sc_.idx_q_in, w.idx_wq, sc_.idx_iq, s_qin, s_iq, wq_h);
 
-        uint32_t off_k = 0;
-        uint32_t mme_in_plan = 1u;  // m5_t1_idx_wq already emitted in plan 0
+        const auto pp_d1 = compute_m5_idx_sram_pingpong(rt_->sram_base(), rt_->sram_usable(), sc_.idx_raw_f32);
+        std::vector<uint32_t> chunk_offs(chunks.size(), 0u);
+        uint32_t off_k_acc = 0u;
+        for (size_t ci = 0; ci < chunks.size(); ++ci) { chunk_offs[ci] = off_k_acc; off_k_acc += chunks[ci]; }
+        const uint32_t kMaxD1PpChunks = 14u;
         SobHandle s_cur = s_iq;
-        AddrPatchHandle cur_h_ikw{};
-        AddrPatchHandle cur_h_pos{};
-        for (size_t ci = 0; ci < chunks.size(); ++ci) {
-            const uint32_t csz = chunks[ci];
-            if (!cur_h_ikw.valid()) {
-                cur_h_ikw = pbm->alloc_addr_patch();
-                cur_h_pos = pbm->alloc_addr_patch();
-            }
-            const auto h_c = pbm->alloc_addr_patch();
-            entry.h_ik_chunks.push_back(h_c);
-            entry.h_ik_plan_idx.push_back(entry.plans.size());
-            const auto s_raw = pbm->alloc_sob();
-            const std::array<AddrPatchHandle, 4> sc_h = {AddrPatchHandle{}, h_c, AddrPatchHandle{}, AddrPatchHandle{}};
-            pbm->mme(require_mme("m5_d1_idx_sc_" + std::to_string(csz)),
-                     sc_.idx_iq, ik_base + uint64_t(off_k) * 128ull * 2ull,
-                     sc_.idx_raw_f32, s_cur, s_raw, sc_h);
-            ++mme_in_plan;
-            const bool split_after = (mme_in_plan >= 16u);
-            const SobHandle s_sc = split_after ? SobHandle{} : pbm->alloc_sob();
-            const uint32_t s_idx_p[2] = {f32_bits(idx_ws), off_k};
-            DirectTpcTensor t_is[5] = {
-                tpc_tensor_3d(sc_.idx_raw_f32, DType::F32, csz, cfg_.index_heads, 1u),
-                tpc_tensor_2d(sc_.idx_ikw + uint64_t(t) * 132ull * 2ull, DType::BF16, 132u, 1u),
-                tpc_tensor_1d(p_tok_addr, DType::I32, 1u),
-                tpc_tensor_2d(sc_.idx_sc_u16 + uint64_t(off_k) * 2ull, DType::I16, csz, 1u),
-                tpc_tensor_2d(sc_.idx_tile_max_u16 + uint64_t(off_k / 128u) * 2ull, DType::I16, csz / 128u, 1u),
-            };
-            const AddrPatchHandle ish[5] = {AddrPatchHandle{}, cur_h_ikw, cur_h_pos, AddrPatchHandle{}, AddrPatchHandle{}};
-            pbm->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 1, 1, 1, 1}, 0, 24u, s_raw, s_sc, 0xa, ish);
-            off_k += csz;
-            if (split_after) {
-                entry.h_ikw_plan.push_back(cur_h_ikw);
-                entry.h_pos_plan.push_back(cur_h_pos);
+        for (size_t c_begin = 0; c_begin < chunks.size(); c_begin += kMaxD1PpChunks) {
+            const uint32_t m = uint32_t(std::min<size_t>(kMaxD1PpChunks, chunks.size() - c_begin));
+            const bool is_first = (c_begin == 0u);
+            const bool is_last = (c_begin + m == chunks.size());
+            const SobHandle s_init = is_first ? s_cur : SobHandle{};
+            if (!is_first) {
                 pbm.reset();
                 sp->prepare();
                 entry.plans.push_back(std::move(sp));
                 sp = std::make_unique<DirectPlan>(*rt_);
                 pbm = std::make_unique<PlanBuilder>(*sp);
-                cur_h_ikw = AddrPatchHandle{};
-                cur_h_pos = AddrPatchHandle{};
-                s_cur = SobHandle{};
-                mme_in_plan = 0u;
+            }
+            const auto cur_h_ikw = pbm->alloc_addr_patch();
+            const auto cur_h_pos = pbm->alloc_addr_patch();
+            entry.h_ikw_plan.push_back(cur_h_ikw);
+            entry.h_pos_plan.push_back(cur_h_pos);
+            if (pp_d1.enabled && m >= 2u) {
+                const SobHandle sob_m[2] = {pbm->alloc_sob(), pbm->alloc_sob()};
+                const SobHandle sob_r[2] = {
+                    (m > 2u) ? pbm->alloc_sob() : SobHandle{},
+                    (m > 3u) ? pbm->alloc_sob() : SobHandle{},
+                };
+                const SobHandle s_done = is_last ? pbm->alloc_sob() : SobHandle{};
+                auto emit_m = [&](uint32_t w_i) {
+                    const uint32_t bi = w_i & 1u;
+                    const int fb = (bi == 0u) ? 3 : 2;
+                    const uint32_t csz = chunks[c_begin + w_i];
+                    const uint32_t ok = chunk_offs[c_begin + w_i];
+                    const auto h_c = pbm->alloc_addr_patch();
+                    entry.h_ik_chunks.push_back(h_c);
+                    entry.h_ik_plan_idx.push_back(entry.plans.size());
+                    const std::array<AddrPatchHandle, 4> sc_h = {AddrPatchHandle{}, h_c, AddrPatchHandle{}, AddrPatchHandle{}};
+                    pbm->mme(require_mme("m5_d1_idx_sc_" + std::to_string(csz)),
+                             sc_.idx_iq, ik_base + uint64_t(ok) * 128ull * 2ull,
+                             pp_d1.buf[bi], (w_i < 2u) ? s_init : sob_r[bi], sob_m[bi], sc_h, 0u, fb);
+                };
+                auto emit_t = [&](uint32_t w_i) {
+                    const uint32_t bi = w_i & 1u;
+                    const int fb = (bi == 0u) ? 3 : 2;
+                    const uint32_t csz = chunks[c_begin + w_i];
+                    const uint32_t ok = chunk_offs[c_begin + w_i];
+                    const uint32_t s_idx_p[2] = {f32_bits(idx_ws), ok};
+                    DirectTpcTensor t_is[5] = {
+                        tpc_tensor_3d(pp_d1.buf[bi], DType::F32, csz, cfg_.index_heads, 1u),
+                        tpc_tensor_2d(sc_.idx_ikw + uint64_t(t) * 132ull * 2ull, DType::BF16, 132u, 1u),
+                        tpc_tensor_1d(p_tok_addr, DType::I32, 1u),
+                        tpc_tensor_2d(sc_.idx_sc_u16 + uint64_t(ok) * 2ull, DType::I16, csz, 1u),
+                        tpc_tensor_2d(sc_.idx_tile_max_u16 + uint64_t(ok / 128u) * 2ull, DType::I16, csz / 128u, 1u),
+                    };
+                    const AddrPatchHandle ish[5] = {AddrPatchHandle{}, cur_h_ikw, cur_h_pos, AddrPatchHandle{}, AddrPatchHandle{}};
+                    pbm->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 1, 1, 1, 1}, 0, 24u,
+                             sob_m[bi], (w_i + 2u < m) ? sob_r[bi] : s_done, 0xa, ish, {}, fb);
+                };
+                emit_m(0u);
+                for (uint32_t w_i = 0u; w_i < m; ++w_i) {
+                    if (w_i + 1u < m) emit_m(w_i + 1u);
+                    emit_t(w_i);
+                }
+                s_cur = s_done;
             } else {
-                s_cur = s_sc;
+                SobHandle sc_l = s_init;
+                for (uint32_t w_i = 0u; w_i < m; ++w_i) {
+                    const uint32_t csz = chunks[c_begin + w_i];
+                    const uint32_t ok = chunk_offs[c_begin + w_i];
+                    const uint64_t raw_buf = pp_d1.enabled ? pp_d1.buf[0] : sc_.idx_raw_f32;
+                    const auto h_c = pbm->alloc_addr_patch();
+                    entry.h_ik_chunks.push_back(h_c);
+                    entry.h_ik_plan_idx.push_back(entry.plans.size());
+                    const auto s_raw = pbm->alloc_sob();
+                    const std::array<AddrPatchHandle, 4> sc_h = {AddrPatchHandle{}, h_c, AddrPatchHandle{}, AddrPatchHandle{}};
+                    pbm->mme(require_mme("m5_d1_idx_sc_" + std::to_string(csz)),
+                             sc_.idx_iq, ik_base + uint64_t(ok) * 128ull * 2ull,
+                             raw_buf, sc_l, s_raw, sc_h);
+                    const SobHandle s_sc = (is_last || w_i + 1u < m) ? pbm->alloc_sob() : SobHandle{};
+                    const uint32_t s_idx_p[2] = {f32_bits(idx_ws), ok};
+                    DirectTpcTensor t_is[5] = {
+                        tpc_tensor_3d(raw_buf, DType::F32, csz, cfg_.index_heads, 1u),
+                        tpc_tensor_2d(sc_.idx_ikw + uint64_t(t) * 132ull * 2ull, DType::BF16, 132u, 1u),
+                        tpc_tensor_1d(p_tok_addr, DType::I32, 1u),
+                        tpc_tensor_2d(sc_.idx_sc_u16 + uint64_t(ok) * 2ull, DType::I16, csz, 1u),
+                        tpc_tensor_2d(sc_.idx_tile_max_u16 + uint64_t(ok / 128u) * 2ull, DType::I16, csz / 128u, 1u),
+                    };
+                    const AddrPatchHandle ish[5] = {AddrPatchHandle{}, cur_h_ikw, cur_h_pos, AddrPatchHandle{}, AddrPatchHandle{}};
+                    pbm->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 1, 1, 1, 1}, 0, 24u, s_raw, s_sc, 0xa, ish);
+                    sc_l = s_sc;
+                }
+                s_cur = sc_l;
             }
         }
-        entry.h_ikw_plan.push_back(cur_h_ikw);
-        entry.h_pos_plan.push_back(cur_h_pos);
 
         // 24-TPC Decode Top-2048: 4x VPU radix (lo -> hist -> lo -> hist -> lo) -> bm -> emit
         SobHandle s_tk_prev = s_cur;
@@ -1140,7 +1428,8 @@ void Mistral5Engine::emit_mqa_verify4_dsa(uint32_t sl, uint32_t mi, uint32_t t_b
     const uint32_t mq_loc = mqa_q_loc();
     const uint32_t mqkv_loc = mqa_qkv_loc();
     const uint32_t avail_last = pos0 + 4u;
-    const auto chunks = idx_chunks_for(avail_last);
+    const auto pp_t4 = compute_m5_idx_sram_pingpong(rt_->sram_base(), rt_->sram_usable(), sc_.idx_raw_f32);
+    const auto chunks = pp_t4.enabled ? m5_idx_chunks_capped(avail_last, 32768u) : idx_chunks_for(avail_last);
     uint32_t S_total = 0;
     for (uint32_t csz : chunks) S_total += csz;
 
@@ -1234,71 +1523,103 @@ void Mistral5Engine::emit_mqa_verify4_dsa(uint32_t sl, uint32_t mi, uint32_t t_b
         const std::array<AddrPatchHandle, 4> wq_h = {AddrPatchHandle{}, entry.h_wq, AddrPatchHandle{}, AddrPatchHandle{}};
         pbm->mme(require_mme("m5_t4_idx_wq"), sc_.idx_q_in, w.idx_wq, sc_.idx_iq, s_qin, s_iq, wq_h);
 
-        uint32_t off_k = 0;
-        uint32_t mme_in_plan = 1u;  // m5_t4_idx_wq already emitted in plan 0
+        std::vector<uint32_t> chunk_offs(chunks.size(), 0u);
+        uint32_t off_k_acc = 0u;
+        for (size_t ci = 0; ci < chunks.size(); ++ci) { chunk_offs[ci] = off_k_acc; off_k_acc += chunks[ci]; }
+        const uint32_t kMaxT4PpChunks = 12u;
         SobHandle s_cur = s_iq;
-        AddrPatchHandle cur_h_ikw{};
-        AddrPatchHandle cur_h_pos{};
-        for (size_t ci = 0; ci < chunks.size(); ++ci) {
-            const uint32_t csz = chunks[ci];
-            if (!cur_h_ikw.valid()) {
-                cur_h_ikw = pbm->alloc_addr_patch();
-                cur_h_pos = pbm->alloc_addr_patch();
-            }
-            const auto h_c = pbm->alloc_addr_patch();
-            entry.h_ik_chunks.push_back(h_c);
-            entry.h_ik_plan_idx.push_back(entry.plans.size());
-            const auto s_raw = pbm->alloc_sob();
-            const std::array<AddrPatchHandle, 4> sc_h = {AddrPatchHandle{}, h_c, AddrPatchHandle{}, AddrPatchHandle{}};
-            pbm->mme(require_mme("m5_t4_idx_sc_" + std::to_string(csz)),
-                     sc_.idx_iq, ik_base + uint64_t(off_k) * 128ull * 2ull,
-                     sc_.idx_raw_f32, s_cur, s_raw, sc_h);
-            ++mme_in_plan;
-            const bool split_after = (mme_in_plan >= 16u);
-            const SobHandle s_sc = split_after ? SobHandle{} : pbm->alloc_sob();
-            const uint32_t s_idx_p[2] = {f32_bits(idx_ws), off_k};
-            DirectTpcTensor t_is[5] = {
-                tpc_tensor_3d(sc_.idx_raw_f32, DType::F32, csz, cfg_.index_heads, 4u),
-                tpc_tensor_2d(sc_.idx_ikw + uint64_t(t_base) * 132ull * 2ull, DType::BF16, 132u, 4u),
-                tpc_tensor_1d(p_tok_addr, DType::I32, 1u),
-                tpc_tensor_strided(sc_.idx_sc_u16 + uint64_t(off_k) * 2ull, DType::I16, 2,
-                                   {csz, 4u, 1, 1, 1}, {1u, S_total, 0, 0, 0}),
-                tpc_tensor_strided(sc_.idx_tile_max_u16 + uint64_t(off_k / 128u) * 2ull, DType::I16, 2,
-                                   {csz / 128u, 4u, 1, 1, 1}, {1u, S_total / 128u, 0, 0, 0}),
-            };
-            const AddrPatchHandle ish[5] = {AddrPatchHandle{}, cur_h_ikw, cur_h_pos, AddrPatchHandle{}, AddrPatchHandle{}};
-            pbm->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 4u, 1, 1, 1}, 0, 24u, s_raw, s_sc, 0xa, ish);
-            off_k += csz;
-            if (split_after) {
-                entry.h_ikw_plan.push_back(cur_h_ikw);
-                entry.h_pos_plan.push_back(cur_h_pos);
+        for (size_t c_begin = 0; c_begin < chunks.size(); c_begin += kMaxT4PpChunks) {
+            const uint32_t m = uint32_t(std::min<size_t>(kMaxT4PpChunks, chunks.size() - c_begin));
+            const bool is_first = (c_begin == 0u);
+            const bool is_last = (c_begin + m == chunks.size());
+            const SobHandle s_init = is_first ? s_cur : SobHandle{};
+            if (!is_first) {
                 pbm.reset();
                 sp->prepare();
                 entry.plans.push_back(std::move(sp));
                 sp = std::make_unique<DirectPlan>(*rt_);
                 pbm = std::make_unique<PlanBuilder>(*sp);
-                cur_h_ikw = AddrPatchHandle{};
-                cur_h_pos = AddrPatchHandle{};
-                s_cur = SobHandle{};
-                mme_in_plan = 0u;
-            } else {
-                s_cur = s_sc;
             }
-        }
-        entry.h_ikw_plan.push_back(cur_h_ikw);
-        entry.h_pos_plan.push_back(cur_h_pos);
-
-        // Tail: 1 batched QK + 1 batched PV (Wave V2.1b, 2 MMEs). Keep the conservative 8-MME
-        // split guard so the trailing plan still has headroom for the tail activations.
-        if (mme_in_plan + 8u > 16u) {
-            pbm.reset();
-            sp->prepare();
-            entry.plans.push_back(std::move(sp));
-            sp = std::make_unique<DirectPlan>(*rt_);
-            pbm = std::make_unique<PlanBuilder>(*sp);
-            entry.h_ikw_plan.push_back(AddrPatchHandle{});
-            entry.h_pos_plan.push_back(AddrPatchHandle{});
-            s_cur = SobHandle{};
+            const auto cur_h_ikw = pbm->alloc_addr_patch();
+            const auto cur_h_pos = pbm->alloc_addr_patch();
+            entry.h_ikw_plan.push_back(cur_h_ikw);
+            entry.h_pos_plan.push_back(cur_h_pos);
+            if (pp_t4.enabled && m >= 2u) {
+                const SobHandle sob_m[2] = {pbm->alloc_sob(), pbm->alloc_sob()};
+                const SobHandle sob_r[2] = {
+                    (m > 2u) ? pbm->alloc_sob() : SobHandle{},
+                    (m > 3u) ? pbm->alloc_sob() : SobHandle{},
+                };
+                const SobHandle s_done = is_last ? pbm->alloc_sob() : SobHandle{};
+                auto emit_m = [&](uint32_t w_i) {
+                    const uint32_t bi = w_i & 1u;
+                    const int fb = (bi == 0u) ? 3 : 2;
+                    const uint32_t csz = chunks[c_begin + w_i];
+                    const uint32_t ok = chunk_offs[c_begin + w_i];
+                    const auto h_c = pbm->alloc_addr_patch();
+                    entry.h_ik_chunks.push_back(h_c);
+                    entry.h_ik_plan_idx.push_back(entry.plans.size());
+                    const std::array<AddrPatchHandle, 4> sc_h = {AddrPatchHandle{}, h_c, AddrPatchHandle{}, AddrPatchHandle{}};
+                    pbm->mme(require_mme("m5_t4_idx_sc_" + std::to_string(csz)),
+                             sc_.idx_iq, ik_base + uint64_t(ok) * 128ull * 2ull,
+                             pp_t4.buf[bi], (w_i < 2u) ? s_init : sob_r[bi], sob_m[bi], sc_h, 0u, fb);
+                };
+                auto emit_t = [&](uint32_t w_i) {
+                    const uint32_t bi = w_i & 1u;
+                    const int fb = (bi == 0u) ? 3 : 2;
+                    const uint32_t csz = chunks[c_begin + w_i];
+                    const uint32_t ok = chunk_offs[c_begin + w_i];
+                    const uint32_t s_idx_p[2] = {f32_bits(idx_ws), ok};
+                    DirectTpcTensor t_is[5] = {
+                        tpc_tensor_3d(pp_t4.buf[bi], DType::F32, csz, cfg_.index_heads, 4u),
+                        tpc_tensor_2d(sc_.idx_ikw + uint64_t(t_base) * 132ull * 2ull, DType::BF16, 132u, 4u),
+                        tpc_tensor_1d(p_tok_addr, DType::I32, 1u),
+                        tpc_tensor_strided(sc_.idx_sc_u16 + uint64_t(ok) * 2ull, DType::I16, 2,
+                                           {csz, 4u, 1, 1, 1}, {1u, S_total, 0, 0, 0}),
+                        tpc_tensor_strided(sc_.idx_tile_max_u16 + uint64_t(ok / 128u) * 2ull, DType::I16, 2,
+                                           {csz / 128u, 4u, 1, 1, 1}, {1u, S_total / 128u, 0, 0, 0}),
+                    };
+                    const AddrPatchHandle ish[5] = {AddrPatchHandle{}, cur_h_ikw, cur_h_pos, AddrPatchHandle{}, AddrPatchHandle{}};
+                    pbm->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 4u, 1, 1, 1}, 0, 24u,
+                             sob_m[bi], (w_i + 2u < m) ? sob_r[bi] : s_done, 0xa, ish, {}, fb);
+                };
+                emit_m(0u);
+                for (uint32_t w_i = 0u; w_i < m; ++w_i) {
+                    if (w_i + 1u < m) emit_m(w_i + 1u);
+                    emit_t(w_i);
+                }
+                s_cur = s_done;
+            } else {
+                SobHandle sc_l = s_init;
+                for (uint32_t w_i = 0u; w_i < m; ++w_i) {
+                    const uint32_t csz = chunks[c_begin + w_i];
+                    const uint32_t ok = chunk_offs[c_begin + w_i];
+                    const uint64_t raw_buf = pp_t4.enabled ? pp_t4.buf[0] : sc_.idx_raw_f32;
+                    const auto h_c = pbm->alloc_addr_patch();
+                    entry.h_ik_chunks.push_back(h_c);
+                    entry.h_ik_plan_idx.push_back(entry.plans.size());
+                    const auto s_raw = pbm->alloc_sob();
+                    const std::array<AddrPatchHandle, 4> sc_h = {AddrPatchHandle{}, h_c, AddrPatchHandle{}, AddrPatchHandle{}};
+                    pbm->mme(require_mme("m5_t4_idx_sc_" + std::to_string(csz)),
+                             sc_.idx_iq, ik_base + uint64_t(ok) * 128ull * 2ull,
+                             raw_buf, sc_l, s_raw, sc_h);
+                    const SobHandle s_sc = (is_last || w_i + 1u < m) ? pbm->alloc_sob() : SobHandle{};
+                    const uint32_t s_idx_p[2] = {f32_bits(idx_ws), ok};
+                    DirectTpcTensor t_is[5] = {
+                        tpc_tensor_3d(raw_buf, DType::F32, csz, cfg_.index_heads, 4u),
+                        tpc_tensor_2d(sc_.idx_ikw + uint64_t(t_base) * 132ull * 2ull, DType::BF16, 132u, 4u),
+                        tpc_tensor_1d(p_tok_addr, DType::I32, 1u),
+                        tpc_tensor_strided(sc_.idx_sc_u16 + uint64_t(ok) * 2ull, DType::I16, 2,
+                                           {csz, 4u, 1, 1, 1}, {1u, S_total, 0, 0, 0}),
+                        tpc_tensor_strided(sc_.idx_tile_max_u16 + uint64_t(ok / 128u) * 2ull, DType::I16, 2,
+                                           {csz / 128u, 4u, 1, 1, 1}, {1u, S_total / 128u, 0, 0, 0}),
+                    };
+                    const AddrPatchHandle ish[5] = {AddrPatchHandle{}, cur_h_ikw, cur_h_pos, AddrPatchHandle{}, AddrPatchHandle{}};
+                    pbm->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 4u, 1, 1, 1}, 0, 24u, s_raw, s_sc, 0xa, ish);
+                    sc_l = s_sc;
+                }
+                s_cur = sc_l;
+            }
         }
 
         // Batched T=4, W=6 pure-VPU top-2048: 4x radix (lo -> hist -> lo -> hist -> lo) -> bm -> emit
@@ -1491,20 +1812,8 @@ void Mistral5Engine::run_cached_decode(std::span<const uint32_t> slots_pad,
         cur_seg.push_back(cc.pre_plans[b].get());
         if (cfg_.mixer_types[b] == M5MixerKind::SparseMQA) {
             const uint32_t mi = uint32_t(mqa_idx_[b]);
-            for (uint32_t t = 0; t < T; ++t) {
-                const uint32_t sl = slots_pad[t];
-                const uint32_t p = pos_vals[t];
-                const uint32_t avail = p + 1u;
-                if (avail <= cfg_.index_topk) {
-                    auto& mp = ensure_mqa_tok_plan(mi, t, mqa_kv_bucket(avail));
-                    patch_addr(*mp.plan, mp.h_k, k_slice_addr(sl, mi));
-                    patch_addr(*mp.plan, mp.h_v, v_slice_addr(sl, mi));
-                    patch_addr(*mp.plan, mp.h_ik, ik_slice_addr(sl, mi) + uint64_t(p) * 128ull * 2ull);
-                    cur_seg.push_back(mp.plan.get());
-                } else {
-                    emit_mqa_tok_dsa(sl, mi, t, p, cur_seg, segs);
-                }
-            }
+            uint32_t pair_slot = 0u;
+            emit_mqa_tok_range(mi, 0u, T, slots_pad, std::span<const uint32_t>(pos_vals.data(), T), pair_slot, cur_seg, segs);
         }
         cur_seg.push_back(cc.post_mix_plans[b].get());
         if (is_tp) {

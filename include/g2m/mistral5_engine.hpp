@@ -351,6 +351,7 @@ struct M5GdpPatchSet;
 struct M5CachedDecodeChain;
 struct M5CachedMtpChain;
 struct M5CachedMqaTok;
+struct M5CachedMqaTokPair;
 struct M5CachedDsaTok;
 struct M5CachedDsaVerify4;
 struct M5CachedDensePf32;
@@ -620,6 +621,14 @@ private:
     M5CachedDecodeChain& ensure_verify_chain(uint32_t B, uint32_t k_steps = 4u);
     M5CachedMtpChain& ensure_mtp_chain(uint32_t T);
     M5CachedMqaTok& ensure_mqa_tok_plan(uint32_t mi, uint32_t t, uint32_t Sb);
+    M5CachedMqaTokPair& ensure_mqa_tok_pair_plan(uint32_t mi, uint32_t pair_slot, uint32_t Sb);
+    void emit_mqa_tok_range(uint32_t mi,
+                            uint32_t t_begin, uint32_t t_end,
+                            std::span<const uint32_t> slots_arr,
+                            std::span<const uint32_t> pos_arr,
+                            uint32_t& pair_slot,
+                            std::vector<DirectPlan*>& cur_seg,
+                            std::vector<TpSegment>& segs);
     void emit_mqa_tok_dsa(uint32_t sl, uint32_t mi, uint32_t t, uint32_t pos,
                           std::vector<DirectPlan*>& cur_seg, std::vector<TpSegment>& segs);
     void emit_mqa_verify4_dsa(uint32_t sl, uint32_t mi, uint32_t t_base, uint32_t pos0,
@@ -744,6 +753,7 @@ private:
     std::unique_ptr<M5CachedDecodeChain> verify_large_chain_; // B in {4,5} (T=16/20), single-slot evicting
     std::array<std::unique_ptr<M5CachedMtpChain>, 4> mtp_chains_;
     std::array<std::unique_ptr<M5CachedMqaTok>, 9 * 4 * 4 + 9 * (kMaxVerifyTokens - 4)> mqa_tok_cache_;
+    std::array<std::unique_ptr<M5CachedMqaTokPair>, 9 * 2 * 4 + 9 * (kMaxVerifyTokens / 2 - 2)> mqa_tok_pair_cache_;
     std::unique_ptr<M5CachedDsaTok> dsa_tok_shared_;
     std::unique_ptr<M5CachedDsaVerify4> dsa_verify4_shared_;
     std::array<std::unique_ptr<M5CachedPrefillChain>, 4> prefill_chains_;  // [0]=128, [1]=512, [2]=2048, [3]=4096
@@ -951,6 +961,14 @@ struct M5CachedMqaTok {
     AddrPatchHandle h_ik{};
 };
 
+// G6-A: 2-token paired dense MQA plan (Dual-MME mme_pair QK/PV + overlapped TPC layernorm).
+struct M5CachedMqaTokPair {
+    uint32_t sb = 0;
+    std::unique_ptr<DirectPlan> plan;
+    AddrPatchHandle h_qkv0{}, h_pos0{}, h_q0{}, h_k0{}, h_v0{}, h_ikw0{}, h_ik0{}, h_o0{};
+    AddrPatchHandle h_qkv1{}, h_pos1{}, h_q1{}, h_k1{}, h_v1{}, h_ikw1{}, h_ik1{}, h_o1{};
+};
+
 struct M5CachedDsaTok {
     uint32_t chunks_sig = 0;
     std::vector<std::unique_ptr<DirectPlan>> plans;
@@ -999,9 +1017,11 @@ struct M5CachedDensePf32 {
 
 struct M5CachedDsaPf32 {
     uint32_t s_total = 0;
+    bool hoisted_iq = false;
     std::vector<std::unique_ptr<DirectPlan>> score_plans;
     AddrPatchHandle h_x_attn{};
     AddrPatchHandle h_qn_w{}, h_qn_b{}, h_wq{};
+    std::vector<AddrPatchHandle> h_iq_plan;
     std::vector<AddrPatchHandle> h_ikw_plan;
     std::vector<AddrPatchHandle> h_pos_plan;
     std::vector<AddrPatchHandle> h_ik_chunks;
@@ -1058,6 +1078,10 @@ struct M5PfMqaCommitPlan {
     AddrPatchHandle h_k{}, h_v{}, h_ik_nw{}, h_ik_nb{}, h_ik_dst{};
     SrfPatchHandle h_n_valid{};
 };
+struct M5PfMqaIdxIqPlan {
+    std::unique_ptr<DirectPlan> plan;
+    AddrPatchHandle h_qn_w{}, h_qn_b{}, h_wq{};
+};
 struct M5PfMqaWoPlan {
     std::unique_ptr<DirectPlan> plan;
     AddrPatchHandle h_wo{};
@@ -1101,6 +1125,7 @@ struct M5CachedPrefillChain {
     std::array<M5PfGdpPostPlan, 2> gdp_post;                 // [slot]
     std::array<M5PfMqaPrePlan, 2> mqa_pre;                   // [is_moe]
     M5PfMqaCommitPlan mqa_commit;
+    M5PfMqaIdxIqPlan mqa_idx_iq;
     M5PfMqaWoPlan mqa_wo;
     std::array<M5PfWideWritePlan, 2> mix_post_ar;            // [slot] TP>1
     std::array<M5PfDenseFfnPlan, 2> dense_ffn;               // [slot]

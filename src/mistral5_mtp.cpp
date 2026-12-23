@@ -497,19 +497,9 @@ void Mistral5Engine::run_cached_mtp_batch(std::span<const uint32_t> slots_pad,
     std::vector<DirectPlan*> cur_seg;
     std::vector<TpSegment> segs;
     cur_seg.push_back(mc.pre_plan.get());
-    for (uint32_t t = 0; t < T; ++t) {
-        const uint32_t sl = slots_pad[t];
-        const uint32_t p = pos_pad[t];
-        const uint32_t avail = p + 1u;
-        if (avail <= cfg_.index_topk) {
-            auto& mp = ensure_mqa_tok_plan(mtp_mi, t, mqa_kv_bucket(avail));
-            patch_addr(*mp.plan, mp.h_k, k_slice_addr(sl, mtp_mi));
-            patch_addr(*mp.plan, mp.h_v, v_slice_addr(sl, mtp_mi));
-            patch_addr(*mp.plan, mp.h_ik, ik_slice_addr(sl, mtp_mi) + uint64_t(p) * 128ull * 2ull);
-            cur_seg.push_back(mp.plan.get());
-        } else {
-            emit_mqa_tok_dsa(sl, mtp_mi, t, p, cur_seg, segs);
-        }
+    {
+        uint32_t pair_slot = 0u;
+        emit_mqa_tok_range(mtp_mi, 0u, T, slots_pad, pos_pad, pair_slot, cur_seg, segs);
     }
     cur_seg.push_back(mc.mqa_wo_plan.get());
     if (is_tp) {
@@ -613,6 +603,7 @@ void Mistral5Engine::run_cached_verify_batch(std::span<const uint32_t> slots_ver
         cur_seg.push_back(cc.pre_plans[b].get());
         if (cfg_.mixer_types[b] == M5MixerKind::SparseMQA) {
             const uint32_t mi = uint32_t(mqa_idx_[b]);
+            uint32_t pair_slot = 0u;
             for (uint32_t i = 0; i * 4u < T; ++i) {
                 const uint32_t t0 = i * 4u;
                 bool can4 = (t0 + 4u <= T) && (slots_ver[t0] != dummy_slot_) &&
@@ -631,20 +622,7 @@ void Mistral5Engine::run_cached_verify_batch(std::span<const uint32_t> slots_ver
                     continue;
                 }
                 const uint32_t t_end = (t0 + 4u <= T) ? (t0 + 4u) : T;
-                for (uint32_t t = t0; t < t_end; ++t) {
-                    const uint32_t sl = slots_ver[t];
-                    const uint32_t p = pos_ver[t];
-                    const uint32_t avail = p + 1u;
-                    if (avail <= cfg_.index_topk) {
-                        auto& mp = ensure_mqa_tok_plan(mi, t, mqa_kv_bucket(avail));
-                        patch_addr(*mp.plan, mp.h_k, k_slice_addr(sl, mi));
-                        patch_addr(*mp.plan, mp.h_v, v_slice_addr(sl, mi));
-                        patch_addr(*mp.plan, mp.h_ik, ik_slice_addr(sl, mi) + uint64_t(p) * 128ull * 2ull);
-                        cur_seg.push_back(mp.plan.get());
-                    } else {
-                        emit_mqa_tok_dsa(sl, mi, t, p, cur_seg, segs);
-                    }
-                }
+                emit_mqa_tok_range(mi, t0, t_end, slots_ver, pos_ver, pair_slot, cur_seg, segs);
             }
         }
         cur_seg.push_back((cfg_.mixer_types[b] == M5MixerKind::GDP)
@@ -761,20 +739,9 @@ void Mistral5Engine::run_cached_verify(uint32_t slot,
         cur_seg.push_back(cc.pre_plans[b].get());
         if (cfg_.mixer_types[b] == M5MixerKind::SparseMQA) {
             const uint32_t mi = uint32_t(mqa_idx_[b]);
-            for (uint32_t t = 0; t < T; ++t) {
-                const uint32_t sl = slots_pad[t];
-                const uint32_t p = pos_vals[t];
-                const uint32_t avail = p + 1u;
-                if (avail <= cfg_.index_topk) {
-                    auto& mp = ensure_mqa_tok_plan(mi, t, mqa_kv_bucket(avail));
-                    patch_addr(*mp.plan, mp.h_k, k_slice_addr(sl, mi));
-                    patch_addr(*mp.plan, mp.h_v, v_slice_addr(sl, mi));
-                    patch_addr(*mp.plan, mp.h_ik, ik_slice_addr(sl, mi) + uint64_t(p) * 128ull * 2ull);
-                    cur_seg.push_back(mp.plan.get());
-                } else {
-                    emit_mqa_tok_dsa(sl, mi, t, p, cur_seg, segs);
-                }
-            }
+            uint32_t pair_slot = 0u;
+            emit_mqa_tok_range(mi, 0u, T, std::span<const uint32_t>(slots_pad.data(), T),
+                               std::span<const uint32_t>(pos_vals.data(), T), pair_slot, cur_seg, segs);
         }
         cur_seg.push_back(cc.post_mix_plans[b].get());
         if (is_tp) {
@@ -1000,40 +967,88 @@ void Mistral5Engine::run_mtp_forward_chunk(uint32_t slot,
             pbm->tpc(k_.layernorm, t_qin, s_idx_eps, {1u, 1, 1, 1, 1}, 0, 1u, s_ik, s_qin);
             const auto s_iq = pbm->alloc_sob();
             pbm->mme(require_mme("m5_t1_idx_wq"), sc_.idx_q_in, w.idx_wq, sc_.idx_iq, s_qin, s_iq);
+            const auto pp_d1 = compute_m5_idx_sram_pingpong(rt_->sram_base(), rt_->sram_usable(), sc_.idx_raw_f32);
             const auto chunks = idx_chunks_for(avail);
+            std::vector<uint32_t> chunk_offs(chunks.size(), 0u);
             uint32_t off_k = 0;
-            uint32_t mme_in_plan = 1u;  // m5_t1_idx_wq already emitted in mp
+            for (size_t ci = 0; ci < chunks.size(); ++ci) { chunk_offs[ci] = off_k; off_k += chunks[ci]; }
+            const uint32_t kMaxD1PpChunks = 14u;
             SobHandle s_cur = s_iq;
             const float idx_ws_f = float(1.0 / (std::sqrt(double(cfg_.index_head_dim)) * std::sqrt(double(cfg_.index_heads))));
-            for (uint32_t csz : chunks) {
-                const auto s_raw = pbm->alloc_sob();
-                pbm->mme(require_mme("m5_d1_idx_sc_" + std::to_string(csz)),
-                         sc_.idx_iq, ik_slice_addr(slot, mtp_mi) + uint64_t(off_k) * 128ull * 2ull,
-                         sc_.idx_raw_f32, s_cur, s_raw);
-                ++mme_in_plan;
-                const bool split_after = (mme_in_plan >= 16u);
-                const SobHandle s_sc = split_after ? SobHandle{} : pbm->alloc_sob();
-                const uint32_t s_idx_p[2] = {f32_bits(idx_ws_f), off_k};
-                DirectTpcTensor t_is[5] = {
-                    tpc_tensor_3d(sc_.idx_raw_f32, DType::F32, csz, cfg_.index_heads, 1u),
-                    tpc_tensor_2d(sc_.idx_ikw + uint64_t(t) * 132ull * 2ull, DType::BF16, 132u, 1u),
-                    tpc_tensor_1d(p_tok_addr, DType::I32, 1u),
-                    tpc_tensor_2d(sc_.idx_sc_u16 + uint64_t(off_k) * 2ull, DType::I16, csz, 1u),
-                    tpc_tensor_2d(sc_.idx_tile_max_u16 + uint64_t(off_k / 128u) * 2ull, DType::I16, csz / 128u, 1u),
-                };
-                pbm->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 1, 1, 1, 1}, 0, 24u, s_raw, s_sc);
-                off_k += csz;
-                if (split_after) {
+            for (size_t c_begin = 0; c_begin < chunks.size(); c_begin += kMaxD1PpChunks) {
+                const uint32_t m = uint32_t(std::min<size_t>(kMaxD1PpChunks, chunks.size() - c_begin));
+                const bool is_first = (c_begin == 0u);
+                const bool is_last = (c_begin + m == chunks.size());
+                const SobHandle s_init = is_first ? s_cur : SobHandle{};
+                if (!is_first) {
                     pbm.reset();
                     mp->prepare();
                     push_plan(std::move(mp));
                     if (owned_plans.size() >= kMaxOwnedPlans) flush_tp_now();
                     mp = make_plan("pf_mtp_mqa_tok_dsa");
                     pbm = std::make_unique<PlanBuilder>(*mp);
-                    s_cur = SobHandle{};
-                    mme_in_plan = 0u;
+                }
+                if (pp_d1.enabled && m >= 2u) {
+                    const SobHandle sob_m[2] = {pbm->alloc_sob(), pbm->alloc_sob()};
+                    const SobHandle sob_r[2] = {
+                        (m > 2u) ? pbm->alloc_sob() : SobHandle{},
+                        (m > 3u) ? pbm->alloc_sob() : SobHandle{},
+                    };
+                    const SobHandle s_done = is_last ? pbm->alloc_sob() : SobHandle{};
+                    auto emit_m = [&](uint32_t w_i) {
+                        const uint32_t bi = w_i & 1u;
+                        const int fb = (bi == 0u) ? 3 : 2;
+                        const uint32_t csz = chunks[c_begin + w_i];
+                        const uint32_t ok = chunk_offs[c_begin + w_i];
+                        pbm->mme(require_mme("m5_d1_idx_sc_" + std::to_string(csz)),
+                                 sc_.idx_iq, ik_slice_addr(slot, mtp_mi) + uint64_t(ok) * 128ull * 2ull,
+                                 pp_d1.buf[bi], (w_i < 2u) ? s_init : sob_r[bi], sob_m[bi], {}, 0u, fb);
+                    };
+                    auto emit_t = [&](uint32_t w_i) {
+                        const uint32_t bi = w_i & 1u;
+                        const int fb = (bi == 0u) ? 3 : 2;
+                        const uint32_t csz = chunks[c_begin + w_i];
+                        const uint32_t ok = chunk_offs[c_begin + w_i];
+                        const uint32_t s_idx_p[2] = {f32_bits(idx_ws_f), ok};
+                        DirectTpcTensor t_is[5] = {
+                            tpc_tensor_3d(pp_d1.buf[bi], DType::F32, csz, cfg_.index_heads, 1u),
+                            tpc_tensor_2d(sc_.idx_ikw + uint64_t(t) * 132ull * 2ull, DType::BF16, 132u, 1u),
+                            tpc_tensor_1d(p_tok_addr, DType::I32, 1u),
+                            tpc_tensor_2d(sc_.idx_sc_u16 + uint64_t(ok) * 2ull, DType::I16, csz, 1u),
+                            tpc_tensor_2d(sc_.idx_tile_max_u16 + uint64_t(ok / 128u) * 2ull, DType::I16, csz / 128u, 1u),
+                        };
+                        pbm->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 1, 1, 1, 1}, 0, 24u,
+                                 sob_m[bi], (w_i + 2u < m) ? sob_r[bi] : s_done, 0xa, {}, {}, fb);
+                    };
+                    emit_m(0u);
+                    for (uint32_t w_i = 0u; w_i < m; ++w_i) {
+                        if (w_i + 1u < m) emit_m(w_i + 1u);
+                        emit_t(w_i);
+                    }
+                    s_cur = s_done;
                 } else {
-                    s_cur = s_sc;
+                    SobHandle sc_l = s_init;
+                    for (uint32_t w_i = 0u; w_i < m; ++w_i) {
+                        const uint32_t csz = chunks[c_begin + w_i];
+                        const uint32_t ok = chunk_offs[c_begin + w_i];
+                        const uint64_t raw_buf = pp_d1.enabled ? pp_d1.buf[0] : sc_.idx_raw_f32;
+                        const auto s_raw = pbm->alloc_sob();
+                        pbm->mme(require_mme("m5_d1_idx_sc_" + std::to_string(csz)),
+                                 sc_.idx_iq, ik_slice_addr(slot, mtp_mi) + uint64_t(ok) * 128ull * 2ull,
+                                 raw_buf, sc_l, s_raw);
+                        const SobHandle s_sc = (is_last || w_i + 1u < m) ? pbm->alloc_sob() : SobHandle{};
+                        const uint32_t s_idx_p[2] = {f32_bits(idx_ws_f), ok};
+                        DirectTpcTensor t_is[5] = {
+                            tpc_tensor_3d(raw_buf, DType::F32, csz, cfg_.index_heads, 1u),
+                            tpc_tensor_2d(sc_.idx_ikw + uint64_t(t) * 132ull * 2ull, DType::BF16, 132u, 1u),
+                            tpc_tensor_1d(p_tok_addr, DType::I32, 1u),
+                            tpc_tensor_2d(sc_.idx_sc_u16 + uint64_t(ok) * 2ull, DType::I16, csz, 1u),
+                            tpc_tensor_2d(sc_.idx_tile_max_u16 + uint64_t(ok / 128u) * 2ull, DType::I16, csz / 128u, 1u),
+                        };
+                        pbm->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 1, 1, 1, 1}, 0, 24u, s_raw, s_sc);
+                        sc_l = s_sc;
+                    }
+                    s_cur = sc_l;
                 }
             }
             // 24-TPC Decode Top-2048: 4x VPU radix (lo -> hist -> lo -> hist -> lo) -> bm -> emit

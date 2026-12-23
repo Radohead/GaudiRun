@@ -487,7 +487,7 @@ bool prefill_chain_inflight(const M5CachedPrefillChain* pc) noexcept {
         if (chk(pc->gdp_seq1[m]) || chk(pc->gdp_post[m]) || chk(pc->mqa_pre[m]) || chk(pc->mix_post_ar[m]) ||
             chk(pc->dense_ffn[m]) || chk(pc->dense_post_ar[m])) return true;
     }
-    return chk(pc->mqa_commit) || chk(pc->mqa_wo) ||
+    return chk(pc->mqa_commit) || chk(pc->mqa_idx_iq) || chk(pc->mqa_wo) ||
            chk(pc->moe_sram_pre) || chk(pc->moe_sram_post) || chk(pc->moe_post_ar) ||
            chk(pc->h_final_plan) || chk(pc->lmhead_last_plan);
 }
@@ -500,6 +500,7 @@ bool Mistral5Engine::plan_group_populated(uint32_t g) const noexcept {
     if (g >= kGrpPrefill0 && g <= kGrpPrefill3) return prefill_chains_[g - kGrpPrefill0] != nullptr;
     if (g == kGrpMqaTok) {
         for (const auto& e : mqa_tok_cache_) if (e) return true;
+        for (const auto& e : mqa_tok_pair_cache_) if (e) return true;
         return false;
     }
     if (g == kGrpDsaTok) return dsa_tok_shared_ != nullptr && !dsa_tok_shared_->plans.empty();
@@ -534,6 +535,9 @@ bool Mistral5Engine::plan_group_inflight(uint32_t g) const noexcept {
     if (g >= kGrpPrefill0 && g <= kGrpPrefill3) return prefill_chain_inflight(prefill_chains_[g - kGrpPrefill0].get());
     if (g == kGrpMqaTok) {
         for (const auto& e : mqa_tok_cache_) {
+            if (e && any_plan_inflight(e->plan)) return true;
+        }
+        for (const auto& e : mqa_tok_pair_cache_) {
             if (e && any_plan_inflight(e->plan)) return true;
         }
         return false;
@@ -595,6 +599,7 @@ void Mistral5Engine::evict_plan_group(uint32_t g) {
         prefill_chains_[g - kGrpPrefill0].reset();
     } else if (g == kGrpMqaTok) {
         for (auto& e : mqa_tok_cache_) e.reset();
+        for (auto& e : mqa_tok_pair_cache_) e.reset();
     } else if (g == kGrpDsaTok) {
         dsa_tok_shared_.reset();
     } else if (g == kGrpDsaVerify4) {
@@ -2955,7 +2960,7 @@ bool Mistral5Engine::test_topk() {
             tpc_tensor_2d(d_o16_32.address(), DType::I16, Sc, T_sc),
             tpc_tensor_2d(d_tm32.address(), DType::I16, Sc / 128u, T_sc),
         };
-        pb.tpc(k_.idx_score, t_is, s_params, {Sc / 128u, T_sc, 1, 1, 1}, 0, 24u, SobHandle{}, SobHandle{});
+        pb.tpc(k_.idx_score, t_is, s_params, {(Sc / 256u) * T_sc, 1, 1, 1, 1}, 0, 24u, SobHandle{}, SobHandle{});
         pl.prepare();
         DirectPlan* plist[1] = {&pl};
         rt_->run_chain(plist);
@@ -2995,6 +3000,397 @@ bool Mistral5Engine::test_topk() {
             std::fprintf(stderr, "[test_topk] FAIL idx_score off_k=%u pos0=%d (Sc=%u T=%u) ord_bad=%d first=(t=%d j=%d got=%u ref=%u)\n",
                          off_k, p0, Sc, T_sc, bad, first_t, first_j, unsigned(fg), unsigned(fr));
         }
+    }
+
+    // 4c. M5-P1.3 end-to-end SRAM ping-pong (4 MiB csz=4096 + 16 MiB csz=16384 -> m5_idx_score) + audit_sync_manager().
+    {
+        constexpr uint32_t T_sc = 32u;
+        const float ws = 0.0625f;
+        const std::array<std::pair<uint32_t, uint32_t>, 6> cases = {{
+            {4096u, 1u}, {4096u, 2u}, {4096u, 3u}, {4096u, 5u}, {16384u, 2u}, {16384u, 3u}
+        }};
+        for (const auto& [Csz, n_waves] : cases) {
+            const auto pp = m5_detail::compute_m5_idx_sram_pingpong(rt_->sram_base(), rt_->sram_usable(), sc_.idx_raw_f32, Csz);
+            if (!pp.enabled || pp.max_pf32_chunk < Csz) continue;
+            const std::string mme_name = "m5_pf32_idx_sc_" + std::to_string(Csz);
+            const uint32_t S_tot = n_waves * Csz;
+            DeviceBuffer d_iq(*dev_, 128ull * 128ull * 2ull);
+            DeviceBuffer d_ik(*dev_, uint64_t(S_tot) * 128ull * 2ull);
+            DeviceBuffer d_ikw(*dev_, al256(132ull * T_sc * 2ull));
+            DeviceBuffer d_p0(*dev_, 256ull);
+            DeviceBuffer d_o_sram(*dev_, uint64_t(S_tot) * T_sc * 2ull);
+            DeviceBuffer d_o_hbm(*dev_, uint64_t(S_tot) * T_sc * 2ull);
+            DeviceBuffer d_tm(*dev_, uint64_t(S_tot / 128u) * T_sc * 2ull);
+            HostBuffer hb_iq(*dev_, al256(128ull * 128ull * 2ull));
+            HostBuffer hb_ik(*dev_, al256(uint64_t(S_tot) * 128ull * 2ull));
+            HostBuffer hb_ikw(*dev_, al256(132ull * T_sc * 2ull));
+            HostBuffer hb_p0(*dev_, 256ull);
+
+            uint16_t* iq_p = hb_iq.as<uint16_t>();
+            uint16_t* ik_p = hb_ik.as<uint16_t>();
+            uint16_t* ikw_p = hb_ikw.as<uint16_t>();
+            for (uint32_t i = 0; i < 128u * 128u; ++i) {
+                iq_p[i] = f32_to_bf16_rne(float(int((i * 17u + 5u) % 31u) - 15) * 0.0625f);
+            }
+            for (uint32_t i = 0; i < S_tot * 128u; ++i) {
+                ik_p[i] = f32_to_bf16_rne(float(int((i * 29u + 7u) % 31u) - 15) * 0.0625f);
+            }
+            std::memset(ikw_p, 0, 132u * T_sc * 2u);
+            for (uint32_t t = 0; t < T_sc; ++t) {
+                for (uint32_t h = 0; h < 4u; ++h) {
+                    ikw_p[size_t(t) * 132u + 128u + h] = f32_to_bf16_rne(float(h + 1u) * 0.375f);
+                }
+            }
+            const int32_t p0 = int32_t(S_tot - 200u);  // straddles causal boundary in final wave
+            std::memset(hb_p0.data(), 0, 256u);
+            *hb_p0.as<int32_t>() = p0;
+            stream_->upload(hb_iq, 0, d_iq, 0, 128ull * 128ull * 2ull);
+            stream_->upload(hb_ik, 0, d_ik, 0, uint64_t(S_tot) * 128ull * 2ull);
+            stream_->upload(hb_ikw, 0, d_ikw, 0, 132ull * T_sc * 2ull);
+            stream_->upload(hb_p0, 0, d_p0, 0, 256ull);
+            stream_->synchronize();
+
+            // Reference plan: serial MME -> HBM -> TPC
+            {
+                DirectPlan pl_ref(*rt_);
+                PlanBuilder pb(pl_ref);
+                SobHandle s_prev{};
+                for (uint32_t wi = 0u; wi < n_waves; ++wi) {
+                    const uint32_t ok = wi * Csz;
+                    const auto s_raw = pb.alloc_sob();
+                    pb.mme(require_mme(mme_name),
+                           d_iq.address(), d_ik.address() + uint64_t(ok) * 128ull * 2ull,
+                           sc_.idx_raw_f32, s_prev, s_raw);
+                    const SobHandle s_sc = (wi + 1u < n_waves) ? pb.alloc_sob() : SobHandle{};
+                    const uint32_t sp[2] = {m5_detail::f32_bits(ws), ok};
+                    DirectTpcTensor t_is[5] = {
+                        tpc_tensor_3d(sc_.idx_raw_f32, DType::F32, Csz, 4u, T_sc),
+                        tpc_tensor_2d(d_ikw.address(), DType::BF16, 132u, T_sc),
+                        tpc_tensor_1d(d_p0.address(), DType::I32, 1u),
+                        tpc_tensor_strided(d_o_hbm.address() + uint64_t(ok) * 2ull, DType::I16, 2,
+                                           {Csz, T_sc, 1, 1, 1}, {1u, S_tot, 0, 0, 0}),
+                        tpc_tensor_strided(d_tm.address() + uint64_t(ok / 128u) * 2ull, DType::I16, 2,
+                                           {Csz / 128u, T_sc, 1, 1, 1}, {1u, S_tot / 128u, 0, 0, 0}),
+                    };
+                    pb.tpc(k_.idx_score, t_is, sp, {(Csz / 256u) * T_sc, 1, 1, 1, 1}, 0, 24u, s_raw, s_sc);
+                    s_prev = s_sc;
+                }
+                pl_ref.prepare();
+                DirectPlan* plist[1] = {&pl_ref};
+                rt_->run_chain(plist);
+            }
+
+            // Candidate plan: 4 MiB SRAM ping-pong with tpc_merge + tpc_lean + mme_merge
+            DirectPlan pl_pp(*rt_);
+            pl_pp.set_tpc_merge(true);
+            pl_pp.set_tpc_lean(true);
+            pl_pp.set_mme_merge(true);
+            {
+                PlanBuilder pb(pl_pp);
+                if (pp.enabled && n_waves >= 2u) {
+                    const SobHandle sob_m[2] = {pb.alloc_sob(), pb.alloc_sob()};
+                    const SobHandle sob_r[2] = {
+                        (n_waves > 2u) ? pb.alloc_sob() : SobHandle{},
+                        (n_waves > 3u) ? pb.alloc_sob() : SobHandle{},
+                    };
+                    auto emit_m = [&](uint32_t wi) {
+                        const uint32_t bi = wi & 1u;
+                        const int fb = (bi == 0u) ? 3 : 2;
+                        const uint32_t ok = wi * Csz;
+                        pb.mme(require_mme(mme_name),
+                               d_iq.address(), d_ik.address() + uint64_t(ok) * 128ull * 2ull,
+                               pp.buf[bi], (wi < 2u) ? SobHandle{} : sob_r[bi], sob_m[bi], {}, 0u, fb);
+                    };
+                    auto emit_t = [&](uint32_t wi) {
+                        const uint32_t bi = wi & 1u;
+                        const int fb = (bi == 0u) ? 3 : 2;
+                        const uint32_t ok = wi * Csz;
+                        const uint32_t sp[2] = {m5_detail::f32_bits(ws), ok};
+                        DirectTpcTensor t_is[5] = {
+                            tpc_tensor_3d(pp.buf[bi], DType::F32, Csz, 4u, T_sc),
+                            tpc_tensor_2d(d_ikw.address(), DType::BF16, 132u, T_sc),
+                            tpc_tensor_1d(d_p0.address(), DType::I32, 1u),
+                            tpc_tensor_strided(d_o_sram.address() + uint64_t(ok) * 2ull, DType::I16, 2,
+                                               {Csz, T_sc, 1, 1, 1}, {1u, S_tot, 0, 0, 0}),
+                            tpc_tensor_strided(d_tm.address() + uint64_t(ok / 128u) * 2ull, DType::I16, 2,
+                                               {Csz / 128u, T_sc, 1, 1, 1}, {1u, S_tot / 128u, 0, 0, 0}),
+                        };
+                        pb.tpc(k_.idx_score, t_is, sp, {(Csz / 256u) * T_sc, 1, 1, 1, 1}, 0, 24u,
+                               sob_m[bi], (wi + 2u < n_waves) ? sob_r[bi] : SobHandle{}, 0xa, {}, {}, fb);
+                    };
+                    emit_m(0u);
+                    for (uint32_t wi = 0u; wi < n_waves; ++wi) {
+                        if (wi + 1u < n_waves) emit_m(wi + 1u);
+                        emit_t(wi);
+                    }
+                } else {
+                    const auto s_raw = pb.alloc_sob();
+                    pb.mme(require_mme(mme_name), d_iq.address(), d_ik.address(),
+                           pp.buf[0], SobHandle{}, s_raw);
+                    const uint32_t sp[2] = {m5_detail::f32_bits(ws), 0u};
+                    DirectTpcTensor t_is[5] = {
+                        tpc_tensor_3d(pp.buf[0], DType::F32, Csz, 4u, T_sc),
+                        tpc_tensor_2d(d_ikw.address(), DType::BF16, 132u, T_sc),
+                        tpc_tensor_1d(d_p0.address(), DType::I32, 1u),
+                        tpc_tensor_2d(d_o_sram.address(), DType::I16, Csz, T_sc),
+                        tpc_tensor_2d(d_tm.address(), DType::I16, Csz / 128u, T_sc),
+                    };
+                    pb.tpc(k_.idx_score, t_is, sp, {(Csz / 256u) * T_sc, 1, 1, 1, 1}, 0, 24u, s_raw, SobHandle{});
+                }
+            }
+            const auto rep = pl_pp.audit_sync_manager(~uint64_t(0));
+            pl_pp.prepare();
+            DirectPlan* plist[1] = {&pl_pp};
+            rt_->run_chain(plist);
+
+            std::vector<uint16_t> got_sram(size_t(S_tot) * T_sc);
+            std::vector<uint16_t> got_hbm(size_t(S_tot) * T_sc);
+            rt_->download_sync(d_o_sram.address(), got_sram.data(), got_sram.size() * 2u);
+            rt_->download_sync(d_o_hbm.address(), got_hbm.data(), got_hbm.size() * 2u);
+            int bad = 0;
+            for (size_t i = 0; i < got_sram.size(); ++i) {
+                if (got_sram[i] != got_hbm[i]) ++bad;
+            }
+            if (bad == 0 && rep.ok && rep.warnings.empty()) {
+                ++n_pass;
+                std::printf("[test_topk] PASS sram_pingpong csz=%u waves=%u S=%u (sram=%d audit=OK bit-exact)\n",
+                            Csz, n_waves, S_tot, pp.enabled ? 1 : 0);
+            } else {
+                ++n_fail;
+                std::fprintf(stderr, "[test_topk] FAIL sram_pingpong csz=%u waves=%u S=%u bad=%d audit_ok=%d errs=%zu warns=%zu\n",
+                             Csz, n_waves, S_tot, bad, rep.ok ? 1 : 0, rep.errors.size(), rep.warnings.size());
+                for (const auto& e : rep.errors) std::fprintf(stderr, "  err: %s\n", e.c_str());
+                for (const auto& w : rep.warnings) std::fprintf(stderr, "  warn: %s\n", w.c_str());
+            }
+        }
+    }
+
+    // 4d. G6-B: verify mme_pair(m5_t128_idx_wq.with_outer_loop(2)) + 4-SOB SRAM ping-pong vs 16x m5_t32_idx_wq.
+    {
+        const auto iq_sram = m5_detail::compute_m5_idx_iq_sram(rt_->sram_base(), rt_->sram_usable());
+        if (iq_sram.enabled) {
+            constexpr uint32_t T_test = 1024u;
+            const uint32_t H = cfg_.hidden;
+            const uint32_t iq_dim = cfg_.index_heads * cfg_.index_head_dim;  // 512
+            DeviceBuffer d_x(*dev_, uint64_t(T_test) * H * 2ull);
+            DeviceBuffer d_w(*dev_, uint64_t(iq_dim) * H * 2ull);
+            DeviceBuffer d_nw(*dev_, uint64_t(H) * 2ull);
+            DeviceBuffer d_nb(*dev_, uint64_t(H) * 2ull);
+            DeviceBuffer d_o_ref(*dev_, uint64_t(T_test) * iq_dim * 2ull);
+            DeviceBuffer d_o_g6(*dev_, uint64_t(T_test) * iq_dim * 2ull);
+            HostBuffer hb_x(*dev_, al256(uint64_t(T_test) * H * 2ull));
+            HostBuffer hb_w(*dev_, al256(uint64_t(iq_dim) * H * 2ull));
+            HostBuffer hb_nw(*dev_, al256(uint64_t(H) * 2ull));
+            HostBuffer hb_nb(*dev_, al256(uint64_t(H) * 2ull));
+            for (size_t i = 0; i < size_t(T_test) * H; ++i)
+                hb_x.as<uint16_t>()[i] = f32_to_bf16_rne(float(int((i * 13u + 7u) % 29u) - 14) * 0.0625f);
+            for (size_t i = 0; i < size_t(iq_dim) * H; ++i)
+                hb_w.as<uint16_t>()[i] = f32_to_bf16_rne(float(int((i * 19u + 3u) % 23u) - 11) * 0.03125f);
+            for (uint32_t i = 0; i < H; ++i) {
+                hb_nw.as<uint16_t>()[i] = f32_to_bf16_rne(1.0f + float(int(i % 7u) - 3) * 0.05f);
+                hb_nb.as<uint16_t>()[i] = f32_to_bf16_rne(float(int(i % 5u) - 2) * 0.02f);
+            }
+            stream_->upload(hb_x, 0, d_x, 0, uint64_t(T_test) * H * 2ull);
+            stream_->upload(hb_w, 0, d_w, 0, uint64_t(iq_dim) * H * 2ull);
+            stream_->upload(hb_nw, 0, d_nw, 0, uint64_t(H) * 2ull);
+            stream_->upload(hb_nb, 0, d_nb, 0, uint64_t(H) * 2ull);
+            stream_->synchronize();
+
+            const uint32_t s_eps[1] = {m5_detail::f32_bits(cfg_.indexer_norm_eps)};
+            // Reference: 32 x (layernorm(32) -> m5_t32_idx_wq)
+            for (uint32_t off = 0; off < T_test; off += 32u) {
+                DirectPlan pl_r(*rt_);
+                PlanBuilder pb(pl_r);
+                const auto s_q = pb.alloc_sob();
+                DirectTpcTensor t_q[4] = {
+                    tpc_tensor_2d(d_x.address() + uint64_t(off) * H * 2ull, DType::BF16, H, 32u),
+                    tpc_tensor_1d(d_nw.address(), DType::BF16, H),
+                    tpc_tensor_1d(d_nb.address(), DType::BF16, H),
+                    tpc_tensor_2d(sc_.idx_q_in, DType::BF16, H, 32u),
+                };
+                pb.tpc(k_.layernorm, t_q, s_eps, {32u, 1, 1, 1, 1}, 0, 24u, SobHandle{}, s_q);
+                pb.mme(require_mme("m5_t32_idx_wq"), sc_.idx_q_in, d_w.address(),
+                       d_o_ref.address() + uint64_t(off) * iq_dim * 2ull, s_q, SobHandle{});
+                pl_r.prepare();
+                DirectPlan* plist[1] = {&pl_r};
+                rt_->run_chain(plist);
+            }
+
+            // Candidate G6-B: 2 strips of 512 via 4-SOB ping-pong + Dual-MME m5_t128_idx_wq.with_outer_loop(4)
+            DirectPlan pl_g6(*rt_);
+            pl_g6.set_tpc_merge(true);
+            pl_g6.set_tpc_lean(true);
+            pl_g6.set_mme_merge(true);
+            {
+                PlanBuilder pb(pl_g6);
+                const MmeTemplate wq_ol4 =
+                    require_mme("m5_t128_idx_wq").with_outer_loop(4u, 128u * H, 0u, 128u * iq_dim, /*engine0_only=*/false);
+                const SobHandle sob_t[2] = {pb.alloc_sob(), pb.alloc_sob()};
+                for (uint32_t s_i = 0u; s_i < 2u; ++s_i) {
+                    const int fb = (s_i == 0u) ? 3 : 2;
+                    const uint64_t off_t = uint64_t(s_i) * 512ull;
+                    DirectTpcTensor t_q[4] = {
+                        tpc_tensor_2d(d_x.address() + off_t * H * 2ull, DType::BF16, H, 512u),
+                        tpc_tensor_1d(d_nw.address(), DType::BF16, H),
+                        tpc_tensor_1d(d_nb.address(), DType::BF16, H),
+                        tpc_tensor_2d(iq_sram.qin_pp[s_i], DType::BF16, H, 512u),
+                    };
+                    pb.tpc(k_.layernorm, t_q, s_eps, {512u, 1, 1, 1, 1}, 0, 24u, SobHandle{}, sob_t[s_i], 0xa, {}, {}, fb);
+                }
+                for (uint32_t s_i = 0u; s_i < 2u; ++s_i) {
+                    const int fb = (s_i == 0u) ? 3 : 2;
+                    const uint64_t off_t = uint64_t(s_i) * 512ull;
+                    const uint64_t c0 = d_o_g6.address() + off_t * iq_dim * 2ull;
+                    pb.mme(wq_ol4, iq_sram.qin_pp[s_i], d_w.address(), c0, sob_t[s_i], SobHandle{}, {}, 0u, fb);
+                }
+            }
+            const auto rep = pl_g6.audit_sync_manager(~uint64_t(0));
+            pl_g6.prepare();
+            DirectPlan* plist[1] = {&pl_g6};
+            rt_->run_chain(plist);
+
+            std::vector<uint16_t> got_r(size_t(T_test) * iq_dim);
+            std::vector<uint16_t> got_g(size_t(T_test) * iq_dim);
+            rt_->download_sync(d_o_ref.address(), got_r.data(), got_r.size() * 2u);
+            rt_->download_sync(d_o_g6.address(), got_g.data(), got_g.size() * 2u);
+            int bad = 0;
+            for (size_t i = 0; i < got_r.size(); ++i) {
+                if (got_r[i] != got_g[i]) ++bad;
+            }
+            if (bad == 0 && rep.ok && rep.warnings.empty()) {
+                ++n_pass;
+                std::printf("[test_topk] PASS g6b_mme_pair_ol2_idx_wq T=%u (audit=OK bit-exact)\n", T_test);
+            } else {
+                ++n_fail;
+                std::fprintf(stderr, "[test_topk] FAIL g6b_mme_pair_ol2_idx_wq bad=%d audit_ok=%d errs=%zu warns=%zu\n",
+                             bad, rep.ok ? 1 : 0, rep.errors.size(), rep.warnings.size());
+                for (const auto& e : rep.errors) std::fprintf(stderr, "  err: %s\n", e.c_str());
+            }
+        }
+    }
+
+    // 4e. G6-A: verify ensure_mqa_tok_pair_plan (Dual-MME mme_pair QK/PV + overlapped layernorm)
+    //     is 100% bit-exact vs single-token ensure_mqa_tok_plan for both distinct-slot and same-slot (p, p+1)
+    //     across all 4 dense buckets Sb in {256, 512, 1024, 2048}, with 0 audit errors/warnings.
+    {
+        const uint32_t D = cfg_.head_dim;
+        const uint32_t mq_loc = mqa_q_loc();
+        const uint32_t mqkv_loc = mqa_qkv_loc();
+        const uint32_t mi = 0u;
+        const uint32_t kBuckets[4] = {256u, 512u, 1024u, 2048u};
+        const uint32_t kPos0[4]    = {199u, 381u, 777u, 1555u};
+
+        // Pre-seed two KV/IK buffers on slot 0 and slot 1 with deterministic finite BF16 patterns.
+        ensure_slot_kv_cap(0u, 2048u);
+        if (max_slots_ > 1u) ensure_slot_kv_cap(1u, 2048u);
+        const uint32_t sl_a = 0u;
+        const uint32_t sl_b = (max_slots_ > 1u) ? 1u : 0u;
+        {
+            HostBuffer hb_kv(*dev_, al256(uint64_t(2048u) * D * 2ull));
+            for (size_t i = 0; i < size_t(2048u) * D; ++i)
+                hb_kv.as<uint16_t>()[i] = f32_to_bf16_rne(float(int((i * 17u + 5u) % 29u) - 14) * 0.03125f);
+            rt_->pdma_h2d_sync(hb_kv.data(), k_slice_addr(sl_a, mi), uint64_t(2048u) * D * 2ull);
+            for (size_t i = 0; i < size_t(2048u) * D; ++i)
+                hb_kv.as<uint16_t>()[i] = f32_to_bf16_rne(float(int((i * 23u + 11u) % 31u) - 15) * 0.03125f);
+            rt_->pdma_h2d_sync(hb_kv.data(), v_slice_addr(sl_a, mi), uint64_t(2048u) * D * 2ull);
+            if (sl_b != sl_a) {
+                for (size_t i = 0; i < size_t(2048u) * D; ++i)
+                    hb_kv.as<uint16_t>()[i] = f32_to_bf16_rne(float(int((i * 13u + 3u) % 27u) - 13) * 0.03125f);
+                rt_->pdma_h2d_sync(hb_kv.data(), k_slice_addr(sl_b, mi), uint64_t(2048u) * D * 2ull);
+                for (size_t i = 0; i < size_t(2048u) * D; ++i)
+                    hb_kv.as<uint16_t>()[i] = f32_to_bf16_rne(float(int((i * 29u + 7u) % 23u) - 11) * 0.03125f);
+                rt_->pdma_h2d_sync(hb_kv.data(), v_slice_addr(sl_b, mi), uint64_t(2048u) * D * 2ull);
+            }
+        }
+        std::vector<uint16_t> h_qkv(size_t(2u) * mqkv_loc);
+        std::vector<uint16_t> h_ikw(size_t(2u) * 132u);
+        for (size_t i = 0; i < h_qkv.size(); ++i)
+            h_qkv[i] = f32_to_bf16_rne(float(int((i * 31u + 9u) % 37u) - 18) * 0.03125f);
+        for (size_t i = 0; i < h_ikw.size(); ++i)
+            h_ikw[i] = f32_to_bf16_rne(float(int((i * 11u + 1u) % 25u) - 12) * 0.0625f);
+        rt_->pdma_h2d_sync(h_qkv.data(), sc_.mqa_qkv, h_qkv.size() * 2u);
+        rt_->pdma_h2d_sync(h_ikw.data(), sc_.idx_ikw, h_ikw.size() * 2u);
+
+        for (int bi = 0; bi < 4; ++bi) {
+            const uint32_t Sb = kBuckets[bi];
+            const bool same_slot = (bi % 2 == 1) || (sl_b == sl_a);
+            const uint32_t sl0 = sl_a;
+            const uint32_t sl1 = same_slot ? sl_a : sl_b;
+            const uint32_t p0 = kPos0[bi];
+            const uint32_t p1 = same_slot ? (p0 + 1u) : (p0 - 7u);
+            rt_->pdma_h2d_sync(&p0, sc_.pos0 + 0ull, 4u);
+            rt_->pdma_h2d_sync(&p1, sc_.pos0 + 256ull, 4u);
+
+            // Reference: two single-token plans.
+            auto& mp0 = ensure_mqa_tok_plan(mi, 0u, Sb);
+            auto& mp1 = ensure_mqa_tok_plan(mi, 1u, Sb);
+            const auto rep_s = mp0.plan->audit_sync_manager(~uint64_t(0));
+            patch_addr(*mp0.plan, mp0.h_k, k_slice_addr(sl0, mi));
+            patch_addr(*mp0.plan, mp0.h_v, v_slice_addr(sl0, mi));
+            patch_addr(*mp0.plan, mp0.h_ik, ik_slice_addr(sl0, mi) + uint64_t(p0) * 128ull * 2ull);
+            patch_addr(*mp1.plan, mp1.h_k, k_slice_addr(sl1, mi));
+            patch_addr(*mp1.plan, mp1.h_v, v_slice_addr(sl1, mi));
+            patch_addr(*mp1.plan, mp1.h_ik, ik_slice_addr(sl1, mi) + uint64_t(p1) * 128ull * 2ull);
+            DirectPlan* ref_chain[2] = {mp0.plan.get(), mp1.plan.get()};
+            rt_->run_chain(ref_chain);
+            std::vector<uint16_t> o_ref(size_t(2u) * mq_loc), ik0_ref(128u), ik1_ref(128u);
+            rt_->download_sync(sc_.mqa_o, o_ref.data(), o_ref.size() * 2u);
+            rt_->download_sync(ik_slice_addr(sl0, mi) + uint64_t(p0) * 128ull * 2ull, ik0_ref.data(), 256u);
+            rt_->download_sync(ik_slice_addr(sl1, mi) + uint64_t(p1) * 128ull * 2ull, ik1_ref.data(), 256u);
+
+            // Zero outputs before running paired plan.
+            std::vector<uint16_t> z_o(size_t(2u) * mq_loc, 0u), z_ik(128u, 0u);
+            rt_->pdma_h2d_sync(z_o.data(), sc_.mqa_o, z_o.size() * 2u);
+            rt_->pdma_h2d_sync(z_ik.data(), ik_slice_addr(sl0, mi) + uint64_t(p0) * 128ull * 2ull, 256u);
+            rt_->pdma_h2d_sync(z_ik.data(), ik_slice_addr(sl1, mi) + uint64_t(p1) * 128ull * 2ull, 256u);
+
+            // Candidate G6-A: paired plan.
+            auto& pp = ensure_mqa_tok_pair_plan(mi, 0u, Sb);
+            const auto rep_p = pp.plan->audit_sync_manager(~uint64_t(0));
+            patch_addr(*pp.plan, pp.h_qkv0, sc_.mqa_qkv);
+            patch_addr(*pp.plan, pp.h_pos0, sc_.pos0);
+            patch_addr(*pp.plan, pp.h_q0,   sc_.mqa_q);
+            patch_addr(*pp.plan, pp.h_k0,   k_slice_addr(sl0, mi));
+            patch_addr(*pp.plan, pp.h_v0,   v_slice_addr(sl0, mi));
+            patch_addr(*pp.plan, pp.h_ikw0, sc_.idx_ikw);
+            patch_addr(*pp.plan, pp.h_ik0,  ik_slice_addr(sl0, mi) + uint64_t(p0) * 128ull * 2ull);
+            patch_addr(*pp.plan, pp.h_o0,   sc_.mqa_o);
+            patch_addr(*pp.plan, pp.h_qkv1, sc_.mqa_qkv + uint64_t(mqkv_loc) * 2ull);
+            patch_addr(*pp.plan, pp.h_pos1, sc_.pos0 + 256ull);
+            patch_addr(*pp.plan, pp.h_q1,   sc_.mqa_q + uint64_t(mq_loc) * 2ull);
+            patch_addr(*pp.plan, pp.h_k1,   k_slice_addr(sl1, mi));
+            patch_addr(*pp.plan, pp.h_v1,   v_slice_addr(sl1, mi));
+            patch_addr(*pp.plan, pp.h_ikw1, sc_.idx_ikw + 132ull * 2ull);
+            patch_addr(*pp.plan, pp.h_ik1,  ik_slice_addr(sl1, mi) + uint64_t(p1) * 128ull * 2ull);
+            patch_addr(*pp.plan, pp.h_o1,   sc_.mqa_o + uint64_t(mq_loc) * 2ull);
+            DirectPlan* pair_chain[1] = {pp.plan.get()};
+            rt_->run_chain(pair_chain);
+
+            std::vector<uint16_t> o_got(size_t(2u) * mq_loc), ik0_got(128u), ik1_got(128u);
+            rt_->download_sync(sc_.mqa_o, o_got.data(), o_got.size() * 2u);
+            rt_->download_sync(ik_slice_addr(sl0, mi) + uint64_t(p0) * 128ull * 2ull, ik0_got.data(), 256u);
+            rt_->download_sync(ik_slice_addr(sl1, mi) + uint64_t(p1) * 128ull * 2ull, ik1_got.data(), 256u);
+
+            int bad = 0;
+            for (size_t i = 0; i < o_ref.size(); ++i) if (o_ref[i] != o_got[i]) ++bad;
+            for (size_t i = 0; i < 128u; ++i) if (ik0_ref[i] != ik0_got[i]) ++bad;
+            for (size_t i = 0; i < 128u; ++i) if (ik1_ref[i] != ik1_got[i]) ++bad;
+            const bool aud_ok = rep_s.ok && rep_s.warnings.empty() && rep_p.ok && rep_p.warnings.empty();
+            if (bad == 0 && aud_ok) {
+                ++n_pass;
+                std::printf("[test_topk] PASS g6a_mqa_tok_pair Sb=%u mode=%s (audit=OK bit-exact)\n",
+                            Sb, same_slot ? "same_slot" : "diff_slot");
+            } else {
+                ++n_fail;
+                std::fprintf(stderr, "[test_topk] FAIL g6a_mqa_tok_pair Sb=%u mode=%s bad=%d aud_s=%d/%zu aud_p=%d/%zu\n",
+                             Sb, same_slot ? "same_slot" : "diff_slot", bad,
+                             rep_s.ok ? 1 : 0, rep_s.warnings.size(), rep_p.ok ? 1 : 0, rep_p.warnings.size());
+                for (const auto& e : rep_s.errors) std::fprintf(stderr, "  s_err: %s\n", e.c_str());
+                for (const auto& e : rep_p.errors) std::fprintf(stderr, "  p_err: %s\n", e.c_str());
+            }
+        }
+        reset_slot(sl_a);
+        if (sl_b != sl_a) reset_slot(sl_b);
     }
 
     std::printf("[test_topk] SUMMARY: pass=%d fail=%d\n", n_pass, n_fail);

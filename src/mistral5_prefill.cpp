@@ -1162,40 +1162,87 @@ void Mistral5Engine::run_forward_chunk(std::span<const uint32_t> slot_per_tok,
                         const auto s_iq = pbm->alloc_sob();
                         pbm->mme(require_mme("m5_t1_idx_wq"), sc_.idx_q_in, w.idx_wq, sc_.idx_iq, s_qin, s_iq);
 
+                        const auto pp_d1 = compute_m5_idx_sram_pingpong(rt_->sram_base(), rt_->sram_usable(), sc_.idx_raw_f32);
                         const auto chunks = idx_chunks_for(avail);
+                        std::vector<uint32_t> chunk_offs(chunks.size(), 0u);
                         uint32_t off_k = 0;
-                        uint32_t mme_in_plan = 1u;  // m5_t1_idx_wq already emitted in mp
+                        for (size_t ci = 0; ci < chunks.size(); ++ci) { chunk_offs[ci] = off_k; off_k += chunks[ci]; }
+                        const uint32_t kMaxD1PpChunks = 14u;
                         SobHandle s_cur = s_iq;
-                        for (uint32_t csz : chunks) {
-                            const auto s_raw = pbm->alloc_sob();
-                            pbm->mme(require_mme("m5_d1_idx_sc_" + std::to_string(csz)),
-                                     sc_.idx_iq,
-                                     ik_slice_addr(sl, mi) + uint64_t(off_k) * 128ull * 2ull,
-                                     sc_.idx_raw_f32, s_cur, s_raw);
-                            ++mme_in_plan;
-                            const bool split_after = (mme_in_plan >= 16u);
-                            const SobHandle s_sc = split_after ? SobHandle{} : pbm->alloc_sob();
-                            const uint32_t s_idx_p[2] = {f32_bits(idx_ws_f), off_k};
-                            DirectTpcTensor t_is[5] = {
-                                tpc_tensor_3d(sc_.idx_raw_f32, DType::F32, csz, cfg_.index_heads, 1u),
-                                tpc_tensor_2d(sc_.idx_ikw + uint64_t(t) * 132ull * 2ull, DType::BF16, 132u, 1u),
-                                tpc_tensor_1d(p_tok_addr, DType::I32, 1u),
-                                tpc_tensor_2d(sc_.idx_sc_u16 + uint64_t(off_k) * 2ull, DType::I16, csz, 1u),
-                                tpc_tensor_2d(sc_.idx_tile_max_u16 + uint64_t(off_k / 128u) * 2ull, DType::I16, csz / 128u, 1u),
-                            };
-                            pbm->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 1, 1, 1, 1}, 0, 24u, s_raw, s_sc);
-                            off_k += csz;
-                            if (split_after) {
+                        for (size_t c_begin = 0; c_begin < chunks.size(); c_begin += kMaxD1PpChunks) {
+                            const uint32_t m = uint32_t(std::min<size_t>(kMaxD1PpChunks, chunks.size() - c_begin));
+                            const bool is_first = (c_begin == 0u);
+                            const bool is_last = (c_begin + m == chunks.size());
+                            const SobHandle s_init = is_first ? s_cur : SobHandle{};
+                            if (!is_first) {
                                 pbm.reset();
                                 mp->prepare();
                                 push_plan(std::move(mp));
                                 if (owned_plans.size() >= kMaxOwnedPlans) flush_tp_now();
                                 mp = make_plan("pf_b" + std::to_string(b) + "_mqa_tok_dsa");
                                 pbm = std::make_unique<PlanBuilder>(*mp);
-                                s_cur = SobHandle{};
-                                mme_in_plan = 0u;
+                            }
+                            if (pp_d1.enabled && m >= 2u) {
+                                const SobHandle sob_m[2] = {pbm->alloc_sob(), pbm->alloc_sob()};
+                                const SobHandle sob_r[2] = {
+                                    (m > 2u) ? pbm->alloc_sob() : SobHandle{},
+                                    (m > 3u) ? pbm->alloc_sob() : SobHandle{},
+                                };
+                                const SobHandle s_done = is_last ? pbm->alloc_sob() : SobHandle{};
+                                auto emit_m = [&](uint32_t w_i) {
+                                    const uint32_t bi = w_i & 1u;
+                                    const int fb = (bi == 0u) ? 3 : 2;
+                                    const uint32_t csz = chunks[c_begin + w_i];
+                                    const uint32_t ok = chunk_offs[c_begin + w_i];
+                                    pbm->mme(require_mme("m5_d1_idx_sc_" + std::to_string(csz)),
+                                             sc_.idx_iq, ik_slice_addr(sl, mi) + uint64_t(ok) * 128ull * 2ull,
+                                             pp_d1.buf[bi], (w_i < 2u) ? s_init : sob_r[bi], sob_m[bi], {}, 0u, fb);
+                                };
+                                auto emit_t = [&](uint32_t w_i) {
+                                    const uint32_t bi = w_i & 1u;
+                                    const int fb = (bi == 0u) ? 3 : 2;
+                                    const uint32_t csz = chunks[c_begin + w_i];
+                                    const uint32_t ok = chunk_offs[c_begin + w_i];
+                                    const uint32_t s_idx_p[2] = {f32_bits(idx_ws_f), ok};
+                                    DirectTpcTensor t_is[5] = {
+                                        tpc_tensor_3d(pp_d1.buf[bi], DType::F32, csz, cfg_.index_heads, 1u),
+                                        tpc_tensor_2d(sc_.idx_ikw + uint64_t(t) * 132ull * 2ull, DType::BF16, 132u, 1u),
+                                        tpc_tensor_1d(p_tok_addr, DType::I32, 1u),
+                                        tpc_tensor_2d(sc_.idx_sc_u16 + uint64_t(ok) * 2ull, DType::I16, csz, 1u),
+                                        tpc_tensor_2d(sc_.idx_tile_max_u16 + uint64_t(ok / 128u) * 2ull, DType::I16, csz / 128u, 1u),
+                                    };
+                                    pbm->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 1, 1, 1, 1}, 0, 24u,
+                                             sob_m[bi], (w_i + 2u < m) ? sob_r[bi] : s_done, 0xa, {}, {}, fb);
+                                };
+                                emit_m(0u);
+                                for (uint32_t w_i = 0u; w_i < m; ++w_i) {
+                                    if (w_i + 1u < m) emit_m(w_i + 1u);
+                                    emit_t(w_i);
+                                }
+                                s_cur = s_done;
                             } else {
-                                s_cur = s_sc;
+                                SobHandle sc_l = s_init;
+                                for (uint32_t w_i = 0u; w_i < m; ++w_i) {
+                                    const uint32_t csz = chunks[c_begin + w_i];
+                                    const uint32_t ok = chunk_offs[c_begin + w_i];
+                                    const uint64_t raw_buf = pp_d1.enabled ? pp_d1.buf[0] : sc_.idx_raw_f32;
+                                    const auto s_raw = pbm->alloc_sob();
+                                    pbm->mme(require_mme("m5_d1_idx_sc_" + std::to_string(csz)),
+                                             sc_.idx_iq, ik_slice_addr(sl, mi) + uint64_t(ok) * 128ull * 2ull,
+                                             raw_buf, sc_l, s_raw);
+                                    const SobHandle s_sc = (is_last || w_i + 1u < m) ? pbm->alloc_sob() : SobHandle{};
+                                    const uint32_t s_idx_p[2] = {f32_bits(idx_ws_f), ok};
+                                    DirectTpcTensor t_is[5] = {
+                                        tpc_tensor_3d(raw_buf, DType::F32, csz, cfg_.index_heads, 1u),
+                                        tpc_tensor_2d(sc_.idx_ikw + uint64_t(t) * 132ull * 2ull, DType::BF16, 132u, 1u),
+                                        tpc_tensor_1d(p_tok_addr, DType::I32, 1u),
+                                        tpc_tensor_2d(sc_.idx_sc_u16 + uint64_t(ok) * 2ull, DType::I16, csz, 1u),
+                                        tpc_tensor_2d(sc_.idx_tile_max_u16 + uint64_t(ok / 128u) * 2ull, DType::I16, csz / 128u, 1u),
+                                    };
+                                    pbm->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 1, 1, 1, 1}, 0, 24u, s_raw, s_sc);
+                                    sc_l = s_sc;
+                                }
+                                s_cur = sc_l;
                             }
                         }
                         // 4-pass VPU radix select (ping-pong idx_topk_hist / idx_topk_lo; pass 3 -> idx_topk_lo).
@@ -1355,42 +1402,20 @@ void Mistral5Engine::run_forward_chunk(std::span<const uint32_t> slot_per_tok,
                         const auto s_iq = pbs->alloc_sob();
                         pbs->mme(require_mme("m5_t32_idx_wq"), sc_.idx_q_in, w.idx_wq, sc_.idx_iq, s_qin, s_iq);
 
-                        std::vector<uint32_t> chunks;
-                        uint32_t rem_k = avail_last;
-                        while (rem_k > 16384u) { chunks.push_back(16384u); rem_k -= 16384u; }
-                        if (rem_k <= 4096u) chunks.push_back(4096u);
-                        else if (rem_k <= 8192u) chunks.push_back(8192u);
-                        else chunks.push_back(16384u);
-
+                        const auto pp32 = compute_m5_idx_sram_pingpong(rt_->sram_base(), rt_->sram_usable(), sc_.idx_raw_f32, 16384u);
+                        const std::vector<uint32_t> chunks = m5_idx_chunks_capped(avail_last, pp32.max_pf32_chunk);
+                        std::vector<uint32_t> chunk_offs(chunks.size(), 0u);
                         uint32_t S_total = 0;
-                        for (uint32_t csz : chunks) S_total += csz;
+                        for (size_t ci = 0; ci < chunks.size(); ++ci) { chunk_offs[ci] = S_total; S_total += chunks[ci]; }
 
-                        uint32_t off_k = 0;
-                        uint32_t mme_in_plan = 1u;  // idx_wq already emitted in sp
+                        const uint32_t kMaxPf32PpChunks = pp32.enabled ? 32u : 15u;
                         SobHandle s_cur = s_iq;
-                        for (size_t c_i = 0; c_i < chunks.size(); ++c_i) {
-                            const uint32_t csz = chunks[c_i];
-                            const auto s_raw = pbs->alloc_sob();
-                            pbs->mme(require_mme("m5_pf32_idx_sc_" + std::to_string(csz)),
-                                     sc_.idx_iq,
-                                     ik_slice_addr(sl, mi) + uint64_t(off_k) * 128ull * 2ull,
-                                     sc_.idx_raw_f32, s_cur, s_raw);
-                            ++mme_in_plan;
-                            const bool split_after = (mme_in_plan >= 16u) && (c_i + 1u < chunks.size());
-                            const SobHandle s_sc = split_after ? SobHandle{} : pbs->alloc_sob();
-                            const uint32_t s_idx_p[2] = {f32_bits(idx_ws_f), off_k};
-                            DirectTpcTensor t_is[5] = {
-                                tpc_tensor_3d(sc_.idx_raw_f32, DType::F32, csz, cfg_.index_heads, 32u),
-                                tpc_tensor_2d(sc_.idx_ikw + uint64_t(off_t) * 132ull * 2ull, DType::BF16, 132u, 32u),
-                                tpc_tensor_1d(p_sub_addr, DType::I32, 1u),
-                                tpc_tensor_strided(sc_.idx_sc_u16 + uint64_t(off_k) * 2ull, DType::I16, 2,
-                                                   {csz, 32u, 1, 1, 1}, {1u, S_total, 0, 0, 0}),
-                                tpc_tensor_strided(sc_.idx_tile_max_u16 + uint64_t(off_k / 128u) * 2ull, DType::I16, 2,
-                                                   {csz / 128u, 32u, 1, 1, 1}, {1u, S_total / 128u, 0, 0, 0}),
-                            };
-                            pbs->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 32u, 1, 1, 1}, 0, 24u, s_raw, s_sc);
-                            off_k += csz;
-                            if (split_after) {
+                        for (size_t c_begin = 0; c_begin < chunks.size(); c_begin += kMaxPf32PpChunks) {
+                            const uint32_t m = uint32_t(std::min<size_t>(kMaxPf32PpChunks, chunks.size() - c_begin));
+                            const bool is_first = (c_begin == 0u);
+                            const bool is_last = (c_begin + m == chunks.size());
+                            const SobHandle s_init = is_first ? s_cur : SobHandle{};
+                            if (!is_first) {
                                 pbs.reset();
                                 sp->prepare();
                                 push_plan(std::move(sp));
@@ -1400,10 +1425,72 @@ void Mistral5Engine::run_forward_chunk(std::span<const uint32_t> slot_per_tok,
                                 sp->set_tpc_lean(true);
                                 sp->set_mme_merge(true);
                                 pbs = std::make_unique<PlanBuilder>(*sp);
-                                s_cur = SobHandle{};
-                                mme_in_plan = 0u;
+                            }
+                            if (pp32.enabled && m >= 2u) {
+                                const SobHandle sob_m[2] = {pbs->alloc_sob(), pbs->alloc_sob()};
+                                const SobHandle sob_r[2] = {
+                                    (m > 2u) ? pbs->alloc_sob() : SobHandle{},
+                                    (m > 3u) ? pbs->alloc_sob() : SobHandle{},
+                                };
+                                const SobHandle s_done = is_last ? pbs->alloc_sob() : SobHandle{};
+                                auto emit_m = [&](uint32_t w_i) {
+                                    const uint32_t bi = w_i & 1u;
+                                    const int fb = (bi == 0u) ? 3 : 2;
+                                    const uint32_t csz = chunks[c_begin + w_i];
+                                    const uint32_t ok = chunk_offs[c_begin + w_i];
+                                    pbs->mme(require_mme("m5_pf32_idx_sc_" + std::to_string(csz)),
+                                             sc_.idx_iq, ik_slice_addr(sl, mi) + uint64_t(ok) * 128ull * 2ull,
+                                             pp32.buf[bi], (w_i < 2u) ? s_init : sob_r[bi], sob_m[bi], {}, 0u, fb);
+                                };
+                                auto emit_t = [&](uint32_t w_i) {
+                                    const uint32_t bi = w_i & 1u;
+                                    const int fb = (bi == 0u) ? 3 : 2;
+                                    const uint32_t csz = chunks[c_begin + w_i];
+                                    const uint32_t ok = chunk_offs[c_begin + w_i];
+                                    const uint32_t s_idx_p[2] = {f32_bits(idx_ws_f), ok};
+                                    DirectTpcTensor t_is[5] = {
+                                        tpc_tensor_3d(pp32.buf[bi], DType::F32, csz, cfg_.index_heads, 32u),
+                                        tpc_tensor_2d(sc_.idx_ikw + uint64_t(off_t) * 132ull * 2ull, DType::BF16, 132u, 32u),
+                                        tpc_tensor_1d(p_sub_addr, DType::I32, 1u),
+                                        tpc_tensor_strided(sc_.idx_sc_u16 + uint64_t(ok) * 2ull, DType::I16, 2,
+                                                           {csz, 32u, 1, 1, 1}, {1u, S_total, 0, 0, 0}),
+                                        tpc_tensor_strided(sc_.idx_tile_max_u16 + uint64_t(ok / 128u) * 2ull, DType::I16, 2,
+                                                           {csz / 128u, 32u, 1, 1, 1}, {1u, S_total / 128u, 0, 0, 0}),
+                                    };
+                                    pbs->tpc(k_.idx_score, t_is, s_idx_p, {(csz / 256u) * 32u, 1, 1, 1, 1}, 0, 24u,
+                                             sob_m[bi], (w_i + 2u < m) ? sob_r[bi] : s_done, 0xa, {}, {}, fb);
+                                };
+                                emit_m(0u);
+                                for (uint32_t w_i = 0u; w_i < m; ++w_i) {
+                                    if (w_i + 1u < m) emit_m(w_i + 1u);
+                                    emit_t(w_i);
+                                }
+                                s_cur = s_done;
                             } else {
-                                s_cur = s_sc;
+                                SobHandle sc_l = s_init;
+                                for (uint32_t w_i = 0u; w_i < m; ++w_i) {
+                                    const uint32_t csz = chunks[c_begin + w_i];
+                                    const uint32_t ok = chunk_offs[c_begin + w_i];
+                                    const uint64_t raw_buf = pp32.enabled ? pp32.buf[0] : sc_.idx_raw_f32;
+                                    const auto s_raw = pbs->alloc_sob();
+                                    pbs->mme(require_mme("m5_pf32_idx_sc_" + std::to_string(csz)),
+                                             sc_.idx_iq, ik_slice_addr(sl, mi) + uint64_t(ok) * 128ull * 2ull,
+                                             raw_buf, sc_l, s_raw);
+                                    const SobHandle s_sc = (is_last || w_i + 1u < m) ? pbs->alloc_sob() : SobHandle{};
+                                    const uint32_t s_idx_p[2] = {f32_bits(idx_ws_f), ok};
+                                    DirectTpcTensor t_is[5] = {
+                                        tpc_tensor_3d(raw_buf, DType::F32, csz, cfg_.index_heads, 32u),
+                                        tpc_tensor_2d(sc_.idx_ikw + uint64_t(off_t) * 132ull * 2ull, DType::BF16, 132u, 32u),
+                                        tpc_tensor_1d(p_sub_addr, DType::I32, 1u),
+                                        tpc_tensor_strided(sc_.idx_sc_u16 + uint64_t(ok) * 2ull, DType::I16, 2,
+                                                           {csz, 32u, 1, 1, 1}, {1u, S_total, 0, 0, 0}),
+                                        tpc_tensor_strided(sc_.idx_tile_max_u16 + uint64_t(ok / 128u) * 2ull, DType::I16, 2,
+                                                           {csz / 128u, 32u, 1, 1, 1}, {1u, S_total / 128u, 0, 0, 0}),
+                                    };
+                                    pbs->tpc(k_.idx_score, t_is, s_idx_p, {(csz / 256u) * 32u, 1, 1, 1, 1}, 0, 24u, s_raw, s_sc);
+                                    sc_l = s_sc;
+                                }
+                                s_cur = sc_l;
                             }
                         }
                         {
@@ -2422,6 +2509,91 @@ std::unique_ptr<M5CachedPrefillChain> Mistral5Engine::build_prefill_chain(uint32
         mc.plan = std::move(cp);
     }
 
+    // 5b. G6-B: Layer-shared hoisted MQA indexer Q-norm + Dual-MME OUTER_LOOP idx_wq in SRAM [16..26 MiB).
+    {
+        const auto iq_sram = compute_m5_idx_iq_sram(rt_->sram_base(), rt_->sram_usable());
+        if (iq_sram.enabled && (T == 128u || ((T % 512u) == 0u && T <= 4096u))) {
+            auto& iq_pl = pc->mqa_idx_iq;
+            auto pl = make_plan("pf_mqa_idx_iq");
+            pl->set_tpc_merge(true);
+            pl->set_tpc_lean(true);
+            pl->set_mme_merge(true);
+            PlanBuilder pb(*pl);
+            iq_pl.h_qn_w = pb.alloc_addr_patch();
+            iq_pl.h_qn_b = pb.alloc_addr_patch();
+            iq_pl.h_wq = pb.alloc_addr_patch();
+            const uint32_t iq_dim = cfg_.index_heads * cfg_.index_head_dim;  // 512
+            if (T == 128u) {
+                const auto s_qin = pb.alloc_sob();
+                DirectTpcTensor t_qin[4] = {
+                    tpc_tensor_2d(sc_.x_attn, DType::BF16, H, 128u),
+                    tpc_tensor_1d(wmqa.idx_q_norm_w, DType::BF16, H),
+                    tpc_tensor_1d(wmqa.idx_q_norm_b, DType::BF16, H),
+                    tpc_tensor_2d(iq_sram.qin_pp[0], DType::BF16, H, 128u),
+                };
+                const AddrPatchHandle qinh[4] = {AddrPatchHandle{}, iq_pl.h_qn_w, iq_pl.h_qn_b, AddrPatchHandle{}};
+                pb.tpc(k_.layernorm, t_qin, s_idx_eps, {128u, 1, 1, 1, 1}, 0, 24u, SobHandle{}, s_qin, 0xa, qinh);
+                pb.mme(require_mme("m5_t128_idx_wq"), iq_sram.qin_pp[0], wmqa.idx_wq, iq_sram.iq_all,
+                       s_qin, SobHandle{}, {AddrPatchHandle{}, iq_pl.h_wq, AddrPatchHandle{}, AddrPatchHandle{}});
+            } else {
+                const uint32_t n_strips = T / 512u;
+                const MmeTemplate wq_ol4 =
+                    require_mme("m5_t128_idx_wq").with_outer_loop(4u, 128u * H, 0u, 128u * iq_dim, /*engine0_only=*/false);
+                const std::array<AddrPatchHandle, 4> wqh = {
+                    AddrPatchHandle{}, iq_pl.h_wq, AddrPatchHandle{}, AddrPatchHandle{}
+                };
+                if (n_strips == 1u) {
+                    const auto s_qin = pb.alloc_sob();
+                    DirectTpcTensor t_qin[4] = {
+                        tpc_tensor_2d(sc_.x_attn, DType::BF16, H, 512u),
+                        tpc_tensor_1d(wmqa.idx_q_norm_w, DType::BF16, H),
+                        tpc_tensor_1d(wmqa.idx_q_norm_b, DType::BF16, H),
+                        tpc_tensor_2d(iq_sram.qin_pp[0], DType::BF16, H, 512u),
+                    };
+                    const AddrPatchHandle qinh[4] = {AddrPatchHandle{}, iq_pl.h_qn_w, iq_pl.h_qn_b, AddrPatchHandle{}};
+                    pb.tpc(k_.layernorm, t_qin, s_idx_eps, {512u, 1, 1, 1, 1}, 0, 24u, SobHandle{}, s_qin, 0xa, qinh);
+                    pb.mme(wq_ol4, iq_sram.qin_pp[0], wmqa.idx_wq, iq_sram.iq_all, s_qin, SobHandle{}, wqh);
+                } else {
+                    // 4-SOB parity-isolated (fence 3 vs 2) TPC layernorm <-> Dual-MME OUTER_LOOP(4) ping-pong over 2x3 MiB SRAM.
+                    const SobHandle sob_t[2] = {pb.alloc_sob(), pb.alloc_sob()};
+                    const SobHandle sob_m[2] = {
+                        (n_strips > 2u) ? pb.alloc_sob() : SobHandle{},
+                        (n_strips > 3u) ? pb.alloc_sob() : SobHandle{},
+                    };
+                    auto emit_ln = [&](uint32_t s_i) {
+                        const uint32_t bi = s_i & 1u;
+                        const int fb = (bi == 0u) ? 3 : 2;
+                        const uint64_t off_t = uint64_t(s_i) * 512ull;
+                        DirectTpcTensor t_qin[4] = {
+                            tpc_tensor_2d(sc_.x_attn + off_t * H * 2ull, DType::BF16, H, 512u),
+                            tpc_tensor_1d(wmqa.idx_q_norm_w, DType::BF16, H),
+                            tpc_tensor_1d(wmqa.idx_q_norm_b, DType::BF16, H),
+                            tpc_tensor_2d(iq_sram.qin_pp[bi], DType::BF16, H, 512u),
+                        };
+                        const AddrPatchHandle qinh[4] = {AddrPatchHandle{}, iq_pl.h_qn_w, iq_pl.h_qn_b, AddrPatchHandle{}};
+                        pb.tpc(k_.layernorm, t_qin, s_idx_eps, {512u, 1, 1, 1, 1}, 0, 24u,
+                               (s_i < 2u) ? SobHandle{} : sob_m[bi], sob_t[bi], 0xa, qinh, {}, fb);
+                    };
+                    auto emit_wq = [&](uint32_t s_i) {
+                        const uint32_t bi = s_i & 1u;
+                        const int fb = (bi == 0u) ? 3 : 2;
+                        const uint64_t off_t = uint64_t(s_i) * 512ull;
+                        const uint64_t c0 = iq_sram.iq_all + off_t * iq_dim * 2ull;
+                        pb.mme(wq_ol4, iq_sram.qin_pp[bi], wmqa.idx_wq, c0,
+                               sob_t[bi], (s_i + 2u < n_strips) ? sob_m[bi] : SobHandle{}, wqh, 0u, fb);
+                    };
+                    emit_ln(0u);
+                    for (uint32_t s_i = 0u; s_i < n_strips; ++s_i) {
+                        if (s_i + 1u < n_strips) emit_ln(s_i + 1u);
+                        emit_wq(s_i);
+                    }
+                }
+            }
+            pl->prepare();
+            iq_pl.plan = std::move(pl);
+        }
+    }
+
     // 6. Layer-shared MQA wo plan
     {
         auto& mo = pc->mqa_wo;
@@ -3319,19 +3491,26 @@ void Mistral5Engine::run_cached_prefill_chunk(uint32_t sl,
                     patch_addr(*dp->plan, dp->h_o, sc_.mqa_o + uint64_t(off_t) * uint64_t(mq_loc) * 2ull);
                     cur_seg.push_back(dp->plan.get());
                 } else {
+                    const auto& w = bw_[b];
+                    const auto iq_sram = compute_m5_idx_iq_sram(rt_->sram_base(), rt_->sram_usable());
+                    const bool use_hoisted_iq = (pc.mqa_idx_iq.plan != nullptr) && iq_sram.enabled;
                     if (!dsa_loop_active) {
+                        if (use_hoisted_iq) {
+                            auto& iq_pl = pc.mqa_idx_iq;
+                            if (cap_pf_ticks) iq_pl.plan->rebind_tick_slots("pf_b" + std::to_string(b) + "_mqa_idx_iq");
+                            patch_addr(*iq_pl.plan, iq_pl.h_qn_w, w.idx_q_norm_w);
+                            patch_addr(*iq_pl.plan, iq_pl.h_qn_b, w.idx_q_norm_b);
+                            patch_addr(*iq_pl.plan, iq_pl.h_wq, w.idx_wq);
+                            cur_seg.push_back(iq_pl.plan.get());
+                        }
                         flush_all();
                         dsa_loop_active = true;
                     }
-                    const auto& w = bw_[b];
-                    std::vector<uint32_t> chunks;
-                    uint32_t rem_k = avail_last;
-                    while (rem_k > 16384u) { chunks.push_back(16384u); rem_k -= 16384u; }
-                    if (rem_k <= 4096u) chunks.push_back(4096u);
-                    else if (rem_k <= 8192u) chunks.push_back(8192u);
-                    else chunks.push_back(16384u);
+                    const auto pp32 = compute_m5_idx_sram_pingpong(rt_->sram_base(), rt_->sram_usable(), sc_.idx_raw_f32, 16384u);
+                    const std::vector<uint32_t> chunks = m5_idx_chunks_capped(avail_last, pp32.max_pf32_chunk);
+                    std::vector<uint32_t> chunk_offs(chunks.size(), 0u);
                     uint32_t S_total = 0;
-                    for (uint32_t csz : chunks) S_total += csz;
+                    for (size_t ci = 0; ci < chunks.size(); ++ci) { chunk_offs[ci] = S_total; S_total += chunks[ci]; }
 
                     const uint32_t dsa_slot = dsa_q_cnt % kMqaDsa32Slots;
                     const uint32_t dsa_half = dsa_slot / 4u;
@@ -3341,76 +3520,65 @@ void Mistral5Engine::run_cached_prefill_chunk(uint32_t sl,
                         mqa_dsa32_shared_[dsa_slot] = std::make_unique<M5CachedDsaPf32>();
                     }
                     auto& entry = *mqa_dsa32_shared_[dsa_slot];
-                    if (entry.s_total != S_total || !entry.g_plans[0]) {
+                    if (entry.s_total != S_total || entry.hoisted_iq != use_hoisted_iq || !entry.g_plans[0]) {
                         // Drain any in-flight DSA32 half before DirectPlan::prepare() touches SCAL monitors/ring.
                         wait_all_dsa_halves();
                     }
-                    if (entry.s_total != S_total) {
+                    if (entry.s_total != S_total || entry.hoisted_iq != use_hoisted_iq) {
                         entry.score_plans.clear();
+                        entry.h_iq_plan.clear();
                         entry.h_ikw_plan.clear();
                         entry.h_pos_plan.clear();
                         entry.h_ik_chunks.clear();
                         entry.h_ik_plan_idx.clear();
                         entry.s_total = S_total;
+                        entry.hoisted_iq = use_hoisted_iq;
 
                         auto sp = make_plan("pf_b" + std::to_string(b) + "_mqa_dsa32");
                         sp->set_tpc_merge(true);
                         sp->set_tpc_lean(true);
                         sp->set_mme_merge(true);
                         auto pbs = std::make_unique<PlanBuilder>(*sp);
-                        entry.h_x_attn = pbs->alloc_addr_patch();
-                        entry.h_qn_w = pbs->alloc_addr_patch();
-                        entry.h_qn_b = pbs->alloc_addr_patch();
-                        entry.h_wq = pbs->alloc_addr_patch();
                         const auto h_ikw0 = pbs->alloc_addr_patch();
                         const auto h_pos0 = pbs->alloc_addr_patch();
                         entry.h_ikw_plan.push_back(h_ikw0);
                         entry.h_pos_plan.push_back(h_pos0);
-                        const auto s_qin = pbs->alloc_sob();
-                        DirectTpcTensor t_qin[4] = {
-                            tpc_tensor_2d(sc_.x_attn + uint64_t(off_t) * H * 2ull, DType::BF16, H, 32u),
-                            tpc_tensor_1d(w.idx_q_norm_w, DType::BF16, H),
-                            tpc_tensor_1d(w.idx_q_norm_b, DType::BF16, H),
-                            tpc_tensor_2d(sc_.idx_q_in, DType::BF16, H, 32u),
-                        };
-                        const AddrPatchHandle qinh[4] = {entry.h_x_attn, entry.h_qn_w, entry.h_qn_b, AddrPatchHandle{}};
-                        pbs->tpc(k_.layernorm, t_qin, s_idx_eps, {32u, 1, 1, 1, 1}, 0, 24u, SobHandle{}, s_qin, 0xa, qinh);
-                        const auto s_iq = pbs->alloc_sob();
-                        const std::array<AddrPatchHandle, 4> wqh = {AddrPatchHandle{}, entry.h_wq, AddrPatchHandle{}, AddrPatchHandle{}};
-                        pbs->mme(require_mme("m5_t32_idx_wq"), sc_.idx_q_in, w.idx_wq, sc_.idx_iq, s_qin, s_iq, wqh);
 
-                        uint32_t off_k = 0;
-                        uint32_t mme_in_plan = 1u;
-                        SobHandle s_cur = s_iq;
+                        SobHandle s_cur{};
+                        AddrPatchHandle cur_h_iq{};
+                        if (use_hoisted_iq) {
+                            cur_h_iq = pbs->alloc_addr_patch();
+                            entry.h_iq_plan.push_back(cur_h_iq);
+                        } else {
+                            entry.h_x_attn = pbs->alloc_addr_patch();
+                            entry.h_qn_w = pbs->alloc_addr_patch();
+                            entry.h_qn_b = pbs->alloc_addr_patch();
+                            entry.h_wq = pbs->alloc_addr_patch();
+                            const auto s_qin = pbs->alloc_sob();
+                            DirectTpcTensor t_qin[4] = {
+                                tpc_tensor_2d(sc_.x_attn + uint64_t(off_t) * H * 2ull, DType::BF16, H, 32u),
+                                tpc_tensor_1d(w.idx_q_norm_w, DType::BF16, H),
+                                tpc_tensor_1d(w.idx_q_norm_b, DType::BF16, H),
+                                tpc_tensor_2d(sc_.idx_q_in, DType::BF16, H, 32u),
+                            };
+                            const AddrPatchHandle qinh[4] = {entry.h_x_attn, entry.h_qn_w, entry.h_qn_b, AddrPatchHandle{}};
+                            pbs->tpc(k_.layernorm, t_qin, s_idx_eps, {32u, 1, 1, 1, 1}, 0, 24u, SobHandle{}, s_qin, 0xa, qinh);
+                            const auto s_iq = pbs->alloc_sob();
+                            const std::array<AddrPatchHandle, 4> wqh = {AddrPatchHandle{}, entry.h_wq, AddrPatchHandle{}, AddrPatchHandle{}};
+                            pbs->mme(require_mme("m5_t32_idx_wq"), sc_.idx_q_in, w.idx_wq, sc_.idx_iq, s_qin, s_iq, wqh);
+                            s_cur = s_iq;
+                        }
+                        const uint64_t iq_def_addr = use_hoisted_iq ? (iq_sram.iq_all + uint64_t(off_t) * 512ull * 2ull) : sc_.idx_iq;
+
+                        const uint32_t kMaxPf32PpChunks = pp32.enabled ? 32u : 15u;
                         AddrPatchHandle cur_h_ikw = h_ikw0;
                         AddrPatchHandle cur_h_pos = h_pos0;
-                        for (size_t c_i = 0; c_i < chunks.size(); ++c_i) {
-                            const uint32_t csz = chunks[c_i];
-                            const auto h_c = pbs->alloc_addr_patch();
-                            entry.h_ik_chunks.push_back(h_c);
-                            entry.h_ik_plan_idx.push_back(entry.score_plans.size());
-                            const auto s_raw = pbs->alloc_sob();
-                            const std::array<AddrPatchHandle, 4> sch = {AddrPatchHandle{}, h_c, AddrPatchHandle{}, AddrPatchHandle{}};
-                            pbs->mme(require_mme("m5_pf32_idx_sc_" + std::to_string(csz)),
-                                     sc_.idx_iq, ik_addr + uint64_t(off_k) * 128ull * 2ull,
-                                     sc_.idx_raw_f32, s_cur, s_raw, sch);
-                            ++mme_in_plan;
-                            const bool split_after = (mme_in_plan >= 16u) && (c_i + 1u < chunks.size());
-                            const SobHandle s_sc = split_after ? SobHandle{} : pbs->alloc_sob();
-                            const uint32_t s_idx_p[2] = {f32_bits(idx_ws_f), off_k};
-                            DirectTpcTensor t_is[5] = {
-                                tpc_tensor_3d(sc_.idx_raw_f32, DType::F32, csz, cfg_.index_heads, 32u),
-                                tpc_tensor_2d(sc_.idx_ikw + uint64_t(off_t) * 132ull * 2ull, DType::BF16, 132u, 32u),
-                                tpc_tensor_1d(p_sub_addr, DType::I32, 1u),
-                                tpc_tensor_strided(sc_.idx_sc_u16 + uint64_t(off_k) * 2ull, DType::I16, 2,
-                                                   {csz, 32u, 1, 1, 1}, {1u, S_total, 0, 0, 0}),
-                                tpc_tensor_strided(sc_.idx_tile_max_u16 + uint64_t(off_k / 128u) * 2ull, DType::I16, 2,
-                                                   {csz / 128u, 32u, 1, 1, 1}, {1u, S_total / 128u, 0, 0, 0}),
-                            };
-                            const AddrPatchHandle ish[5] = {AddrPatchHandle{}, cur_h_ikw, cur_h_pos, AddrPatchHandle{}, AddrPatchHandle{}};
-                            pbs->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 32u, 1, 1, 1}, 0, 24u, s_raw, s_sc, 0xa, ish);
-                            off_k += csz;
-                            if (split_after) {
+                        for (size_t c_begin = 0; c_begin < chunks.size(); c_begin += kMaxPf32PpChunks) {
+                            const uint32_t m = uint32_t(std::min<size_t>(kMaxPf32PpChunks, chunks.size() - c_begin));
+                            const bool is_first = (c_begin == 0u);
+                            const bool is_last = (c_begin + m == chunks.size());
+                            const SobHandle s_init = is_first ? s_cur : SobHandle{};
+                            if (!is_first) {
                                 pbs.reset();
                                 sp->prepare();
                                 entry.score_plans.push_back(std::move(sp));
@@ -3423,10 +3591,87 @@ void Mistral5Engine::run_cached_prefill_chunk(uint32_t sl,
                                 cur_h_pos = pbs->alloc_addr_patch();
                                 entry.h_ikw_plan.push_back(cur_h_ikw);
                                 entry.h_pos_plan.push_back(cur_h_pos);
-                                s_cur = SobHandle{};
-                                mme_in_plan = 0u;
+                                if (use_hoisted_iq) {
+                                    cur_h_iq = pbs->alloc_addr_patch();
+                                    entry.h_iq_plan.push_back(cur_h_iq);
+                                }
+                            }
+                            if (pp32.enabled && m >= 2u) {
+                                // M5-P1.3: Certified 4-SOB parity-isolated (fence 3 vs 2) SRAM ping-pong.
+                                const SobHandle sob_m[2] = {pbs->alloc_sob(), pbs->alloc_sob()};
+                                const SobHandle sob_r[2] = {
+                                    (m > 2u) ? pbs->alloc_sob() : SobHandle{},
+                                    (m > 3u) ? pbs->alloc_sob() : SobHandle{},
+                                };
+                                const SobHandle s_done = is_last ? pbs->alloc_sob() : SobHandle{};
+                                auto emit_m = [&](uint32_t w_i) {
+                                    const uint32_t bi = w_i & 1u;
+                                    const int fb = (bi == 0u) ? 3 : 2;
+                                    const uint32_t csz = chunks[c_begin + w_i];
+                                    const uint32_t ok = chunk_offs[c_begin + w_i];
+                                    const auto h_c = pbs->alloc_addr_patch();
+                                    entry.h_ik_chunks.push_back(h_c);
+                                    entry.h_ik_plan_idx.push_back(entry.score_plans.size());
+                                    const std::array<AddrPatchHandle, 4> sch = {cur_h_iq, h_c, AddrPatchHandle{}, AddrPatchHandle{}};
+                                    pbs->mme(require_mme("m5_pf32_idx_sc_" + std::to_string(csz)),
+                                             iq_def_addr, ik_addr + uint64_t(ok) * 128ull * 2ull,
+                                             pp32.buf[bi], (w_i < 2u) ? s_init : sob_r[bi], sob_m[bi], sch, 0u, fb);
+                                };
+                                auto emit_t = [&](uint32_t w_i) {
+                                    const uint32_t bi = w_i & 1u;
+                                    const int fb = (bi == 0u) ? 3 : 2;
+                                    const uint32_t csz = chunks[c_begin + w_i];
+                                    const uint32_t ok = chunk_offs[c_begin + w_i];
+                                    const uint32_t s_idx_p[2] = {f32_bits(idx_ws_f), ok};
+                                    DirectTpcTensor t_is[5] = {
+                                        tpc_tensor_3d(pp32.buf[bi], DType::F32, csz, cfg_.index_heads, 32u),
+                                        tpc_tensor_2d(sc_.idx_ikw + uint64_t(off_t) * 132ull * 2ull, DType::BF16, 132u, 32u),
+                                        tpc_tensor_1d(p_sub_addr, DType::I32, 1u),
+                                        tpc_tensor_strided(sc_.idx_sc_u16 + uint64_t(ok) * 2ull, DType::I16, 2,
+                                                           {csz, 32u, 1, 1, 1}, {1u, S_total, 0, 0, 0}),
+                                        tpc_tensor_strided(sc_.idx_tile_max_u16 + uint64_t(ok / 128u) * 2ull, DType::I16, 2,
+                                                           {csz / 128u, 32u, 1, 1, 1}, {1u, S_total / 128u, 0, 0, 0}),
+                                    };
+                                    const AddrPatchHandle ish[5] = {AddrPatchHandle{}, cur_h_ikw, cur_h_pos, AddrPatchHandle{}, AddrPatchHandle{}};
+                                    pbs->tpc(k_.idx_score, t_is, s_idx_p, {(csz / 256u) * 32u, 1, 1, 1, 1}, 0, 24u,
+                                             sob_m[bi], (w_i + 2u < m) ? sob_r[bi] : s_done, 0xa, ish, {}, fb);
+                                };
+                                emit_m(0u);
+                                for (uint32_t w_i = 0u; w_i < m; ++w_i) {
+                                    if (w_i + 1u < m) emit_m(w_i + 1u);
+                                    emit_t(w_i);
+                                }
+                                s_cur = s_done;
                             } else {
-                                s_cur = s_sc;
+                                SobHandle sc_l = s_init;
+                                for (uint32_t w_i = 0u; w_i < m; ++w_i) {
+                                    const uint32_t csz = chunks[c_begin + w_i];
+                                    const uint32_t ok = chunk_offs[c_begin + w_i];
+                                    const uint64_t raw_buf = pp32.enabled ? pp32.buf[0] : sc_.idx_raw_f32;
+                                    const auto h_c = pbs->alloc_addr_patch();
+                                    entry.h_ik_chunks.push_back(h_c);
+                                    entry.h_ik_plan_idx.push_back(entry.score_plans.size());
+                                    const auto s_raw = pbs->alloc_sob();
+                                    const std::array<AddrPatchHandle, 4> sch = {cur_h_iq, h_c, AddrPatchHandle{}, AddrPatchHandle{}};
+                                    pbs->mme(require_mme("m5_pf32_idx_sc_" + std::to_string(csz)),
+                                             iq_def_addr, ik_addr + uint64_t(ok) * 128ull * 2ull,
+                                             raw_buf, sc_l, s_raw, sch);
+                                    const SobHandle s_sc = (is_last || w_i + 1u < m) ? pbs->alloc_sob() : SobHandle{};
+                                    const uint32_t s_idx_p[2] = {f32_bits(idx_ws_f), ok};
+                                    DirectTpcTensor t_is[5] = {
+                                        tpc_tensor_3d(raw_buf, DType::F32, csz, cfg_.index_heads, 32u),
+                                        tpc_tensor_2d(sc_.idx_ikw + uint64_t(off_t) * 132ull * 2ull, DType::BF16, 132u, 32u),
+                                        tpc_tensor_1d(p_sub_addr, DType::I32, 1u),
+                                        tpc_tensor_strided(sc_.idx_sc_u16 + uint64_t(ok) * 2ull, DType::I16, 2,
+                                                           {csz, 32u, 1, 1, 1}, {1u, S_total, 0, 0, 0}),
+                                        tpc_tensor_strided(sc_.idx_tile_max_u16 + uint64_t(ok / 128u) * 2ull, DType::I16, 2,
+                                                           {csz / 128u, 32u, 1, 1, 1}, {1u, S_total / 128u, 0, 0, 0}),
+                                    };
+                                    const AddrPatchHandle ish[5] = {AddrPatchHandle{}, cur_h_ikw, cur_h_pos, AddrPatchHandle{}, AddrPatchHandle{}};
+                                    pbs->tpc(k_.idx_score, t_is, s_idx_p, {(csz / 256u) * 32u, 1, 1, 1, 1}, 0, 24u, s_raw, s_sc, 0xa, ish);
+                                    sc_l = s_sc;
+                                }
+                                s_cur = sc_l;
                             }
                         }
                         {
@@ -3507,10 +3752,17 @@ void Mistral5Engine::run_cached_prefill_chunk(uint32_t sl,
                             entry.g_plans[g_pair]->rebind_tick_slots("pf_b" + std::to_string(b) + "_mqa_dsa32_g");
                         }
                     }
-                    patch_addr(*entry.score_plans[0], entry.h_x_attn, sc_.x_attn + uint64_t(off_t) * H * 2ull);
-                    patch_addr(*entry.score_plans[0], entry.h_qn_w, w.idx_q_norm_w);
-                    patch_addr(*entry.score_plans[0], entry.h_qn_b, w.idx_q_norm_b);
-                    patch_addr(*entry.score_plans[0], entry.h_wq, w.idx_wq);
+                    if (use_hoisted_iq) {
+                        const uint64_t iq_sub = iq_sram.iq_all + uint64_t(off_t) * 512ull * 2ull;
+                        for (size_t si = 0; si < entry.score_plans.size(); ++si) {
+                            patch_addr(*entry.score_plans[si], entry.h_iq_plan[si], iq_sub);
+                        }
+                    } else {
+                        patch_addr(*entry.score_plans[0], entry.h_x_attn, sc_.x_attn + uint64_t(off_t) * H * 2ull);
+                        patch_addr(*entry.score_plans[0], entry.h_qn_w, w.idx_q_norm_w);
+                        patch_addr(*entry.score_plans[0], entry.h_qn_b, w.idx_q_norm_b);
+                        patch_addr(*entry.score_plans[0], entry.h_wq, w.idx_wq);
+                    }
                     for (size_t si = 0; si < entry.score_plans.size(); ++si) {
                         patch_addr(*entry.score_plans[si], entry.h_ikw_plan[si], sc_.idx_ikw + uint64_t(off_t) * 132ull * 2ull);
                         patch_addr(*entry.score_plans[si], entry.h_pos_plan[si], p_sub_addr);
