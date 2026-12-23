@@ -222,7 +222,9 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
     srpt_cfg.aging_sec = double(args.prefill_aging_sec);
     srpt_cfg.max_bypasses_per_long = args.prefill_bypass_quota;
     srpt_cfg.overdue_slice_patience = 8;
-    const int batch_pf_max_len = std::max(128, srpt_cfg.bypass_max_delta);
+    // Cap http_batch_prefill (6 tok/step) at 256 so 257..512-tok prompts stay on fast ~220ms MME prefill
+    // while still batching #34-style d=131..256 continuations without stalling!
+    const int batch_pf_max_len = std::clamp(srpt_cfg.bypass_max_delta, 128, 256);
     constexpr int lookup_c1_min_match = 5;
     constexpr int lookup_c1_greedy_min_match = 4;
     constexpr int lookup_dp_min_match = 6;
@@ -637,8 +639,20 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
             }
             sync_radix_gauges();
         };
-        auto release_idle_radix_pins_for_waiting = [&]() {
-            if (!pfx_radix_en) return;
+        auto release_idle_radix_pins_for_waiting = [&](bool force_unpin = false) {
+            if (!pfx_radix_en || !radix_dir.enabled()) return;
+            if (!force_unpin) {
+                const auto rs = radix_dir.stats();
+                const bool byte_pressure =
+                    (rs.budget_bytes > 0ull) && (rs.used_bytes * 100ull >= rs.budget_bytes * 80ull);
+                const bool block_pressure =
+                    (rpc->pfx_pool_max_blocks > 0u) &&
+                    (rs.live_blocks * 100ull >= uint64_t(rpc->pfx_pool_max_blocks) * 80ull);
+                const bool ckpt_pressure =
+                    (rpc->pfx_pool_max_ckpts > 0u) &&
+                    (rs.live_ckpts * 100ull >= uint64_t(rpc->pfx_pool_max_ckpts) * 80ull);
+                if (!byte_pressure && !block_pressure && !ckpt_pressure) return;
+            }
             std::vector<PrefixRadixDir::EvictedSlot> pin_ev;
             if (radix_dir.unpin_idle_for_waiting(/*max_unpin=*/0u, &pin_ev) > 0u) {
                 if (!pin_ev.empty()) dispatch_local_evicts(pin_ev);
@@ -1071,8 +1085,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
         auto deliver_first_token = [&](int r, int s, int32_t next_tok, float next_lp,
                                        bool defer_free = false) -> bool {
             auto& req = slots[r][s];
-            req->t_first_tok = std::chrono::steady_clock::now();
-            req->has_first_tok.store(true, std::memory_order_release);
+            req->finalize_first_token_timing(std::chrono::steady_clock::now());
             req->pos = int(req->prompt_ids.size());
             if ((!req->ignore_eos && is_stop_tok(next_tok)) || req->cancelled.load(std::memory_order_acquire)) {
                 req->push_token(-1, true, "stop");
@@ -1370,9 +1383,9 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                     pending_still_waiting = !pending_q.empty();
                 }
                 if (pending_still_waiting) {
-                    // Phase 6 W3.4 (H5 skipped_waiting active unpin): waiting requests remain queued beyond
-                    // current slot capacity — proactively release non-running Radix session pins outside q_mu!
-                    release_idle_radix_pins_for_waiting();
+                    // W3.5 S7: Only unpin idle Radix sessions under real Radix capacity pressure (>=80%);
+                    // routine slot-busy queuing with abundant free Radix space preserves session pins!
+                    release_idle_radix_pins_for_waiting(/*force_unpin=*/false);
                 }
                 if (batch_admit.empty()) break;
                 const size_t aged_cnt = std::min<size_t>(overdue_cnt, batch_admit.size());
@@ -1605,11 +1618,13 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             continue;
                         }
                     }
-                    // 4b Dimension (d): CL-2 Schmitt dual-threshold PCIe backpressure + 15s anti-starvation
+                    // 4b Dimension (d): CL-2 Schmitt dual-threshold PCIe backpressure (bound unified with SRPT aging_sec)
                     if (engine.host_kv_offload_enabled() && !is_first_when_idle) {
                         const double waited_s = std::chrono::duration<double>(admit_now - req->t_enqueued).count();
                         const int cl2_toks = use_park_resume ? new_pf_toks : int(req->prompt_ids.size());
-                        if (pcie_bp.should_defer_long_request(cl2_toks, waited_s)) {
+                        const double cl2_max_defer_s =
+                            (srpt_cfg.aging_sec > 0.0) ? srpt_cfg.aging_sec : PcieBackpressureController::kMaxDeferSec;
+                        if (pcie_bp.should_defer_long_request(cl2_toks, waited_s, cl2_max_defer_s)) {
                             admit_4b_cl2_defers.fetch_add(1, std::memory_order_relaxed);
                             deferred_4b.push_back(std::move(req));
                             continue;
@@ -1768,7 +1783,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                 if (!deferred_4b.empty()) {
                     // Phase 6 W3.4 (H5 skipped_waiting active unpin): release non-running Radix session pins
                     // whenever waiting requests are deferred due to slot/page/host pressure!
-                    release_idle_radix_pins_for_waiting();
+                    release_idle_radix_pins_for_waiting(/*force_unpin=*/true);
                     std::lock_guard lk(q_mu);
                     for (size_t k = deferred_4b.size(); k > 0; --k) {
                         pending_q.push_front(std::move(deferred_4b[k - 1]));
@@ -1854,6 +1869,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             pl.req->pos = start_off;
                             pl.req->replay_min_pos = rmin;
                             pl.req->last_saved_pfx_len = pl.resume_last_saved_pfx_len;
+                            pl.req->record_queue_wait_at(std::chrono::steady_clock::now());
                             pl.req->cached_prompt_tokens.store(start_off, std::memory_order_relaxed);
                             pl.req->cache_source.store(uint8_t(PromptCacheSource::Parked), std::memory_order_relaxed);
                             pl.req->restore_us.store(0ull, std::memory_order_relaxed);
@@ -1903,6 +1919,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             }
                             sync_radix_gauges();
                             const auto t_rst0 = std::chrono::steady_clock::now();
+                            pl.req->record_queue_wait_at(t_rst0);
                             rpc->pf_vl_span_cnt = 0;
                             rpc->pf_n_tokens = int32_t(plen);
                             std::memcpy(rpc->pf_tokens, pl.req->prompt_ids.data(), plen * sizeof(int32_t));
@@ -1989,6 +2006,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                         pl.req->pf_need_reset = need_reset_in_dp;
                         pl.req->pos = 0;
                         pl.req->replay_min_pos = 0;
+                        pl.req->record_queue_wait_at(std::chrono::steady_clock::now());
                         pl.req->cache_source.store(uint8_t(PromptCacheSource::None), std::memory_order_relaxed);
                         pl.req->restore_us.store(0ull, std::memory_order_relaxed);
                         pl.req->stage_upload_us.store(0ull, std::memory_order_relaxed);
@@ -2096,6 +2114,9 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             }
                         }
                         const auto t_dp_pf0 = std::chrono::steady_clock::now();
+                        for (int r = 0; r < sched_world; ++r) {
+                            if (wave_idx[r] >= 0) placed[size_t(wave_idx[r])].req->record_queue_wait_at(t_dp_pf0);
+                        }
                         dispatch_cmd(CMD_PREFILL_DP);
                         const uint64_t dp_pf_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now() - t_dp_pf0).count());
@@ -2105,7 +2126,8 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                 pl.req->release_vl_shm();
                                 const int rmin = rpc->out_rmin[pl.r][pl.s];
                                 pl.req->replay_min_pos = rmin;
-                                pl.req->cache_source.store(uint8_t(PromptCacheSource::None), std::memory_order_relaxed);
+                                pl.req->record_queue_wait_at(std::chrono::steady_clock::now());
+                        pl.req->cache_source.store(uint8_t(PromptCacheSource::None), std::memory_order_relaxed);
                                 pl.req->restore_us.store(0ull, std::memory_order_relaxed);
                                 pl.req->stage_upload_us.store(0ull, std::memory_order_relaxed);
                                 pl.req->tail_prefill_us.store(dp_pf_us, std::memory_order_relaxed);
@@ -2196,7 +2218,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                     for (auto& pr : push_back_reqs) pending_q.push_front(std::move(pr));
                                     pending_gauge.store(int(pending_q.size()), std::memory_order_relaxed);
                                 }
-                                release_idle_radix_pins_for_waiting();
+                                release_idle_radix_pins_for_waiting(/*force_unpin=*/false);
                                 if (lazy_park_enabled && active_count > 0) {
                                     run_lazy_park_compaction(mono_now_ns(), /*pinned_r=*/pl.r, /*pinned_s=*/pl.s);
                                 }
@@ -2223,6 +2245,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                         // Phase 4A W4 (§0 #3): In-place ResumeParked (0 ms HBM reload, incremental prefill [M_even .. plen))
                         if (pl.resumed_from_park) {
                             push_back_trailing();
+                            pl.req->record_queue_wait_at(std::chrono::steady_clock::now());
                             active_prefill = std::make_unique<ActivePrefill>();
                             active_prefill->r = pl.r;
                             active_prefill->s = pl.s;
@@ -2392,8 +2415,12 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             }
                         }
                         const bool has_hit = radix_hit.found;
+                        // W3.5 S3: When prefix caching is enabled, let >=1024-tok idle prompts capture
+                        // their block-aligned replay_boundary checkpoint on Turn 1 (zero Turn-2 cold miss!).
+                        const int eff_direct_max =
+                            pfx_enabled ? std::min(ttft_direct_max, 1023) : ttft_direct_max;
                         const bool direct_short_idle =
-                            (active_count == 0 && !has_hit && ttft_direct_max > 0 && plen <= size_t(ttft_direct_max));
+                            (active_count == 0 && !has_hit && eff_direct_max > 0 && plen <= size_t(eff_direct_max));
                         const bool use_chunked = (pl.req->req_prompt_logprobs < 0) &&
                                                  (has_hit ||
                                                   (chunk_slice_toks > 0 && active_count > 0 && plen > size_t(chunk_slice_toks)) ||
@@ -2426,11 +2453,13 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             rpc->pf_stage_upload_us = 0;
                             rpc->pf_stage_used = 0;
                             const auto t_pf_wall0 = std::chrono::steady_clock::now();
+                            pl.req->record_queue_wait_at(t_pf_wall0);
                             dispatch_cmd(CMD_PREFILL_SINGLE);
                             const uint64_t pf_wall_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now() - t_pf_wall0).count());
                             const uint64_t pf_up_us = rpc->pf_stage_upload_us;
-                            pl.req->cache_source.store(uint8_t(PromptCacheSource::None), std::memory_order_relaxed);
+                            pl.req->record_queue_wait_at(std::chrono::steady_clock::now());
+                        pl.req->cache_source.store(uint8_t(PromptCacheSource::None), std::memory_order_relaxed);
                             pl.req->restore_us.store(0ull, std::memory_order_relaxed);
                             pl.req->stage_upload_us.store(pf_up_us, std::memory_order_relaxed);
                             pl.req->prefill_stage_used.store(rpc->pf_stage_used != 0, std::memory_order_relaxed);
@@ -2478,6 +2507,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                         } else {
                             // Push any trailing unstarted requests back (preserving LCP order & Parked slots!)
                             push_back_trailing();
+                            pl.req->record_queue_wait_at(std::chrono::steady_clock::now());
                             active_prefill = std::make_unique<ActivePrefill>();
                             active_prefill->r = pl.r;
                             active_prefill->s = pl.s;
@@ -2590,6 +2620,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                     active_prefill->replay_min_pos = 0;
                                     active_prefill->need_reset = true;
                                     if (pfx_enabled) pfx_misses_gauge.fetch_add(1, std::memory_order_relaxed);
+                                    pl.req->record_queue_wait_at(std::chrono::steady_clock::now());
                                     pl.req->cache_source.store(uint8_t(PromptCacheSource::None), std::memory_order_relaxed);
                                     pl.req->restore_us.store(0ull, std::memory_order_relaxed);
                                     pl.req->stage_upload_us.store(0ull, std::memory_order_relaxed);
@@ -2601,6 +2632,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                 active_prefill->replay_min_pos = 0;
                                 active_prefill->need_reset = true;
                                 if (pfx_enabled) pfx_misses_gauge.fetch_add(1, std::memory_order_relaxed);
+                                pl.req->record_queue_wait_at(std::chrono::steady_clock::now());
                                 pl.req->cache_source.store(uint8_t(PromptCacheSource::None), std::memory_order_relaxed);
                                 pl.req->restore_us.store(0ull, std::memory_order_relaxed);
                                 pl.req->stage_upload_us.store(0ull, std::memory_order_relaxed);
@@ -2773,7 +2805,11 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                     }
                                 }
 
-                                // If not Parked-resuming and not cold-short, verify full_40l Radix hit BEFORE reserving a slot!
+                                // On single_dp (4c TP4), any <64K (<= dec_min_cap_cfg) request can bypass directly
+                                // via 1-shot CMD_PREFILL_SLICE on its own slot s (zero dummy_slot / PrefillStage
+                                // conflict!), unlocking BOTH non-full_40l Radix block hits AND 129..512-tok tails!
+                                const bool can_direct_slice_bp =
+                                    single_dp && (int(plen) <= engine.decode_linear_token_cap());
                                 PrefixRadixDir::MatchResult radix_hit;
                                 bool use_radix_bp = false;
                                 if (!use_park_resume && rad_probe > 0 && pfx_enabled && pfx_radix_en) {
@@ -2782,14 +2818,14 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                     sync_radix_gauges();
                                     use_radix_bp =
                                         radix_hit.found &&
-                                        radix_hit.full_40l &&
+                                        (radix_hit.full_40l || can_direct_slice_bp) &&
                                         radix_hit.ckpt_slot >= 0 &&
                                         radix_hit.ckpt_bytes > 0 &&
                                         !radix_hit.block_slots.empty() &&
                                         radix_hit.prefix_len > 0 &&
                                         radix_hit.prefix_len < int(plen) &&
                                         (int(plen) - radix_hit.prefix_len) <= srpt_cfg.bypass_max_delta &&
-                                        (radix_hit.replay_min_pos == 0 ||
+                                        (!radix_hit.full_40l || radix_hit.replay_min_pos == 0 ||
                                          (radix_hit.prefix_len - radix_hit.replay_min_pos) >= 128);
                                 }
                                 const bool use_cold_bp =
@@ -2862,7 +2898,9 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                 if (engine.host_kv_offload_enabled()) {
                                     const double waited_s = std::chrono::duration<double>(bp_now - target_req->t_enqueued).count();
                                     const int cl2_toks = std::max(0, int(plen) - hit_eff);
-                                    if (pcie_bp.should_defer_long_request(cl2_toks, waited_s)) {
+                                    const double cl2_max_defer_s =
+                                        (srpt_cfg.aging_sec > 0.0) ? srpt_cfg.aging_sec : PcieBackpressureController::kMaxDeferSec;
+                                    if (pcie_bp.should_defer_long_request(cl2_toks, waited_s, cl2_max_defer_s)) {
                                         admit_4b_cl2_defers.fetch_add(1, std::memory_order_relaxed);
                                         requeue_bp(std::move(target_req));
                                         continue;
@@ -2937,6 +2975,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                     target_req->pos = pm.resume_pos;
                                     target_req->replay_min_pos = taken.replay_min_pos;
                                     target_req->last_saved_pfx_len = std::min(taken.last_saved_pfx_len, pm.resume_pos);
+                                    target_req->record_queue_wait_at(std::chrono::steady_clock::now());
                                     target_req->cached_prompt_tokens.store(pm.resume_pos, std::memory_order_relaxed);
                                     target_req->cache_source.store(uint8_t(PromptCacheSource::Parked), std::memory_order_relaxed);
                                     target_req->restore_us.store(0ull, std::memory_order_relaxed);
@@ -3006,6 +3045,9 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                 }
 
                                 if (use_radix_bp) {
+                                    const bool use_direct_slice_radix =
+                                        can_direct_slice_bp &&
+                                        (!radix_hit.full_40l || (int(plen) - radix_hit.prefix_len) > 128);
                                     if (pfx_shm_share_en && engine.host_kv_offload_enabled() && radix_hit.ckpt_id != 0) {
                                         target_req->prefix_lease_id = radix_dir.acquire_lease_for_ckpt(radix_hit.ckpt_id);
                                     }
@@ -3014,6 +3056,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                     }
                                     sync_radix_gauges();
                                     const auto t_rst0 = std::chrono::steady_clock::now();
+                                    target_req->record_queue_wait_at(t_rst0);
                                     rpc->pf_vl_span_cnt = 0;
                                     rpc->pf_n_tokens = int32_t(plen);
                                     std::memcpy(rpc->pf_tokens, target_req->prompt_ids.data(), plen * sizeof(int32_t));
@@ -3024,14 +3067,20 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                     rpc->pfx_owner_rank = single_dp ? -1 : r;
                                     rpc->pfx_len = radix_hit.prefix_len;
                                     rpc->pfx_replay_min_pos = radix_hit.replay_min_pos;
-                                    rpc->pfx_full_40l = 1;
+                                    rpc->pfx_full_40l = radix_hit.full_40l ? 1 : 0;
                                     rpc->pfx_num_blocks = int32_t(radix_hit.block_slots.size());
                                     rpc->pfx_ckpt_slot = radix_hit.ckpt_slot;
                                     rpc->pfx_ckpt_bytes = radix_hit.ckpt_bytes;
                                     for (size_t b = 0; b < radix_hit.block_slots.size(); ++b) {
                                         rpc->pfx_block_slots[b] = radix_hit.block_slots[b];
                                     }
-                                    fill_guided_rpc_bp(target_req);
+                                    if (use_direct_slice_radix) {
+                                        rpc->pf_guided_bind = 0;
+                                        rpc->pf_guided_len = 0;
+                                        rpc->pf_guided_need_tok0 = 0;
+                                    } else {
+                                        fill_guided_rpc_bp(target_req);
+                                    }
                                     dispatch_cmd(CMD_PREFIX_LOAD);
                                     if (rpc->pfx_load_ok == 0) {
                                         // Clean rollback on worker load failure
@@ -3087,12 +3136,6 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                     ++rank_load[r];
                                     rank_kv_tokens[r] += inc_toks;
                                     target_req->kv_tokens_accounted = inc_toks;
-                                    target_req->prefilling = true;
-                                    target_req->pf_off = radix_hit.prefix_len;
-                                    target_req->pf_need_reset = false;
-                                    target_req->pos = radix_hit.prefix_len;
-                                    target_req->replay_min_pos = radix_hit.replay_min_pos;
-                                    target_req->last_saved_pfx_len = radix_hit.prefix_len;
                                     target_req->cached_prompt_tokens.store(radix_hit.prefix_len, std::memory_order_relaxed);
                                     target_req->cache_source.store(uint8_t(PromptCacheSource::Radix), std::memory_order_relaxed);
                                     target_req->restore_us.store(rst_us, std::memory_order_relaxed);
@@ -3100,27 +3143,63 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                     target_req->tail_prefill_us.store(0ull, std::memory_order_relaxed);
                                     target_req->prefill_stage_used.store(false, std::memory_order_relaxed);
                                     target_req->c1_replicated = false;
-                                    slots[r][s] = target_req;
-                                    ++active_count;
+                                    if (use_direct_slice_radix) {
+                                        rpc->pf_target_rank = r;
+                                        rpc->pf_target_slot = s;
+                                        rpc->pf_n_tokens = int32_t(plen);
+                                        rpc->pf_replicate_slot0 = 0;
+                                        rpc->pf_want_prompt_logprobs = 0;
+                                        rpc->pf_use_dummy = 0;
+                                        rpc->pf_start_off = radix_hit.prefix_len;
+                                        rpc->pf_end_off = int32_t(plen);
+                                        rpc->pf_replay_min_pos = radix_hit.replay_min_pos;
+                                        rpc->pf_reset_slot = 0;
+                                        rpc->pf_is_final_slice = 1;
+                                        rpc->pf_interior_cnt = 0;
+                                        rpc->pf_sp = target_req->sp;
+                                        rpc->pf_sp.seed = target_req->next_seed();
+                                        rpc->pf_stage_upload_us = 0;
+                                        rpc->pf_stage_used = 0;
+                                        fill_guided_rpc_bp(target_req);
+                                        const auto t_pf0 = std::chrono::steady_clock::now();
+                                        dispatch_cmd(CMD_PREFILL_SLICE);
+                                        const uint64_t pf_wall_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - t_pf0).count());
+                                        const uint64_t up_us = rpc->pf_stage_upload_us;
+                                        target_req->stage_upload_us.store(up_us, std::memory_order_relaxed);
+                                        target_req->tail_prefill_us.store((pf_wall_us > up_us) ? (pf_wall_us - up_us) : 0ull,
+                                                                          std::memory_order_relaxed);
+                                        if (rpc->pf_stage_used != 0) target_req->prefill_stage_used.store(true, std::memory_order_relaxed);
+                                        target_req->prefilling = false;
+                                        target_req->pf_off = int(plen);
+                                        target_req->pf_need_reset = false;
+                                        target_req->pos = int(plen);
+                                        target_req->replay_min_pos = rpc->pf_replay_min_pos;
+                                        target_req->last_saved_pfx_len = radix_hit.prefix_len;
+                                        slots[r][s] = target_req;
+                                        ++active_count;
+                                        active_gauge.store(active_count, std::memory_order_relaxed);
+                                        if (deliver_first_token(r, s, rpc->out_tokens[r][s], rpc->out_logprobs[r][s],
+                                                                /*defer_free=*/false)) {
+                                            free_slot(r, s, /*allow_post_decode=*/false);
+                                        }
+                                    } else {
+                                        target_req->prefilling = true;
+                                        target_req->pf_off = radix_hit.prefix_len;
+                                        target_req->pf_need_reset = false;
+                                        target_req->pos = radix_hit.prefix_len;
+                                        target_req->replay_min_pos = radix_hit.replay_min_pos;
+                                        target_req->last_saved_pfx_len = radix_hit.prefix_len;
+                                        slots[r][s] = target_req;
+                                        ++active_count;
+                                    }
                                     ++active_prefill->bypasses_since_slice;
                                     srpt_hol_bypasses_total.fetch_add(1, std::memory_order_relaxed);
                                     max_bypass_admitted_id = std::max(max_bypass_admitted_id, target_req->id);
                                     any_bp_admitted = true;
                                 } else {
                                     // Cold short prompt bypass (plen <= srpt_cfg.bypass_max_delta)
-                                    bool need_reset_in_dp = true;
-                                    if (!target_req->guided_wire_spec.empty() || target_req->sp.has_penalties()) {
-                                        rpc->pf_target_rank = single_dp ? -1 : r;
-                                        rpc->pf_target_slot = s;
-                                        rpc->pf_reset_slot = 1;
-                                        rpc->pf_start_off = -1;
-                                        rpc->pf_n_tokens = int32_t(plen);
-                                        std::memcpy(rpc->pf_tokens, target_req->prompt_ids.data(), plen * sizeof(int32_t));
-                                        active_prefill->rpc_tokens_dirty = true;
-                                        fill_guided_rpc_bp(target_req);
-                                        dispatch_cmd(CMD_SLOT_PREPARE);
-                                        need_reset_in_dp = false;
-                                    }
+                                    const bool use_direct_slice_cold = can_direct_slice_bp && (plen > 128u);
                                     if (lazy_park_enabled) {
                                         lazy_parks[size_t(r)].mark_active(s, mono_now_ns());
                                         sync_park_gauges();
@@ -3130,19 +3209,78 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                     ++rank_load[r];
                                     rank_kv_tokens[r] += inc_toks;
                                     target_req->kv_tokens_accounted = inc_toks;
-                                    target_req->prefilling = true;
-                                    target_req->pf_off = 0;
-                                    target_req->pf_need_reset = need_reset_in_dp;
-                                    target_req->pos = 0;
-                                    target_req->replay_min_pos = 0;
                                     target_req->cache_source.store(uint8_t(PromptCacheSource::None), std::memory_order_relaxed);
                                     target_req->restore_us.store(0ull, std::memory_order_relaxed);
                                     target_req->stage_upload_us.store(0ull, std::memory_order_relaxed);
                                     target_req->tail_prefill_us.store(0ull, std::memory_order_relaxed);
                                     target_req->prefill_stage_used.store(false, std::memory_order_relaxed);
                                     target_req->c1_replicated = false;
-                                    slots[r][s] = target_req;
-                                    ++active_count;
+                                    if (use_direct_slice_cold) {
+                                        const auto t_pf0 = std::chrono::steady_clock::now();
+                                        target_req->record_queue_wait_at(t_pf0);
+                                        rpc->pf_vl_span_cnt = 0;
+                                        rpc->pf_target_rank = r;
+                                        rpc->pf_target_slot = s;
+                                        rpc->pf_n_tokens = int32_t(plen);
+                                        std::memcpy(rpc->pf_tokens, target_req->prompt_ids.data(), plen * sizeof(int32_t));
+                                        active_prefill->rpc_tokens_dirty = true;
+                                        rpc->pf_replicate_slot0 = 0;
+                                        rpc->pf_want_prompt_logprobs = 0;
+                                        rpc->pf_use_dummy = 0;
+                                        rpc->pf_start_off = 0;
+                                        rpc->pf_end_off = int32_t(plen);
+                                        rpc->pf_replay_min_pos = 0;
+                                        rpc->pf_reset_slot = 1;
+                                        rpc->pf_is_final_slice = 1;
+                                        rpc->pf_interior_cnt = 0;
+                                        rpc->pf_sp = target_req->sp;
+                                        rpc->pf_sp.seed = target_req->next_seed();
+                                        rpc->pf_stage_upload_us = 0;
+                                        rpc->pf_stage_used = 0;
+                                        fill_guided_rpc_bp(target_req);
+                                        dispatch_cmd(CMD_PREFILL_SLICE);
+                                        const uint64_t pf_wall_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - t_pf0).count());
+                                        const uint64_t up_us = rpc->pf_stage_upload_us;
+                                        target_req->stage_upload_us.store(up_us, std::memory_order_relaxed);
+                                        target_req->tail_prefill_us.store((pf_wall_us > up_us) ? (pf_wall_us - up_us) : 0ull,
+                                                                          std::memory_order_relaxed);
+                                        if (rpc->pf_stage_used != 0) target_req->prefill_stage_used.store(true, std::memory_order_relaxed);
+                                        target_req->prefilling = false;
+                                        target_req->pf_off = int(plen);
+                                        target_req->pf_need_reset = false;
+                                        target_req->pos = int(plen);
+                                        target_req->replay_min_pos = rpc->pf_replay_min_pos;
+                                        slots[r][s] = target_req;
+                                        ++active_count;
+                                        active_gauge.store(active_count, std::memory_order_relaxed);
+                                        if (deliver_first_token(r, s, rpc->out_tokens[r][s], rpc->out_logprobs[r][s],
+                                                                /*defer_free=*/false)) {
+                                            free_slot(r, s, /*allow_post_decode=*/false);
+                                        }
+                                    } else {
+                                        bool need_reset_in_dp = true;
+                                        if (!target_req->guided_wire_spec.empty() || target_req->sp.has_penalties()) {
+                                            rpc->pf_target_rank = single_dp ? -1 : r;
+                                            rpc->pf_target_slot = s;
+                                            rpc->pf_reset_slot = 1;
+                                            rpc->pf_start_off = -1;
+                                            rpc->pf_n_tokens = int32_t(plen);
+                                            std::memcpy(rpc->pf_tokens, target_req->prompt_ids.data(), plen * sizeof(int32_t));
+                                            active_prefill->rpc_tokens_dirty = true;
+                                            fill_guided_rpc_bp(target_req);
+                                            dispatch_cmd(CMD_SLOT_PREPARE);
+                                            need_reset_in_dp = false;
+                                        }
+                                        target_req->prefilling = true;
+                                        target_req->pf_off = 0;
+                                        target_req->pf_need_reset = need_reset_in_dp;
+                                        target_req->pos = 0;
+                                        target_req->replay_min_pos = 0;
+                                        target_req->record_queue_wait_at(std::chrono::steady_clock::now());
+                                        slots[r][s] = target_req;
+                                        ++active_count;
+                                    }
                                     ++active_prefill->bypasses_since_slice;
                                     srpt_hol_bypasses_total.fetch_add(1, std::memory_order_relaxed);
                                     if (pfx_enabled) {
@@ -3263,7 +3401,13 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                 if (ap.req->cancelled.load(std::memory_order_acquire) || stop_sched.load(std::memory_order_acquire)) {
                     cancel_active_prefill();
                 } else {
-                    const int cur_slice_toks = (active_count > 0) ? chunk_active_slice_toks : 0;
+                    // W3.5 S3: Even when active_count == 0, yield at 1 unsplit SP4 macro (8192 tok on TP4,
+                    // ~430 ms; 4096 tok on DP8) so a solo 100K-1M cold prefill NEVER locks out newly arriving
+                    // short requests in pending_q for 6-30 seconds!
+                    const int solo_slice_toks = (chunk_slice_toks > 0)
+                        ? (tp4 ? std::max(8192, chunk_slice_toks) : std::max(4096, chunk_slice_toks))
+                        : 0;
+                    const int cur_slice_toks = (active_count > 0) ? chunk_active_slice_toks : solo_slice_toks;
                     int slice_limit = (cur_slice_toks > 0)
                                           ? std::min(ap.total, ap.off + cur_slice_toks)
                                           : ap.total;
@@ -3527,8 +3671,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
             auto deliver_first_token_async = [&](int r, int s, int32_t next_tok, float next_lp,
                                                  bool defer_free = false) -> bool {
                 auto req = slots[r][s];
-                req->t_first_tok = std::chrono::steady_clock::now();
-                req->has_first_tok.store(true, std::memory_order_release);
+                req->finalize_first_token_timing(std::chrono::steady_clock::now());
                 req->pos = int(req->prompt_ids.size());
                 if ((!req->ignore_eos && is_stop_tok(next_tok)) || req->cancelled.load(std::memory_order_acquire)) {
                     queue_delivery(req, nullptr, nullptr, 0, true, "stop");
@@ -3914,7 +4057,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             grew = try_commit_target(next_toks);
                             if (!grew) {
                                 // Free any idle Radix pins and re-attempt full +8192 step before clamping!
-                                release_idle_radix_pins_for_waiting();
+                                release_idle_radix_pins_for_waiting(/*force_unpin=*/true);
                                 reclaim_all_ranks(extra_pages, extra_priv_b);
                                 grew = try_commit_target(next_toks);
                             }

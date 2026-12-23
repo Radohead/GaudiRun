@@ -228,7 +228,7 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
                 "  --keepalive-sec N              SSE keepalive comment interval in seconds (default: 10)\n"
                 "  --coalesce-ms N                Scheduler batch coalescing window in ms (default: 2)\n"
                 "  --chunk-active-slice-toks N    Active prefill chunk slice cap (0 = auto)\n"
-                "  --prefill-bypass-max-delta N   Max uncached tokens for active_prefill HoL bypass (0=off, default: 256)\n"
+                "  --prefill-bypass-max-delta N   Max uncached tokens for active_prefill HoL bypass (0=off, default: 512)\n"
                 "  --prefill-aging-sec N          SRPT anti-starvation aging threshold in seconds (default: 15)\n"
                 "  --prefill-bypass-quota N       Max short HoL bypasses per active_prefill slice (default: 4)\n"
                 "  --max-decompress-mb N          HTTP payload / gzip / zstd decompression cap [1..512] (default: 64)\n"

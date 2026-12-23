@@ -18,7 +18,7 @@
 namespace g2m {
 
 struct PrefillSrptConfig {
-    int bypass_max_delta = 256;       // CLI --prefill-bypass-max-delta (0 = disable HoL bypass)
+    int bypass_max_delta = 512;       // CLI --prefill-bypass-max-delta (0 = disable HoL bypass)
     double aging_sec = 15.0;          // CLI --prefill-aging-sec (wall-clock starvation bound)
     int max_bypasses_per_long = 4;    // CLI --prefill-bypass-quota (max short bypasses per active_prefill slice)
     int overdue_slice_patience = 8;   // Max times a newer shorter request may skip an older waiting request

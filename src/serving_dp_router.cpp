@@ -262,9 +262,11 @@ void run_dp_replica_bridge(ServingEngine& engine,
                 const int32_t cached_tok = lreq->cached_prompt_tokens.load(std::memory_order_acquire);
                 const uint8_t cache_src = lreq->cache_source.load(std::memory_order_acquire);
                 const uint8_t stage_used = lreq->prefill_stage_used.load(std::memory_order_acquire) ? 1u : 0u;
+                const uint64_t queue_wait_us = lreq->queue_wait_us.load(std::memory_order_acquire);
                 const uint64_t restore_us = lreq->restore_us.load(std::memory_order_acquire);
                 const uint64_t stage_upload_us = lreq->stage_upload_us.load(std::memory_order_acquire);
                 const uint64_t tail_prefill_us = lreq->tail_prefill_us.load(std::memory_order_acquire);
+                const uint64_t post_restore_gap_us = lreq->post_restore_gap_us.load(std::memory_order_acquire);
                 // Export stats BEFORE the final done=1 frame so `total_gen_tokens` is final there.
                 if (is_done) engine.export_dp_stats(stats);
                 if (batch.empty()) {
@@ -279,9 +281,11 @@ void run_dp_replica_bridge(ServingEngine& engine,
                     th.n_plp = uint32_t(lreq->prompt_lps.size());
                     th.cache_source = cache_src;
                     th.prefill_stage_used = stage_used;
+                    th.queue_wait_us = queue_wait_us;
                     th.restore_us = restore_us;
                     th.stage_upload_us = stage_upload_us;
                     th.tail_prefill_us = tail_prefill_us;
+                    th.post_restore_gap_us = post_restore_gap_us;
                     frames.emplace_back(th, &lreq->prompt_lps);
                 } else {
                     for (size_t i = 0u; i < batch.size(); ++i) {
@@ -296,9 +300,11 @@ void run_dp_replica_bridge(ServingEngine& engine,
                         th.n_plp = frame_done ? uint32_t(lreq->prompt_lps.size()) : 0u;
                         th.cache_source = cache_src;
                         th.prefill_stage_used = stage_used;
+                        th.queue_wait_us = queue_wait_us;
                         th.restore_us = restore_us;
                         th.stage_upload_us = stage_upload_us;
                         th.tail_prefill_us = tail_prefill_us;
+                        th.post_restore_gap_us = post_restore_gap_us;
                         frames.emplace_back(th, frame_done ? &lreq->prompt_lps : nullptr);
                     }
                 }
@@ -1052,6 +1058,9 @@ void DpRouterServingBackend::reader_loop(int g) {
         if (th.prefill_stage_used != 0u) {
             req->prefill_stage_used.store(true, std::memory_order_release);
         }
+        if (th.queue_wait_us > 0u) {
+            req->queue_wait_us.store(th.queue_wait_us, std::memory_order_release);
+        }
         if (th.restore_us > 0u) {
             req->restore_us.store(th.restore_us, std::memory_order_release);
         }
@@ -1061,9 +1070,11 @@ void DpRouterServingBackend::reader_loop(int g) {
         if (th.tail_prefill_us > 0u) {
             req->tail_prefill_us.store(th.tail_prefill_us, std::memory_order_release);
         }
+        if (th.post_restore_gap_us > 0u) {
+            req->post_restore_gap_us.store(th.post_restore_gap_us, std::memory_order_release);
+        }
         if (!req->has_first_tok.load(std::memory_order_acquire) && th.tok >= 0) {
-            req->t_first_tok = std::chrono::steady_clock::now();
-            req->has_first_tok.store(true, std::memory_order_release);
+            req->finalize_first_token_timing(std::chrono::steady_clock::now());
         }
         req->t_last_tok = std::chrono::steady_clock::now();
         req->has_last_tok = true;

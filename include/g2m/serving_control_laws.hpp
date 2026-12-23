@@ -191,9 +191,11 @@ struct PcieBackpressureController {
         return active;
     }
 
-    bool should_defer_long_request(int prompt_len, double waited_sec) const {
+    bool should_defer_long_request(int prompt_len, double waited_sec,
+                                   double max_defer_sec = kMaxDeferSec) const {
         if (!active || prompt_len <= 65536) return false;
-        return waited_sec < kMaxDeferSec;
+        const double bound = (max_defer_sec > 0.0) ? max_defer_sec : kMaxDeferSec;
+        return waited_sec < bound;
     }
 };
 

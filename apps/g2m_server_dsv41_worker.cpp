@@ -2,6 +2,7 @@
 // DeepSeek-V4.1-Flash worker lifecycle, chat codec, and telemetry publisher (Track C untouched).
 #include "g2m_server_state.hpp"
 #include "g2m/serving_supervisor.hpp"
+#include "g2m/serving_slowpath_alerts.hpp"
 #include "g2m/host_table_residency.hpp"
 #include <algorithm>
 #include <atomic>
@@ -641,10 +642,11 @@ void dsv41_populate_health(ServerRuntimeContext& ctx, ojson& j) {
             ej["prewarm_seconds"] = load_d(rpc->engram_prewarm_sec_bits);
             ej["other_claim_bytes"] = rpc->engram_other_claim_bytes.load(std::memory_order_relaxed);
             ej["headroom_insufficient"] = (rpc->engram_headroom_insufficient.load(std::memory_order_relaxed) != 0);
-            ej["cache_mode"] = (args.table_cache.cache_gb > 0.0) ? "tinylfu" : "legacy_32m";
+            const auto est = engine.engram().runtime_stats();
+            const bool all_resident_mmap = (!est.using_tinylfu && est.shard_resident[0] && est.shard_resident[1]);
+            ej["cache_mode"] = est.using_tinylfu ? "tinylfu" : (all_resident_mmap ? "resident_mmap" : "legacy_32m");
             ej["cache_budget_bytes"] = uint64_t(args.table_cache.cache_gb * double(1ull << 30));
             ej["cache_share"] = args.table_cache.cache_share;
-            const auto est = engine.engram().runtime_stats();
             ej["cache_slots"] = est.cache_slots;
             ej["cache_bytes"] = est.cache_bytes;
             ej["cache_hits"] = est.cache_hits;
@@ -662,7 +664,8 @@ void dsv41_populate_health(ServerRuntimeContext& ctx, ojson& j) {
             ej["shard_resident_l14"] = est.shard_resident[1];
             ej["promoted_bytes"] = est.promoted_bytes;
             ej["dedup_saved_rows"] = est.dedup_saved_rows;
-            ej["io_engine"] = est.using_uring ? "uring" : "pread";
+            ej["io_engine"] = est.using_tinylfu ? (est.using_uring ? "uring" : "pread")
+                                                : (all_resident_mmap ? "mmap" : "pread");
             ej["fixed_buffers"] = est.using_fixed_buffers;
             ej["fixed_files"] = est.using_fixed_files;
             ej["io_coalesced_reqs"] = est.io_coalesced_reqs;
@@ -678,6 +681,61 @@ void dsv41_populate_health(ServerRuntimeContext& ctx, ojson& j) {
             ej["effective_io_qd"] = est.effective_io_qd;
             ej["effective_io_threads"] = est.effective_io_threads;
             j["engram"] = std::move(ej);
+        }
+        {
+            // W3.5 P2: Hard runtime slow-path degradation alerts (Layer-2 model-agnostic evaluator)
+            SlowPathHealthInputs spi;
+            if (rpc) {
+                auto load_d = [](const std::atomic<uint64_t>& a) {
+                    const uint64_t bits = a.load(std::memory_order_relaxed);
+                    double d = 0.0;
+                    std::memcpy(&d, &bits, sizeof(d));
+                    return d;
+                };
+                const auto amode = static_cast<g2m::ResidencyMode>(
+                    rpc->engram_active_residency_mode.load(std::memory_order_relaxed));
+                const bool keeper = (rpc->engram_keeper_detected.load(std::memory_order_relaxed) != 0);
+                const bool rready = (rpc->engram_residency_ready.load(std::memory_order_relaxed) != 0);
+                const auto est = engine.engram().runtime_stats();
+                const bool all_res = (est.shard_resident[0] && est.shard_resident[1]);
+                const bool using_pread = est.using_tinylfu ? !est.using_uring : !all_res;
+                spi.host_table_present = (rpc->engram_total_bytes.load(std::memory_order_relaxed) > 0);
+                spi.host_table_locked_residency =
+                    rready && (keeper || amode == g2m::ResidencyMode::kMlock || amode == g2m::ResidencyMode::kMlockStrict);
+                spi.host_table_resident_ratio = load_d(rpc->engram_resident_ratio_bits);
+                spi.host_table_using_pread = using_pread;
+                spi.host_table_all_shards_resident = all_res;
+                spi.host_table_io_reads = est.io_reads;
+                spi.guided_steps_total = rpc->guided_steps_total.load(std::memory_order_relaxed);
+                spi.guided_fast_accepts_total = rpc->guided_fast_accepts_total.load(std::memory_order_relaxed);
+            }
+            spi.guided_enabled = guided_ctx.enabled;
+            {
+                std::lock_guard lk(hk_stats_mu);
+                spi.kv_pool_cow_shares = kv_budget_snap.cow_shares;
+                spi.shared_idx_batched_pages = shared_idx_snap.batched_pages;
+                spi.shared_idx_single_pages = shared_idx_snap.single_pages;
+            }
+            {
+                const auto hb = engine.hbm_breakdown();
+                spi.code_pool_used_bytes = hb.code_pool_used_bytes;
+                spi.code_pool_cap_bytes = hb.code_pool_cap_bytes;
+                spi.code_pool_evictions = engine.code_pool_eviction_count();
+                spi.code_pool_fb128_degraded_f2 = engine.fb128_degraded_to_f2();
+            }
+            {
+                const auto roce = ctx.roce_monitor.snapshot();
+                spi.roce_degraded = roce.degraded;
+                spi.roce_uncorrectable_delta = roce.uncorrectable_delta;
+                spi.roce_link_toggles_delta = roce.link_toggles_delta;
+            }
+            SlowPathAlertLabels sp_labels;
+            sp_labels.host_table_mlock_pread_fallback = "engram_mlock_pread_fallback";
+            const auto sp_eval = evaluate_slowpath_alerts(spi, sp_labels);
+            j["slowpath_degraded"] = sp_eval.degraded;
+            ojson sp_arr = ojson::array();
+            for (const auto& a : sp_eval.alerts) sp_arr.push_back(a);
+            j["slowpath_alerts"] = std::move(sp_arr);
         }
         j["model"] = args.served_name;
     
@@ -1023,6 +1081,72 @@ void dsv41_append_prometheus_metrics(ServerRuntimeContext& ctx, std::string& m) 
         }
         append_l6_prometheus_telemetry(m, ctx.collect_per_rank_hbm(), ctx.itl_tracker.snapshot(),
                                        ctx.roce_monitor.snapshot());
+        {
+            // W3.5 P2: Prometheus gauges for hard slow-path degradation alerts
+            SlowPathHealthInputs spi;
+            if (rpc) {
+                auto load_d = [](const std::atomic<uint64_t>& a) {
+                    const uint64_t bits = a.load(std::memory_order_relaxed);
+                    double d = 0.0;
+                    std::memcpy(&d, &bits, sizeof(d));
+                    return d;
+                };
+                const auto amode = static_cast<g2m::ResidencyMode>(
+                    rpc->engram_active_residency_mode.load(std::memory_order_relaxed));
+                const bool keeper = (rpc->engram_keeper_detected.load(std::memory_order_relaxed) != 0);
+                const bool rready = (rpc->engram_residency_ready.load(std::memory_order_relaxed) != 0);
+                const auto est = engine.engram().runtime_stats();
+                const bool all_res = (est.shard_resident[0] && est.shard_resident[1]);
+                const bool using_pread = est.using_tinylfu ? !est.using_uring : !all_res;
+                spi.host_table_present = (rpc->engram_total_bytes.load(std::memory_order_relaxed) > 0);
+                spi.host_table_locked_residency =
+                    rready && (keeper || amode == g2m::ResidencyMode::kMlock || amode == g2m::ResidencyMode::kMlockStrict);
+                spi.host_table_resident_ratio = load_d(rpc->engram_resident_ratio_bits);
+                spi.host_table_using_pread = using_pread;
+                spi.host_table_all_shards_resident = all_res;
+                spi.host_table_io_reads = est.io_reads;
+                spi.guided_steps_total = rpc->guided_steps_total.load(std::memory_order_relaxed);
+                spi.guided_fast_accepts_total = rpc->guided_fast_accepts_total.load(std::memory_order_relaxed);
+            }
+            spi.guided_enabled = ctx.guided_ctx.enabled;
+            {
+                std::lock_guard lk(hk_stats_mu);
+                spi.kv_pool_cow_shares = kv_budget_snap.cow_shares;
+                spi.shared_idx_batched_pages = shared_idx_snap.batched_pages;
+                spi.shared_idx_single_pages = shared_idx_snap.single_pages;
+            }
+            {
+                const auto hb = engine.hbm_breakdown();
+                spi.code_pool_used_bytes = hb.code_pool_used_bytes;
+                spi.code_pool_cap_bytes = hb.code_pool_cap_bytes;
+                spi.code_pool_evictions = engine.code_pool_eviction_count();
+                spi.code_pool_fb128_degraded_f2 = engine.fb128_degraded_to_f2();
+            }
+            {
+                const auto roce = ctx.roce_monitor.snapshot();
+                spi.roce_degraded = roce.degraded;
+                spi.roce_uncorrectable_delta = roce.uncorrectable_delta;
+                spi.roce_link_toggles_delta = roce.link_toggles_delta;
+            }
+            SlowPathAlertLabels sp_labels;
+            sp_labels.host_table_mlock_pread_fallback = "engram_mlock_pread_fallback";
+            const auto sp_eval = evaluate_slowpath_alerts(spi, sp_labels);
+            add_u64("g2m_slowpath_degraded", "gauge", sp_eval.degraded ? 1ull : 0ull);
+            m += "# TYPE g2m_slowpath_alert gauge\n";
+            const char* kAlertNames[5] = {
+                sp_labels.host_table_mlock_pread_fallback,
+                sp_labels.guided_zero_fast_accept,
+                sp_labels.shared_idx_inactive,
+                sp_labels.code_pool_pressure,
+                sp_labels.roce_degraded,
+            };
+            for (int k = 0; k < 5; ++k) {
+                m += "g2m_slowpath_alert{alert=\"";
+                m += kAlertNames[k];
+                m += "\"} ";
+                m += sp_eval.flags[k] ? "1\n" : "0\n";
+            }
+        }
 
 }
 
@@ -1122,6 +1246,26 @@ int run_worker(const ServerArgs& args, int rank, int world_size, int module_id,
     cfg.engram_io_engine = args.table_cache.io_engine;
     cfg.engram_direct_io = args.table_cache.direct_io;
     cfg.engram_io_qd = args.table_cache.io_qd;
+    if (rpc && rpc->engram_residency_ready.load(std::memory_order_acquire) != 0) {
+        const auto rmode = static_cast<g2m::ResidencyMode>(
+            rpc->engram_active_residency_mode.load(std::memory_order_relaxed));
+        const bool keeper = (rpc->engram_keeper_detected.load(std::memory_order_relaxed) != 0);
+        const bool locked_mode = keeper || (rmode == g2m::ResidencyMode::kMlock) ||
+                                 (rmode == g2m::ResidencyMode::kMlockStrict);
+        auto load_d = [](const std::atomic<uint64_t>& a) -> double {
+            const uint64_t bits = a.load(std::memory_order_relaxed);
+            double d = 0.0;
+            std::memcpy(&d, &bits, sizeof(d));
+            return d;
+        };
+        const double tot_r = load_d(rpc->engram_resident_ratio_bits);
+        const double l1_r  = load_d(rpc->engram_l1_ratio_bits);
+        const double l14_r = load_d(rpc->engram_l14_ratio_bits);
+        if (locked_mode && tot_r >= 0.99) {
+            cfg.engram_residency_locked[0] = (l1_r >= 0.99);
+            cfg.engram_residency_locked[1] = (l14_r >= 0.99);
+        }
+    }
     cfg.engram_shared_caches[0] = shared_engram_caches[0];
     cfg.engram_shared_caches[1] = shared_engram_caches[1];
     cfg.mme_desc_dir = args.mme_desc_dir;
@@ -1494,13 +1638,17 @@ int run_worker(const ServerArgs& args, int rank, int world_size, int module_id,
         }
     });
 
-    std::printf("[g2m_server] READY on http://%s:%d (%d-card %s continuous batching, profile=%s, drafter=%s, max_seq=%d, max_conc=%d, max_queue=%d, default_max_tok=%d, keepalive=%ds, auth=%d, chunk_slice=%d, active_slice=%d, prefill_share=%d%%, coalesce_ms=%d, default_temp=%.2f, default_top_p=%.2f, prefix_cache=%lld MiB [radix=1 shm=1 post_decode=1 disk=%d], shutdown_timeout=%ds, model=%s, vocab=%zu)\n",
+    const bool pfx_active = (ctx.pfx_budget_mb > 0);
+    std::printf("[g2m_server] READY on http://%s:%d (%d-card %s continuous batching, profile=%s, drafter=%s, max_seq=%d, max_conc=%d, max_queue=%d, default_max_tok=%d, keepalive=%ds, auth=%d, chunk_slice=%d, active_slice=%d, prefill_share=%d%%, coalesce_ms=%d, default_temp=%.2f, default_top_p=%.2f, prefix_cache=%lld MiB [req=%lld MiB radix=%d shm=%d post_decode=%d disk=%d], shutdown_timeout=%ds, model=%s, vocab=%zu)\n",
                 args.host.c_str(), args.port, world_size, ctx.topo_mode.c_str(), serving_profile.c_str(),
                 use_dspark ? engine.drafter_name() : "none", args.max_seq_len, ctx.max_conc,
                 ctx.max_queue, ctx.default_max_tokens, ctx.keepalive_sec, ctx.api_key.empty() ? 0 : 1,
                 ctx.chunk_slice_toks, ctx.chunk_active_slice_toks, ctx.prefill_share_pct, ctx.eff_coalesce_ms,
                 double(ctx.default_temperature), double(ctx.default_top_p),
                 static_cast<long long>(ctx.pfx_budget_mb),
+                static_cast<long long>(pfx_req_mb),
+                pfx_active ? 1 : 0, (pfx_active && pfx_shm_share_en) ? 1 : 0,
+                (pfx_active && args.prefix_post_decode_snapshot) ? 1 : 0,
                 pfx_disk.enabled() ? 1 : 0, args.shutdown_timeout_sec,
                 args.served_name.c_str(), tok.vocab_size());
     std::fflush(stdout);

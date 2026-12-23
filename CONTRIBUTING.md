@@ -32,8 +32,30 @@ python3 tools/check_oss_hygiene.py
 ./build/test_safety_guards
 ./build/test_prefix_nvme_l2
 ./build/test_guided_decoding
+./build/test_srpt_scheduler
+./build/test_slowpath_alerts
 python3 tools/test_mtp_varlen.py
+python3 tools/eval_prod_agent_gate.py --self-test
 ```
+
+## Production Agent Profile Pre-Release Hard Gate
+
+Synthetic single-stream greedy (`T=0`) tests can miss deployment slow paths that only appear under realistic multi-stream coding-agent workloads. Before cutting a release or sealing a performance wave, run the permanent production-profile gate against a live `g2m_server` instance:
+
+```bash
+python3 tools/eval_prod_agent_gate.py --url http://127.0.0.1:8081 --out /tmp/prod_agent_gate.json
+```
+
+This gate replays a multi-stream (`4-8` concurrent streams) production coding-agent profile (`>=95%` requests with `tools` + `enable_thinking=true`, stochastic sampling `T in [0.8, 1.0]`, `top_p=1.0`, mixed short `<64K` and long `64K-256K` prompts including shared-prefix concurrent bursts, plus `~20%` mid-flight client aborts) and exits non-zero on ANY violation of the release redlines:
+
+1. **Guided Fast-Accept & Schema Validity**: `guided_fast_accepts_delta / guided_steps_delta > 0.90` and `100%` valid JSON `tool_calls` arguments on completed tool-calling responses.
+2. **Host-Table Zero-Syscall Residency**: When `/health` reports locked residency (`mlock` / `mlock-strict` / `keeper`) with `resident_ratio >= 0.99`, `io_engine != "pread"`, both shards report resident, and `io_reads_delta == 0`.
+3. **Short-Request Anti-Starvation**: Under concurrent short + long load, `<64K` requests keep `queue_wait_ms` p95 `<= 5000 ms`.
+4. **Shared-Page Indexer Batching**: Concurrent shared-prefix requests activate `shared_idx_batched_pages_delta > 0`.
+5. **SCAL `code_pool` Safety**: `code_pool_used_bytes / code_pool_cap_bytes < 0.92`, `code_pool_evictions == 0`, and `code_pool_fb128_degraded_f2 == false`.
+6. **Zero-Blind-Spot TTFT Accounting**: Every completed request emits `queue_wait_ms`, `restore_ms`, `stage_upload_ms`, `tail_prefill_ms`, and `post_restore_gap_ms` in both `[req #...]` logs and `usage.prompt_cache_timing` with `abs(ttft_ms - sum(parts)) <= 5 ms`.
+7. **Post-Drain Zero Leaks & Zero Software Slow-Path Alerts**: After all streams and mid-flight aborts finish, zero unattached `/dev/shm` leases/pins leak and no software `slowpath_alerts` are active.
+8. **RoCE Hardware Integrity**: `roce_uncorrectable_delta == 0` (physical NIC increments are explicitly classified as `[HW-WARN]` with a distinct non-zero exit code `2` vs `[SW-FAIL]` exit code `1`, never silently ignored).
 
 ## README Authoring Standards
 
@@ -50,7 +72,7 @@ All updates to `README.md` and `README.zh-CN.md` (including new model backends a
 ## Pull Request Checklist
 
 - [ ] Compiles cleanly under GCC 13+ with `-Wall -Wextra` (zero new warnings).
-- [ ] All L0 tests and static/ABI/spill/hygiene gates pass (`0` failures).
-- [ ] Silicon verification run on Gaudi2 hardware for any runtime, kernel, or scheduler change (with exact command, workload, and `G2M_PREFIX_CACHE_MB=0` conditions reported).
+- [ ] All L0 tests and static/ABI/spill/hygiene gates pass (`0` failures), including `python3 tools/eval_prod_agent_gate.py --self-test`.
+- [ ] Silicon verification run on Gaudi2 hardware for any runtime, kernel, or scheduler change (with exact command, workload, `eval_prod_agent_gate.py` scorecard, and `G2M_PREFIX_CACHE_MB=0` conditions reported).
 - [ ] No hardcoded personal paths, private LAN IPs, or secrets introduced.
 - [ ] Documentation (`docs/architecture.md`, `README.md`, `README.zh-CN.md`) updated following `README Authoring Standards` if public flags, models, or architecture changed.

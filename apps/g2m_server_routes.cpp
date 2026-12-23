@@ -133,7 +133,8 @@ size_t find_earliest_stop(const std::string& s, const std::vector<std::string>& 
 void record_request_done(ServingBackend& backend, uint64_t rid, bool is_stream, size_t prompt_n, int cached_n,
                          int gen_n, int reason_n, bool has_ft, double ttft_s, double dec_tok_s, double wall_s,
                          const std::string& fr, bool aborted, uint8_t cache_src, bool stage_used,
-                         uint64_t restore_us, uint64_t stage_upload_us, uint64_t tail_prefill_us,
+                         uint64_t queue_wait_us, uint64_t restore_us, uint64_t stage_upload_us,
+                         uint64_t tail_prefill_us, uint64_t post_restore_gap_us,
                          const SamplingParams& sp) {
     auto& c = backend.counters();
     c.wall_us_sum.fetch_add(uint64_t(std::max(0.0, wall_s) * 1e6), std::memory_order_relaxed);
@@ -149,23 +150,25 @@ void record_request_done(ServingBackend& backend, uint64_t rid, bool is_stream, 
 
     if (backend.config().log_requests) {
         if (sp.min_p > 0.0f) {
-            std::printf("[req #%llu stream=%d] prompt=%zu(cached=%d) gen=%d(reason=%d) ttft=%.2fs dec=%.1f tok/s wall=%.2fs fr=%s active=%d src=%s stage=%d rst=%.1fms up=%.1fms pf=%.1fms temp=%.2f top_p=%.2f min_p=%.2f\n",
+            std::printf("[req #%llu stream=%d] prompt=%zu(cached=%d) gen=%d(reason=%d) ttft=%.2fs dec=%.1f tok/s wall=%.2fs fr=%s active=%d src=%s stage=%d qwait=%.1fms rst=%.1fms up=%.1fms gap=%.1fms pf=%.1fms temp=%.2f top_p=%.2f min_p=%.2f\n",
                         (unsigned long long)rid, is_stream ? 1 : 0, prompt_n, cached_n, gen_n, reason_n,
                         has_ft ? ttft_s : -1.0, dec_tok_s, wall_s,
                         aborted ? "abort" : fr.c_str(),
                         c.active_gauge.load(std::memory_order_relaxed),
                         prompt_cache_source_str(cache_src), stage_used ? 1 : 0,
-                        double(restore_us) / 1000.0, double(stage_upload_us) / 1000.0,
+                        double(queue_wait_us) / 1000.0, double(restore_us) / 1000.0,
+                        double(stage_upload_us) / 1000.0, double(post_restore_gap_us) / 1000.0,
                         double(tail_prefill_us) / 1000.0,
                         double(sp.temperature), double(sp.top_p), double(sp.min_p));
         } else {
-            std::printf("[req #%llu stream=%d] prompt=%zu(cached=%d) gen=%d(reason=%d) ttft=%.2fs dec=%.1f tok/s wall=%.2fs fr=%s active=%d src=%s stage=%d rst=%.1fms up=%.1fms pf=%.1fms temp=%.2f top_p=%.2f\n",
+            std::printf("[req #%llu stream=%d] prompt=%zu(cached=%d) gen=%d(reason=%d) ttft=%.2fs dec=%.1f tok/s wall=%.2fs fr=%s active=%d src=%s stage=%d qwait=%.1fms rst=%.1fms up=%.1fms gap=%.1fms pf=%.1fms temp=%.2f top_p=%.2f\n",
                         (unsigned long long)rid, is_stream ? 1 : 0, prompt_n, cached_n, gen_n, reason_n,
                         has_ft ? ttft_s : -1.0, dec_tok_s, wall_s,
                         aborted ? "abort" : fr.c_str(),
                         c.active_gauge.load(std::memory_order_relaxed),
                         prompt_cache_source_str(cache_src), stage_used ? 1 : 0,
-                        double(restore_us) / 1000.0, double(stage_upload_us) / 1000.0,
+                        double(queue_wait_us) / 1000.0, double(restore_us) / 1000.0,
+                        double(stage_upload_us) / 1000.0, double(post_restore_gap_us) / 1000.0,
                         double(tail_prefill_us) / 1000.0,
                         double(sp.temperature), double(sp.top_p));
         }
@@ -832,8 +835,9 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
         const std::string cid = (is_chat ? "chatcmpl-g2m-" : "cmpl-g2m-") + std::to_string(rid);
 
         auto make_usage_json = [](int prompt_toks, int comp_toks, int cached_toks, int reasoning_toks,
-                                  uint8_t cache_src, bool stage_used, uint64_t restore_us,
-                                  uint64_t stage_upload_us, uint64_t tail_prefill_us) -> ojson {
+                                  uint8_t cache_src, bool stage_used, uint64_t ttft_us, uint64_t queue_wait_us,
+                                  uint64_t restore_us, uint64_t stage_upload_us,
+                                  uint64_t tail_prefill_us, uint64_t post_restore_gap_us) -> ojson {
             const int clamped_cached = std::clamp(cached_toks, 0, std::max(0, prompt_toks));
             const int clamped_reason = std::clamp(reasoning_toks, 0, std::max(0, comp_toks));
             return ojson{
@@ -847,9 +851,12 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                 {"prompt_cache_timing", {
                     {"cache_source", prompt_cache_source_str(cache_src)},
                     {"prefill_stage_used", stage_used},
+                    {"ttft_ms", std::round(double(ttft_us) / 100.0) / 10.0},
+                    {"queue_wait_ms", std::round(double(queue_wait_us) / 100.0) / 10.0},
                     {"restore_ms", std::round(double(restore_us) / 100.0) / 10.0},
                     {"stage_upload_ms", std::round(double(stage_upload_us) / 100.0) / 10.0},
                     {"tail_prefill_ms", std::round(double(tail_prefill_us) / 100.0) / 10.0},
+                    {"post_restore_gap_ms", std::round(double(post_restore_gap_us) / 100.0) / 10.0},
                 }},
             };
         };
@@ -957,9 +964,11 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                                     finish_reason, /*aborted=*/true,
                                     st->cache_source.load(std::memory_order_relaxed),
                                     st->prefill_stage_used.load(std::memory_order_relaxed),
+                                    st->queue_wait_us.load(std::memory_order_relaxed),
                                     st->restore_us.load(std::memory_order_relaxed),
                                     st->stage_upload_us.load(std::memory_order_relaxed),
                                     st->tail_prefill_us.load(std::memory_order_relaxed),
+                                    st->post_restore_gap_us.load(std::memory_order_relaxed),
                                     st->sp);
                 return;
             }
@@ -1026,9 +1035,11 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                                     finish_reason, /*aborted=*/false,
                                     st->cache_source.load(std::memory_order_relaxed),
                                     st->prefill_stage_used.load(std::memory_order_relaxed),
+                                    st->queue_wait_us.load(std::memory_order_relaxed),
                                     st->restore_us.load(std::memory_order_relaxed),
                                     st->stage_upload_us.load(std::memory_order_relaxed),
                                     st->tail_prefill_us.load(std::memory_order_relaxed),
+                                    st->post_restore_gap_us.load(std::memory_order_relaxed),
                                     st->sp);
             }
             if (st->req_logprobs > 0) {
@@ -1072,9 +1083,12 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                                            reasoning_toks,
                                            st->cache_source.load(std::memory_order_relaxed),
                                            st->prefill_stage_used.load(std::memory_order_relaxed),
+                                           st->ttft_us.load(std::memory_order_relaxed),
+                                           st->queue_wait_us.load(std::memory_order_relaxed),
                                            st->restore_us.load(std::memory_order_relaxed),
                                            st->stage_upload_us.load(std::memory_order_relaxed),
-                                           st->tail_prefill_us.load(std::memory_order_relaxed));
+                                           st->tail_prefill_us.load(std::memory_order_relaxed),
+                                           st->post_restore_gap_us.load(std::memory_order_relaxed));
             res.set_content(
                 out.dump(-1, ' ', /*ensure_ascii=*/false, nlohmann::json::error_handler_t::replace),
                 "application/json");
@@ -1431,9 +1445,12 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                                                            reasoning_toks,
                                                            st->cache_source.load(std::memory_order_relaxed),
                                                            st->prefill_stage_used.load(std::memory_order_relaxed),
+                                                           st->ttft_us.load(std::memory_order_relaxed),
+                                                           st->queue_wait_us.load(std::memory_order_relaxed),
                                                            st->restore_us.load(std::memory_order_relaxed),
                                                            st->stage_upload_us.load(std::memory_order_relaxed),
-                                                           st->tail_prefill_us.load(std::memory_order_relaxed));
+                                                           st->tail_prefill_us.load(std::memory_order_relaxed),
+                                                           st->post_restore_gap_us.load(std::memory_order_relaxed));
                             const std::string uframe = "data: " + uch.dump(-1, ' ', /*ensure_ascii=*/true) + "\n\n";
                             if (!write_sse(uframe.data(), uframe.size())) alive = false;
                         }
@@ -1456,9 +1473,11 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                                         finish_reason, /*aborted=*/!alive,
                                         st->cache_source.load(std::memory_order_relaxed),
                                         st->prefill_stage_used.load(std::memory_order_relaxed),
+                                        st->queue_wait_us.load(std::memory_order_relaxed),
                                         st->restore_us.load(std::memory_order_relaxed),
                                         st->stage_upload_us.load(std::memory_order_relaxed),
                                         st->tail_prefill_us.load(std::memory_order_relaxed),
+                                        st->post_restore_gap_us.load(std::memory_order_relaxed),
                                         st->sp);
                 }
                 sink.done();

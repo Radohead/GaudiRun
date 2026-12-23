@@ -339,6 +339,58 @@ void test_cli_flags_zero_env() {
     std::printf("[PASS] test_cli_flags_zero_env\n");
 }
 
+void test_w35_s3_batch_delta_and_5s_aging_and_timing() {
+    // 1. Default bypass_max_delta raised to 512 (covering 256-aligned Radix tails & tool prompts)
+    //    while preserving 15s aging_sec so 100K cold prefills (~6s compute) never prematurely trip ap_overdue!
+    ServerArgs def_args{};
+    PrefillSrptConfig def_cfg{};
+    REQUIRE(def_args.prefill_aging_sec == 15);
+    REQUIRE(def_cfg.aging_sec == 15.0);
+    REQUIRE(def_args.prefill_bypass_max_delta == 512);
+    REQUIRE(def_cfg.bypass_max_delta == 512);
+
+    // 2. d=131 / d=200 / d=274 / d=498 / d=512 MUST all be HoL-bypass eligible (closing legacy 128/256 cliffs!)
+    std::vector<PrefillCandidate> cands = {
+        {0, 1, 160000, 0,     1.0, 0, false, false, false, false, true, true},  // stg=1 cold 160K
+        {1, 2, 16515,  16384, 0.2, 0, false, false, false, true,  true, true},  // d=131
+        {2, 3, 1810,   1536,  0.2, 0, false, false, false, true,  true, true},  // d=274 (256-aligned Radix tail!)
+        {3, 4, 498,    0,     0.2, 0, false, false, false, false, true, true},  // d=498 (fresh tool-schema prompt!)
+        {4, 5, 25088,  24576, 0.2, 0, false, false, false, true,  true, true},  // d=512 (exact boundary)
+        {5, 6, 25089,  24576, 0.2, 0, false, false, false, true,  true, true},  // d=513 (over threshold)
+    };
+    const auto bp = PrefillSrptPolicy::select_hol_bypasses(cands, def_cfg, /*avail_slots=*/8, 0);
+    REQUIRE(bp.selected_indices.size() == 4);
+    REQUIRE(bp.selected_indices[0] == 1);  // d=131
+    REQUIRE(bp.selected_indices[1] == 2);  // d=274
+    REQUIRE(bp.selected_indices[2] == 3);  // d=498
+    REQUIRE(bp.selected_indices[3] == 4);  // d=512
+
+    // 3. stg=0 (<64K) vs stg=1 (>=64K) anti-starvation & unified CL-2 defer bound (supports custom override + 15s default)
+    PcieBackpressureController cl2;
+    cl2.active = true;
+    REQUIRE(cl2.should_defer_long_request(131072, 4.9, 5.0) == true);
+    REQUIRE(cl2.should_defer_long_request(131072, 5.0, 5.0) == false);
+    REQUIRE(cl2.should_defer_long_request(32768,  1.0, 5.0) == false);  // <64K NEVER CL-2 deferred!
+    // Default parameter preserves kMaxDeferSec = 15.0
+    REQUIRE(cl2.should_defer_long_request(131072, 14.9) == true);
+    REQUIRE(cl2.should_defer_long_request(131072, 15.0) == false);
+
+    // 4. Zero-blind-spot TTFT accounting: ttft == queue_wait + restore + stage_upload + post_restore_gap + tail_prefill
+    {
+        const uint64_t ttft = 1234567ull;
+        const uint64_t qw   = 400000ull;
+        const uint64_t rst  = 150000ull;
+        const uint64_t up   = 80000ull;
+        const uint64_t pf   = 590000ull;
+        const uint64_t gap  = compute_post_restore_gap_us(ttft, qw, rst, up, pf);
+        REQUIRE(gap == 14567ull);
+        REQUIRE(qw + rst + up + gap + pf == ttft);
+        // Underflow-safe clamp to 0 when sum of sub-components slightly exceeds ttft due to clock rounding
+        REQUIRE(compute_post_restore_gap_us(1000ull, 500ull, 400ull, 200ull, 100ull) == 0ull);
+    }
+    std::printf("[PASS] test_w35_s3_batch_delta_and_5s_aging_and_timing\n");
+}
+
 }  // namespace
 
 int main() {
@@ -347,6 +399,7 @@ int main() {
     test_hol_bypass_under_100k_active_prefill_and_guards();
     test_lazy_park_pin_isolation_and_mixed_simulation();
     test_cli_flags_zero_env();
+    test_w35_s3_batch_delta_and_5s_aging_and_timing();
     std::printf("ALL SRPT + HOL PREFILL BYPASS L0 UNIT TESTS PASSED!\n");
     return 0;
 }

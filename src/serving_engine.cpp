@@ -595,8 +595,7 @@ void ServingEngine::deliver_token(int s, int32_t tok, float lp) {
     if (!a.active) return;
     auto req = a.req;
     if (!req->has_first_tok.load(std::memory_order_acquire)) {
-        req->t_first_tok = std::chrono::steady_clock::now();
-        req->has_first_tok.store(true, std::memory_order_release);
+        req->finalize_first_token_timing(std::chrono::steady_clock::now());
     }
     req->t_last_tok = std::chrono::steady_clock::now();
     req->has_last_tok = true;
@@ -717,6 +716,9 @@ double ServingEngine::step_prefill_slice(int s, size_t max_slice_toks) {
     const bool want_plp = (a.req->req_prompt_logprobs >= 0);
     const bool want_cache_save = cfg_.enable_prefix_cache_save && !want_plp && a.prompt_len >= 32u;
     const bool need_cpu = a.req->sp.need_cpu_logits() || a.guided_active;
+    if (!a.prefill_reset_done && a.prefill_off == 0u) {
+        a.req->record_queue_wait_at(t0);
+    }
     if (!a.prefill_reset_done && a.prefill_off == 0u && !want_plp && a.prompt_len >= 32u) {
         try {
             PrefixTransferRequest mr{};

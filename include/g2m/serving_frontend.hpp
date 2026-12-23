@@ -139,7 +139,7 @@ struct ServerArgs {
     int vision_timeout_ms = 180000;
     int max_decompress_mb = 64;
     int chunk_active_slice_toks = 0;
-    int prefill_bypass_max_delta = 256;  // --prefill-bypass-max-delta N (0 = disable active_prefill HoL bypass)
+    int prefill_bypass_max_delta = 512;  // --prefill-bypass-max-delta N (0 = disable active_prefill HoL bypass)
     int prefill_aging_sec = 15;          // --prefill-aging-sec N (SRPT starvation-prevention wall-clock bound)
     int prefill_bypass_quota = 4;        // --prefill-bypass-quota N (max short bypasses per active_prefill slice)
     int64_t prefix_cache_mb = -1;
@@ -263,6 +263,20 @@ inline const char* prompt_cache_source_str(uint8_t src) noexcept {
     }
 }
 
+inline uint64_t compute_post_restore_gap_us(uint64_t ttft_us,
+                                            uint64_t queue_wait_us,
+                                            uint64_t restore_us,
+                                            uint64_t stage_upload_us,
+                                            uint64_t tail_prefill_us) noexcept {
+    auto sat_add = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+        return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+    };
+    const uint64_t clamped_qw = (queue_wait_us > ttft_us) ? ttft_us : queue_wait_us;
+    const uint64_t accounted =
+        sat_add(sat_add(sat_add(clamped_qw, restore_us), stage_upload_us), tail_prefill_us);
+    return (ttft_us > accounted) ? (ttft_us - accounted) : 0ull;
+}
+
 struct FrontendRequest {
     uint64_t id = 0;
     std::vector<int32_t> prompt_ids;
@@ -303,11 +317,38 @@ struct FrontendRequest {
     std::atomic<bool> cancelled{false};
     std::atomic<bool> stop_keep_cache{false};
     std::atomic<int> cached_prompt_tokens{0};
+    std::atomic<uint64_t> ttft_us{0};
+    std::atomic<uint64_t> queue_wait_us{0};
+    std::atomic<bool> queue_wait_recorded{false};
     std::atomic<uint64_t> restore_us{0};
     std::atomic<uint64_t> stage_upload_us{0};
     std::atomic<uint64_t> tail_prefill_us{0};
+    std::atomic<uint64_t> post_restore_gap_us{0};
     std::atomic<uint8_t> cache_source{0};
     std::atomic<bool> prefill_stage_used{false};
+
+    void record_queue_wait_at(std::chrono::steady_clock::time_point now_tp) noexcept {
+        bool expected = false;
+        if (!queue_wait_recorded.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+        const auto d_us = std::chrono::duration_cast<std::chrono::microseconds>(now_tp - t_enqueued).count();
+        queue_wait_us.store(d_us > 0 ? uint64_t(d_us) : 0ull, std::memory_order_relaxed);
+    }
+
+    void finalize_first_token_timing(std::chrono::steady_clock::time_point now_tp) noexcept {
+        t_first_tok = now_tp;
+        const auto ttft_signed =
+            std::chrono::duration_cast<std::chrono::microseconds>(now_tp - t_enqueued).count();
+        const uint64_t ttft_u = (ttft_signed > 0) ? uint64_t(ttft_signed) : 0ull;
+        ttft_us.store(ttft_u, std::memory_order_relaxed);
+        const uint64_t gap_u = compute_post_restore_gap_us(
+            ttft_u,
+            queue_wait_us.load(std::memory_order_relaxed),
+            restore_us.load(std::memory_order_relaxed),
+            stage_upload_us.load(std::memory_order_relaxed),
+            tail_prefill_us.load(std::memory_order_relaxed));
+        post_restore_gap_us.store(gap_u, std::memory_order_relaxed);
+        has_first_tok.store(true, std::memory_order_release);
+    }
 
     virtual ~FrontendRequest() { release_vl_shm(); }
 

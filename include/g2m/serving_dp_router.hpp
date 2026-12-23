@@ -107,9 +107,11 @@ struct DpTokenHdr {
     uint8_t cache_source = 0;
     uint8_t prefill_stage_used = 0;
     uint16_t pad_timing = 0;
+    uint64_t queue_wait_us = 0;
     uint64_t restore_us = 0;
     uint64_t stage_upload_us = 0;
     uint64_t tail_prefill_us = 0;
+    uint64_t post_restore_gap_us = 0;
 };
 
 bool dp_sock_write_all(int fd, const void* data, size_t bytes) noexcept;

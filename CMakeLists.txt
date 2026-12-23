@@ -408,3 +408,8 @@ add_executable(test_async_prefix_snapshot tools/test_async_prefix_snapshot.cpp s
 target_include_directories(test_async_prefix_snapshot PRIVATE include third_party)
 target_link_libraries(test_async_prefix_snapshot PRIVATE g2m_text Threads::Threads rt)
 target_compile_options(test_async_prefix_snapshot PRIVATE -Wall -Wextra)
+
+# L0 CPU unit test for Layer-2 slow-path degradation alerts (zero SynapseAI dependency)
+add_executable(test_slowpath_alerts tools/test_slowpath_alerts.cpp)
+target_include_directories(test_slowpath_alerts PRIVATE include)
+target_compile_options(test_slowpath_alerts PRIVATE -Wall -Wextra)
