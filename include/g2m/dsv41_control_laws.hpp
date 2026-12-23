@@ -1286,6 +1286,14 @@ struct DynKSlotTracker {
         }
     }
 
+    // W3 G3: Bayesian forgetting during Prompt-Lookup (pre-draft) steps.
+    // Prompt Lookup bypasses MTP drafting, so leaving ewma_m / surv_den frozen anchors the slot
+    // to stale pre-PL history when it later falls back to MTP. Apply the same mean-preserving
+    // precision decay as K=1 bypass so the first post-PL MTP steps adapt rapidly.
+    void observe_pl_bypass() noexcept {
+        observe_k1_bypass();
+    }
+
     // Record one speculative verify step with `d_avail` draft tokens (1..5) and `n_emit` emitted tokens (1..d_avail+1).
     // When K=1 (d_avail == 0), applies mean-preserving Bayesian forgetting (no draft evidence was gathered).
     void observe_spec_step(int n_emit, int d_avail, bool conf_valid = false,

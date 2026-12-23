@@ -5349,6 +5349,24 @@ void test_post9_smart_dyn_k() {
         }
         check(probes == 1 && escaped_step > 0 && escaped_step <= 20,
               "P10-B2 hardening #3: same-request low-entropy shift escapes K=1 on first probe (<=20 steps)");
+
+        // W3 G3: observe_pl_bypass() prevents stale pre-PL history from anchoring post-PL MTP recovery.
+        DynKSlotTracker tr_frozen, tr_pl;
+        for (int j = 0; j < 12; ++j) {
+            tr_frozen.observe_spec_step(/*n_emit=*/1, /*d_avail=*/5, true, 0.12f, 0.12f);
+            tr_pl.observe_spec_step(/*n_emit=*/1, /*d_avail=*/5, true, 0.12f, 0.12f);
+        }
+        const double pl_mean_before = tr_pl.p_hat_emp();
+        for (int s = 0; s < 16; ++s) tr_pl.observe_pl_bypass();
+        check(std::fabs(tr_pl.p_hat_emp() - pl_mean_before) < 1e-9,
+              "W3 G3: observe_pl_bypass preserves posterior mean exactly during PL streak");
+        check(tr_pl.ewma_m < tr_frozen.ewma_m * 0.4,
+              "W3 G3: observe_pl_bypass decays stale pre-PL precision weight");
+        // Now both slots fall back to high-accept MTP (n_emit=6, d_avail=5) for 1 step:
+        tr_frozen.observe_spec_step(6, 5, true, 0.90f, 0.90f);
+        tr_pl.observe_spec_step(6, 5, true, 0.90f, 0.90f);
+        check(tr_pl.p_hat_emp() > tr_frozen.p_hat_emp() + 0.15,
+              "W3 G3: post-PL MTP step recovers p_hat rapidly vs frozen tracker");
     }
 
     // 13. Step-2 hardening: Leaf-censored tree6 depth keeps unbiased p_hat > 0.90 (fixes d_avail=5 bias!)

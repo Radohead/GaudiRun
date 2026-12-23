@@ -303,7 +303,8 @@ public:
     //   - else: signals fence63 + FENCE_WAIT(63,1) for chaining into next Direct command
     void submit_plan_after_hcl(uint32_t hcl_long_so_idx, uint64_t hcl_target, DirectPlan& plan,
                                bool signal_host = true, uint64_t* out_hcl_seq = nullptr,
-                               bool also_fence63 = false);
+                               bool also_fence63 = false,
+                               std::span<DirectPlan* const> next_flush = {});
 
     // Run `overlap_plan` immediately on MME/TPC CONCURRENTLY with an in-flight HCL collective,
     // wait for BOTH `overlap_plan` (fence 63) AND HCL (SM3 LongMonitor -> fence 62), then run `post_plan`.

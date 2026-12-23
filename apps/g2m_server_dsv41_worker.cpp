@@ -239,7 +239,6 @@ void dsv41_populate_health(ServerRuntimeContext& ctx, ojson& j) {
     const int64_t pfx_budget_mb = ctx.pfx_budget_mb;
     constexpr bool pfx_radix_en = true;
     constexpr bool pfx_shm_share_en = true;
-    constexpr bool pfx_post_decode_en = true;
     auto& pfx_disk = ctx.pfx_disk;
     auto& pfx_entries_gauge = ctx.pfx_entries_gauge;
     auto& pfx_blocks_gauge = ctx.pfx_blocks_gauge;
@@ -391,10 +390,21 @@ void dsv41_populate_health(ServerRuntimeContext& ctx, ojson& j) {
         j["prefix_priority"] = pfx_priority;
         j["chunked_prefill_slice"] = chunk_slice_toks;
         j["chunked_prefill_active_slice"] = chunk_active_slice_toks;
+        j["prefill_bypass_max_delta"] = args.prefill_bypass_max_delta;
+        j["prefill_aging_sec"] = args.prefill_aging_sec;
+        j["prefill_bypass_quota"] = args.prefill_bypass_quota;
+        j["srpt_hol_bypasses_total"] = ctx.srpt_hol_bypasses_total.load(std::memory_order_relaxed);
+        j["srpt_overdue_promotions_total"] = ctx.srpt_overdue_promotions_total.load(std::memory_order_relaxed);
         j["prefix_cache_mb"] = pfx_budget_mb;
         j["prefix_radix_enabled"] = pfx_radix_en;
         j["prefix_shm_share"] = pfx_radix_en && pfx_shm_share_en;
-        j["prefix_post_decode"] = pfx_post_decode_en;
+        j["prefix_post_decode"] = args.prefix_post_decode_snapshot;
+        j["prefix_async_snapshot"] = args.prefix_async_snapshot;
+        j["prefix_think_snapshot"] = args.prefix_think_snapshot;
+        j["prefix_async_commits_total"] = ctx.pfx_async_commits_total.load(std::memory_order_relaxed);
+        j["prefix_async_aborts_total"] = ctx.pfx_async_aborts_total.load(std::memory_order_relaxed);
+        j["prefix_async_backpressure_drops"] = ctx.pfx_async_backpressure_drops.load(std::memory_order_relaxed);
+        j["prefix_think_deferred_total"] = ctx.pfx_think_deferred_total.load(std::memory_order_relaxed);
         const PrefixDiskStats dsk = pfx_disk.stats();
         j["prefix_disk_enabled"] = dsk.enabled;
         j["prefix_disk_async"] = dsk.async_writes;
@@ -856,6 +866,10 @@ void dsv41_append_prometheus_metrics(ServerRuntimeContext& ctx, std::string& m) 
         add_u64("g2m_prefix_cache_used_bytes", "gauge", pfx_used_bytes_gauge.load(std::memory_order_relaxed));
         add_f64("g2m_prefix_cache_hit_ratio", "gauge", hit_ratio);
         add_u64("g2m_prefix_cache_think_saves_total", "counter", pfx_think_saves_gauge.load(std::memory_order_relaxed));
+        add_u64("g2m_prefix_cache_think_deferred_total", "counter", ctx.pfx_think_deferred_total.load(std::memory_order_relaxed));
+        add_u64("g2m_prefix_cache_async_commits_total", "counter", ctx.pfx_async_commits_total.load(std::memory_order_relaxed));
+        add_u64("g2m_prefix_cache_async_aborts_total", "counter", ctx.pfx_async_aborts_total.load(std::memory_order_relaxed));
+        add_u64("g2m_prefix_cache_async_backpressure_drops_total", "counter", ctx.pfx_async_backpressure_drops.load(std::memory_order_relaxed));
         add_u64("g2m_prefix_cache_cancel_saves_total", "counter", pfx_cancel_saves_gauge.load(std::memory_order_relaxed));
         add_u64("g2m_prefix_peer_mounted", "gauge", pfx_peer_mounted_gauge.load(std::memory_order_relaxed));
         add_u64("g2m_prefix_peer_hits_total", "counter", pfx_peer_hits_gauge.load(std::memory_order_relaxed));
@@ -873,6 +887,8 @@ void dsv41_append_prometheus_metrics(ServerRuntimeContext& ctx, std::string& m) 
         add_u64("g2m_flight_recorder_frames_total", "counter", flight_recorder.total_recorded());
         add_u64("g2m_code_pool_evictions_total", "counter", engine.code_pool_eviction_count());
         add_u64("g2m_code_pool_fb128_degraded_f2", "gauge", engine.fb128_degraded_to_f2() ? 1ull : 0ull);
+        add_u64("g2m_srpt_hol_bypasses_total", "counter", ctx.srpt_hol_bypasses_total.load(std::memory_order_relaxed));
+        add_u64("g2m_srpt_overdue_promotions_total", "counter", ctx.srpt_overdue_promotions_total.load(std::memory_order_relaxed));
         // Phase 4A W0.2: HostKvStatsV2 Prometheus telemetry (rank 0 scheduler snapshot)
         const bool hk_en = engine.host_kv_offload_enabled();
         add_u64("g2m_host_kv_enabled", "gauge", hk_en ? 1ull : 0ull);

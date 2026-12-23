@@ -228,20 +228,61 @@ void build_filtered_dist(const std::vector<float>& logits, const SamplingParams&
     build_filtered_dist_span(logits.data(), logits.size(), sp, probs, out_sum, out_keep);
 }
 
+// Fast bit-exact guided sampling distribution builder: skips 16 KiB bitmask construction whenever
+// the guided state is unconstrained or raw argmax is grammar-allowed with a tight top-tier tail.
+void build_guided_filtered_dist_span(float* row, size_t vocab, const SamplingParams& sp,
+                                     std::vector<std::pair<float, int32_t>>& probs,
+                                     double& out_sum, size_t& out_keep,
+                                     GuidedDecoder* guided, GuidedMaskStats* gstats) {
+    if (guided && guided->active()) {
+        if (!sp.want_logprobs) {
+            double fast_sum = 0.0;
+            const auto res = guided->try_collect_sampling_candidates(
+                row, vocab, sp.temperature, sp.top_p, probs, fast_sum, gstats);
+            if (res == GuidedSampleFilterResult::Unconstrained) {
+                build_filtered_dist_span(row, vocab, sp, probs, out_sum, out_keep);
+                return;
+            }
+            if (res == GuidedSampleFilterResult::FastCandidatesReady) {
+                g2m::finish_filtered_dist(probs, fast_sum, sp.top_k, sp.top_p, out_sum, out_keep);
+                return;
+            }
+        } else if (guided->is_unconstrained()) {
+            if (gstats) ++gstats->fast_accepts;
+            build_filtered_dist_span(row, vocab, sp, probs, out_sum, out_keep);
+            return;
+        }
+        (void)guided->apply_mask_to_logits(row, vocab, gstats);
+    }
+    build_filtered_dist_span(row, vocab, sp, probs, out_sum, out_keep);
+}
+
+// Fast bit-exact guided greedy selector (used when temperature <= 1e-4 with penalties/logprobs).
+int32_t greedy_guided_argmax_span(float* row, size_t vocab, GuidedDecoder* guided, GuidedMaskStats* gstats) {
+    const int32_t raw_best = argmax_logits_span(row, vocab);
+    if (!guided || !guided->active()) return raw_best;
+    if (guided->is_unconstrained() || guided->is_token_allowed(raw_best)) {
+        if (gstats) ++gstats->fast_accepts;
+        return raw_best;
+    }
+    (void)guided->apply_mask_to_logits(row, vocab, gstats);
+    if (gstats) ++gstats->interventions;
+    return argmax_logits_span(row, vocab);
+}
+
 int32_t sample_logits(std::vector<float>& logits, const SamplingParams& sp, const SlotHistory* hist,
                       GuidedDecoder* guided, GuidedMaskStats* gstats) {
     if (logits.empty()) return 0;
     apply_penalties(logits, sp, hist);
-    if (guided && guided->active() && !guided->is_unconstrained()) {
-        (void)guided->apply_mask_to_logits(logits.data(), logits.size(), gstats);
+    if (sp.temperature <= 1e-4f) {
+        return greedy_guided_argmax_span(logits.data(), logits.size(), guided, gstats);
     }
-    if (sp.temperature <= 1e-4f) return argmax_logits(logits);
     std::mt19937_64 rng(sp.seed);
     std::vector<std::pair<float, int32_t>> probs;
     probs.reserve(512);
     double sum = 0.0;
     size_t keep = 0;
-    build_filtered_dist(logits, sp, probs, sum, keep);
+    build_guided_filtered_dist_span(logits.data(), logits.size(), sp, probs, sum, keep, guided, gstats);
     if (keep == 0 || sum <= 0.0) return argmax_logits(logits);
     std::uniform_real_distribution<double> uni(0.0, sum);
     double target = uni(rng);
@@ -353,16 +394,16 @@ int verify_dspark_stochastic(Dsv41Engine& engine, int logit_base, const int32_t*
                     if (!allow_full_fallback) return -1;
                     engine.download_slot_logits(logit_base + k, fb_row);
                     apply_penalties_span(fb_row.data(), fb_row.size(), sp, hist, out_toks, k);
-                    if (has_guided && !g_cur.is_unconstrained()) {
-                        (void)g_cur.apply_mask_to_logits(fb_row.data(), fb_row.size(), gstats);
-                    }
-                    build_filtered_dist_span(fb_row.data(), fb_row.size(), sp, probs, sum, keep);
+                    build_guided_filtered_dist_span(fb_row.data(), fb_row.size(), sp, probs, sum, keep,
+                                                    has_guided ? &g_cur : nullptr, gstats);
                     if (keep == 0 || sum <= 0.0) {
                         const int32_t fb = argmax_logits_span(fb_row.data(), fb_row.size());
                         out_toks[k] = fb;
                         if (has_guided) { g_cur.advance(fb); *guided = std::move(g_cur); }
                         return k + 1;
                     }
+                } else if (has_guided && gstats) {
+                    ++gstats->fast_accepts;
                 }
                 const int32_t dk = draft5[k];
                 const bool dk_ok = !has_guided || g_cur.is_unconstrained() || g_cur.is_token_allowed(dk);
@@ -396,16 +437,16 @@ int verify_dspark_stochastic(Dsv41Engine& engine, int logit_base, const int32_t*
                 if (!allow_full_fallback) return -1;
                 engine.download_slot_logits(logit_base + max_draft, fb_row);
                 apply_penalties_span(fb_row.data(), fb_row.size(), sp, hist, out_toks, max_draft);
-                if (has_guided && !g_cur.is_unconstrained()) {
-                    (void)g_cur.apply_mask_to_logits(fb_row.data(), fb_row.size(), gstats);
-                }
-                build_filtered_dist_span(fb_row.data(), fb_row.size(), sp, probs, sum, keep);
+                build_guided_filtered_dist_span(fb_row.data(), fb_row.size(), sp, probs, sum, keep,
+                                                has_guided ? &g_cur : nullptr, gstats);
                 if (keep == 0 || sum <= 0.0) {
                     const int32_t fb = argmax_logits_span(fb_row.data(), fb_row.size());
                     out_toks[max_draft] = fb;
                     if (has_guided) { g_cur.advance(fb); *guided = std::move(g_cur); }
                     return max_draft + 1;
                 }
+            } else if (has_guided && gstats) {
+                ++gstats->fast_accepts;
             }
             double target = u01(rng) * sum;
             int32_t picked = probs[0].second;
@@ -432,10 +473,7 @@ int verify_dspark_stochastic(Dsv41Engine& engine, int logit_base, const int32_t*
         for (int k = 0; k < max_draft; ++k) {
             float* row = logits_tmp.data() + size_t(k) * vocab;
             apply_penalties_span(row, vocab, sp, hist, out_toks, k);
-            if (has_guided && !g_cur.is_unconstrained()) {
-                (void)g_cur.apply_mask_to_logits(row, vocab, gstats);
-            }
-            const int32_t best = argmax_logits_span(row, vocab);
+            const int32_t best = greedy_guided_argmax_span(row, vocab, has_guided ? &g_cur : nullptr, gstats);
             out_toks[k] = best;
             if (out_lps) out_lps[k] = compute_token_logprob_span(row, vocab, best);
             if (has_guided) g_cur.advance(best);
@@ -446,10 +484,7 @@ int verify_dspark_stochastic(Dsv41Engine& engine, int logit_base, const int32_t*
         }
         float* last_row = logits_tmp.data() + size_t(max_draft) * vocab;
         apply_penalties_span(last_row, vocab, sp, hist, out_toks, max_draft);
-        if (has_guided && !g_cur.is_unconstrained()) {
-            (void)g_cur.apply_mask_to_logits(last_row, vocab, gstats);
-        }
-        out_toks[max_draft] = argmax_logits_span(last_row, vocab);
+        out_toks[max_draft] = greedy_guided_argmax_span(last_row, vocab, has_guided ? &g_cur : nullptr, gstats);
         if (out_lps) out_lps[max_draft] = compute_token_logprob_span(last_row, vocab, out_toks[max_draft]);
         if (has_guided) { g_cur.advance(out_toks[max_draft]); *guided = std::move(g_cur); }
         return max_draft + 1;
@@ -463,12 +498,9 @@ int verify_dspark_stochastic(Dsv41Engine& engine, int logit_base, const int32_t*
     for (int k = 0; k < max_draft; ++k) {
         float* row = logits_tmp.data() + size_t(k) * vocab;
         apply_penalties_span(row, vocab, sp, hist, out_toks, k);
-        if (has_guided && !g_cur.is_unconstrained()) {
-            (void)g_cur.apply_mask_to_logits(row, vocab, gstats);
-        }
         double sum = 0.0;
         size_t keep = 0;
-        build_filtered_dist_span(row, vocab, sp, probs, sum, keep);
+        build_guided_filtered_dist_span(row, vocab, sp, probs, sum, keep, has_guided ? &g_cur : nullptr, gstats);
         if (keep == 0 || sum <= 0.0) {
             out_toks[k] = argmax_logits_span(row, vocab);
             if (out_lps) out_lps[k] = compute_token_logprob_span(row, vocab, out_toks[k]);
@@ -503,12 +535,9 @@ int verify_dspark_stochastic(Dsv41Engine& engine, int logit_base, const int32_t*
     // All max_draft tokens accepted -> sample bonus token from target row +max_draft!
     float* bonus_row = logits_tmp.data() + size_t(max_draft) * vocab;
     apply_penalties_span(bonus_row, vocab, sp, hist, out_toks, max_draft);
-    if (has_guided && !g_cur.is_unconstrained()) {
-        (void)g_cur.apply_mask_to_logits(bonus_row, vocab, gstats);
-    }
     double sum = 0.0;
     size_t keep = 0;
-    build_filtered_dist_span(bonus_row, vocab, sp, probs, sum, keep);
+    build_guided_filtered_dist_span(bonus_row, vocab, sp, probs, sum, keep, has_guided ? &g_cur : nullptr, gstats);
     if (keep == 0 || sum <= 0.0) {
         out_toks[max_draft] = argmax_logits_span(bonus_row, vocab);
         if (out_lps) out_lps[max_draft] = compute_token_logprob_span(bonus_row, vocab, out_toks[max_draft]);
@@ -910,14 +939,15 @@ int verify_dspark_stochastic_gen_tree(Dsv41Engine& engine,
                                      double& sum_out, size_t& keep_out, int32_t& fallback_tok) -> int {
                     bool ok_sp = false;
                     eval_slot(slot_idx, out_len, chk_toks, n_chk, ok_sp, sum_out, keep_out);
-                    if (ok_sp) return 1;
+                    if (ok_sp) {
+                        if (has_guided && gstats) ++gstats->fast_accepts;
+                        return 1;
+                    }
                     if (!allow_full_fallback) return -1;
                     engine.download_slot_logits(slot_offset + slot_idx, fb_row);
                     apply_penalties_span(fb_row.data(), fb_row.size(), sp, hist, out_toks, out_len);
-                    if (has_guided && !g_cur.is_unconstrained()) {
-                        (void)g_cur.apply_mask_to_logits(fb_row.data(), fb_row.size(), gstats);
-                    }
-                    build_filtered_dist_span(fb_row.data(), fb_row.size(), sp, probs, sum_out, keep_out);
+                    build_guided_filtered_dist_span(fb_row.data(), fb_row.size(), sp, probs, sum_out, keep_out,
+                                                    has_guided ? &g_cur : nullptr, gstats);
                     if (keep_out == 0 || sum_out <= 0.0) {
                         fallback_tok = argmax_logits_span(fb_row.data(), fb_row.size());
                         return 0;
@@ -998,10 +1028,7 @@ int verify_dspark_stochastic_gen_tree(Dsv41Engine& engine,
             out_path[n_emit] = u;
             float* row = logits_tmp.data() + size_t(u) * vocab;
             apply_penalties_span(row, vocab, sp, hist, out_toks, n_emit);
-            if (has_guided && !g_cur.is_unconstrained()) {
-                (void)g_cur.apply_mask_to_logits(row, vocab, gstats);
-            }
-            const int32_t best = argmax_logits_span(row, vocab);
+            const int32_t best = greedy_guided_argmax_span(row, vocab, has_guided ? &g_cur : nullptr, gstats);
             out_toks[n_emit] = best;
             if (out_lps) out_lps[n_emit] = compute_token_logprob_span(row, vocab, best);
             if (has_guided) g_cur.advance(best);
@@ -1034,12 +1061,9 @@ int verify_dspark_stochastic_gen_tree(Dsv41Engine& engine,
         float* row = logits_tmp.data() + size_t(u) * vocab;
         apply_penalties_span(row, vocab, sp, hist, out_toks, n_emit);
         const bool g_con = has_guided && !g_cur.is_unconstrained();
-        if (g_con) {
-            (void)g_cur.apply_mask_to_logits(row, vocab, gstats);
-        }
         double sum = 0.0;
         size_t keep = 0;
-        build_filtered_dist_span(row, vocab, sp, probs, sum, keep);
+        build_guided_filtered_dist_span(row, vocab, sp, probs, sum, keep, has_guided ? &g_cur : nullptr, gstats);
         if (keep == 0 || sum <= 0.0) {
             const int32_t best = argmax_logits_span(row, vocab);
             out_toks[n_emit] = best;
@@ -1106,6 +1130,8 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
         if (gs.cache_hits) rpc->guided_mask_cache_hits.fetch_add(gs.cache_hits, std::memory_order_relaxed);
         if (gs.cache_misses) rpc->guided_mask_cache_misses.fetch_add(gs.cache_misses, std::memory_order_relaxed);
         if (gs.total_mask_ns) rpc->guided_mask_total_ns.fetch_add(gs.total_mask_ns, std::memory_order_relaxed);
+        if (gs.fast_accepts) rpc->guided_fast_accepts_total.fetch_add(gs.fast_accepts, std::memory_order_relaxed);
+        if (gs.interventions) rpc->guided_mask_interventions_total.fetch_add(gs.interventions, std::memory_order_relaxed);
     };
     auto bind_guided_slot = [&](int s, const char* spec_buf, uint32_t spec_len) {
         if (!guided_ctx || !guided_ctx->enabled || !guided_ctx->vocab || s < 0 || s >= slots_per_rank) return;
@@ -2374,6 +2400,7 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                                     rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
                                     gd->advance(nt);
                                     if (apply_gd) flush_gstats(gs);
+                                    else rpc->guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
                                     guided_ctx->schedule_shadow_prefetch(gd);
                                 }
                             } else if (gd != nullptr) {
@@ -2686,6 +2713,7 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                                     rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
                                     gd->advance(nt);
                                     if (apply_gd) flush_gstats(gs);
+                                    else rpc->guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
                                     guided_ctx->schedule_shadow_prefetch(gd);
                                 }
                             } else if (gd != nullptr) {

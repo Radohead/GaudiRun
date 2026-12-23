@@ -228,6 +228,9 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
                 "  --keepalive-sec N              SSE keepalive comment interval in seconds (default: 10)\n"
                 "  --coalesce-ms N                Scheduler batch coalescing window in ms (default: 2)\n"
                 "  --chunk-active-slice-toks N    Active prefill chunk slice cap (0 = auto)\n"
+                "  --prefill-bypass-max-delta N   Max uncached tokens for active_prefill HoL bypass (0=off, default: 256)\n"
+                "  --prefill-aging-sec N          SRPT anti-starvation aging threshold in seconds (default: 15)\n"
+                "  --prefill-bypass-quota N       Max short HoL bypasses per active_prefill slice (default: 4)\n"
                 "  --max-decompress-mb N          HTTP payload / gzip / zstd decompression cap [1..512] (default: 64)\n"
                 "\n"
                 "Speculative decoding & guided output:\n"
@@ -254,6 +257,9 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
                 "  --prefix-disk-async 0|1        Async NVMe L2 writes (default: 1)\n"
                 "  --prefix-disk-io-threads N     NVMe L2 IO thread count [1..16] (default: 4)\n"
                 "  --prefix-disk-fp-salt STR      Model-fingerprint salt for prefix disk cache\n"
+                "  --prefix-async-snapshot 0|1    Offload prefix snapshot checksum/NVMe finalization off decode loop (default: 1)\n"
+                "  --prefix-think-snapshot MODE   Mid-decode </think> snapshot policy: auto|always|off (default: auto)\n"
+                "  --prefix-post-decode-snapshot 0|1  Capture post-decode prefix snapshots on stream completion (default: 1)\n"
                 "\n"
                 "Multimodal sidecar:\n"
                 "  --vision-endpoint URL          Vision endpoint: unix:///..., http://host:port, or hpu[:///path]\n"
@@ -613,6 +619,12 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
             if (!parse_int_flag("--max-decompress-mb", args.max_decompress_mb, 1, 512)) return false;
         } else if (a == "--chunk-active-slice-toks") {
             if (!parse_int_flag("--chunk-active-slice-toks", args.chunk_active_slice_toks, 0, 1048576)) return false;
+        } else if (a == "--prefill-bypass-max-delta") {
+            if (!parse_int_flag("--prefill-bypass-max-delta", args.prefill_bypass_max_delta, 0, 4096)) return false;
+        } else if (a == "--prefill-aging-sec") {
+            if (!parse_int_flag("--prefill-aging-sec", args.prefill_aging_sec, 0, 3600)) return false;
+        } else if (a == "--prefill-bypass-quota") {
+            if (!parse_int_flag("--prefill-bypass-quota", args.prefill_bypass_quota, 0, 64)) return false;
         } else if (a == "--ep8-dyn-replicas") {
             if (!parse_int_flag("--ep8-dyn-replicas", args.ep8_dyn_replicas, -1, 16)) return false;
         } else if (a == "--tp-size") {
@@ -646,6 +658,21 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
             const char* raw = require_val("--prefix-disk-fp-salt", "a salt string");
             if (!raw) return false;
             args.prefix_disk_fp_salt = raw;
+        } else if (a == "--prefix-async-snapshot") {
+            if (!parse_bool01_flag("--prefix-async-snapshot", args.prefix_async_snapshot)) return false;
+        } else if (a == "--prefix-think-snapshot") {
+            const char* raw = require_val("--prefix-think-snapshot", "auto|always|off");
+            if (!raw) return false;
+            std::string v = raw;
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v != "auto" && v != "always" && v != "off") {
+                std::fprintf(stderr, "FATAL: invalid --prefix-think-snapshot '%s' (expected auto|always|off)\n", raw);
+                exit_code = 2;
+                return false;
+            }
+            args.prefix_think_snapshot = v;
+        } else if (a == "--prefix-post-decode-snapshot") {
+            if (!parse_bool01_flag("--prefix-post-decode-snapshot", args.prefix_post_decode_snapshot)) return false;
         } else if (a == "--prompt-lookup") {
             bool b = false;
             if (!parse_bool01_flag("--prompt-lookup", b)) return false;

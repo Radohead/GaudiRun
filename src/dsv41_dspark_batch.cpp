@@ -3184,6 +3184,9 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         j2_a.reserve(size_t(e_half));
         j2_b.reserve(size_t(e_loc - e_half));
 
+        int pre_flushed_l = -1;
+        DirectPlan* pre_flushed_pre = nullptr;
+
         for (int l = 0; l < 40; ++l) {
             if (l == 1) {
                 fut_l1.get();
@@ -3199,19 +3202,22 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             const double tl0 = prof_sram ? now_ms() : 0.0;
             auto& dl = bk.verify_layers[l];
             const uint32_t rcnt_stride_u = use_tp_moe() ? 384u : 128u;
+            DirectPlan* pre_cached = (pre_flushed_l == l) ? pre_flushed_pre : nullptr;
+            uint32_t pending_idx_chain = 0u;
             if (use_tp4_dense_) {
-                const uint64_t seq_att = submit_dp_verify_pre(l);
+                const uint64_t seq_att = submit_dp_verify_pre(l, {}, pre_cached, &pending_idx_chain);
                 comm_->wait_long_so(rt_.hcl_out_long_so(), seq_att);
                 if (tp4_use_ag(T_ver)) comm_->all_gather(sc_.attn_out_part, sc_.attn_out, size_t(T_ver) * kDim, hcclBfloat16);
                 else                     comm_->all_reduce(sc_.attn_out_part, sc_.attn_out, size_t(T_ver) * kDim, hcclBfloat16, hcclSum);
                 const auto ev_att = comm_->record_long_so();
+                if (pending_idx_chain > 0u) rt_.wait_chain(pending_idx_chain);
                 if (bk.fused_post_prep) {
-                    patch_post_attn_and_shg(l);
+                    if (pre_flushed_l != l) patch_post_attn_and_shg(l);
                     rt_.submit_wait_hcl_then_route_rx_gather_sh(uint32_t(ev_att.long_so_index), ev_att.target_value,
                                                                 *bk.verify_post_attn_for(l), sc_.moe_route_cnt, rcnt_stride_u * 24u * 4u,
                                                                 *bk.moe_gather, *bk.shared_up_g_for(l));
                 } else {
-                    patch_post_attn_and_shg(l);
+                    if (pre_flushed_l != l) patch_post_attn_and_shg(l);
                     rt_.submit_plan_after_hcl(uint32_t(ev_att.long_so_index), ev_att.target_value,
                                               *bk.verify_post_attn_for(l), /*signal_host=*/false, nullptr, /*also_fence63=*/true);
                     DirectPlan* prep_p = dl.moe_prep.get();
@@ -3220,7 +3226,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                                                        *bk.moe_gather, *bk.shared_up_g_for(l));
                 }
             } else {
-                const uint64_t seq_ag = submit_dp_verify_pre(l);
+                const uint64_t seq_ag = submit_dp_verify_pre(l, {}, pre_cached, &pending_idx_chain);
                 comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ag);
                 if (bk.use_fp8_ag) {
                     comm_->all_gather(sc_.act_f8, sc_.x_glob, size_t(T_ver) * 2688u, hcclBfloat16);
@@ -3228,6 +3234,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                     comm_->all_gather(sc_.x_norm, sc_.x_glob, size_t(T_ver) * kDim, hcclBfloat16);
                 }
                 const auto ev_ag = comm_->record_long_so();
+                if (pending_idx_chain > 0u) rt_.wait_chain(pending_idx_chain);
 
                 if (bk.use_fp8_ag && ep4_eplb_active_) {
                     bk.moe_prep_pkt->patch_addr(0, eplb_lut_addr(l));
@@ -3352,11 +3359,11 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                         seq_rs = rt_.submit_dyn_upload_join_gather_chain_signal_hcl(
                             bk.dyn_moe_set.get(), eb_ptr, eb_addr, eb_bytes,
                             join_credits, std::span<DirectPlan* const>(exec_arr, size_t(exec_n)),
-                            /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                            /*also_fence63=*/true, /*also_host=*/false);
                     } else {
                         seq_rs = rt_.submit_dyn_upload_join_gather_signal_hcl(
                             bk.dyn_moe_set.get(), join_credits, *exec_pl,
-                            /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                            /*also_fence63=*/true, /*also_host=*/false);
                     }
                     if (prof_sram) t_moe_sub += (now_ms() - tl3);
                 } else {
@@ -3417,13 +3424,13 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                                 ov_ch[nov++] = bk.hbm_ovf_fin.get();
                                 if (use_tp4_dense_ && dl.shared_dn) ov_ch[nov++] = dl.shared_dn.get();
                                 seq_rs = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(ov_ch, nov),
-                                                                     /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                                                                     /*also_fence63=*/true, /*also_host=*/false);
                             } else if (use_tp4_dense_ && dl.shared_dn) {
                                 DirectPlan* ov_ch[2] = {hbm_red_pl, dl.shared_dn.get()};
-                                seq_rs = rt_.submit_chain_signal_hcl(ov_ch, /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                                seq_rs = rt_.submit_chain_signal_hcl(ov_ch, /*also_fence63=*/true, /*also_host=*/false);
                             } else {
                                 seq_rs = rt_.submit_plan_signal_hcl(*hbm_red_pl,
-                                                                    /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                                                                    /*also_fence63=*/true, /*also_host=*/false);
                             }
                         } else {
                             hbm_red_pl->run();
@@ -3634,7 +3641,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                     seq_rs = rt_.submit_dyn_upload_join_gather_chain_signal_hcl(
                         (n_act > 0) ? dset : nullptr, meta_ptr, sc_.moe_meta, meta_nb,
                         join_credits, std::span<DirectPlan* const>(chain, size_t(n_plans)),
-                        /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                        /*also_fence63=*/true, /*also_host=*/false);
                     if (prof_sram) t_moe_sub += (now_ms() - tl3);
                 } else {
                     // Rare lossless overflow pass (only if >m_cap tokens hit a single expert!): high-SRAM s_cnt/s_hits stay intact!
@@ -3692,13 +3699,13 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                                 ov_ch[nov++] = bk.hbm_ovf_fin.get();
                                 if (use_tp4_dense_ && dl.shared_dn) ov_ch[nov++] = dl.shared_dn.get();
                                 seq_rs = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(ov_ch, nov),
-                                                                     /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                                                                     /*also_fence63=*/true, /*also_host=*/false);
                             } else if (use_tp4_dense_ && dl.shared_dn) {
                                 DirectPlan* ov_ch[2] = {bk.sram_ovf_red.get(), dl.shared_dn.get()};
-                                seq_rs = rt_.submit_chain_signal_hcl(ov_ch, /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                                seq_rs = rt_.submit_chain_signal_hcl(ov_ch, /*also_fence63=*/true, /*also_host=*/false);
                             } else {
                                 seq_rs = rt_.submit_plan_signal_hcl(*bk.sram_ovf_red,
-                                                                    /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                                                                    /*also_fence63=*/true, /*also_host=*/false);
                             }
                         } else {
                             bk.sram_ovf_red->run();
@@ -3719,15 +3726,47 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             const auto ev_rs = comm_->record_long_so();
 
             const bool next_is_mme_idx =
-                (big_mme || use_dp_mme) && (l + 1 < 40) && (index_source_ordinal(l + 1) >= 0);
+                big_mme && (l + 1 < 40) && (index_source_ordinal(l + 1) >= 0);
             const bool need_host = (l == 39) || next_is_mme_idx;
             patch_post_moe(l);
+            // W3 Item 1b (port of W1-P1.3): Pre-patch & overlap layer l+1's disjoint [(l+1)&1] DB plans' PDMA_TX
+            // behind HCL MoE AG/AR (ev_rs), eliminating synchronous flush_patches stalls across all 40 layers!
+            DirectPlan* nf_arr[4] = {};
+            size_t n_nf = 0;
+            pre_flushed_l = -1;
+            pre_flushed_pre = nullptr;
+            if (l + 1 < 40) {
+                if (!single_slot_t12 && !bk.verify_pre[l + 1][cb] && (l + 1 != 1) && (l + 1 != 14) &&
+                    !(cb == 3 && index_source_ordinal(l + 1) >= 0)) {
+                    DirectPlan* npre = resolve_and_patch_verify_pre(l + 1);
+                    if (npre) {
+                        nf_arr[n_nf++] = npre;
+                        pre_flushed_pre = npre;
+                    }
+                }
+                if (use_tp4_dense_) {
+                    patch_post_attn_and_shg(l + 1);
+                    if (!bk.verify_post_attn[l + 1] && bk.verify_post_attn_db[(l + 1) & 1]) {
+                        nf_arr[n_nf++] = bk.verify_post_attn_db[(l + 1) & 1].get();
+                    }
+                    if (!bk.verify_layers[l + 1].shared_up_g && bk.shared_up_g_db[(l + 1) & 1]) {
+                        nf_arr[n_nf++] = bk.shared_up_g_db[(l + 1) & 1].get();
+                    }
+                }
+                pre_flushed_l = l + 1;
+            }
             if (!use_tp4_dense_ && has_sh_dn) {
                 rt_.submit_overlap_then_join_hcl(*dl.shared_dn, uint32_t(ev_rs.long_so_index), ev_rs.target_value,
-                                                 *bk.verify_post_moe_for(l), /*signal_host=*/need_host, nullptr, /*also_fence63=*/true);
+                                                 *bk.verify_post_moe_for(l), /*signal_host=*/need_host, nullptr, /*also_fence63=*/true,
+                                                 std::span<DirectPlan* const>(nf_arr, n_nf));
             } else {
+                DirectPlan* self_nf[1] = {bk.verify_post_moe_for(l)};
+                const std::span<DirectPlan* const> nf_span =
+                    (n_nf > 0) ? std::span<DirectPlan* const>(nf_arr, n_nf)
+                               : std::span<DirectPlan* const>(self_nf, 1);
                 rt_.submit_plan_after_hcl(uint32_t(ev_rs.long_so_index), ev_rs.target_value,
-                                          *bk.verify_post_moe_for(l), /*signal_host=*/need_host, nullptr, /*also_fence63=*/true);
+                                          *bk.verify_post_moe_for(l), /*signal_host=*/need_host, nullptr, /*also_fence63=*/true,
+                                          nf_span);
             }
             if (need_host) rt_.wait_host_credits(1);
             if (prof_sram) t_rs_post += (now_ms() - tl4);

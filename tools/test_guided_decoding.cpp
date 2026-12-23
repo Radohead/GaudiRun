@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace g2m;
@@ -63,6 +64,12 @@ GuidedVocabIndex make_synthetic_vocab(std::vector<std::string>& out_toks) {
     add("celsius"); add("fahrenheit"); add("Tokyo"); add("Paris");
     add("hello world"); add("name"); add("age"); add("tags"); add("score"); add("active"); add("meta");
     add("```json\n"); add("Sure! Here is the JSON:\n");
+    // Space-prefixed tokens exercising ws_then_byte_buckets_ & pure_ws_tokens_!
+    add("   "); add("\n  "); add(" {"); add(" }"); add(" \""); add(" <"); add(" <｜DSML｜ calls>\n");
+    add(" the"); add(" world"); add(" <｜DSML｜ calls>GARBAGE");
+    // Partial tag + suffix for DsmlRawStr aux0>0 & DsmlAutoFree auto_match>0 boundary checks!
+    add("｜DSML｜ calls>GARBAGE"); add("/｜DSML｜ parameter>"); add("/｜DSML｜ parameter>GARBAGE");
+    add("std::vector<int>"); add("x < y");
     // Invalid UTF-8 lone continuation byte & ASCII DEL 0x7F (must NEVER be allowed in JSON strings!)
     add(std::string("\xFF", 1)); add(std::string("\xC0\xAF", 2)); add(std::string("\x7F", 1));
     // Empty unused padding token (like DeepSeek 129280 vocab tail padding)
@@ -620,7 +627,7 @@ void test_real_tokenizer_fuzz_and_microbench() {
         feed_enc(d_th, "{\"k\":\"abc");
         verify_mask_equiv(d_th, "unbounded_str");
 
-        // 3. DsmlAutoFree (auto_match=0 and partial '<' prefix)
+        // 3. DsmlAutoFree (auto_match=0 and partial '<' prefix) + DsmlRawStr (aux0=0 and aux0>0) + DsmlInvoke ws
         ojson tools1 = ojson::parse(R"([{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{"host":{"type":"string"}},"required":["host"]}}}])");
         GuidedRequestSpec s_auto; CompiledGuidedGrammar g_auto;
         REQUIRE(GuidedRequestSpec::from_openai_request(nullptr, &tools1, "auto", "", true, false, s_auto, err));
@@ -629,7 +636,22 @@ void test_real_tokenizer_fuzz_and_microbench() {
         verify_mask_equiv(d_auto, "dsml_auto_0");
         feed_enc(d_auto, "<");
         verify_mask_equiv(d_auto, "dsml_auto_partial");
-        std::printf("[PASS] exhaustive 129,280-token mask==is_token_allowed equivalence (8 PDA states, 0 mismatches!)\n");
+        GuidedDecoder d_tool(&vi, g_auto);
+        feed_enc(d_tool, "<｜DSML｜ calls>\n");
+        verify_mask_equiv(d_tool, "dsml_calls_ws");
+        feed_enc(d_tool, "<｜DSML｜ invoke name=\"ping\">\n");
+        verify_mask_equiv(d_tool, "dsml_invoke_ws");
+        feed_enc(d_tool, "<｜DSML｜ parameter name=\"host\" string=\"true\">abc");
+        verify_mask_equiv(d_tool, "dsml_raw_aux0");
+        feed_enc(d_tool, "<");
+        verify_mask_equiv(d_tool, "dsml_raw_partial_lt");
+        // 4. Thinking mode with required tool_choice (EOS blocked)
+        GuidedRequestSpec s_req; CompiledGuidedGrammar g_req;
+        REQUIRE(GuidedRequestSpec::from_openai_request(nullptr, &tools1, "required", "", true, true, s_req, err));
+        REQUIRE(CompiledGuidedGrammar::compile(s_req, vi, g_req, err));
+        GuidedDecoder d_th_req(&vi, g_req);
+        verify_mask_equiv(d_th_req, "thinking_required");
+        std::printf("[PASS] exhaustive 129,280-token mask==is_token_allowed equivalence (13 PDA states, 0 mismatches!)\n");
     }
 
     // 25 randomized guided rollouts on the REAL 129,280-token tokenizer -> 25/25 MUST produce 100% valid JSON!
@@ -815,11 +837,333 @@ void test_l3a_prompt_lookup_trees_and_adaptive_gate() {
     std::printf("[PASS] test_l3a_prompt_lookup_trees_and_adaptive_gate (N=6/8/12 Trie merge, 11-tok linear, SharedPool 512, AdaptiveGate)\n");
 }
 
+void test_item2_tool_calls_fast_accept_and_isolation() {
+    std::vector<std::string> toks;
+    auto vi = make_synthetic_vocab(toks);
+    const size_t V = vi.vocab_size();
+
+    ojson tools = ojson::parse(R"([
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "limit": {"type": "integer"}
+                    },
+                    "required": ["city"],
+                    "additionalProperties": false
+                }
+            }
+        }
+    ])");
+
+    auto verify_mask_exact = [&](const GuidedDecoder& dec) {
+        auto m = dec.get_allowed_mask();
+        REQUIRE(m != nullptr);
+        for (size_t id = 0; id < V; ++id) {
+            const bool mb = (((*m)[id >> 6] >> (id & 63)) & 1ull) != 0ull;
+            REQUIRE(mb == dec.is_token_allowed(int32_t(id)));
+        }
+    };
+
+    // Helper: bit-exact reference dense mask + fast-tier candidate collector
+    auto ref_collect = [&](const GuidedDecoder& dec, const std::vector<float>& raw_logits,
+                           float temp, std::vector<std::pair<float, int32_t>>& ref_probs, double& ref_sum) {
+        std::vector<float> lg = raw_logits;
+        (void)dec.apply_mask_to_logits(lg.data(), lg.size(), nullptr);
+        float mx = -std::numeric_limits<float>::infinity();
+        for (float v : lg) if (v > mx && std::isfinite(v)) mx = v;
+        const float fast_thresh = mx - 14.0f * temp;
+        const float inv_t = 1.0f / temp;
+        ref_probs.clear();
+        ref_sum = 0.0;
+        for (size_t i = 0; i < lg.size(); ++i) {
+            if (lg[i] >= fast_thresh && std::isfinite(lg[i])) {
+                const float p = std::exp((lg[i] - mx) * inv_t);
+                ref_sum += p;
+                ref_probs.emplace_back(p, int32_t(i));
+            }
+        }
+    };
+
+    // 1. tool_choice="auto" + enable_thinking=true:
+    //    <think> free reasoning -> </think> -> free text -> partial '<' guard -> strict DSML tool call!
+    {
+        GuidedRequestSpec spec;
+        CompiledGuidedGrammar gram;
+        std::string err;
+        REQUIRE(GuidedRequestSpec::from_openai_request(nullptr, &tools, "auto", "", true, /*thinking=*/true, spec, err));
+        REQUIRE(CompiledGuidedGrammar::compile(spec, vi, gram, err));
+        GuidedDecoder dec(&vi, gram);
+        GuidedMaskStats st{};
+        std::vector<std::pair<float, int32_t>> probs;
+        double sum = 0.0;
+        std::vector<float> logits(V, -30.0f);
+
+        // Inside <think>: unconstrained, ZERO mask builds, fast_accepts > 0!
+        REQUIRE(dec.is_unconstrained());
+        const int32_t t_hello = find_tok(toks, "hello world");
+        logits[size_t(t_hello)] = 10.0f;
+        for (int step = 0; step < 12; ++step) {
+            const auto res = dec.try_collect_sampling_candidates(logits.data(), V, 1.0f, 0.95f, probs, sum, &st);
+            REQUIRE(res == GuidedSampleFilterResult::Unconstrained);
+            REQUIRE(dec.advance(t_hello));
+        }
+        REQUIRE(st.fast_accepts == 12);
+        REQUIRE(st.cache_misses == 0);
+        REQUIRE(st.cache_hits == 0);
+        REQUIRE(st.interventions == 0);
+
+        // Transition out of </think> into DsmlAutoFree (still unconstrained at auto_match==0!)
+        REQUIRE(dec.advance(vi.think_end_id()));
+        REQUIRE(dec.is_unconstrained());
+        for (int step = 0; step < 8; ++step) {
+            const auto res = dec.try_collect_sampling_candidates(logits.data(), V, 0.7f, 0.9f, probs, sum, &st);
+            REQUIRE(res == GuidedSampleFilterResult::Unconstrained);
+            REQUIRE(dec.advance(t_hello));
+        }
+        REQUIRE(st.fast_accepts == 20);
+        REQUIRE(st.cache_misses == 0);
+
+        // Adversarial partial '<' boundary inside DsmlAutoFree:
+        // After '<', auto_match==1 -> is_unconstrained() becomes false so `<｜DSML｜ calls>GARBAGE` CANNOT sneak through!
+        REQUIRE(dec.advance(find_tok(toks, "<")));
+        REQUIRE(!dec.is_unconstrained());
+        verify_mask_exact(dec);
+        const int32_t t_bad_tail = find_tok(toks, "｜DSML｜ calls>GARBAGE");
+        REQUIRE(t_bad_tail >= 0);
+        REQUIRE(!dec.is_token_allowed(t_bad_tail));
+        // Normal continuation after '<' (e.g. "x") resets auto_match=0 and returns to unconstrained!
+        REQUIRE(dec.advance(find_tok(toks, "x")));
+        REQUIRE(dec.is_unconstrained());
+
+        // Enter `<｜DSML｜ calls>\n`: snaps strictly into DSML grammar!
+        REQUIRE(dec.advance(find_tok(toks, "<｜DSML｜ calls>\n")));
+        REQUIRE(!dec.is_unconstrained());
+        verify_mask_exact(dec);
+
+        // Raw argmax = illegal prose "hello world" -> MUST trigger NeedFullMask + intervention!
+        GuidedMaskStats st_int{};
+        const auto res_bad = dec.try_collect_sampling_candidates(logits.data(), V, 1.0f, 0.95f, probs, sum, &st_int);
+        REQUIRE(res_bad == GuidedSampleFilterResult::NeedFullMask);
+        REQUIRE(st_int.interventions == 1);
+
+        // Raw argmax = legal `<｜DSML｜ invoke name="` -> FastCandidatesReady with ZERO mask build!
+        std::fill(logits.begin(), logits.end(), -30.0f);
+        const int32_t t_inv = find_tok(toks, "<｜DSML｜ invoke name=\"");
+        logits[size_t(t_inv)] = 12.0f;
+        logits[size_t(t_hello)] = 8.0f;  // disallowed runner-up must be filtered out!
+        GuidedMaskStats st_ok{};
+        const auto res_ok = dec.try_collect_sampling_candidates(logits.data(), V, 1.0f, 0.95f, probs, sum, &st_ok);
+        REQUIRE(res_ok == GuidedSampleFilterResult::FastCandidatesReady);
+        REQUIRE(st_ok.fast_accepts == 1);
+        REQUIRE(st_ok.cache_misses == 0);
+        // Verify bit-exact equivalence with dense apply_mask_to_logits!
+        std::vector<std::pair<float, int32_t>> ref_p;
+        double ref_s = 0.0;
+        ref_collect(dec, logits, 1.0f, ref_p, ref_s);
+        REQUIRE(probs.size() == ref_p.size());
+        for (size_t i = 0; i < probs.size(); ++i) {
+            REQUIRE(probs[i].second == ref_p[i].second);
+            REQUIRE(std::fabs(probs[i].first - ref_p[i].first) < 1e-6f);
+        }
+        REQUIRE(std::fabs(sum - ref_s) < 1e-6);
+
+        // Complete full tool call including DsmlRawStr with embedded '<' ("std::vector<int>") + JSON integer param!
+        REQUIRE(dec.advance(t_inv));
+        REQUIRE(dec.advance(find_tok(toks, "get_weather")));
+        REQUIRE(dec.advance(find_tok(toks, "\">\n")));
+        verify_mask_exact(dec);
+        REQUIRE(dec.advance(find_tok(toks, "<｜DSML｜ parameter name=\"")));
+        REQUIRE(dec.advance(find_tok(toks, "city")));
+        REQUIRE(dec.advance(find_tok(toks, "\" string=\"true\">")));
+        verify_mask_exact(dec);
+        // Inside DsmlRawStr: free text fast-accepts with 0 mask build!
+        REQUIRE(dec.advance(find_tok(toks, "Tokyo")));
+        REQUIRE(dec.advance(find_tok(toks, "std::vector<int>")));
+        // Adversarial partial '<' inside DsmlRawStr (aux0 == 1):
+        REQUIRE(dec.advance(find_tok(toks, "<")));
+        verify_mask_exact(dec);
+        REQUIRE(!dec.is_token_allowed(find_tok(toks, "/｜DSML｜ parameter>GARBAGE")));
+        REQUIRE(dec.advance(find_tok(toks, "/｜DSML｜ parameter>")));
+        verify_mask_exact(dec);
+        REQUIRE(dec.advance(find_tok(toks, "\n")));
+        REQUIRE(dec.advance(find_tok(toks, "<｜DSML｜ parameter name=\"")));
+        REQUIRE(dec.advance(find_tok(toks, "limit")));
+        REQUIRE(dec.advance(find_tok(toks, "\" string=\"false\">")));
+        REQUIRE(!dec.is_token_allowed(find_tok(toks, "Tokyo")));  // non-integer rejected!
+        REQUIRE(feed_string_as_bytes(dec, toks, "42"));
+        REQUIRE(dec.advance(find_tok(toks, "</｜DSML｜ parameter>\n")));
+        REQUIRE(dec.advance(find_tok(toks, "</｜DSML｜ invoke>\n")));
+        REQUIRE(dec.advance(find_tok(toks, "</｜DSML｜ calls>")));
+        verify_mask_exact(dec);
+        REQUIRE(dec.can_accept_eos());
+    }
+
+    // 2. tool_choice="required" + enable_thinking=true:
+    //    Inside <think>: EOS strictly blocked, yet O(1) thinking fast-path achieves fast_accepts > 0 & 0 mask builds!
+    {
+        GuidedRequestSpec spec;
+        CompiledGuidedGrammar gram;
+        std::string err;
+        REQUIRE(GuidedRequestSpec::from_openai_request(nullptr, &tools, "required", "", true, /*thinking=*/true, spec, err));
+        REQUIRE(CompiledGuidedGrammar::compile(spec, vi, gram, err));
+        GuidedDecoder dec(&vi, gram);
+        REQUIRE(!dec.is_unconstrained());
+        REQUIRE(dec.is_thinking_specials_only());
+        REQUIRE(!dec.can_accept_eos());
+        REQUIRE(!dec.is_token_allowed(vi.eos_id()));
+        REQUIRE(!dec.is_token_allowed(vi.eot_id()));
+        verify_mask_exact(dec);
+
+        GuidedMaskStats st{};
+        std::vector<std::pair<float, int32_t>> probs;
+        double sum = 0.0;
+        std::vector<float> logits(V, -30.0f);
+        const int32_t t_hello = find_tok(toks, "hello world");
+        logits[size_t(t_hello)] = 10.0f;
+        logits[size_t(vi.eos_id())] = 6.0f;  // lower-logit EOS MUST be filtered out!
+        const auto res = dec.try_collect_sampling_candidates(logits.data(), V, 1.0f, 0.95f, probs, sum, &st);
+        REQUIRE(res == GuidedSampleFilterResult::FastCandidatesReady);
+        REQUIRE(st.fast_accepts == 1);
+        REQUIRE(st.cache_misses == 0);
+        for (const auto& pr : probs) REQUIRE(pr.second != vi.eos_id());
+
+        // When EOS is raw argmax inside <think>, MUST intervene & sparse-mask EOS to -inf with 0 mask build!
+        logits[size_t(vi.eos_id())] = 15.0f;
+        GuidedMaskStats st_eos{};
+        const auto res_eos = dec.try_collect_sampling_candidates(logits.data(), V, 1.0f, 0.95f, probs, sum, &st_eos);
+        REQUIRE(res_eos == GuidedSampleFilterResult::NeedFullMask);
+        REQUIRE(st_eos.interventions == 1);
+        std::vector<float> lg_copy = logits;
+        (void)dec.apply_mask_to_logits(lg_copy.data(), lg_copy.size(), &st_eos);
+        REQUIRE(lg_copy[size_t(vi.eos_id())] == -std::numeric_limits<float>::infinity());
+        REQUIRE(lg_copy[size_t(t_hello)] == 10.0f);
+        REQUIRE(st_eos.cache_misses == 0);  // O(|specials|) sparse mask built ZERO 16 KiB bitmasks!
+    }
+
+    // 3. Randomized 150-trial bit-exact sampling equivalence oracle across multiple constrained states
+    {
+        ojson rf_obj = {{"type", "json_object"}};
+        GuidedRequestSpec s_obj; CompiledGuidedGrammar g_obj; std::string err;
+        REQUIRE(GuidedRequestSpec::from_openai_request(&rf_obj, nullptr, "auto", "", true, false, s_obj, err));
+        REQUIRE(CompiledGuidedGrammar::compile(s_obj, vi, g_obj, err));
+        GuidedDecoder d_obj(&vi, g_obj);
+        REQUIRE(feed_string_as_bytes(d_obj, toks, "{\"name\": \"he"));
+
+        std::mt19937_64 rng(20261222ull);
+        std::normal_distribution<float> nd(0.0f, 3.0f);
+        std::vector<float> logits(V);
+        std::vector<std::pair<float, int32_t>> fp, rp;
+        double fs = 0.0, rs = 0.0;
+        uint64_t fast_hits = 0;
+        for (int trial = 0; trial < 150; ++trial) {
+            for (size_t i = 0; i < V; ++i) logits[i] = -25.0f + nd(rng);
+            if (trial % 3 != 0) {
+                logits[size_t(find_tok(toks, "hello world"))] = 12.0f;
+            } else {
+                logits[size_t(vi.eos_id())] = 12.0f;
+            }
+            GuidedMaskStats st{};
+            const auto res = d_obj.try_collect_sampling_candidates(logits.data(), V, 0.8f, 0.95f, fp, fs, &st);
+            if (res == GuidedSampleFilterResult::FastCandidatesReady) {
+                ++fast_hits;
+                ref_collect(d_obj, logits, 0.8f, rp, rs);
+                REQUIRE(fp.size() == rp.size());
+                for (size_t i = 0; i < fp.size(); ++i) {
+                    REQUIRE(fp[i].second == rp[i].second);
+                    REQUIRE(std::fabs(fp[i].first - rp[i].first) < 1e-5f);
+                }
+                REQUIRE(std::fabs(fs - rs) < 1e-4);
+            }
+        }
+        REQUIRE(fast_hits >= 50);
+    }
+
+    // 4. Multi-stream concurrent state isolation (8 streams sharing GuidedVocabIndex & GuidedGrammarCache)
+    {
+        GuidedGrammarCache gcache(16);
+        GuidedRequestSpec s_auto, s_req, s_json;
+        std::string err;
+        REQUIRE(GuidedRequestSpec::from_openai_request(nullptr, &tools, "auto", "", true, true, s_auto, err));
+        REQUIRE(GuidedRequestSpec::from_openai_request(nullptr, &tools, "required", "", false, true, s_req, err));
+        ojson rf_json = {{"type", "json_object"}};
+        REQUIRE(GuidedRequestSpec::from_openai_request(&rf_json, nullptr, "auto", "", true, false, s_json, err));
+        const std::string w_auto = s_auto.serialize();
+        const std::string w_req = s_req.serialize();
+        const std::string w_json = s_json.serialize();
+
+        std::vector<std::thread> threads;
+        std::atomic<int> passed_streams{0};
+        for (int sid = 0; sid < 8; ++sid) {
+            threads.emplace_back([&, sid]() {
+                CompiledGuidedGrammar g;
+                std::string lerr;
+                const std::string& wire = (sid % 3 == 0) ? w_auto : ((sid % 3 == 1) ? w_req : w_json);
+                REQUIRE(gcache.get_or_compile(wire, vi, g, lerr));
+                GuidedDecoder dec(&vi, g);
+                if (sid % 3 == 0) {
+                    REQUIRE(dec.is_unconstrained());
+                    REQUIRE(dec.advance(find_tok(toks, "hello world")));
+                    REQUIRE(dec.advance(vi.think_end_id()));
+                    REQUIRE(dec.is_unconstrained());
+                    REQUIRE(dec.advance(find_tok(toks, "<｜DSML｜ calls>\n")));
+                    REQUIRE(!dec.is_unconstrained());
+                    REQUIRE(dec.advance(find_tok(toks, "<｜DSML｜ invoke name=\"")));
+                    REQUIRE(dec.advance(find_tok(toks, "get_weather")));
+                    REQUIRE(dec.advance(find_tok(toks, "\">\n")));
+                    REQUIRE(dec.advance(find_tok(toks, "<｜DSML｜ parameter name=\"")));
+                    REQUIRE(dec.advance(find_tok(toks, "city")));
+                    REQUIRE(dec.advance(find_tok(toks, "\" string=\"true\">")));
+                    REQUIRE(dec.advance(find_tok(toks, "Paris")));
+                    REQUIRE(dec.advance(find_tok(toks, "</｜DSML｜ parameter>\n")));
+                    REQUIRE(dec.advance(find_tok(toks, "</｜DSML｜ invoke>\n")));
+                    REQUIRE(dec.advance(find_tok(toks, "</｜DSML｜ calls>")));
+                    REQUIRE(dec.can_accept_eos());
+                } else if (sid % 3 == 1) {
+                    REQUIRE(dec.is_thinking_specials_only());
+                    REQUIRE(!dec.is_token_allowed(vi.eos_id()));
+                    REQUIRE(dec.advance(find_tok(toks, "hello world")));
+                    REQUIRE(dec.advance(vi.think_end_id()));
+                    REQUIRE(!dec.is_token_allowed(find_tok(toks, "hello world")));
+                    REQUIRE(dec.advance(find_tok(toks, "<｜DSML｜ calls>\n")));
+                    REQUIRE(dec.advance(find_tok(toks, "<｜DSML｜ invoke name=\"")));
+                    REQUIRE(dec.advance(find_tok(toks, "get_weather")));
+                    REQUIRE(dec.advance(find_tok(toks, "\">\n")));
+                    REQUIRE(dec.advance(find_tok(toks, "<｜DSML｜ parameter name=\"")));
+                    REQUIRE(dec.advance(find_tok(toks, "city")));
+                    REQUIRE(dec.advance(find_tok(toks, "\" string=\"true\">")));
+                    REQUIRE(dec.advance(find_tok(toks, "Tokyo")));
+                    REQUIRE(dec.advance(find_tok(toks, "</｜DSML｜ parameter>\n")));
+                    REQUIRE(dec.advance(find_tok(toks, "</｜DSML｜ invoke>\n")));
+                    REQUIRE(!dec.is_token_allowed(find_tok(toks, "<｜DSML｜ invoke name=\"")));
+                    REQUIRE(dec.advance(find_tok(toks, "</｜DSML｜ calls>")));
+                    REQUIRE(dec.can_accept_eos());
+                } else {
+                    REQUIRE(!dec.is_unconstrained());
+                    REQUIRE(!dec.is_token_allowed(find_tok(toks, "hello world")));
+                    REQUIRE(feed_string_as_bytes(dec, toks, "{\"age\": 42, \"city\": \"Tokyo\"}"));
+                    REQUIRE(dec.can_accept_eos());
+                }
+                passed_streams.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        for (auto& th : threads) th.join();
+        REQUIRE(passed_streams.load() == 8);
+    }
+
+    std::printf("[PASS] test_item2_tool_calls_fast_accept_and_isolation (auto/required/think/partial-tag/150-trial oracle/8-stream isolation)\n");
+}
+
 }  // namespace
 
 int main() {
     test_json_schema_comprehensive();
     test_dsml_tool_calls_and_thinking();
+    test_item2_tool_calls_fast_accept_and_isolation();
     test_real_tokenizer_fuzz_and_microbench();
     test_l3a_prompt_lookup_trees_and_adaptive_gate();
     std::printf("ALL L3 GUIDED DECODING & PROMPT LOOKUP TREE UNIT TESTS PASSED!\n");

@@ -276,10 +276,17 @@ public:
 
     // Owner-only lock-free Peer-RO metadata publication & invalidation (odd=writing/invalid, even>=2=published).
     void publish_block_meta(uint32_t slot, PrefixHash128 key, uint32_t depth_blocks, uint64_t block_bytes);
+    void publish_block_meta_with_checksum(uint32_t slot, PrefixHash128 key, uint32_t depth_blocks,
+                                          uint64_t payload_checksum);
     void invalidate_block_meta(uint32_t slot);
+    uint64_t prepare_ckpt_peer_payload_checksum(uint32_t slot, uint32_t ckpt_bytes,
+                                                const std::vector<int32_t>& block_slots);
     void publish_ckpt_meta(uint32_t slot, PrefixHash128 full_key, PrefixHash128 anchor_key,
                            int32_t prefix_len, int32_t replay_min_pos, bool full_40l,
                            uint32_t ckpt_bytes, const std::vector<int32_t>& block_slots);
+    void publish_ckpt_meta_with_checksum(uint32_t slot, PrefixHash128 full_key, PrefixHash128 anchor_key,
+                                         int32_t prefix_len, int32_t replay_min_pos, bool full_40l,
+                                         uint32_t ckpt_bytes, uint32_t num_blocks, uint64_t payload_checksum);
     void invalidate_ckpt_meta(uint32_t slot);
 
     // Owner-side peer lease table inspection & dead-peer auto-reclamation (<=10 ms).
@@ -660,7 +667,15 @@ public:
     // Prepare incremental save of prefix [0..P): reuses all existing Radix blocks, allocates ONLY new blocks + ckpt.
     SavePlan prepare_save(const int32_t* prompt, int P, int rmin, bool full_40l,
                           const std::vector<VlPrefixSpan>* vl_spans = nullptr);
+    bool capture_save_chain(const SavePlan& plan, std::vector<int32_t>& out_slots,
+                            std::vector<PrefixHash128>& out_keys,
+                            std::vector<PrefixHash128>& out_salts) const;
     void commit_save(const SavePlan& plan, const int32_t* prompt);
+    void commit_save_precomputed(const SavePlan& plan, const int32_t* prompt,
+                                 const std::vector<uint64_t>* precomputed_block_checksums,
+                                 bool has_precomputed_ckpt_checksum, uint64_t precomputed_ckpt_checksum,
+                                 const std::vector<int32_t>* expected_chain_slots,
+                                 bool disk_already_handled, bool disk_persisted_sync);
     void abort_save(const SavePlan& plan);
 
     // Attach a pre-captured 21L interior checkpoint onto ALREADY-RESIDENT Radix blocks [0..P/256-1].

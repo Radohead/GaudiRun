@@ -139,12 +139,18 @@ struct ServerArgs {
     int vision_timeout_ms = 180000;
     int max_decompress_mb = 64;
     int chunk_active_slice_toks = 0;
+    int prefill_bypass_max_delta = 256;  // --prefill-bypass-max-delta N (0 = disable active_prefill HoL bypass)
+    int prefill_aging_sec = 15;          // --prefill-aging-sec N (SRPT starvation-prevention wall-clock bound)
+    int prefill_bypass_quota = 4;        // --prefill-bypass-quota N (max short bypasses per active_prefill slice)
     int64_t prefix_cache_mb = -1;
     std::string prefix_disk_dir;
     int64_t prefix_disk_max_mb = 16384;
     bool prefix_disk_async = true;
     int prefix_disk_io_threads = 4;
     std::string prefix_disk_fp_salt;
+    bool prefix_async_snapshot = true;        // --prefix-async-snapshot 0|1 (default 1)
+    std::string prefix_think_snapshot = "auto";  // --prefix-think-snapshot auto|always|off (default auto)
+    bool prefix_post_decode_snapshot = true;  // --prefix-post-decode-snapshot 0|1 (default 1)
     int prompt_lookup = 1;
     bool guided_decoding = true;
     std::string smart_dyn_k_mode = "auto";

@@ -396,3 +396,15 @@ add_executable(test_v2_rc_regressions
 target_include_directories(test_v2_rc_regressions PRIVATE include third_party ${SynapseAI_INCLUDE_DIR})
 target_link_libraries(test_v2_rc_regressions PRIVATE g2m_text ZLIB::ZLIB Threads::Threads rt)
 target_compile_options(test_v2_rc_regressions PRIVATE -Wall -Wextra)
+
+# L0 CPU unit test for 4C-Serve Item 3 + FG3a (SRPT starvation-free prefill + HoL bypass; zero SynapseAI dependency)
+add_executable(test_srpt_scheduler tools/test_srpt_scheduler.cpp apps/g2m_server_cli.cpp)
+target_include_directories(test_srpt_scheduler PRIVATE include third_party)
+target_link_libraries(test_srpt_scheduler PRIVATE g2m_text Threads::Threads rt)
+target_compile_options(test_srpt_scheduler PRIVATE -Wall -Wextra)
+
+# L0 CPU multi-threaded stress/abort/zero-leak test for 4C-Serve Item 4 (Async Prefix KV Snapshots; zero SynapseAI dependency)
+add_executable(test_async_prefix_snapshot tools/test_async_prefix_snapshot.cpp src/unified_prefix_cache.cpp src/prefix_radix_cache.cpp apps/g2m_server_cli.cpp)
+target_include_directories(test_async_prefix_snapshot PRIVATE include third_party)
+target_link_libraries(test_async_prefix_snapshot PRIVATE g2m_text Threads::Threads rt)
+target_compile_options(test_async_prefix_snapshot PRIVATE -Wall -Wextra)

@@ -171,6 +171,10 @@ struct ServerRuntimeContext {
     std::atomic<uint64_t> pfx_post_decode_saves_gauge{0};
     std::atomic<uint64_t> pfx_interior_saves_gauge{0};
     std::atomic<uint64_t> pfx_think_saves_gauge{0};
+    std::atomic<uint64_t> pfx_think_deferred_total{0};
+    std::atomic<uint64_t> pfx_async_commits_total{0};
+    std::atomic<uint64_t> pfx_async_aborts_total{0};
+    std::atomic<uint64_t> pfx_async_backpressure_drops{0};
     std::atomic<uint64_t> pfx_cancel_saves_gauge{0};
     std::atomic<uint64_t> pfx_evictions_gauge{0};
     std::atomic<uint64_t> pfx_disk_hits_gauge{0};
@@ -198,6 +202,8 @@ struct ServerRuntimeContext {
     std::atomic<uint64_t> park_resumes_total{0};
     std::atomic<uint64_t> park_evictions_total{0};
     std::atomic<uint64_t> park_compacts_total{0};
+    std::atomic<uint64_t> srpt_hol_bypasses_total{0};
+    std::atomic<uint64_t> srpt_overdue_promotions_total{0};
 
     std::mutex hk_stats_mu;
     HostKvStatsV2 hk_stats_snap{};

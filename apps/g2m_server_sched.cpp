@@ -1,6 +1,8 @@
 // g2m_server_sched.cpp: Continuous-batching scheduler loop, async token delivery + rolling ITL capture,
 // and RPC dispatch helpers.
 #include "g2m_server_state.hpp"
+#include "g2m/serving_async_snapshot.hpp"
+#include "g2m/serving_prefill_scheduler.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -205,13 +207,22 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
     const bool leviathan_draft = ctx.leviathan_draft;
     const bool adaptive_dspark = ctx.adaptive_dspark;
     constexpr bool pfx_radix_en = true;
-    constexpr bool pfx_post_decode_en = true;
+    PrefixSnapshotPolicy snap_policy;
+    snap_policy.async_finalize = args.prefix_async_snapshot;
+    (void)PrefixSnapshotPolicy::parse_think_mode(args.prefix_think_snapshot, snap_policy.think_mode);
+    snap_policy.post_decode_enabled = args.prefix_post_decode_snapshot;
+    const bool pfx_post_decode_en = snap_policy.post_decode_enabled;
     constexpr bool pfx_shm_share_en = true;
     constexpr int chunk_decode_burst = 2;
     constexpr int chunk_decode_max_burst = 64;
     constexpr bool pfx_priority = true;
     constexpr size_t dp_pf_max_len = 2048u;
-    constexpr int batch_pf_max_len = 128;
+    PrefillSrptConfig srpt_cfg;
+    srpt_cfg.bypass_max_delta = args.prefill_bypass_max_delta;
+    srpt_cfg.aging_sec = double(args.prefill_aging_sec);
+    srpt_cfg.max_bypasses_per_long = args.prefill_bypass_quota;
+    srpt_cfg.overdue_slice_patience = 8;
+    const int batch_pf_max_len = std::max(128, srpt_cfg.bypass_max_delta);
     constexpr int lookup_c1_min_match = 5;
     constexpr int lookup_c1_greedy_min_match = 4;
     constexpr int lookup_dp_min_match = 6;
@@ -287,6 +298,10 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
     auto& pfx_post_decode_saves_gauge = ctx.pfx_post_decode_saves_gauge;
     auto& pfx_interior_saves_gauge = ctx.pfx_interior_saves_gauge;
     auto& pfx_think_saves_gauge = ctx.pfx_think_saves_gauge;
+    auto& pfx_think_deferred_total = ctx.pfx_think_deferred_total;
+    auto& pfx_async_commits_total = ctx.pfx_async_commits_total;
+    auto& pfx_async_aborts_total = ctx.pfx_async_aborts_total;
+    auto& pfx_async_backpressure_drops = ctx.pfx_async_backpressure_drops;
     auto& pfx_cancel_saves_gauge = ctx.pfx_cancel_saves_gauge;
     auto& pfx_evictions_gauge = ctx.pfx_evictions_gauge;
     auto& pfx_disk_hits_gauge = ctx.pfx_disk_hits_gauge;
@@ -314,6 +329,8 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
     auto& park_resumes_total = ctx.park_resumes_total;
     auto& park_evictions_total = ctx.park_evictions_total;
     auto& park_compacts_total = ctx.park_compacts_total;
+    auto& srpt_hol_bypasses_total = ctx.srpt_hol_bypasses_total;
+    auto& srpt_overdue_promotions_total = ctx.srpt_overdue_promotions_total;
     auto& pcie_bp = ctx.pcie_bp;
 
     auto is_stop_tok = [&](int32_t nt) -> bool { return ctx.is_stop_tok(nt); };
@@ -377,6 +394,12 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
         if (pfx_radix_en && pfx_shm_share_en && pfx_pool.active()) {
             peer_mgr.init(engine.prefix_kv_layout(), pfx_shm_name, args.prefix_peer_shms, args.prefix_peer_auto);
         }
+        // 4C-Serve Item 4: Bounded background worker offloading CPU checksum64 + NVMe L2 persistence off decode thread!
+        AsyncPrefixSnapshotWorker async_snap_worker;
+        std::unordered_map<uint64_t, std::weak_ptr<RequestState>> async_pin_targets;
+        if (pfx_enabled && pfx_radix_en && pfx_shm_share_en && snap_policy.async_finalize) {
+            async_snap_worker.start(engine.prefix_kv_layout(), &pfx_pool, &pfx_disk);
+        }
 
         auto sync_peer_gauges = [&]() {
             if (!pfx_radix_en || !pfx_shm_share_en) return;
@@ -425,6 +448,9 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
             int replay_min_pos = 0;
             bool need_reset = true;
             bool use_dummy = true;  // false for in-place ResumeParked (0 ms HBM reload, 0 handoff copy!)
+            int bypasses_since_slice = 0;
+            bool rpc_tokens_dirty = false;
+            std::chrono::steady_clock::time_point started_at = std::chrono::steady_clock::now();
             std::vector<SavePoint> save_points;
             std::vector<int> interior_pos;
             std::vector<InteriorSwaCapture> pending_interior_caps;
@@ -484,7 +510,9 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                      bool full_40l, bool is_post_decode,
                                      uint64_t* out_hash_h1 = nullptr, uint64_t* out_hash_h2 = nullptr,
                                      uint64_t* out_ckpt_id = nullptr,
-                                     const std::vector<VlPrefixSpan>* vl_spans = nullptr) -> bool {
+                                     const std::vector<VlPrefixSpan>* vl_spans = nullptr,
+                                     bool allow_async = false, bool is_think_save = false,
+                                     const std::shared_ptr<RequestState>& async_req = nullptr) -> bool {
             if (out_ckpt_id) *out_ckpt_id = 0ull;
             if (!pfx_enabled || !prompt || P < PrefixKvLayout::kBlockTokens) return false;
             if (full_40l ? ((P & 1) != 0) : ((P % PrefixKvLayout::kBlockTokens) != 0)) return false;
@@ -509,7 +537,8 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                         set_rpc_vl_meta(has_vl ? vl_spans : nullptr);
                         have_toks = true;
                     }
-                } else if (prompt == active_prefill->req->prompt_ids.data() && rpc->pf_n_tokens >= P) {
+                } else if (prompt == active_prefill->req->prompt_ids.data() && !active_prefill->rpc_tokens_dirty &&
+                           rpc->pf_n_tokens >= P) {
                     have_toks = true;
                 }
                 rpc->pfx_use_radix = 1;
@@ -534,6 +563,34 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                     sync_radix_gauges();
                     throw;
                 }
+                // 4C-Serve Item 4: Offload heavy CPU checksum64 + NVMe L2 persistence + lookup hash off decode thread!
+                if (allow_async && async_snap_worker.running() && pfx_shm_share_en) {
+                    AsyncSnapshotJob job;
+                    job.req_id = async_req ? async_req->id : 0ull;
+                    job.is_post_decode = is_post_decode;
+                    job.is_think_save = is_think_save;
+                    job.compute_lookup_hash =
+                        prompt_lookup_enabled && P >= int(shared_lookup_pool.min_prefix_tokens());
+                    job.plan = std::move(plan);
+                    job.tokens = std::make_shared<std::vector<int32_t>>(prompt, prompt + P);
+                    if (has_vl) job.vl_spans = std::make_shared<std::vector<VlPrefixSpan>>(*vl_spans);
+                    job.full_chain_complete = radix_dir.capture_save_chain(
+                        job.plan, job.full_chain_block_slots, job.full_chain_block_keys, job.full_chain_block_salts);
+                    job.est_memory_bytes = uint64_t(P) * sizeof(int32_t) + job.plan.ckpt_bytes;
+                    if (async_snap_worker.try_submit(std::move(job))) {
+                        if (async_req && async_req->id != 0ull) async_pin_targets[async_req->id] = async_req;
+                        sync_radix_gauges();
+                        return true;
+                    }
+                    // Bounded host queue full: never leak SavePlan! Abort optional mid-decode think save or fall back sync.
+                    pfx_async_backpressure_drops.fetch_add(1, std::memory_order_relaxed);
+                    if (is_think_save) {
+                        radix_dir.abort_save(job.plan);
+                        sync_radix_gauges();
+                        return false;
+                    }
+                    plan = std::move(job.plan);
+                }
                 radix_dir.commit_save(plan, prompt);
                 if (out_ckpt_id) *out_ckpt_id = plan.ckpt_id;
                 if (prompt_lookup_enabled && P >= int(shared_lookup_pool.min_prefix_tokens())) {
@@ -545,6 +602,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                     if (out_hash_h2) *out_hash_h2 = ph.h2;
                 }
                 if (is_post_decode) pfx_post_decode_saves_gauge.fetch_add(1, std::memory_order_relaxed);
+                if (is_think_save) pfx_think_saves_gauge.fetch_add(1, std::memory_order_relaxed);
                 sync_radix_gauges();
                 return true;
             }
@@ -586,6 +644,61 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                 if (!pin_ev.empty()) dispatch_local_evicts(pin_ev);
                 sync_radix_gauges();
             }
+        };
+        auto drain_async_snapshots = [&](bool shutdown_mode) {
+            if (!pfx_enabled || !pfx_radix_en) return;
+            std::vector<AsyncSnapshotJob> done = shutdown_mode
+                ? async_snap_worker.drain_and_stop(/*abort_unstarted=*/true)
+                : async_snap_worker.poll_completed();
+            if (done.empty()) return;
+            for (auto& j : done) {
+                if (shutdown_mode || j.abort_only || !j.tokens) {
+                    radix_dir.abort_save(j.plan);
+                    async_snap_worker.record_aborted();
+                    pfx_async_aborts_total.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    const bool disk_handled = j.disk_persisted_sync || j.disk_queued_async;
+                    radix_dir.commit_save_precomputed(
+                        j.plan, j.tokens->data(),
+                        j.has_precomputed_checksums ? &j.new_block_checksums : nullptr,
+                        j.has_precomputed_checksums, j.ckpt_checksum,
+                        j.full_chain_complete ? &j.full_chain_block_slots : nullptr,
+                        disk_handled, j.disk_persisted_sync);
+                    async_snap_worker.record_committed();
+                    pfx_async_commits_total.fetch_add(1, std::memory_order_relaxed);
+                    if (j.is_post_decode) pfx_post_decode_saves_gauge.fetch_add(1, std::memory_order_relaxed);
+                    if (j.is_think_save) pfx_think_saves_gauge.fetch_add(1, std::memory_order_relaxed);
+                    if (prompt_lookup_enabled && j.has_lookup_hash &&
+                        j.plan.prefix_len >= int(shared_lookup_pool.min_prefix_tokens())) {
+                        shared_lookup_pool.register_prefix(
+                            j.lookup_hash.h1, j.lookup_hash.h2, j.tokens->data(), size_t(j.plan.prefix_len));
+                    }
+                    if (j.req_id != 0ull) {
+                        auto it = async_pin_targets.find(j.req_id);
+                        if (it != async_pin_targets.end()) {
+                            if (auto req = it->second.lock()) {
+                                if (j.has_lookup_hash) {
+                                    req->own_prefix_hash_h1 = j.lookup_hash.h1;
+                                    req->own_prefix_hash_h2 = j.lookup_hash.h2;
+                                }
+                                if (!req->cancelled.load(std::memory_order_acquire) && req->kv_tokens_accounted > 0) {
+                                    update_req_radix_pin(req, j.plan.ckpt_id, /*running=*/true);
+                                }
+                            } else {
+                                async_pin_targets.erase(it);
+                            }
+                        }
+                    }
+                }
+            }
+            if (shutdown_mode) async_pin_targets.clear();
+            else if (async_pin_targets.size() > 256u) {
+                for (auto it = async_pin_targets.begin(); it != async_pin_targets.end(); ) {
+                    if (it->second.expired()) it = async_pin_targets.erase(it);
+                    else ++it;
+                }
+            }
+            sync_radix_gauges();
         };
 
         // Phase 4A Wave 4 + Phase 6 W1.3: Per-rank Four-state Lazy Parking + Active/Parked compact partitioning
@@ -766,6 +879,9 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                 req && !force_hard_release && !req->cb_tripped &&
                 (!req->cancelled.load(std::memory_order_acquire) ||
                  req->stop_keep_cache.load(std::memory_order_relaxed));
+            if (req && !can_keep_cache && async_snap_worker.running()) {
+                async_snap_worker.cancel_queued_for_req(req->id);
+            }
             if (allow_post_decode && !force_hard_release && pfx_post_decode_en && pfx_radix_en && pfx_enabled &&
                 req && req->req_prompt_logprobs < 0 && can_keep_cache &&
                 !req->gen_committed.empty()) {
@@ -788,7 +904,8 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                     if (maybe_save_prefix(s, owner_r, full_toks.data(), P, req->replay_min_pos,
                                           /*full_40l=*/true, /*is_post_decode=*/true,
                                           nullptr, nullptr, &post_cid,
-                                          req->vl_prefix_spans.empty() ? nullptr : &req->vl_prefix_spans)) {
+                                          req->vl_prefix_spans.empty() ? nullptr : &req->vl_prefix_spans,
+                                          /*allow_async=*/snap_policy.async_finalize, /*is_think_save=*/false, req)) {
                         req->last_saved_pfx_len = P;
                         if (post_cid != 0) update_req_radix_pin(req, post_cid, /*running=*/true);
                         if (req->cancelled.load(std::memory_order_acquire)) {
@@ -1100,6 +1217,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                 }
                 if (stop_sched.load(std::memory_order_acquire)) {
                     lk.unlock();
+                    drain_async_snapshots(/*shutdown_mode=*/true);
                     if (lazy_park_enabled) {
                         for (int r = 0; r < sched_world; ++r) {
                             for (int ps = 0; ps < slots_per_rank; ++ps) {
@@ -1117,6 +1235,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(eff_coalesce_ms));
                 }
             }
+            drain_async_snapshots(/*shutdown_mode=*/false);
             if (pfx_radix_en && pfx_shm_share_en && pfx_pool.active()) {
                 const uint32_t recl = pfx_pool.reclaim_dead_peer_leases();
                 peer_mgr.refresh_peers(/*force=*/false);
@@ -1128,25 +1247,125 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                 tick_lazy_park(mono_now_ns());
             }
 
-            // 2. Admit & prefill waiting requests while free slots exist (LCP-clustered + DP prefill + Radix hit!)
+            // 2. Admit & prefill waiting requests while free slots exist (FG3a starvation-free SRPT + LCP + DP prefill + Radix hit!)
             while (!active_prefill && !stop_sched.load(std::memory_order_acquire)) {
-                std::vector<std::shared_ptr<RequestState>> batch_admit;
-                bool pending_still_waiting = false;
+                const int avail = max_conc - active_count;
+                if (avail <= 0) break;
+                std::vector<std::shared_ptr<RequestState>> all_pending;
                 {
                     std::lock_guard lk(q_mu);
-                    const int avail = max_conc - active_count;
-                    const int take = std::min<int>(avail, int(pending_q.size()));
-                    for (int i = 0; i < take; ++i) {
+                    if (pending_q.empty()) break;
+                    all_pending.reserve(pending_q.size());
+                    while (!pending_q.empty()) {
                         auto r = std::move(pending_q.front());
                         pending_q.pop_front();
                         if (!r->cancelled.load(std::memory_order_acquire)) {
-                            if (cb_cfg.enabled) {
-                                r->cb.init(cb_cfg, r->id);
-                                r->cb_tokens.clear();
-                            }
-                            batch_admit.push_back(std::move(r));
+                            all_pending.push_back(std::move(r));
                         }
                     }
+                    pending_gauge.store(int(pending_q.size()), std::memory_order_relaxed);
+                }
+                if (all_pending.empty()) break;
+
+                // FG3a Starvation-Free SRPT + bounded same-tier LCP clustering over the full pending queue:
+                //   1. Overdue requests (waited >= prefill_aging_sec OR passed_over >= overdue_slice_patience) go FIFO first.
+                //   2. Non-overdue requests order by shortest remaining uncached delta (respecting Parked + Radix hits).
+                //   3. Remaining unselected requests keep exact passed_over accounting so no long request ever starves!
+                const auto sort_now = std::chrono::steady_clock::now();
+                std::vector<PrefillCandidate> srpt_cands;
+                srpt_cands.reserve(all_pending.size());
+                for (size_t i = 0; i < all_pending.size(); ++i) {
+                    const auto& r = all_pending[i];
+                    int best_hit = 0;
+                    if (r->req_prompt_logprobs < 0) {
+                        if (pfx_enabled) {
+                            const int rh = probe_hit_len(
+                                r->prompt_ids, r->vl_prefix_spans.empty() ? nullptr : &r->vl_prefix_spans);
+                            best_hit = std::max(best_hit, rh);
+                        }
+                        if (lazy_park_enabled) {
+                            const auto* vl_p = r->vl_parked_spans.empty() ? nullptr : &r->vl_parked_spans;
+                            for (int rr = 0; rr < sched_world; ++rr) {
+                                const auto pm = lazy_parks[size_t(rr)].find_best_resume(
+                                    r->prompt_ids, pinned_prefill_slot_for(rr), vl_p);
+                                if (pm.found && pm.resume_pos > best_hit) best_hit = pm.resume_pos;
+                            }
+                        }
+                    }
+                    PrefillCandidate c;
+                    c.index = i;
+                    c.enqueue_seq = r->id;
+                    c.prompt_len = int(r->prompt_ids.size());
+                    c.cached_prefix_len = best_hit;
+                    c.waited_sec = std::chrono::duration<double>(sort_now - r->t_enqueued).count();
+                    c.passed_over_count = r->srpt_passed_over;
+                    c.cancelled = r->cancelled.load(std::memory_order_acquire);
+                    c.has_prompt_logprobs = (r->req_prompt_logprobs >= 0);
+                    c.has_vl_spans = !r->vl_rpc_spans.empty() || !r->vl_prefix_spans.empty();
+                    c.has_valid_cache_hit = (best_hit > 0);
+                    c.fits_seq_cap = true;
+                    c.admission_ok = true;
+                    srpt_cands.push_back(c);
+                }
+                std::function<int(size_t, size_t)> lcp_fn = nullptr;
+                if (pfx_priority && pfx_enabled && all_pending.size() > 2) {
+                    lcp_fn = [&](size_t ia, size_t ib) -> int {
+                        const auto& a = all_pending[ia]->prompt_ids;
+                        const auto& b = all_pending[ib]->prompt_ids;
+                        const size_t lim = std::min(a.size(), b.size());
+                        size_t k = 0;
+                        while (k + 64 <= lim &&
+                               std::memcmp(a.data() + k, b.data() + k, 64 * sizeof(int32_t)) == 0) {
+                            k += 64;
+                        }
+                        while (k < lim && a[k] == b[k]) ++k;
+                        return int(k);
+                    };
+                }
+                size_t overdue_cnt = 0;
+                const auto srpt_ord = PrefillSrptPolicy::order_pending_srpt(
+                    srpt_cands, srpt_cfg, lcp_fn, PrefixKvLayout::kBlockTokens, &overdue_cnt);
+
+                const size_t take = std::min<size_t>(size_t(avail), srpt_ord.size());
+                std::vector<uint8_t> admitted_mask(all_pending.size(), 0u);
+                std::vector<int> passed_counts(all_pending.size(), 0);
+                std::vector<uint64_t> enq_seqs(all_pending.size(), 0ull);
+                for (size_t i = 0; i < all_pending.size(); ++i) {
+                    passed_counts[i] = all_pending[i]->srpt_passed_over;
+                    enq_seqs[i] = all_pending[i]->id;
+                }
+                std::vector<std::shared_ptr<RequestState>> batch_admit;
+                batch_admit.reserve(take);
+                for (size_t k = 0; k < take; ++k) {
+                    const size_t idx = srpt_ord[k];
+                    admitted_mask[idx] = 1u;
+                    auto& r = all_pending[idx];
+                    if (cb_cfg.enabled) {
+                        r->cb.init(cb_cfg, r->id);
+                        r->cb_tokens.clear();
+                    }
+                    batch_admit.push_back(std::move(r));
+                }
+                bool pending_still_waiting = false;
+                if (take < srpt_ord.size()) {
+                    PrefillSrptPolicy::record_passed_over(passed_counts, enq_seqs, admitted_mask);
+                    std::vector<std::shared_ptr<RequestState>> keep_waiting;
+                    keep_waiting.reserve(srpt_ord.size() - take);
+                    for (size_t k = take; k < srpt_ord.size(); ++k) {
+                        const size_t idx = srpt_ord[k];
+                        if (all_pending[idx]) {
+                            all_pending[idx]->srpt_passed_over = passed_counts[idx];
+                            keep_waiting.push_back(std::move(all_pending[idx]));
+                        }
+                    }
+                    std::lock_guard lk(q_mu);
+                    for (size_t k = keep_waiting.size(); k > 0; --k) {
+                        pending_q.push_front(std::move(keep_waiting[k - 1]));
+                    }
+                    pending_gauge.store(int(pending_q.size()), std::memory_order_relaxed);
+                    pending_still_waiting = !pending_q.empty();
+                } else {
+                    std::lock_guard lk(q_mu);
                     pending_gauge.store(int(pending_q.size()), std::memory_order_relaxed);
                     pending_still_waiting = !pending_q.empty();
                 }
@@ -1156,45 +1375,10 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                     release_idle_radix_pins_for_waiting();
                 }
                 if (batch_admit.empty()) break;
-
-                // Step 2.2: Anti-starvation aging (ICD-3 CL-2 kMaxDeferSec = 15s) + Pending-Queue LCP/SJF ordering.
-                // Requests waiting >= 15s are promoted FIFO ahead of fresh short/LCP requests so continuous short
-                // background traffic can never starve 128K..1M long-context requests indefinitely.
-                const auto sort_now = std::chrono::steady_clock::now();
-                std::vector<std::shared_ptr<RequestState>> aged_reqs, fresh_reqs;
-                aged_reqs.reserve(batch_admit.size());
-                fresh_reqs.reserve(batch_admit.size());
-                for (auto& r : batch_admit) {
-                    const double waited_s = std::chrono::duration<double>(sort_now - r->t_enqueued).count();
-                    if (waited_s >= PcieBackpressureController::kMaxDeferSec) aged_reqs.push_back(std::move(r));
-                    else fresh_reqs.push_back(std::move(r));
+                const size_t aged_cnt = std::min<size_t>(overdue_cnt, batch_admit.size());
+                if (aged_cnt > 0) {
+                    srpt_overdue_promotions_total.fetch_add(uint64_t(aged_cnt), std::memory_order_relaxed);
                 }
-                std::stable_sort(aged_reqs.begin(), aged_reqs.end(),
-                                 [](const auto& a, const auto& b) { return a->t_enqueued < b->t_enqueued; });
-                if (pfx_priority && pfx_enabled && fresh_reqs.size() > 1) {
-                    std::vector<const std::vector<int32_t>*> p_ptrs;
-                    std::vector<int> h_lens;
-                    p_ptrs.reserve(fresh_reqs.size());
-                    h_lens.reserve(fresh_reqs.size());
-                    for (const auto& r : fresh_reqs) {
-                        p_ptrs.push_back(&r->prompt_ids);
-                        h_lens.push_back((r->req_prompt_logprobs < 0)
-                            ? probe_hit_len(r->prompt_ids, r->vl_prefix_spans.empty() ? nullptr : &r->vl_prefix_spans)
-                            : 0);
-                    }
-                    const auto order = PrefixRadixDir::lcp_cluster_order(p_ptrs, h_lens);
-                    std::vector<std::shared_ptr<RequestState>> reordered;
-                    reordered.reserve(fresh_reqs.size());
-                    for (size_t idx : order) reordered.push_back(std::move(fresh_reqs[idx]));
-                    fresh_reqs.swap(reordered);
-                } else {
-                    std::stable_sort(fresh_reqs.begin(), fresh_reqs.end(),
-                                     [](const auto& a, const auto& b) { return a->prompt_ids.size() < b->prompt_ids.size(); });
-                }
-                const size_t aged_cnt = aged_reqs.size();
-                batch_admit.clear();
-                for (auto& r : aged_reqs) batch_admit.push_back(std::move(r));
-                for (auto& r : fresh_reqs) batch_admit.push_back(std::move(r));
 
                 struct Placed {
                     int r = 0, s = 0;
@@ -1309,7 +1493,8 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                     if (lazy_park_enabled && req->req_prompt_logprobs < 0) {
                         const auto* vl_p = req->vl_parked_spans.empty() ? nullptr : &req->vl_parked_spans;
                         for (int rr = 0; rr < sched_world; ++rr) {
-                            const ParkResumeMatch cand = lazy_parks[size_t(rr)].find_best_resume(req->prompt_ids, /*pinned=*/-1, vl_p);
+                            const ParkResumeMatch cand = lazy_parks[size_t(rr)].find_best_resume(
+                                req->prompt_ids, pinned_prefill_slot_for(rr), vl_p);
                             if (cand.found && (!pm.found || cand.resume_pos > pm.resume_pos)) {
                                 pm = cand;
                                 pm_r = rr;
@@ -1326,7 +1511,8 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                         for (size_t bj = bi + 1; bj < batch_admit.size(); ++bj) {
                             const auto* bj_vl = batch_admit[bj]->vl_parked_spans.empty() ? nullptr : &batch_admit[bj]->vl_parked_spans;
                             if (batch_admit[bj]->req_prompt_logprobs < 0 &&
-                                lazy_parks[size_t(pm_r)].match_slot(pm.slot, batch_admit[bj]->prompt_ids, -1, bj_vl).found) {
+                                lazy_parks[size_t(pm_r)].match_slot(pm.slot, batch_admit[bj]->prompt_ids,
+                                                                    pinned_prefill_slot_for(pm_r), bj_vl).found) {
                                 has_peer_park_match = true;
                                 break;
                             }
@@ -1501,7 +1687,8 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                     int copy_src_slot = use_park_resume ? pm.slot : -1;
                     if (lazy_park_enabled) {
                         int disp_src = -1, disp_dst = -1;
-                        const int target_s = lazy_parks[size_t(r)].find_slot_for_new_active(/*pinned=*/-1, disp_src, disp_dst);
+                        const int target_s = lazy_parks[size_t(r)].find_slot_for_new_active(
+                            pinned_prefill_slot_for(r), disp_src, disp_dst);
                         if (target_s < 0) {
                             for (size_t k = bi; k < batch_admit.size(); ++k) {
                                 deferred_4b.push_back(std::move(batch_admit[k]));
@@ -1594,7 +1781,8 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                 if (lazy_park_enabled) {
                     const uint64_t comp_now = mono_now_ns();
                     for (int r = 0; r < sched_world; ++r) {
-                        const auto moves = lazy_parks[size_t(r)].plan_compaction(comp_now, /*pinned=*/-1, /*force_promote=*/false);
+                        const auto moves = lazy_parks[size_t(r)].plan_compaction(
+                            comp_now, pinned_prefill_slot_for(r), /*force_promote=*/false);
                         for (const auto& mv : moves) {
                             rpc->move_target_rank = single_dp ? -1 : r;
                             rpc->move_slot_a = mv.src;
@@ -2435,6 +2623,552 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                 break;  // run at least one prefill slice or decode step before re-admitting
             }
 
+            // 2a. 4C-Serve Item 3: Short-tail / prefix-hit HoL Bypass while `active_prefill` is chunking!
+            // Safely admits small-delta (<= prefill_bypass_max_delta) requests into `http_batch_prefill` slots
+            // without touching `active_prefill`'s pinned slot, `dummy_slot`, or `PrefillStage`, while honoring
+            // full 4B admission guards and bounded per-slice bypass quota.
+            if (active_prefill && http_batch_prefill && srpt_cfg.bypass_max_delta > 0 &&
+                !stop_sched.load(std::memory_order_acquire)) {
+                const int avail_bypass = max_conc - active_count - 1;  // -1 reserves active_prefill's slot!
+                if (avail_bypass > 0) {
+                    std::vector<std::shared_ptr<RequestState>> snap;
+                    {
+                        std::lock_guard lk(q_mu);
+                        if (!pending_q.empty()) {
+                            snap.reserve(pending_q.size());
+                            for (const auto& r : pending_q) {
+                                if (r && !r->cancelled.load(std::memory_order_acquire)) snap.push_back(r);
+                            }
+                        }
+                    }
+                    if (!snap.empty()) {
+                        const auto bp_now = std::chrono::steady_clock::now();
+                        const uint64_t ap_id = active_prefill->req->id;
+                        const double ap_waited_s =
+                            std::chrono::duration<double>(bp_now - active_prefill->req->t_enqueued).count();
+                        const bool ap_overdue = (srpt_cfg.aging_sec > 0.0) && (ap_waited_s >= srpt_cfg.aging_sec);
+                        std::vector<PrefillCandidate> bcands;
+                        bcands.reserve(snap.size());
+                        for (size_t i = 0; i < snap.size(); ++i) {
+                            const auto& req = snap[i];
+                            const size_t plen = req->prompt_ids.size();
+                            const bool skip_ap = (req->hol_bypass_skip_ap_id == ap_id);
+                            int best_hit = 0;
+                            if (!skip_ap && req->req_prompt_logprobs < 0 &&
+                                req->vl_rpc_spans.empty() && req->vl_prefix_spans.empty() && plen > 0) {
+                                if (pfx_enabled) {
+                                    best_hit = std::max(best_hit, probe_hit_len(req->prompt_ids));
+                                }
+                                if (lazy_park_enabled) {
+                                    for (int rr = 0; rr < sched_world; ++rr) {
+                                        const auto pm = lazy_parks[size_t(rr)].find_best_resume(
+                                            req->prompt_ids, pinned_prefill_slot_for(rr), nullptr);
+                                        if (pm.found && pm.resume_pos > best_hit) best_hit = pm.resume_pos;
+                                    }
+                                }
+                            }
+                            PrefillCandidate c;
+                            c.index = i;
+                            c.enqueue_seq = req->id;
+                            c.prompt_len = int(plen);
+                            c.cached_prefix_len = best_hit;
+                            c.waited_sec = std::chrono::duration<double>(bp_now - req->t_enqueued).count();
+                            c.passed_over_count = req->srpt_passed_over;
+                            c.cancelled = req->cancelled.load(std::memory_order_acquire);
+                            c.has_prompt_logprobs = (req->req_prompt_logprobs >= 0);
+                            c.has_vl_spans = !req->vl_rpc_spans.empty() || !req->vl_prefix_spans.empty();
+                            c.has_valid_cache_hit = (best_hit > 0);
+                            c.fits_seq_cap = (plen > 0) && (int(plen) + Dsv41Engine::kVerifyBlockK <= gen_seq_cap);
+                            c.admission_ok = !skip_ap;
+                            bcands.push_back(c);
+                        }
+                        const auto bplan = PrefillSrptPolicy::select_hol_bypasses(
+                            bcands, srpt_cfg, avail_bypass, active_prefill->bypasses_since_slice,
+                            ap_overdue, /*aged_blocked_by_resources=*/false);
+
+                        if (!bplan.selected_indices.empty()) {
+                            auto fill_guided_rpc_bp = [&](const std::shared_ptr<RequestState>& r_ptr) {
+                                const size_t glen = std::min(r_ptr->guided_wire_spec.size(), kMaxGuidedSpecBytes);
+                                rpc->pf_guided_len = uint32_t(glen);
+                                rpc->pf_guided_bind = 1;
+                                rpc->pf_guided_need_tok0 = (glen > 0 && r_ptr->guided_need_tok0) ? 1 : 0;
+                                if (glen > 0) std::memcpy(rpc->pf_guided_spec, r_ptr->guided_wire_spec.data(), glen);
+                            };
+                            uint64_t active_est_priv_r[kMaxRanks]{};
+                            for (int ar = 0; ar < sched_world; ++ar) {
+                                for (int as = 0; as < slots_per_rank; ++as) {
+                                    if (slots[ar][as]) active_est_priv_r[ar] += slots[ar][as]->kv_est_private_bytes;
+                                }
+                            }
+                            if (active_prefill) {
+                                active_est_priv_r[active_prefill->r] += active_prefill->req->kv_est_private_bytes;
+                            }
+                            uint64_t max_bypass_admitted_id = 0;
+                            bool any_bp_admitted = false;
+
+                            for (size_t si : bplan.selected_indices) {
+                                if (active_count + 1 >= max_conc) break;
+                                auto target_req = snap[si];
+                                // Atomically pop target_req from pending_q if still queued & live
+                                bool popped = false;
+                                {
+                                    std::lock_guard lk(q_mu);
+                                    for (auto it = pending_q.begin(); it != pending_q.end(); ++it) {
+                                        if (*it == target_req) {
+                                            pending_q.erase(it);
+                                            popped = true;
+                                            break;
+                                        }
+                                    }
+                                    pending_gauge.store(int(pending_q.size()), std::memory_order_relaxed);
+                                }
+                                if (!popped || target_req->cancelled.load(std::memory_order_acquire)) continue;
+
+                                auto requeue_bp = [&](std::shared_ptr<RequestState>&& r_back) {
+                                    std::lock_guard lk(q_mu);
+                                    pending_q.push_front(std::move(r_back));
+                                    pending_gauge.store(int(pending_q.size()), std::memory_order_relaxed);
+                                };
+
+                                const size_t plen = target_req->prompt_ids.size();
+                                const int64_t inc_toks = int64_t(plen);
+                                KvBudgetInfo live_b = engine.kv_budget();
+                                const int target_total = DecodeReservePolicy::target_total_tokens(
+                                    int(plen), target_req->max_tokens, gen_seq_cap);
+                                const int est_total = DecodeReservePolicy::initial_reserve_tokens(
+                                    int(plen), target_req->max_tokens, gen_seq_cap,
+                                    engine.kv_paged_enabled() ? live_b.total_frames : 0);
+                                if (engine.kv_paged_enabled() && live_b.total_frames > 0 && est_total <= 0) {
+                                    target_req->push_token(-1, true, "length");
+                                    continue;
+                                }
+                                const int need_pages = KvGeometry::pages_for_tokens(est_total);
+                                const int rad_probe = (pfx_enabled && pfx_radix_en && pfx_shm_share_en)
+                                                          ? probe_hit_len(target_req->prompt_ids)
+                                                          : 0;
+                                ParkResumeMatch pm;
+                                int pm_r = 0;
+                                if (lazy_park_enabled) {
+                                    for (int rr = 0; rr < sched_world; ++rr) {
+                                        const auto cand = lazy_parks[size_t(rr)].find_best_resume(
+                                            target_req->prompt_ids, pinned_prefill_slot_for(rr), nullptr);
+                                        if (cand.found && (!pm.found || cand.resume_pos > pm.resume_pos)) {
+                                            pm = cand;
+                                            pm_r = rr;
+                                        }
+                                    }
+                                }
+                                const bool park_delta_ok =
+                                    pm.found && pm.resume_pos > 0 && pm.resume_pos < int(plen) &&
+                                    (int(plen) - pm.resume_pos) <= srpt_cfg.bypass_max_delta;
+                                const bool avoid_multi_dp_park = BorrowAndParkPolicy::should_prefer_radix_over_multi_dp_park(
+                                    single_dp, engine.host_kv_offload_enabled(), park_delta_ok,
+                                    int(plen), pm.resume_pos, rad_probe,
+                                    engine.decode_linear_token_cap(), PrefixKvLayout::kBlockTokens);
+                                bool use_park_resume = park_delta_ok && (pm.resume_pos >= rad_probe) && !avoid_multi_dp_park;
+                                if (use_park_resume) {
+                                    const auto& pmeta = lazy_parks[size_t(pm_r)].slot_meta(pm.slot);
+                                    if (pmeta.replay_min_pos != 0 && (pm.resume_pos - pmeta.replay_min_pos) < 128) {
+                                        use_park_resume = false;
+                                    }
+                                }
+
+                                // If not Parked-resuming and not cold-short, verify full_40l Radix hit BEFORE reserving a slot!
+                                PrefixRadixDir::MatchResult radix_hit;
+                                bool use_radix_bp = false;
+                                if (!use_park_resume && rad_probe > 0 && pfx_enabled && pfx_radix_en) {
+                                    radix_hit = radix_dir.find_best(target_req->prompt_ids, server_replay_tail(), nullptr);
+                                    if (!radix_hit.evicted_slots.empty()) dispatch_local_evicts(radix_hit.evicted_slots);
+                                    sync_radix_gauges();
+                                    use_radix_bp =
+                                        radix_hit.found &&
+                                        radix_hit.full_40l &&
+                                        radix_hit.ckpt_slot >= 0 &&
+                                        radix_hit.ckpt_bytes > 0 &&
+                                        !radix_hit.block_slots.empty() &&
+                                        radix_hit.prefix_len > 0 &&
+                                        radix_hit.prefix_len < int(plen) &&
+                                        (int(plen) - radix_hit.prefix_len) <= srpt_cfg.bypass_max_delta &&
+                                        (radix_hit.replay_min_pos == 0 ||
+                                         (radix_hit.prefix_len - radix_hit.replay_min_pos) >= 128);
+                                }
+                                const bool use_cold_bp =
+                                    !use_park_resume && !use_radix_bp && (plen <= size_t(srpt_cfg.bypass_max_delta));
+                                if (!use_park_resume && !use_radix_bp && !use_cold_bp) {
+                                    target_req->hol_bypass_skip_ap_id = ap_id;
+                                    requeue_bp(std::move(target_req));
+                                    continue;
+                                }
+
+                                const int hit_eff = use_park_resume ? pm.resume_pos : (use_radix_bp ? radix_hit.prefix_len : 0);
+                                const int priv_toks = std::max(0, est_total - hit_eff);
+                                const uint64_t est_priv_b = uint64_t(priv_toks) * 720ull;
+
+                                // Pick target rank cleanly (never touching full ranks or active_prefill's pinned slot!)
+                                int target_r = -1;
+                                if (use_park_resume) {
+                                    target_r = pm_r;
+                                } else if (sched_world <= 1) {
+                                    target_r = (rank_load[0] < slots_per_rank) ? 0 : -1;
+                                } else {
+                                    int best_load = 1000000;
+                                    int64_t best_kv = std::numeric_limits<int64_t>::max();
+                                    for (int rr = 0; rr < sched_world; ++rr) {
+                                        if (rank_load[rr] >= slots_per_rank) continue;
+                                        if (target_r < 0 || rank_load[rr] < best_load ||
+                                            (rank_load[rr] == best_load && rank_kv_tokens[rr] < best_kv)) {
+                                            target_r = rr;
+                                            best_load = rank_load[rr];
+                                            best_kv = rank_kv_tokens[rr];
+                                        }
+                                    }
+                                }
+                                if (target_r < 0) {
+                                    requeue_bp(std::move(target_req));
+                                    continue;
+                                }
+
+                                const int need_slots_req = use_park_resume ? 0 : 1;
+                                const int protect_slot = use_park_resume ? pm.slot : -1;
+                                const int delta_pages = use_park_resume
+                                    ? std::max(0, need_pages - lazy_parks[size_t(target_r)].slot_meta(pm.slot).pages_reserved)
+                                    : need_pages;
+                                const uint64_t delta_host_bytes = use_park_resume
+                                    ? uint64_t(std::max(0, est_total - pm.committed_len)) * 720ull
+                                    : est_priv_b;
+
+                                if (lazy_park_enabled) {
+                                    const int ev_cnt = reclaim_parked_for(
+                                        target_r, need_slots_req, delta_pages, delta_host_bytes,
+                                        /*need_stage_frames=*/0, /*batch_res_pages_cur=*/0,
+                                        active_est_priv_r[target_r], /*batch_est_priv_cur=*/0ull,
+                                        protect_slot, /*stage_need_includes_pages=*/true);
+                                    if (ev_cnt > 0) live_b = engine.kv_budget();
+                                }
+                                // 4B admission guards (exact parity with Section 2!)
+                                if (engine.kv_paged_enabled() && rank_admit_free_now(target_r) < delta_pages) {
+                                    admit_4b_page_defers.fetch_add(1, std::memory_order_relaxed);
+                                    requeue_bp(std::move(target_req));
+                                    continue;
+                                }
+                                if (engine.host_kv_offload_enabled() && live_b.host_private_budget_bytes > 0) {
+                                    const uint64_t base_priv_now = std::max(rank_host_priv_now(target_r), active_est_priv_r[target_r]);
+                                    if (base_priv_now + delta_host_bytes > live_b.host_private_budget_bytes) {
+                                        admit_4b_host_defers.fetch_add(1, std::memory_order_relaxed);
+                                        requeue_bp(std::move(target_req));
+                                        continue;
+                                    }
+                                }
+                                if (engine.host_kv_offload_enabled()) {
+                                    const double waited_s = std::chrono::duration<double>(bp_now - target_req->t_enqueued).count();
+                                    const int cl2_toks = std::max(0, int(plen) - hit_eff);
+                                    if (pcie_bp.should_defer_long_request(cl2_toks, waited_s)) {
+                                        admit_4b_cl2_defers.fetch_add(1, std::memory_order_relaxed);
+                                        requeue_bp(std::move(target_req));
+                                        continue;
+                                    }
+                                }
+                                if (engine.kv_paged_enabled() &&
+                                    KvGeometry::pages_for_tokens(int(plen) + Dsv41Engine::kVerifyBlockK) > need_pages) {
+                                    target_req->hol_bypass_skip_ap_id = ap_id;
+                                    requeue_bp(std::move(target_req));
+                                    continue;
+                                }
+
+                                int r = target_r;
+                                int s = -1;
+                                if (use_park_resume) {
+                                    s = pm.slot;
+                                    if (engine.kv_paged_enabled()) {
+                                        rpc->res_target_rank = single_dp ? -1 : r;
+                                        rpc->res_slot = s;
+                                        rpc->res_tokens = est_total;
+                                        dispatch_cmd(CMD_KV_RESERVE);
+                                        bool all_ok = true;
+                                        for (int wr = r * tp_sz; wr < std::min(world_size, (r + 1) * tp_sz); ++wr) {
+                                            if (!rpc->res_ok[wr]) { all_ok = false; break; }
+                                        }
+                                        if (!all_ok) {
+                                            rpc->res_target_rank = single_dp ? -1 : r;
+                                            rpc->res_slot = s;
+                                            rpc->res_tokens = pm.committed_len;
+                                            dispatch_cmd(CMD_KV_RESERVE);
+                                            admit_4b_page_defers.fetch_add(1, std::memory_order_relaxed);
+                                            requeue_bp(std::move(target_req));
+                                            continue;
+                                        }
+                                        target_req->kv_reserved_pages = need_pages;
+                                    }
+                                    target_req->kv_reserved_tokens = est_total;
+                                    target_req->kv_target_total_tokens = target_total;
+                                    ParkedSlotMeta taken = lazy_parks[size_t(r)].take_for_resume(s, mono_now_ns());
+                                    target_req->prefix_lease_id = taken.prefix_lease_id;
+                                    target_req->prefix_pin_id = taken.prefix_pin_id;
+                                    target_req->prefix_pin_owner_id = taken.prefix_pin_owner_id;
+                                    if (target_req->prefix_pin_id != 0 && pfx_radix_en) {
+                                        if (!radix_dir.set_pin_running(target_req->prefix_pin_owner_id,
+                                                                       target_req->prefix_pin_id, /*is_running=*/true)) {
+                                            target_req->prefix_pin_id = 0;
+                                            target_req->prefix_pin_owner_id = 0;
+                                        }
+                                        sync_radix_gauges();
+                                    }
+                                    target_req->kv_est_private_bytes = taken.est_private_bytes + delta_host_bytes;
+                                    active_est_priv_r[r] += delta_host_bytes;
+                                    if (cb_cfg.enabled) {
+                                        target_req->cb.init(cb_cfg, target_req->id);
+                                        target_req->cb_tokens.clear();
+                                    }
+                                    rpc->pf_target_rank = single_dp ? -1 : r;
+                                    rpc->pf_target_slot = s;
+                                    rpc->pf_reset_slot = 0;
+                                    rpc->pf_start_off = pm.resume_pos;
+                                    rpc->pf_n_tokens = int32_t(plen);
+                                    std::memcpy(rpc->pf_tokens, target_req->prompt_ids.data(), plen * sizeof(int32_t));
+                                    active_prefill->rpc_tokens_dirty = true;
+                                    fill_guided_rpc_bp(target_req);
+                                    dispatch_cmd(CMD_SLOT_PREPARE);
+                                    ++rank_load[r];
+                                    rank_kv_tokens[r] += inc_toks;
+                                    target_req->kv_tokens_accounted = inc_toks;
+                                    target_req->prefilling = true;
+                                    target_req->pf_off = pm.resume_pos;
+                                    target_req->pf_need_reset = false;
+                                    target_req->pos = pm.resume_pos;
+                                    target_req->replay_min_pos = taken.replay_min_pos;
+                                    target_req->last_saved_pfx_len = std::min(taken.last_saved_pfx_len, pm.resume_pos);
+                                    target_req->cached_prompt_tokens.store(pm.resume_pos, std::memory_order_relaxed);
+                                    target_req->cache_source.store(uint8_t(PromptCacheSource::Parked), std::memory_order_relaxed);
+                                    target_req->restore_us.store(0ull, std::memory_order_relaxed);
+                                    target_req->stage_upload_us.store(0ull, std::memory_order_relaxed);
+                                    target_req->tail_prefill_us.store(0ull, std::memory_order_relaxed);
+                                    target_req->prefill_stage_used.store(false, std::memory_order_relaxed);
+                                    target_req->c1_replicated = false;
+                                    slots[r][s] = target_req;
+                                    ++active_count;
+                                    ++active_prefill->bypasses_since_slice;
+                                    srpt_hol_bypasses_total.fetch_add(1, std::memory_order_relaxed);
+                                    park_resumes_total.fetch_add(1, std::memory_order_relaxed);
+                                    if (pfx_enabled) {
+                                        pfx_prompt_toks_gauge.fetch_add(uint64_t(plen), std::memory_order_relaxed);
+                                        pfx_hits_gauge.fetch_add(1, std::memory_order_relaxed);
+                                        pfx_saved_toks_gauge.fetch_add(uint64_t(pm.resume_pos), std::memory_order_relaxed);
+                                        pfx_last_restore_us_gauge.store(0ull, std::memory_order_relaxed);
+                                        pfx_restore_count_gauge.fetch_add(1, std::memory_order_relaxed);
+                                    }
+                                    sync_park_gauges();
+                                    max_bypass_admitted_id = std::max(max_bypass_admitted_id, target_req->id);
+                                    any_bp_admitted = true;
+                                    continue;
+                                }
+
+                                // Non-parked bypass (Radix full_40l short-tail OR Cold short prompt <= bypass_max_delta)
+                                if (lazy_park_enabled) {
+                                    int disp_src = -1, disp_dst = -1;
+                                    const int target_s = lazy_parks[size_t(r)].find_slot_for_new_active(
+                                        pinned_prefill_slot_for(r), disp_src, disp_dst);
+                                    if (target_s < 0) {
+                                        requeue_bp(std::move(target_req));
+                                        continue;
+                                    }
+                                    if (disp_src >= 0 && disp_dst >= 0) {
+                                        displace_parked_to_free(r, disp_src, disp_dst, mono_now_ns());
+                                    }
+                                    s = target_s;
+                                } else if (!find_best_free(r, s, inc_toks)) {
+                                    requeue_bp(std::move(target_req));
+                                    continue;
+                                }
+                                if (engine.kv_paged_enabled()) {
+                                    rpc->res_target_rank = single_dp ? -1 : r;
+                                    rpc->res_slot = s;
+                                    rpc->res_tokens = est_total;
+                                    dispatch_cmd(CMD_KV_RESERVE);
+                                    bool all_ok = true;
+                                    for (int wr = r * tp_sz; wr < std::min(world_size, (r + 1) * tp_sz); ++wr) {
+                                        if (!rpc->res_ok[wr]) { all_ok = false; break; }
+                                    }
+                                    if (!all_ok) {
+                                        rpc->rel_target_rank = single_dp ? -1 : r;
+                                        rpc->rel_slot = s;
+                                        dispatch_cmd(CMD_SLOT_RELEASE);
+                                        admit_4b_page_defers.fetch_add(1, std::memory_order_relaxed);
+                                        requeue_bp(std::move(target_req));
+                                        continue;
+                                    }
+                                    target_req->kv_reserved_pages = need_pages;
+                                }
+                                target_req->kv_reserved_tokens = est_total;
+                                target_req->kv_target_total_tokens = target_total;
+                                if (cb_cfg.enabled) {
+                                    target_req->cb.init(cb_cfg, target_req->id);
+                                    target_req->cb_tokens.clear();
+                                }
+
+                                if (use_radix_bp) {
+                                    if (pfx_shm_share_en && engine.host_kv_offload_enabled() && radix_hit.ckpt_id != 0) {
+                                        target_req->prefix_lease_id = radix_dir.acquire_lease_for_ckpt(radix_hit.ckpt_id);
+                                    }
+                                    if (radix_hit.ckpt_id != 0) {
+                                        update_req_radix_pin(target_req, radix_hit.ckpt_id, /*running=*/true);
+                                    }
+                                    sync_radix_gauges();
+                                    const auto t_rst0 = std::chrono::steady_clock::now();
+                                    rpc->pf_vl_span_cnt = 0;
+                                    rpc->pf_n_tokens = int32_t(plen);
+                                    std::memcpy(rpc->pf_tokens, target_req->prompt_ids.data(), plen * sizeof(int32_t));
+                                    active_prefill->rpc_tokens_dirty = true;
+                                    rpc->pfx_use_radix = 1;
+                                    rpc->pfx_shm_share = pfx_shm_share_en ? 1 : 0;
+                                    rpc->pfx_slot = s;
+                                    rpc->pfx_owner_rank = single_dp ? -1 : r;
+                                    rpc->pfx_len = radix_hit.prefix_len;
+                                    rpc->pfx_replay_min_pos = radix_hit.replay_min_pos;
+                                    rpc->pfx_full_40l = 1;
+                                    rpc->pfx_num_blocks = int32_t(radix_hit.block_slots.size());
+                                    rpc->pfx_ckpt_slot = radix_hit.ckpt_slot;
+                                    rpc->pfx_ckpt_bytes = radix_hit.ckpt_bytes;
+                                    for (size_t b = 0; b < radix_hit.block_slots.size(); ++b) {
+                                        rpc->pfx_block_slots[b] = radix_hit.block_slots[b];
+                                    }
+                                    fill_guided_rpc_bp(target_req);
+                                    dispatch_cmd(CMD_PREFIX_LOAD);
+                                    if (rpc->pfx_load_ok == 0) {
+                                        // Clean rollback on worker load failure
+                                        if (engine.kv_paged_enabled() || engine.host_kv_offload_enabled()) {
+                                            rpc->rel_target_rank = single_dp ? -1 : r;
+                                            rpc->rel_slot = s;
+                                            dispatch_cmd(CMD_SLOT_RELEASE);
+                                            target_req->kv_reserved_pages = 0;
+                                            target_req->kv_reserved_tokens = 0;
+                                        }
+                                        if (target_req->prefix_lease_id != 0 || target_req->prefix_pin_id != 0) {
+                                            std::vector<PrefixRadixDir::EvictedSlot> rev;
+                                            if (target_req->prefix_lease_id != 0) {
+                                                radix_dir.release_lease(target_req->prefix_lease_id, &rev);
+                                                target_req->prefix_lease_id = 0;
+                                            }
+                                            if (target_req->prefix_pin_id != 0) {
+                                                radix_dir.release_pin(target_req->prefix_pin_owner_id, target_req->prefix_pin_id, &rev);
+                                                target_req->prefix_pin_id = 0;
+                                                target_req->prefix_pin_owner_id = 0;
+                                            }
+                                            if (!rev.empty()) dispatch_local_evicts(rev);
+                                            sync_radix_gauges();
+                                        }
+                                        pfx_misses_gauge.fetch_add(1, std::memory_order_relaxed);
+                                        target_req->hol_bypass_skip_ap_id = ap_id;
+                                        requeue_bp(std::move(target_req));
+                                        continue;
+                                    }
+                                    if (prompt_lookup_enabled &&
+                                        radix_hit.prefix_len >= int(shared_lookup_pool.min_prefix_tokens())) {
+                                        const PrefixHash128 ph = PrefixHash128::advance(
+                                            PrefixHash128::seed(), target_req->prompt_ids.data(), radix_hit.prefix_len);
+                                        shared_lookup_pool.register_prefix(ph.h1, ph.h2, target_req->prompt_ids.data(),
+                                                                           size_t(radix_hit.prefix_len));
+                                        target_req->own_prefix_hash_h1 = ph.h1;
+                                        target_req->own_prefix_hash_h2 = ph.h2;
+                                    }
+                                    const uint64_t rst_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - t_rst0).count());
+                                    pfx_last_restore_us_gauge.store(rst_us, std::memory_order_relaxed);
+                                    pfx_total_restore_us_gauge.fetch_add(rst_us, std::memory_order_relaxed);
+                                    pfx_restore_count_gauge.fetch_add(1, std::memory_order_relaxed);
+                                    pfx_prompt_toks_gauge.fetch_add(uint64_t(plen), std::memory_order_relaxed);
+                                    pfx_hits_gauge.fetch_add(1, std::memory_order_relaxed);
+                                    pfx_saved_toks_gauge.fetch_add(uint64_t(radix_hit.prefix_len), std::memory_order_relaxed);
+                                    if (lazy_park_enabled) {
+                                        lazy_parks[size_t(r)].mark_active(s, mono_now_ns());
+                                        sync_park_gauges();
+                                    }
+                                    target_req->kv_est_private_bytes = delta_host_bytes;
+                                    active_est_priv_r[r] += delta_host_bytes;
+                                    ++rank_load[r];
+                                    rank_kv_tokens[r] += inc_toks;
+                                    target_req->kv_tokens_accounted = inc_toks;
+                                    target_req->prefilling = true;
+                                    target_req->pf_off = radix_hit.prefix_len;
+                                    target_req->pf_need_reset = false;
+                                    target_req->pos = radix_hit.prefix_len;
+                                    target_req->replay_min_pos = radix_hit.replay_min_pos;
+                                    target_req->last_saved_pfx_len = radix_hit.prefix_len;
+                                    target_req->cached_prompt_tokens.store(radix_hit.prefix_len, std::memory_order_relaxed);
+                                    target_req->cache_source.store(uint8_t(PromptCacheSource::Radix), std::memory_order_relaxed);
+                                    target_req->restore_us.store(rst_us, std::memory_order_relaxed);
+                                    target_req->stage_upload_us.store(0ull, std::memory_order_relaxed);
+                                    target_req->tail_prefill_us.store(0ull, std::memory_order_relaxed);
+                                    target_req->prefill_stage_used.store(false, std::memory_order_relaxed);
+                                    target_req->c1_replicated = false;
+                                    slots[r][s] = target_req;
+                                    ++active_count;
+                                    ++active_prefill->bypasses_since_slice;
+                                    srpt_hol_bypasses_total.fetch_add(1, std::memory_order_relaxed);
+                                    max_bypass_admitted_id = std::max(max_bypass_admitted_id, target_req->id);
+                                    any_bp_admitted = true;
+                                } else {
+                                    // Cold short prompt bypass (plen <= srpt_cfg.bypass_max_delta)
+                                    bool need_reset_in_dp = true;
+                                    if (!target_req->guided_wire_spec.empty() || target_req->sp.has_penalties()) {
+                                        rpc->pf_target_rank = single_dp ? -1 : r;
+                                        rpc->pf_target_slot = s;
+                                        rpc->pf_reset_slot = 1;
+                                        rpc->pf_start_off = -1;
+                                        rpc->pf_n_tokens = int32_t(plen);
+                                        std::memcpy(rpc->pf_tokens, target_req->prompt_ids.data(), plen * sizeof(int32_t));
+                                        active_prefill->rpc_tokens_dirty = true;
+                                        fill_guided_rpc_bp(target_req);
+                                        dispatch_cmd(CMD_SLOT_PREPARE);
+                                        need_reset_in_dp = false;
+                                    }
+                                    if (lazy_park_enabled) {
+                                        lazy_parks[size_t(r)].mark_active(s, mono_now_ns());
+                                        sync_park_gauges();
+                                    }
+                                    target_req->kv_est_private_bytes = delta_host_bytes;
+                                    active_est_priv_r[r] += delta_host_bytes;
+                                    ++rank_load[r];
+                                    rank_kv_tokens[r] += inc_toks;
+                                    target_req->kv_tokens_accounted = inc_toks;
+                                    target_req->prefilling = true;
+                                    target_req->pf_off = 0;
+                                    target_req->pf_need_reset = need_reset_in_dp;
+                                    target_req->pos = 0;
+                                    target_req->replay_min_pos = 0;
+                                    target_req->cache_source.store(uint8_t(PromptCacheSource::None), std::memory_order_relaxed);
+                                    target_req->restore_us.store(0ull, std::memory_order_relaxed);
+                                    target_req->stage_upload_us.store(0ull, std::memory_order_relaxed);
+                                    target_req->tail_prefill_us.store(0ull, std::memory_order_relaxed);
+                                    target_req->prefill_stage_used.store(false, std::memory_order_relaxed);
+                                    target_req->c1_replicated = false;
+                                    slots[r][s] = target_req;
+                                    ++active_count;
+                                    ++active_prefill->bypasses_since_slice;
+                                    srpt_hol_bypasses_total.fetch_add(1, std::memory_order_relaxed);
+                                    if (pfx_enabled) {
+                                        pfx_prompt_toks_gauge.fetch_add(uint64_t(plen), std::memory_order_relaxed);
+                                        pfx_misses_gauge.fetch_add(1, std::memory_order_relaxed);
+                                    }
+                                    max_bypass_admitted_id = std::max(max_bypass_admitted_id, target_req->id);
+                                    any_bp_admitted = true;
+                                }
+                            }
+                            if (any_bp_admitted) {
+                                if (slots[0][0]) slots[0][0]->c1_replicated = false;
+                                active_gauge.store(active_count, std::memory_order_relaxed);
+                                sync_kv_tokens_gauge();
+                                if (lazy_park_enabled) run_lazy_park_compaction(mono_now_ns());
+                                // Advance skip-patience counter for any strictly older waiting request bypassed by this wave
+                                std::lock_guard lk(q_mu);
+                                for (auto& r : pending_q) {
+                                    if (r && r->id < max_bypass_admitted_id) ++r->srpt_passed_over;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 2b. Advance ActivePrefill by up to 1 resumable slice (staged in dummy_slot, zero decode interference!)
             last_prefill_slice_ms = 0.0;
             if (active_prefill) {
@@ -2442,6 +3176,9 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                     auto& apc = *active_prefill;
                     // Phase 6 W2.3 (Gaudi2-dsv41 010d8c6): Cancel(save_prefix=True) preserves already-prefilled
                     // blocks/checkpoint on client disconnect BEFORE releasing slot KV!
+                    if (!apc.req->stop_keep_cache.load(std::memory_order_relaxed) && async_snap_worker.running()) {
+                        async_snap_worker.cancel_queued_for_req(apc.req->id);
+                    }
                     if (apc.req->stop_keep_cache.load(std::memory_order_relaxed) && !apc.req->cb_tripped &&
                         pfx_enabled && pfx_radix_en && apc.req->req_prompt_logprobs < 0 &&
                         apc.off >= PrefixKvLayout::kBlockTokens) {
@@ -2455,6 +3192,13 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                         const bool rank_ok = pfx_shm_share_en || apc.use_dummy;
                         if (p_save >= PrefixKvLayout::kBlockTokens && p_save > apc.req->last_saved_pfx_len &&
                             swa_ok && rank_ok) {
+                            if (apc.rpc_tokens_dirty) {
+                                std::memcpy(rpc->pf_tokens, apc.req->prompt_ids.data(),
+                                            size_t(apc.total) * sizeof(int32_t));
+                                rpc->pf_n_tokens = apc.total;
+                                set_rpc_vl_spans(apc.req->vl_rpc_spans);
+                                apc.rpc_tokens_dirty = false;
+                            }
                             const int pf_slot = apc.use_dummy ? dummy_slot : apc.s;
                             const int owner_r = (apc.use_dummy || single_dp) ? -1 : apc.r;
                             if (maybe_save_prefix(pf_slot, owner_r, apc.req->prompt_ids.data(), p_save,
@@ -2552,7 +3296,12 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             }
                         }
                     }
-                    // rpc->pf_tokens was already copied once when active_prefill started and cannot be overwritten while active!
+                    // Restore rpc->pf_tokens & rpc->pf_vl_spans if a HoL bypass command overwrote the shared RPC buffer.
+                    if (ap.rpc_tokens_dirty) {
+                        std::memcpy(rpc->pf_tokens, ap.req->prompt_ids.data(), size_t(ap.total) * sizeof(int32_t));
+                        set_rpc_vl_spans(ap.req->vl_rpc_spans);
+                        ap.rpc_tokens_dirty = false;
+                    }
                     rpc->pf_target_rank = ap.r;
                     rpc->pf_target_slot = ap.s;
                     rpc->pf_n_tokens = ap.total;
@@ -2620,6 +3369,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             rpc->pf_interior_cnt = 0;
                             ap.off = sub_end;
                             ap.need_reset = false;
+                            ap.bypasses_since_slice = 0;
                             ap.replay_min_pos = rpc->pf_replay_min_pos;
                         }
                         if (sp_idx >= 0) {
@@ -2904,15 +3654,27 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                     req->kv_tokens_accounted += int64_t(batch_n);
                 }
                 if (batch_n > 0 || done) queue_delivery(req, batch_toks, batch_lps, batch_n, done, reason);
-                // Phase 6 W2.3 (Gaudi2-dsv41 010d8c6): Mid-decode auto-snapshots before </think> & before SWA wrap!
+                // Phase 6 W2.3 + 4C-Serve Item 4: Mid-decode auto-snapshots before </think> & before SWA wrap,
+                // with active-batch deferral (default auto: skip mid-batch </think> stall when >=2 decode streams)
+                // and non-blocking async CPU/SHM/NVMe finalization!
                 if (!done && !req->cb_tripped && pfx_enabled && pfx_radix_en && req->req_prompt_logprobs < 0 &&
                     (pfx_shm_share_en || req->c1_replicated)) {
+                    int active_decode_slots = 0;
+                    for (int rr = 0; rr < sched_world; ++rr) {
+                        for (int ss = 0; ss < slots_per_rank; ++ss) {
+                            if (slots[rr][ss] && !slots[rr][ss]->prefilling) ++active_decode_slots;
+                        }
+                    }
                     const int committed_len = int(req->prompt_ids.size()) + int(req->gen_committed.size());
                     const int owner_r = (req->c1_replicated && !pfx_shm_share_en) ? -1 : r;
                     if (think_end_id >= 0 && !req->think_end_saved) {
                         for (size_t gi = prev_gc_sz; gi < req->gen_committed.size(); ++gi) {
                             if (req->gen_committed[gi] == think_end_id) {
                                 req->think_end_saved = true;
+                                if (!snap_policy.should_capture_think_snapshot(active_decode_slots)) {
+                                    pfx_think_deferred_total.fetch_add(1, std::memory_order_relaxed);
+                                    break;
+                                }
                                 const int p_think = (int(req->prompt_ids.size()) + int(gi)) & ~1;
                                 const bool rmin_ok = (req->replay_min_pos == 0) || ((p_think - req->replay_min_pos) >= 128);
                                 const int swa_max_gap = engine.prefix_kv_layout().prefix_compact_swa
@@ -2934,9 +3696,10 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                     if (maybe_save_prefix(s, owner_r, full_toks.data(), p_think, req->replay_min_pos,
                                                           /*full_40l=*/true, /*is_post_decode=*/false,
                                                           nullptr, nullptr, &think_cid,
-                                                          req->vl_prefix_spans.empty() ? nullptr : &req->vl_prefix_spans)) {
+                                                          req->vl_prefix_spans.empty() ? nullptr : &req->vl_prefix_spans,
+                                                          /*allow_async=*/snap_policy.async_finalize,
+                                                          /*is_think_save=*/true, req)) {
                                         req->last_saved_pfx_len = p_think;
-                                        pfx_think_saves_gauge.fetch_add(1, std::memory_order_relaxed);
                                         if (think_cid != 0) update_req_radix_pin(req, think_cid, /*running=*/true);
                                     }
                                 }
@@ -2950,10 +3713,13 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             req->swa_wrap_saved = true;
                             const bool rmin_ok = (req->replay_min_pos == 0) || ((p_prompt - req->replay_min_pos) >= 128);
                             uint64_t swa_cid = 0;
-                            if (rmin_ok && maybe_save_prefix(s, owner_r, req->prompt_ids.data(), p_prompt,
-                                                             req->replay_min_pos, /*full_40l=*/true,
-                                                             /*is_post_decode=*/false, nullptr, nullptr, &swa_cid,
-                                                             req->vl_prefix_spans.empty() ? nullptr : &req->vl_prefix_spans)) {
+                            if (rmin_ok && snap_policy.should_capture_swa_wrap_snapshot(active_decode_slots, p_prompt) &&
+                                maybe_save_prefix(s, owner_r, req->prompt_ids.data(), p_prompt,
+                                                  req->replay_min_pos, /*full_40l=*/true,
+                                                  /*is_post_decode=*/false, nullptr, nullptr, &swa_cid,
+                                                  req->vl_prefix_spans.empty() ? nullptr : &req->vl_prefix_spans,
+                                                  /*allow_async=*/snap_policy.async_finalize,
+                                                  /*is_think_save=*/false, req)) {
                                 req->last_saved_pfx_len = p_prompt;
                                 if (swa_cid != 0) update_req_radix_pin(req, swa_cid, /*running=*/true);
                             }
@@ -3623,6 +4389,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                     }
                                     if (rpc->dp_has_pre_draft[r][s]) {
                                         slots[r][s]->pl_gate.observe_pl_step(n_em);
+                                        slots[r][s]->dyn_k_slot.observe_pl_bypass();
                                         prompt_lookup_tokens_accepted.fetch_add(
                                             uint64_t(std::max(0, n_em)), std::memory_order_relaxed);
                                     } else {

@@ -489,6 +489,8 @@ struct RequestState : public g2m::FrontendRequest {
     RequestCircuitGuard cb;
     std::vector<int32_t> cb_tokens;
     bool cb_tripped = false;
+    int srpt_passed_over = 0;
+    uint64_t hol_bypass_skip_ap_id = 0;
 };
 
 struct PendingDelivery {
