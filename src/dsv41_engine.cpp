@@ -1110,6 +1110,8 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
     ecfg.direct_io = cfg_.engram_direct_io;
     ecfg.io_qd = cfg_.engram_io_qd;
     ecfg.io_world_size = cfg_.world_size;
+    ecfg.residency_locked[0] = cfg_.engram_residency_locked[0];
+    ecfg.residency_locked[1] = cfg_.engram_residency_locked[1];
     ecfg.shared_caches[0] = cfg_.engram_shared_caches[0];
     ecfg.shared_caches[1] = cfg_.engram_shared_caches[1];
     engram_ = std::make_unique<EngramTable>(cfg_.engram_meta_path, cfg_.ckpt_dir, ecfg);

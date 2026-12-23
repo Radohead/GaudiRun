@@ -2651,37 +2651,51 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                 for (int i = 0; i < B; ++i) rpc->out_verify_len[eff_r][sb + i] = vlen[i];
             }
             bool any_stoch_lin = false;
-            if (!tp4) {
-                for (int i = 0; i < B; ++i) {
-                    const int s = sb + i;
-                    if (rpc->active_mask[eff_r][s] && !rpc->dp_is_prefill[eff_r][s] &&
-                        rpc->sp[eff_r][s].temperature > 1e-4f && !rpc->sp[eff_r][s].want_logprobs) {
-                        any_stoch_lin = true;
-                        break;
+            bool any_need_full_logits = false;
+            bool any_need_argmax = false;
+            for (int i = 0; i < B; ++i) {
+                const int s = sb + i;
+                if (!rpc->active_mask[eff_r][s]) continue;
+                const auto& sp_i = rpc->sp[eff_r][s];
+                if (rpc->dp_is_prefill[eff_r][s]) {
+                    if (rpc->dp_pf_final[eff_r][s]) {
+                        if (sp_i.need_cpu_logits()) any_need_full_logits = true;
+                        else any_need_argmax = true;
                     }
+                    continue;
+                }
+                if (sp_i.need_cpu_logits()) {
+                    if (sp_i.temperature > 1e-4f && !sp_i.want_logprobs) any_stoch_lin = true;
+                    else any_need_full_logits = true;
+                } else {
+                    any_need_argmax = true;
                 }
             }
+            // W3.5 S1: Unlock TP4 multi-stream (B>=2) sparse top-k AllGather (24*24*4=2,304 candidates/tok,
+            // 21x smaller HCL AllGather, 10.5x smaller PCIe D2H, 56x faster CPU softmax, +0 B HBM, +0 B code_pool)
+            // with exact lazy full-vocab gather fallback on any sparse tail miss!
+            const bool tp4_can_sparse =
+                tp4 && engine.tp4_sparse_topk_supported(T_ver) && any_stoch_lin && !any_need_full_logits;
+            const bool pass_sparse_verify =
+                (!tp4 && any_stoch_lin) || (tp4_can_sparse && !any_need_argmax);
             const auto vr = engine.dspark_verify_batch(toks_ver, rpc->in_pos[eff_r] + sb, B,
                                                        rpc->active_mask[eff_r] + sb,
-                                                       need_vlen ? vlen : nullptr, sb, any_stoch_lin, k_ver);
+                                                       need_vlen ? vlen : nullptr, sb, pass_sparse_verify, k_ver);
             bool tp4_gathered_all = false;
             if (tp4) {
-                bool any_cpu = false;
-                for (int i = 0; i < B; ++i) {
-                    const int s = sb + i;
-                    if (!rpc->active_mask[eff_r][s]) continue;
-                    if ((!rpc->dp_is_prefill[eff_r][s] || rpc->dp_pf_final[eff_r][s]) && rpc->sp[eff_r][s].need_cpu_logits()) {
-                        any_cpu = true;
-                        break;
-                    }
-                }
-                if (any_cpu) {
+                if (any_need_full_logits || (any_stoch_lin && !tp4_can_sparse)) {
                     engine.gather_tp4_logits(0, T_ver);
                     tp4_gathered_all = true;
+                } else if (tp4_can_sparse && any_need_argmax) {
+                    // Mixed greedy + stochastic batch: verify_argmax_reduce produced vr.target_tokens,
+                    // now gather sparse top-k for stochastic slots without full-vocab gather!
+                    engine.gather_tp4_verify_topk(T_ver);
                 }
             }
             int32_t comm[kMaxSlotsPerRank] = {};
             int dp_g_fix_slot[kMaxSlotsPerRank];
+            uint8_t dp_stoch_fallback[kMaxSlotsPerRank] = {};
+            int dp_stoch_max_draft[kMaxSlotsPerRank] = {};
             for (int i = 0; i < B; ++i) dp_g_fix_slot[i] = -1;
             if (is_dp_leader) {
                 rpc->dp_guided_need_gather[eff_r] = 0;
@@ -2753,10 +2767,21 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                         int32_t emitted[6];
                         float emitted_lp[6]{};
                         float* lp_out = rpc->sp[eff_r][s].want_logprobs ? emitted_lp : nullptr;
+                        const bool use_tp4_sparse_slot =
+                            tp4_can_sparse && !tp4_gathered_all &&
+                            rpc->sp[eff_r][s].temperature > 1e-4f && !rpc->sp[eff_r][s].want_logprobs;
                         n_emit = verify_dspark_stochastic(engine, i * k_ver, &toks_ver[i * k_ver + 1], rpc->sp[eff_r][s],
                                                           &slot_hist[s], logits_tmp, emitted, lp_out, max_draft,
-                                                          nullptr, /*allow_sparse_topk=*/!tp4, /*allow_full_fallback=*/true,
+                                                          nullptr,
+                                                          /*allow_sparse_topk=*/(!tp4 || use_tp4_sparse_slot),
+                                                          /*allow_full_fallback=*/(!use_tp4_sparse_slot),
                                                           gd, &gs);
+                        if (n_emit < 0) {
+                            dp_stoch_fallback[i] = 1;
+                            dp_stoch_max_draft[i] = max_draft;
+                            rpc->dp_guided_need_gather[eff_r] = 1;
+                            continue;
+                        }
                         for (int k = 0; k < n_emit; ++k) {
                             rpc->out_multi[eff_r][s][k] = emitted[k];
                             rpc->out_multi_logprobs[eff_r][s][k] = emitted_lp[k];
@@ -2815,6 +2840,28 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                         GuidedMaskStats gs{};
                         for (int i = 0; i < B; ++i) {
                             const int s = sb + i;
+                            if (dp_stoch_fallback[i] != 0) {
+                                int32_t emitted[6];
+                                float emitted_lp[6]{};
+                                GuidedDecoder* gd = guided_ctx ? guided_ctx->get(s) : nullptr;
+                                GuidedMaskStats sgs{};
+                                const int n_emit = verify_dspark_stochastic(
+                                    engine, i * k_ver, &toks_ver[i * k_ver + 1], rpc->sp[eff_r][s],
+                                    &slot_hist[s], logits_tmp, emitted, nullptr, dp_stoch_max_draft[i],
+                                    nullptr, /*allow_sparse_topk=*/false, /*allow_full_fallback=*/true,
+                                    gd, &sgs);
+                                for (int k = 0; k < n_emit; ++k) {
+                                    rpc->out_multi[eff_r][s][k] = emitted[k];
+                                    rpc->out_multi_logprobs[eff_r][s][k] = emitted_lp[k];
+                                    slot_hist[s].add_gen(emitted[k]);
+                                }
+                                rpc->out_count[eff_r][s] = n_emit;
+                                if (gd) {
+                                    rpc->guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed);
+                                    flush_gstats(sgs);
+                                }
+                                continue;
+                            }
                             if (dp_g_fix_slot[i] < 0) continue;
                             GuidedDecoder* gd = guided_ctx ? guided_ctx->get(s) : nullptr;
                             engine.download_slot_logits(dp_g_fix_slot[i], logits_tmp);

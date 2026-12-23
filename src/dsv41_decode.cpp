@@ -2932,11 +2932,12 @@ void Dsv41Engine::gather_tp4_logits(int first_slot, int count) {
 
 void Dsv41Engine::gather_tp4_verify_topk(int n_slots) {
     last_verify_has_sparse_ = false;
+    tp4_sparse_rows_ = 0;
     EpCommunicator* const tpc = tp_comm_eff();
     if (!use_tp4_dense_ || !tpc || n_slots <= 0) return;
     drain_c1_commit();
     if (!use_two_stage_lmhead_ || fp8_head_addr_ == 0 ||
-        lmhead_k_part_ <= 0 || lmhead_k_part_ > 63 || n_slots > 12) {
+        lmhead_k_part_ <= 0 || lmhead_k_part_ > 63 || n_slots > sc_.argmax_max_slots) {
         return;
     }
     const size_t n_elems = size_t(n_slots) * 24u * 64u;
@@ -2944,6 +2945,7 @@ void Dsv41Engine::gather_tp4_verify_topk(int n_slots) {
     tpc->all_gather(sc_.argmax_idx, sc_.tp4_ag_idx, n_elems, hcclInt32);
     tpc->synchronize();
     last_verify_has_sparse_ = true;
+    tp4_sparse_rows_ = n_slots;
 }
 
 void Dsv41Engine::download_slot_logits(int slot, std::vector<float>& out) {
@@ -3004,18 +3006,30 @@ bool Dsv41Engine::download_verify_topk_sparse_range(int first_slot, int n_slots,
     drain_c1_commit();
     if (use_tp4_dense_ && comm_) {
         if (!last_verify_has_sparse_ || !use_two_stage_lmhead_ || fp8_head_addr_ == 0 ||
-            first_slot != 0 || n_slots > 12) {
+            tp4_sparse_rows_ <= 0 || first_slot + n_slots > tp4_sparse_rows_) {
             return false;
         }
+        const size_t stride_elems = size_t(tp4_sparse_rows_) * 24u * 64u;
         const size_t rank_elems = size_t(n_slots) * 24u * 64u;
         const size_t total_elems = 4u * rank_elems;
         std::vector<float> tmp_v(total_elems);
         std::vector<int32_t> tmp_i(total_elems);
-        DirectRuntime::PdmaD2H d2hs[2] = {
-            {sc_.tp4_ag_val, tmp_v.data(), uint32_t(total_elems * 4u)},
-            {sc_.tp4_ag_idx, tmp_i.data(), uint32_t(total_elems * 4u)},
-        };
-        rt_.pdma_d2h_scatter_sync(d2hs);
+        if (first_slot == 0 && n_slots == tp4_sparse_rows_) {
+            DirectRuntime::PdmaD2H d2hs[2] = {
+                {sc_.tp4_ag_val, tmp_v.data(), uint32_t(total_elems * 4u)},
+                {sc_.tp4_ag_idx, tmp_i.data(), uint32_t(total_elems * 4u)},
+            };
+            rt_.pdma_d2h_scatter_sync(d2hs);
+        } else {
+            DirectRuntime::PdmaD2H d2hs[8];
+            const uint32_t chunk_bytes = uint32_t(rank_elems * 4u);
+            for (int r = 0; r < 4; ++r) {
+                const uint64_t elem_off = uint64_t(r) * uint64_t(stride_elems) + uint64_t(first_slot) * 24ull * 64ull;
+                d2hs[2 * r]     = {sc_.tp4_ag_val + elem_off * 4ull, tmp_v.data() + size_t(r) * rank_elems, chunk_bytes};
+                d2hs[2 * r + 1] = {sc_.tp4_ag_idx + elem_off * 4ull, tmp_i.data() + size_t(r) * rank_elems, chunk_bytes};
+            }
+            rt_.pdma_d2h_scatter_sync(d2hs);
+        }
         vals_out.resize(total_elems);
         idxs_out.resize(total_elems);
         for (int k = 0; k < n_slots; ++k) {

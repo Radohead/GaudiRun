@@ -50,6 +50,7 @@ struct EngramConfig {
     int io_world_size = 1;                                   // co-running rank count for auto-QD scaling
     bool fill_empty_slots = true;                            // admit 1-shot rows with meta=0 while cache has free slots
     bool whole_table_promote = true;                         // promote whole shard into host mmap when budget allows (P0-3)
+    bool residency_locked[2] = {false, false};               // parent HostTableResidency locked shard in RAM (zero-syscall mmap)
     bool async_admit = true;                                 // defer TinyLFU admission off the critical path (P0-2)
     TinyLfuRowCache* shared_caches[2] = {nullptr, nullptr};  // optional non-owning parent-owned caches (pre-fork)
 };

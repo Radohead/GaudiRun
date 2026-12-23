@@ -38,6 +38,7 @@ struct Dsv41Config {
     std::string engram_io_engine = "auto";
     std::string engram_direct_io = "auto";
     int engram_io_qd = 0;
+    bool engram_residency_locked[2] = {false, false};
     TinyLfuRowCache* engram_shared_caches[2] = {nullptr, nullptr};
     std::string mme_desc_dir = "./mme_descs";
     std::string tpc_obj_dir;   // empty = auto-resolve (<exe>/../tpc, <exe>/tpc, ./tpc, ./build/tpc, G2M_TPC_OBJ_DIR)
@@ -505,6 +506,11 @@ public:
     bool mtp_conf_debug() const { return mtp_conf_debug_; }
     uint64_t mtp2_conf_proj_addr() const { return mtp2_conf_proj_addr_; }
     const MTPVarlenScheduler& mtp_varlen() const { return mtp_varlen_; }
+    bool tp4_sparse_topk_supported(int n_slots) const noexcept {
+        return use_tp4_dense_ && comm_ != nullptr && use_two_stage_lmhead_ &&
+               fp8_head_addr_ != 0 && lmhead_k_part_ > 0 && lmhead_k_part_ <= 63 &&
+               n_slots > 0 && n_slots <= sc_.argmax_max_slots;
+    }
     uint64_t code_pool_eviction_count() const { return cp_hyst_.total_evictions + rt_.code_pool_evictions(); }
     bool fb128_degraded_to_f2() const { return cp_hyst_.fb128_degraded_to_f2; }
     // Live DP bucket & idx_mme_dp_seg residency bitmask for zero-eviction SmartDynK code_pool budgeting (+0 B HBM).
@@ -1741,6 +1747,7 @@ private:
     bool c1_direct_sh_owner() const { return tp4_sh_direct() && (!is_dp2_tp4() || dp_rank_ == 0); }
     int tp4_logits_base_ = 0;
     int tp4_logits_rows_ = 0;
+    int tp4_sparse_rows_ = 0;
     Scratch sc_;
 
     std::vector<std::vector<int32_t>> comp_hist_;  // size max_slots

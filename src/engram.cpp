@@ -448,13 +448,28 @@ EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ck
         cache_shared_ = false;
         using_direct_io_ = false;
         for (int i = 0; i < 2; ++i) {
-            cache_[i].resize(kCacheEntries);
-            cache_hint_[i] = std::make_unique<std::atomic<uint64_t>[]>(kCacheEntries);
-            for (size_t s = 0; s < kCacheEntries; ++s) {
-                cache_hint_[i][s].store(~uint64_t(0), std::memory_order_relaxed);
-            }
-            for (size_t l = 0; l < kLockStripes; ++l) {
-                cache_locks_[i][l].clear(std::memory_order_relaxed);
+            if (cfg_.residency_locked[i]) {
+                shard_resident_[i] = true;
+                promoted_bytes_ += shards_[i].promote_bytes;
+                if (shards_[i].is_packed && shards_[i].map == nullptr) {
+                    void* m = ::mmap(nullptr, shards_[i].size, PROT_READ, MAP_SHARED,
+                                     shards_[i].fd, off_t(shards_[i].w_off));
+                    if (m == MAP_FAILED) {
+                        throw std::runtime_error("engram: mmap failed for resident shard " +
+                                                 std::to_string(i) + ": " + std::strerror(errno));
+                    }
+                    shards_[i].map = m;
+                }
+            } else {
+                shard_resident_[i] = false;
+                cache_[i].resize(kCacheEntries);
+                cache_hint_[i] = std::make_unique<std::atomic<uint64_t>[]>(kCacheEntries);
+                for (size_t s = 0; s < kCacheEntries; ++s) {
+                    cache_hint_[i][s].store(~uint64_t(0), std::memory_order_relaxed);
+                }
+                for (size_t l = 0; l < kLockStripes; ++l) {
+                    cache_locks_[i][l].clear(std::memory_order_relaxed);
+                }
             }
         }
     }
@@ -487,6 +502,33 @@ EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ck
                 }
             }
         });
+    }
+    // W3.5 S2: Pre-populate read-only PTEs for shards already locked in host RAM by
+    // HostTableResidency (zero disk I/O, zero MADV_HUGEPAGE). Prevents ~267 minor page
+    // faults per C1 step in freshly forked workers (~1.0s/100 GiB across 8 threads).
+    for (int i = 0; i < 2; ++i) {
+        if (shard_resident_[i] && cfg_.residency_locked[i] && shards_[i].map != nullptr && shards_[i].size > 0) {
+#ifdef MADV_POPULATE_READ
+            const size_t total_sz = shards_[i].size;
+            constexpr size_t kChunk = 64ull << 20;  // 64 MiB parallel slices
+            const size_t n_chunks = (total_sz + kChunk - 1) / kChunk;
+            if (n_chunks <= 1) {
+                (void)::madvise(shards_[i].map, total_sz, MADV_POPULATE_READ);
+            } else {
+                auto* base = static_cast<uint8_t*>(shards_[i].map);
+                run_parallel(int(pool_workers_.size()), [&](int tid, int nthr) {
+                    const size_t c0 = (n_chunks * size_t(tid)) / size_t(nthr);
+                    const size_t c1 = (n_chunks * size_t(tid + 1)) / size_t(nthr);
+                    for (size_t c = c0; c < c1; ++c) {
+                        const size_t off = c * kChunk;
+                        const size_t len = std::min(kChunk, total_sz - off);
+                        (void)::madvise(base + off, len, MADV_POPULATE_READ);
+                    }
+                });
+            }
+#endif
+            (void)::madvise(shards_[i].map, shards_[i].size, MADV_RANDOM);
+        }
     }
     async_worker_ = std::thread([this]() {
         uint64_t my_gen = 0;
@@ -551,7 +593,9 @@ void EngramTable::open_shard(int idx, const std::string& path, int layer_id) {
         sh.map = nullptr;
         throw std::runtime_error("engram: mmap failed for " + path + ": " + std::strerror(errno));
     }
-    (void)::madvise(sh.map, sh.size, MADV_RANDOM);
+    if (!cfg_.residency_locked[idx]) {
+        (void)::madvise(sh.map, sh.size, MADV_RANDOM);
+    }
 
     const auto* base = static_cast<const uint8_t*>(sh.map);
     uint64_t hlen = 0;
@@ -630,6 +674,27 @@ EngramTable::~EngramTable() {
     }
     async_cv_.notify_all();
     if (async_worker_.joinable()) async_worker_.join();
+    // W3.5 S2: Parallel-zap pre-populated read-only PTEs via MADV_DONTNEED (read-locked
+    // mmap_lock, leaves shared page cache & keeper mlock untouched) while pool_workers_
+    // are still alive so subsequent ::munmap() finishes in <1 ms instead of ~10s/worker
+    // and SIGTERM shutdown always completes well inside grace timeout.
+    for (int i = 0; i < 2; ++i) {
+        if (shard_resident_[i] && shards_[i].map != nullptr && shards_[i].size > (64ull << 20)) {
+            const size_t total_sz = shards_[i].size;
+            constexpr size_t kChunk = 64ull << 20;
+            const size_t n_chunks = (total_sz + kChunk - 1) / kChunk;
+            auto* base = static_cast<uint8_t*>(shards_[i].map);
+            run_parallel(int(pool_workers_.size()), [&](int tid, int nthr) {
+                const size_t c0 = (n_chunks * size_t(tid)) / size_t(nthr);
+                const size_t c1 = (n_chunks * size_t(tid + 1)) / size_t(nthr);
+                for (size_t c = c0; c < c1; ++c) {
+                    const size_t off = c * kChunk;
+                    const size_t len = std::min(kChunk, total_sz - off);
+                    (void)::madvise(base + off, len, MADV_DONTNEED);
+                }
+            });
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(pool_mu_);
         pool_stop_ = true;
@@ -739,8 +804,9 @@ EngramRuntimeStats EngramTable::runtime_stats() const noexcept {
         st.using_uring = false;
         st.direct_io = false;
     } else {
-        st.cache_slots = kCacheEntries * 2;
-        st.cache_bytes = uint64_t(kCacheEntries * 2) * sizeof(RowCacheEntry);
+        const uint64_t legacy_shards = (shard_resident_[0] ? 0ull : 1ull) + (shard_resident_[1] ? 0ull : 1ull);
+        st.cache_slots = kCacheEntries * legacy_shards;
+        st.cache_bytes = st.cache_slots * sizeof(RowCacheEntry);
         st.cache_hits = legacy_hits_.load(std::memory_order_relaxed);
         st.cache_misses = legacy_misses_.load(std::memory_order_relaxed);
         st.io_reads = legacy_io_reads_.load(std::memory_order_relaxed);
@@ -923,6 +989,24 @@ void EngramTable::gather_resident_dedup(int layer_idx, const int64_t* hashes, in
         const size_t i0 = (n_u * size_t(tid)) / size_t(nthr);
         const size_t i1 = (n_u * size_t(tid + 1)) / size_t(nthr);
         for (size_t ui = i0; ui < i1; ++ui) {
+            if (ui + 4 < i1) {
+                const uint64_t prid = uint64_t(uniques[ui + 4].rid);
+                if (sh.is_packed) {
+                    const uint8_t* pp = map_base + g2ep_row_offset(sh.layout_kind, 0, prid);
+                    __builtin_prefetch(pp, 0, 1);
+                    __builtin_prefetch(pp + 64, 0, 1);
+                    __builtin_prefetch(pp + 128, 0, 1);
+                    __builtin_prefetch(pp + 192, 0, 1);
+                    __builtin_prefetch(pp + 256, 0, 1);
+                } else {
+                    const uint8_t* pw = sh.w_ptr + prid * 256;
+                    __builtin_prefetch(pw, 0, 1);
+                    __builtin_prefetch(pw + 64, 0, 1);
+                    __builtin_prefetch(pw + 128, 0, 1);
+                    __builtin_prefetch(pw + 192, 0, 1);
+                    __builtin_prefetch(sh.s_ptr + prid * 8, 0, 1);
+                }
+            }
             const uint64_t rid = uint64_t(uniques[ui].rid);
             uint16_t* dst = dst_bf16 + size_t(uniques[ui].first_pos) * 256;
             if (sh.is_packed) {
@@ -938,7 +1022,9 @@ void EngramTable::gather_resident_dedup(int layer_idx, const int64_t* hashes, in
             }
         }
     };
-    if (seqlen < 2 || n_u < 24) {
+    // With warm pre-populated PTEs, 1 thread processes ~256 resident rows in ~25-40 us
+    // without paying 8-thread futex wake + scheduler jitter on C1 decode (seqlen<=8, n_u<=192).
+    if (seqlen < 2 || n_u < 256) {
         work(0, 1);
     } else {
         run_parallel(int(pool_workers_.size()), work);

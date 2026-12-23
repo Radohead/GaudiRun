@@ -341,6 +341,93 @@ int main(int argc, char** argv) {
         ++passed;
     }
 
+    // Case 19: W3.5 S2 mlock/keeper full-residency zero-syscall mmap direct read (cache_gb == 0.0)
+    // across {raw, g2ep_p1, g2ep_p2}, partial 1-shard residency, and 4-proc fork()!
+    {
+        for (const auto& [fname, fpath] : formats) {
+            g2m::EngramConfig cfg;
+            cfg.pack_path = fpath;
+            cfg.cache_gb = 0.0;
+            cfg.residency_locked[0] = true;
+            cfg.residency_locked[1] = true;
+            g2m::EngramTable tbl(meta_path, tmpdir, cfg);
+            const auto out1 = run_workload(tbl, tokens);
+            const auto out2 = run_workload(tbl, tokens);
+            CHECK(out1 == ref);
+            CHECK(out2 == ref);
+            const auto st = tbl.runtime_stats();
+            CHECK(!st.using_tinylfu);
+            CHECK(st.shard_resident[0] == true);
+            CHECK(st.shard_resident[1] == true);
+            CHECK(st.io_reads == 0);
+            CHECK(st.io_bytes == 0);
+            CHECK(st.cache_bytes == 0);
+            CHECK(st.promoted_bytes > 0);
+            CHECK(st.dedup_saved_rows > 0);
+            std::printf("[PASS] case=mlock_resident_mmap fmt=%-7s resident=[%d,%d] io_reads=%llu promoted_bytes=%llu dedup=%llu\n",
+                        fname, int(st.shard_resident[0]), int(st.shard_resident[1]),
+                        static_cast<unsigned long long>(st.io_reads),
+                        static_cast<unsigned long long>(st.promoted_bytes),
+                        static_cast<unsigned long long>(st.dedup_saved_rows));
+            ++passed;
+        }
+        // Partial residency: L1 locked-resident, L14 legacy fallback (bit-exact parity!)
+        {
+            g2m::EngramConfig cfg;
+            cfg.pack_path = p1;
+            cfg.cache_gb = 0.0;
+            cfg.residency_locked[0] = true;
+            cfg.residency_locked[1] = false;
+            g2m::EngramTable tbl(meta_path, tmpdir, cfg);
+            const auto out = run_workload(tbl, tokens);
+            CHECK(out == ref);
+            const auto st = tbl.runtime_stats();
+            CHECK(!st.using_tinylfu);
+            CHECK(st.shard_resident[0] == true);
+            CHECK(st.shard_resident[1] == false);
+            CHECK(st.promoted_bytes > 0);
+            CHECK(st.cache_bytes > 0);
+            std::printf("[PASS] case=mlock_resident_partial resident=[%d,%d] promoted_bytes=%llu cache_bytes=%llu\n",
+                        int(st.shard_resident[0]), int(st.shard_resident[1]),
+                        static_cast<unsigned long long>(st.promoted_bytes),
+                        static_cast<unsigned long long>(st.cache_bytes));
+            ++passed;
+        }
+        // 4-proc fork() MAP_SHARED zero-syscall read safety (both raw safetensors and g2ep_p1)
+        for (const auto& [fname, fpath] : std::vector<std::pair<const char*, std::string>>{{"raw", ""}, {"g2ep_p1", p1}}) {
+            std::vector<pid_t> pids;
+            for (int r = 0; r < 4; ++r) {
+                const pid_t pid = ::fork();
+                CHECK(pid >= 0);
+                if (pid == 0) {
+                    g2m::EngramConfig cfg;
+                    cfg.pack_path = fpath;
+                    cfg.cache_gb = 0.0;
+                    cfg.residency_locked[0] = true;
+                    cfg.residency_locked[1] = true;
+                    g2m::EngramTable tbl(meta_path, tmpdir, cfg);
+                    for (int it = 0; it < 3; ++it) {
+                        const auto out = run_workload(tbl, tokens);
+                        if (out != ref) ::_exit(19);
+                    }
+                    const auto st = tbl.runtime_stats();
+                    if (!st.shard_resident[0] || !st.shard_resident[1] || st.io_reads != 0 || st.io_bytes != 0) {
+                        ::_exit(20);
+                    }
+                    ::_exit(0);
+                }
+                pids.push_back(pid);
+            }
+            for (pid_t pid : pids) {
+                int status = 0;
+                CHECK(::waitpid(pid, &status, 0) == pid);
+                CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+            }
+            std::printf("[PASS] case=mlock_resident_mmap_fork4 fmt=%-7s (4 procs, 0 syscalls, 0-bit-diff)\n", fname);
+            ++passed;
+        }
+    }
+
     std::filesystem::remove_all(tmpdir);
     std::printf("[ALL PASS] test_engram_tiered (%d matrix cases 0-bit-diff!)\n", passed);
     return 0;

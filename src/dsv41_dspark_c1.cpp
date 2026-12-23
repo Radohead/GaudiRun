@@ -2242,6 +2242,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 drain_ring();
             }
             const double thead0 = prof_c1 ? now_ms() : 0.0;
+            tp4_sparse_rows_ = 0;
             const bool fast_sparse_ag = gather_sparse_topk && use_two_stage_lmhead_ &&
                                         fp8_head_addr_ != 0 && lmhead_k_part_ > 0 && lmhead_k_part_ <= 63;
             if (fast_sparse_ag) {
@@ -2258,6 +2259,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 if (ring_credits > 0) rt_.wait_host_credits(ring_credits);
                 tpc->synchronize();
                 last_verify_has_sparse_ = true;
+                tp4_sparse_rows_ = K;
                 Dsv41VerifyResult res;
                 res.target_tokens.assign(size_t(K), 0);
                 c1_kcap_stats_.step_done();
@@ -2923,6 +2925,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
     }
 
     if (use_tp4_dense_ && tpc) {
+        tp4_sparse_rows_ = 0;
         const bool fast_sparse_ag = gather_sparse_topk && use_two_stage_lmhead_ &&
                                     fp8_head_addr_ != 0 && lmhead_k_part_ > 0 && lmhead_k_part_ <= 63;
         if (fast_sparse_ag) {
@@ -2937,6 +2940,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
             tpc->all_gather(sc_.argmax_idx, sc_.tp4_ag_idx, n_elems, hcclInt32);
             tpc->synchronize();
             last_verify_has_sparse_ = true;
+            tp4_sparse_rows_ = kVerifyK;
             Dsv41VerifyResult res;
             res.target_tokens.assign(kVerifyK, 0);
             res.verify_ms = now_ms() - t0;
