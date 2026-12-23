@@ -153,6 +153,7 @@ struct ServerArgs {
     int tp_size = 0;               // --tp-size 0|1|2|4 (0 = auto)
     int pf_hilo_mask = 15;         // --pf-hilo-mask 0..63 (prefill selective HiLo bitmask; default 15 = wo_b+sh 1-pass)
     bool pf_w2_1pass = false;      // --pf-w2-1pass 0|1 (prefill MoE W2 1-pass FP8; default 0 = HiLo)
+    int pf_attn_fp8 = 2;           // --pf-attn-fp8 0|1|2 (V1-1 prefill attention FP8_143 MME, default=2 QK+PV W=32)
     HostTableCliArgs table_cache{};
 };
 

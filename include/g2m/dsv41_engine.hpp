@@ -63,6 +63,7 @@ struct Dsv41Config {
     int ep8_dyn_replicas = -1;         // Phase 9C-3 CLI (--ep8-dyn-replicas -1/0/4/8): -1=auto on 8c Track B (0 on 4c Track C / Track A!)
     int pf_hilo_mask = 15;             // Track S CLI (--pf-hilo-mask 0..63): prefill selective HiLo bitmask (b0=eng,b1=wqkv,b2=wqb+idx,b3=woa,b4=wob,b5=sh; default 15 = wo_b+sh 1-pass)
     bool pf_w2_1pass = false;          // Track S CLI (--pf-w2-1pass 0|1): prefill MoE W2 single-pass FP8
+    int pf_attn_fp8 = 2;               // W2b V1-1 CLI (--pf-attn-fp8 0|1|2): 0=BF16, 1=QK FP8+PV BF16, 2=QK+PV FP8 W=32 (default)
 };
 
 struct KvBudgetInfo {
@@ -645,10 +646,14 @@ private:
         uint64_t mme_attn_pack_kv_f4 = 0;
         uint64_t mme_attn_pack_kv_f4_p1 = 0;
         uint64_t mme_attn_pack_kv_swa = 0;
+        uint64_t mme_attn_pack_kv_f8 = 0;
         uint64_t mme_attn_softmax = 0;
         uint64_t mme_attn_softmax_split = 0;
+        uint64_t mme_attn_softmax_split_f8 = 0;
+        uint64_t mme_attn_softmax_split_qsc = 0;
         uint64_t o_invrope_tr = 0;
         uint64_t o_invrope_add_tr = 0;
+        uint64_t o_invrope_add_tr_sc = 0;
         uint64_t o_invrope_add_f8 = 0;
         uint64_t h_mean4 = 0;
         uint64_t dspark_attn = 0;
@@ -1451,6 +1456,7 @@ private:
     bool use_pf_w2_1pass_ = false;       // G2M_PF_W2_1PASS: 0=exact Hi+Lo W2 (passes eval_ppl_logprob + 0 overflow @ T=2048!), 1=single-pass PoT W2
     bool use_pf_sp4_512_tail_ = true;    // G2M_PF_SP4_512_TAIL: pf128 SP4/SP8 tail for remainder prefix tokens
     bool use_pf_split_attn_ = true;      // G2M_PF_SPLIT_ATTN: split att_sp640 into shared 256 win + 512 sparse (2-pass MME!)
+    int pf_attn_fp8_ = 2;                // W2b V1-1 CLI (--pf-attn-fp8): 0=BF16, 1=QK FP8+PV BF16, 2=QK+PV FP8 W=32 (default)
     bool use_pf_union_attn_ = false;     // G2M_PF_UNION_ATTN: Unified Q=16/32/64 Union-Gather Big-M (M=1024, N=512) FlashAttention!
     int pf_union_q_ = 64;                // G2M_PF_UNION_Q: query block size in {16, 32, 64}
     bool use_pf_1cat_moe_ = true;        // G2M_PF_1CAT_MOE: 1Cat delayed 256-col de-interleave after ReduceScatter!
@@ -1679,6 +1685,9 @@ private:
     MmeTemplate mme_p_att_bgemm_qk_16_64_512_, mme_p_att_bgemm_pv_16_64_512_;
     MmeTemplate mme_p_att_bgemm_qk_8_64_512_, mme_p_att_bgemm_pv_8_64_512_;
     MmeTemplate mme_p_att_bgemm_qk_4_64_512_, mme_p_att_bgemm_pv_4_64_512_;
+    MmeTemplate mme_p_att_qk_f8_b16_, mme_p_att_qk_f8_b32_;
+    MmeTemplate mme_p_att_pv_f8_b16_, mme_p_att_pv_f8_b32_;
+    MmeTemplate mme_p_att_qk_f8_win_, mme_p_att_pv_f8_win_;
     struct DenseF8Mmes {
         MmeTemplate t1, t2, t4, t6, t8, t12, t16, t24, t32, t48, t96, t192;
         MmeTemplate p128, p256, p512, p1024, p2048;
@@ -1822,6 +1831,7 @@ private:
         bool idx_mme_8k_bf16 = false;
         int n_sp640_plans = 1;
         int sp640_plan_uh = 128;
+        uint32_t sp640_wave_w = 16u;
         uint32_t sp640_q_h_loc = 64;
         std::unique_ptr<DirectPlan> embed;
         std::unique_ptr<DirectPlan> hmean;

@@ -2325,29 +2325,58 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
             const uint64_t ci_h = sc_.c_idxs + uint64_t(h_off) * kIdxTopK * 4ull;
             const uint64_t pos_h = sc_.pos_buf + uint64_t(h_off) * 4ull;
             const uint32_t cmp_cap = uint32_t(kv_.pf_cmp_cap((ratio == 2) ? 0 : 3));
-            constexpr uint32_t W = 16u;
-            const uint32_t NW = UH / W;                                   // 2 (UH=32), 4 (64), 8 (128), or 16 (256)
+            const bool use_fp8_qk = (pf_attn_fp8_ >= 1) && linear_win && kv_.compact_cmp &&
+                                    (mme_p_att_qk_f8_b16_.signal_count > 0) &&
+                                    (mme_p_att_qk_f8_win_.signal_count > 0) &&
+                                    ((UH % 32u) == 0u);
+            const bool use_fp8_pv = use_fp8_qk && (pf_attn_fp8_ >= 2) &&
+                                    (mme_p_att_pv_f8_b32_.signal_count > 0) &&
+                                    (mme_p_att_pv_f8_win_.signal_count > 0);
+            const uint32_t W = (use_fp8_pv && UH >= 64u && (UH % 64u) == 0u) ? 32u : 16u;
+            const uint32_t NW = UH / W;                                   // 2..16 (even)
             const uint32_t n_slices = std::max(1u, UH / uint32_t(kWinSize));  // 1 (<=128) or 2 (256)
             const uint32_t sl_base = h_off & ~uint32_t(kWinSize - 1);
             uint64_t sp = align256(rt_.sram_base());
             uint64_t s_kv_win[2] = {};
+            uint64_t s_kv_win_f8[2] = {};
             for (uint32_t sl = 0; sl < n_slices; ++sl) {
-                s_kv_win[sl] = sp;
-                sp = align256(sp + 256ull * kHeadDim * 2ull);
+                if (!use_fp8_pv) {
+                    s_kv_win[sl] = sp;
+                    sp = align256(sp + 256ull * kHeadDim * 2ull);
+                }
+                if (use_fp8_qk) {
+                    s_kv_win_f8[sl] = sp;
+                    sp = align256(sp + 256ull * kHeadDim * 1ull);
+                }
             }
-            uint64_t s_kv_cmp[2], s_S_cmp[2], s_P_cmp[2], s_S_win[2], s_P_win[2], s_O_cmp[2], s_O_win[2];
+            uint64_t s_kv_cmp[2] = {}, s_kv_cmp_f8[2] = {}, s_q_f8[2] = {}, s_q_sc[2] = {}, s_o_sc[2] = {};
+            uint64_t s_S_cmp[2], s_P_cmp[2], s_S_win[2], s_P_win[2], s_O_cmp[2], s_O_win[2];
+            const uint64_t p_elem_b = use_fp8_pv ? 1ull : 2ull;
             for (int b = 0; b < 2; ++b) {
-                s_kv_cmp[b] = sp; sp = align256(sp + uint64_t(W) * 512ull * kHeadDim * 2ull);
+                if (!use_fp8_pv) {
+                    s_kv_cmp[b] = sp; sp = align256(sp + uint64_t(W) * 512ull * kHeadDim * 2ull);
+                }
+                if (use_fp8_qk) {
+                    s_kv_cmp_f8[b] = sp; sp = align256(sp + uint64_t(W) * 512ull * kHeadDim * 1ull);
+                    s_q_f8[b]      = sp; sp = align256(sp + uint64_t(W) * kNumHeads * kHeadDim * 1ull);
+                    s_q_sc[b]      = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 4ull);
+                }
+                if (use_fp8_pv) {
+                    s_o_sc[b] = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 4ull);
+                }
                 s_S_cmp[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 512ull * 4ull);
-                s_P_cmp[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 512ull * 2ull);
+                s_P_cmp[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 512ull * p_elem_b);
                 s_S_win[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 256ull * 4ull);
-                s_P_win[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 256ull * 2ull);
+                s_P_win[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 256ull * p_elem_b);
                 s_O_cmp[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * kHeadDim * 2ull);
                 s_O_win[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * kHeadDim * 2ull);
             }
             const bool use_sram_ci = kv_.compact_cmp && (sp + uint64_t(UH) * kIdxTopK * 4ull <= rt_.sram_base() + rt_.sram_size());
             const uint64_t ci_eff = use_sram_ci ? sp : ci_h;
             if (use_sram_ci) sp = align256(sp + uint64_t(UH) * kIdxTopK * 4ull);
+            if (sp > rt_.sram_base() + rt_.sram_size()) {
+                throw std::runtime_error("dsv41: build_att_sp512_split SRAM overflow");
+            }
             const int sob_tpc[2] = {0, 1};
             const int sob_mme[2] = {2, 3};
             const int sob_ir[2]  = {4, 5};
@@ -2361,7 +2390,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
             if (use_sram_ci) {
                 const uint32_t n_ci = UH * uint32_t(kIdxTopK);
                 DirectTpcTensor t_ci[6] = {
-                    t3(s_kv_win[0], DType::BF16, kHeadDim, 256u, 1),
+                    t3(use_fp8_pv ? s_kv_win_f8[0] : s_kv_win[0], DType::BF16, kHeadDim, 256u, 1),
                     t3(kv_.cmp_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 256u, cmp_cap, 1),
                     t3(kv_.cmp_sc_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 32u, cmp_cap, 1),
                     t1(ci_h, DType::I32, n_ci),
@@ -2382,28 +2411,47 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 const uint64_t pos_sl = sc_.pos_buf + uint64_t(sl_base + sl * uint32_t(kWinSize)) * 4ull;
                 const uint32_t spkw[4] = {3u, 0u, 0u, uint32_t(kWinSize) | (linear_win ? (1u << 16) : 0u)};
                 const uint32_t spkw_v2[5] = {3u, 0u, 0u, uint32_t(kWinSize) | (linear_win ? (1u << 16) : 0u), kSlotFoldLegacy};
-                if (!linear_win && kv_.compact_win) {
-                    DirectTpcTensor t_pkw[7] = {
-                        t3(win_addr_sl, DType::U8, kHeadDim, kWinCap, 1),
-                        t3(kv_.win_sc_addr(2, 0), DType::U8, 16u, kWinCap, 1),
-                        t3(kv_.cmp_kv_addr[0], DType::U8, 256u, uint32_t(kv_.pf_cmp_cap(0)), 1),
-                        t3(kv_.cmp_kv_sc_addr[0], DType::U8, 32u, uint32_t(kv_.pf_cmp_cap(0)), 1),
-                        t2(ci_h, DType::I32, kIdxTopK, UH),
-                        t1(pos_sl, DType::I32, 1),
-                        t3(s_kv_win[sl], DType::BF16, kHeadDim, 256u, 1u),
-                    };
-                    const int tt_pkw[7] = {0, 4, -1, -1, pt_mp(11), pt_mp(15), -1};
-                    acc_win += sob.add_tpc_into(pl, k_.mme_attn_pack_kv_swa, t_pkw, spkw_v2, 256u, -1, 0u, sob_win, 24, tt_pkw);
-                } else {
-                    DirectTpcTensor t_pkw[5] = {
+                if (!use_fp8_pv) {
+                    if (!linear_win && kv_.compact_win) {
+                        DirectTpcTensor t_pkw[7] = {
+                            t3(win_addr_sl, DType::U8, kHeadDim, kWinCap, 1),
+                            t3(kv_.win_sc_addr(2, 0), DType::U8, 16u, kWinCap, 1),
+                            t3(kv_.cmp_kv_addr[0], DType::U8, 256u, uint32_t(kv_.pf_cmp_cap(0)), 1),
+                            t3(kv_.cmp_kv_sc_addr[0], DType::U8, 32u, uint32_t(kv_.pf_cmp_cap(0)), 1),
+                            t2(ci_h, DType::I32, kIdxTopK, UH),
+                            t1(pos_sl, DType::I32, 1),
+                            t3(s_kv_win[sl], DType::BF16, kHeadDim, 256u, 1u),
+                        };
+                        const int tt_pkw[7] = {0, 4, -1, -1, pt_mp(11), pt_mp(15), -1};
+                        acc_win += sob.add_tpc_into(pl, k_.mme_attn_pack_kv_swa, t_pkw, spkw_v2, 256u, -1, 0u, sob_win, 24, tt_pkw);
+                    } else {
+                        DirectTpcTensor t_pkw[5] = {
+                            t3(win_addr_sl, DType::BF16, kHeadDim, kWinCap, 1),
+                            t3(win_addr_sl, DType::BF16, kHeadDim, kWinCap, 1),
+                            t2(ci_h, DType::I32, kIdxTopK, UH),
+                            t1(pos_sl, DType::I32, 1),
+                            t3(s_kv_win[sl], DType::BF16, kHeadDim, 256u, 1u),
+                        };
+                        const int tt_pkw[5] = {linear_win ? pt_mp(13) : 0, linear_win ? pt_mp(13) : 0, pt_mp(11), pt_mp(15), -1};
+                        acc_win += sob.add_tpc_into(pl, k_.mme_attn_pack_kv, t_pkw, spkw, 256u, -1, 0u, sob_win, 24, tt_pkw);
+                    }
+                }
+                if (use_fp8_qk) {
+                    DirectTpcTensor t_pkw8[9] = {
                         t3(win_addr_sl, DType::BF16, kHeadDim, kWinCap, 1),
-                        t3(win_addr_sl, DType::BF16, kHeadDim, kWinCap, 1),
-                        t2(ci_h, DType::I32, kIdxTopK, UH),
+                        t3(kv_.cmp_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 256u, cmp_cap, 1),
+                        t3(kv_.cmp_sc_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 32u, cmp_cap, 1),
+                        t2(ci_eff, DType::I32, kIdxTopK, UH),
                         t1(pos_sl, DType::I32, 1),
-                        t3(s_kv_win[sl], DType::BF16, kHeadDim, 256u, 1u),
+                        t3(q_h, DType::BF16, kHeadDim, kNumHeads, W),
+                        t3(s_kv_win_f8[sl], DType::U8, kHeadDim, 256u, 1u),
+                        t3(s_q_f8[0], DType::U8, kHeadDim, kNumHeads, W),
+                        t3(s_q_sc[0], DType::F32, 4u, 16u, W),
                     };
-                    const int tt_pkw[5] = {linear_win ? pt_mp(13) : 0, linear_win ? pt_mp(13) : 0, pt_mp(11), pt_mp(15), -1};
-                    acc_win += sob.add_tpc_into(pl, k_.mme_attn_pack_kv, t_pkw, spkw, 256u, -1, 0u, sob_win, 24, tt_pkw);
+                    const uint32_t spkw8[3] = {0u, uint32_t(kWinSize) | (1u << 16), 0u};
+                    const int tt_pkw8[9] = {pt_mp(13), -1, -1, use_sram_ci ? -1 : pt_mp(11), pt_mp(15), -1, -1, -1, -1};
+                    acc_win += sob.add_tpc_into(pl, k_.mme_attn_pack_kv_f8, t_pkw8, spkw8, 256u, -1, 0u, sob_win, 24,
+                                                multi_p ? std::span<const int>(tt_pkw8) : std::span<const int>{});
                 }
             }
 
@@ -2415,33 +2463,59 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 const uint32_t spk[4] = {4u + t_base, 3u /*sparse-only N_kv=512*/, uint32_t(ratio), uint32_t(kWinSize)};
                 const uint32_t spk_v2[5] = {4u + t_base, 3u /*sparse-only N_kv=512*/, uint32_t(ratio), uint32_t(kWinSize),
                                             kSlotFoldLegacy};
-                if (kv_.compact_cmp) {
-                    DirectTpcTensor t_pk[6] = {
-                        t3(s_kv_win[0], DType::BF16, kHeadDim, 256u, 1),
+                bool waited = false;
+                if (!use_fp8_pv) {
+                    if (kv_.compact_cmp) {
+                        DirectTpcTensor t_pk[6] = {
+                            t3(s_kv_win[0], DType::BF16, kHeadDim, 256u, 1),
+                            t3(kv_.cmp_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 256u, cmp_cap, 1),
+                            t3(kv_.cmp_sc_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 32u, cmp_cap, 1),
+                            t2(ci_eff, DType::I32, kIdxTopK, UH),
+                            t1(pos_h, DType::I32, 1),
+                            t3(s_kv_cmp[b], DType::BF16, kHeadDim, 512u, W),
+                        };
+                        const int tt_pk[6] = {-1, 1, 3, use_sram_ci ? -1 : pt_mp(11), pt_mp(12), -1};
+                        acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_pack_kv_f4, t_pk, spk_v2, 512u * W, wsob, wcred, sob_tpc[b], 24, tt_pk, {}, f_buf);
+                    } else {
+                        DirectTpcTensor t_pk[5] = {
+                            t3(s_kv_win[0], DType::BF16, kHeadDim, 256u, 1),
+                            t3(kv_.cmp_addr((ratio == 2) ? 0 : 3, 0), DType::BF16, kHeadDim, cmp_cap, 1),
+                            t2(ci_h, DType::I32, kIdxTopK, UH),
+                            t1(pos_h, DType::I32, 1),
+                            t3(s_kv_cmp[b], DType::BF16, kHeadDim, 512u, W),
+                        };
+                        const int tt_pk[5] = {-1, 1, pt_mp(11), pt_mp(12), -1};
+                        acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_pack_kv, t_pk, spk, 512u * W, wsob, wcred, sob_tpc[b], 24, tt_pk, {}, f_buf);
+                    }
+                    waited = true;
+                }
+                if (use_fp8_qk) {
+                    DirectTpcTensor t_pk8[9] = {
+                        t3(my_win_base, DType::BF16, kHeadDim, kWinCap, 1),
                         t3(kv_.cmp_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 256u, cmp_cap, 1),
                         t3(kv_.cmp_sc_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 32u, cmp_cap, 1),
                         t2(ci_eff, DType::I32, kIdxTopK, UH),
                         t1(pos_h, DType::I32, 1),
-                        t3(s_kv_cmp[b], DType::BF16, kHeadDim, 512u, W),
+                        t3(q_h + uint64_t(t_base) * kNumHeads * kHeadDim * 2ull, DType::BF16, kHeadDim, kNumHeads, W),
+                        t3(s_kv_cmp_f8[b], DType::U8, kHeadDim, 512u, W),
+                        t3(s_q_f8[b], DType::U8, kHeadDim, kNumHeads, W),
+                        t3(s_q_sc[b], DType::F32, 4u, 16u, W),
                     };
-                    const int tt_pk[6] = {-1, 1, 3, use_sram_ci ? -1 : pt_mp(11), pt_mp(12), -1};
-                    acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_pack_kv_f4, t_pk, spk_v2, 512u * W, wsob, wcred, sob_tpc[b], 24, tt_pk, {}, f_buf);
-                } else {
-                    DirectTpcTensor t_pk[5] = {
-                        t3(s_kv_win[0], DType::BF16, kHeadDim, 256u, 1),
-                        t3(kv_.cmp_addr((ratio == 2) ? 0 : 3, 0), DType::BF16, kHeadDim, cmp_cap, 1),
-                        t2(ci_h, DType::I32, kIdxTopK, UH),
-                        t1(pos_h, DType::I32, 1),
-                        t3(s_kv_cmp[b], DType::BF16, kHeadDim, 512u, W),
-                    };
-                    const int tt_pk[5] = {-1, 1, pt_mp(11), pt_mp(12), -1};
-                    acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_pack_kv, t_pk, spk, 512u * W, wsob, wcred, sob_tpc[b], 24, tt_pk, {}, f_buf);
+                    const uint32_t spk8[3] = {1u, t_base, 0u};
+                    const int tt_pk8[9] = {-1, 1, 3, use_sram_ci ? -1 : pt_mp(11), pt_mp(12), pt_mp(10), -1, -1, -1};
+                    acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_pack_kv_f8, t_pk8, spk8, 512u * W,
+                                                   waited ? -1 : wsob, waited ? 0u : wcred, sob_tpc[b], 24, tt_pk8, {}, f_buf);
                 }
             };
             const MmeTemplate* bg_qk = nullptr;
             const MmeTemplate* bg_pv = nullptr;
             uint32_t bg_B = 1u;
-            if (use_pf_attn_bgemm_) {
+            if (use_fp8_qk) {
+                bg_qk = (W == 32u) ? &mme_p_att_qk_f8_b32_ : &mme_p_att_qk_f8_b16_;
+                bg_pv = use_fp8_pv ? ((W == 32u) ? &mme_p_att_pv_f8_b32_ : &mme_p_att_pv_f8_b16_)
+                                   : &mme_p_att_bgemm_pv_16_64_512_;
+                bg_B = W;
+            } else if (use_pf_attn_bgemm_) {
                 if (mme_p_att_bgemm_qk_16_64_512_.signal_count > 0 && mme_p_att_bgemm_pv_16_64_512_.signal_count > 0) {
                     bg_qk = &mme_p_att_bgemm_qk_16_64_512_;
                     bg_pv = &mme_p_att_bgemm_pv_16_64_512_;
@@ -2459,98 +2533,168 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
             auto emit_qk = [&](uint32_t w) {
                 const uint32_t b = w & 1u;
                 const int f_buf = (b == 0u) ? 3 : 2;
-                const uint32_t sl = w >> 3;
                 const uint32_t t_base = w * W;
-                const std::array<int, 4> pt_qk = {pt_mp(10), -1, -1, -1};
-                for (uint32_t k = 0; k < 2u; ++k) {
-                    pl.add_mme(mme_p_att_qk_512_256_,
-                               q_h + uint64_t(t_base + k * 8u) * kNumHeads * kHeadDim * 2ull,
-                               s_kv_win[sl],
-                               s_S_win[b] + uint64_t(k) * 512ull * 256ull * 4ull,
-                               0, (k == 0) ? sob_tpc[b] : -1, (k == 0) ? acc_tpc[b] : 0u, sob_mme[b],
-                               pt_qk, f_buf);
-                }
-                if (bg_qk) {
-                    const uint32_t n_bg = W / bg_B;
-                    for (uint32_t g = 0; g < n_bg; ++g) {
-                        pl.add_mme(*bg_qk,
-                                   q_h + uint64_t(t_base + g * bg_B) * kNumHeads * kHeadDim * 2ull,
-                                   s_kv_cmp[b] + uint64_t(g * bg_B) * 512ull * kHeadDim * 2ull,
-                                   s_S_cmp[b] + uint64_t(g * bg_B) * kNumHeads * 512ull * 4ull,
-                                   0, -1, 0u, sob_mme[b], pt_qk, f_buf);
+                const uint32_t sl = t_base >> 7;
+                const uint32_t n_win_calls = W / 8u;
+                if (use_fp8_qk) {
+                    for (uint32_t k = 0; k < n_win_calls; ++k) {
+                        pl.add_mme(mme_p_att_qk_f8_win_,
+                                   s_q_f8[b] + uint64_t(k) * 512ull * kHeadDim * 1ull,
+                                   s_kv_win_f8[sl],
+                                   s_S_win[b] + uint64_t(k) * 512ull * 256ull * 4ull,
+                                   0, (k == 0) ? sob_tpc[b] : -1, (k == 0) ? acc_tpc[b] : 0u, sob_mme[b],
+                                   {-1, -1, -1, -1}, f_buf);
                     }
-                    acc_mme[b] += 2u * mme_p_att_qk_512_256_.signal_count + n_bg * bg_qk->signal_count;
+                    pl.add_mme(*bg_qk, s_q_f8[b], s_kv_cmp_f8[b], s_S_cmp[b],
+                               0, -1, 0u, sob_mme[b], {-1, -1, -1, -1}, f_buf);
+                    acc_mme[b] += n_win_calls * mme_p_att_qk_f8_win_.signal_count + bg_qk->signal_count;
                 } else {
-                    for (uint32_t g = 0; g < W; ++g) {
-                        pl.add_mme(mme_att_qk_64_512_,
-                                   q_h + uint64_t(t_base + g) * kNumHeads * kHeadDim * 2ull,
-                                   s_kv_cmp[b] + uint64_t(g) * 512ull * kHeadDim * 2ull,
-                                   s_S_cmp[b] + uint64_t(g) * kNumHeads * 512ull * 4ull,
-                                   0, -1, 0u, sob_mme[b], pt_qk, f_buf);
+                    const std::array<int, 4> pt_qk = {pt_mp(10), -1, -1, -1};
+                    for (uint32_t k = 0; k < n_win_calls; ++k) {
+                        pl.add_mme(mme_p_att_qk_512_256_,
+                                   q_h + uint64_t(t_base + k * 8u) * kNumHeads * kHeadDim * 2ull,
+                                   s_kv_win[sl],
+                                   s_S_win[b] + uint64_t(k) * 512ull * 256ull * 4ull,
+                                   0, (k == 0) ? sob_tpc[b] : -1, (k == 0) ? acc_tpc[b] : 0u, sob_mme[b],
+                                   pt_qk, f_buf);
                     }
-                    acc_mme[b] += 2u * mme_p_att_qk_512_256_.signal_count + W * mme_att_qk_64_512_.signal_count;
+                    if (bg_qk) {
+                        const uint32_t n_bg = W / bg_B;
+                        for (uint32_t g = 0; g < n_bg; ++g) {
+                            pl.add_mme(*bg_qk,
+                                       q_h + uint64_t(t_base + g * bg_B) * kNumHeads * kHeadDim * 2ull,
+                                       s_kv_cmp[b] + uint64_t(g * bg_B) * 512ull * kHeadDim * 2ull,
+                                       s_S_cmp[b] + uint64_t(g * bg_B) * kNumHeads * 512ull * 4ull,
+                                       0, -1, 0u, sob_mme[b], pt_qk, f_buf);
+                        }
+                        acc_mme[b] += n_win_calls * mme_p_att_qk_512_256_.signal_count + n_bg * bg_qk->signal_count;
+                    } else {
+                        for (uint32_t g = 0; g < W; ++g) {
+                            pl.add_mme(mme_att_qk_64_512_,
+                                       q_h + uint64_t(t_base + g) * kNumHeads * kHeadDim * 2ull,
+                                       s_kv_cmp[b] + uint64_t(g) * 512ull * kHeadDim * 2ull,
+                                       s_S_cmp[b] + uint64_t(g) * kNumHeads * 512ull * 4ull,
+                                       0, -1, 0u, sob_mme[b], pt_qk, f_buf);
+                        }
+                        acc_mme[b] += n_win_calls * mme_p_att_qk_512_256_.signal_count + W * mme_att_qk_64_512_.signal_count;
+                    }
                 }
             };
             auto emit_sm = [&](uint32_t w) {
                 const uint32_t b = w & 1u;
                 const int f_buf = (b == 0u) ? 3 : 2;
-                const uint32_t sl = w >> 3;
-                const uint32_t t_in_sl = (h_off & uint32_t(kWinSize - 1)) + (w & 7u) * W;
+                const uint32_t t_base = w * W;
+                const uint32_t sl = t_base >> 7;
+                const uint32_t t_in_sl = (h_off & uint32_t(kWinSize - 1)) + (t_base & uint32_t(kWinSize - 1));
                 const uint64_t ci_sl = (UH < uint32_t(kWinSize))
                                            ? (sc_.c_idxs + uint64_t(sl_base) * kIdxTopK * 4ull)
                                            : (ci_eff + uint64_t(sl * uint32_t(kWinSize)) * kIdxTopK * 4ull);
                 const uint64_t pos_sl = sc_.pos_buf + uint64_t(sl_base + sl * uint32_t(kWinSize)) * 4ull;
                 const bool use_fixed_sink = (sc_.cur_attn_sink != 0);
-                DirectTpcTensor t_sm[7] = {
-                    t3(s_S_win[b], DType::F32, 256u, kNumHeads, W),
-                    t3(s_S_cmp[b], DType::F32, 512u, kNumHeads, W),
-                    t1(use_fixed_sink ? sc_.cur_attn_sink : shared_w_->addr("l2.attn.sink"), DType::F32, kNumHeads),
-                    t2(ci_sl, DType::I32, kIdxTopK, uint32_t(kWinSize)),
-                    t1(pos_sl, DType::I32, 1),
-                    t3(s_P_win[b], DType::BF16, 256u, kNumHeads, W),
-                    t3(s_P_cmp[b], DType::BF16, 512u, kNumHeads, W),
-                };
-                const uint32_t ssm[3] = {t_in_sl, uint32_t(kWinSize), f32_bits(kAttnScale)};
                 const int ci_sl_tag = (UH < uint32_t(kWinSize)) ? pt_mp(16) : (use_sram_ci ? -1 : pt_mp(11));
-                const int tt_sm[7] = {-1, -1, use_fixed_sink ? -1 : 2, ci_sl_tag, pt_mp(15), -1, -1};
                 const bool need_srf_sm = (ratio == 1) || (multi_p && UH < uint32_t(kWinSize));
-                const int st_sm[3] = {(multi_p && UH < uint32_t(kWinSize)) ? (30 + int(w)) : -1,
-                                      (ratio == 1) ? 0 : -1, -1};
-                acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_softmax_split, t_sm, ssm, (uint32_t(kNumHeads) >> 2) * W,
-                                               sob_mme[b], acc_mme[b], sob_tpc[b], 24, tt_sm,
-                                               need_srf_sm ? std::span<const int>(st_sm) : std::span<const int>{}, f_buf);
+                if (use_fp8_pv) {
+                    DirectTpcTensor t_sm[9] = {
+                        t3(s_S_win[b], DType::F32, 256u, kNumHeads, W),
+                        t3(s_S_cmp[b], DType::F32, 512u, kNumHeads, W),
+                        t1(use_fixed_sink ? sc_.cur_attn_sink : shared_w_->addr("l2.attn.sink"), DType::F32, kNumHeads),
+                        t2(ci_sl, DType::I32, kIdxTopK, uint32_t(kWinSize)),
+                        t1(pos_sl, DType::I32, 1),
+                        t3(s_q_sc[b], DType::F32, 4u, 16u, W),
+                        t3(s_P_win[b], DType::U8, 256u, kNumHeads, W),
+                        t3(s_P_cmp[b], DType::U8, 512u, kNumHeads, W),
+                        t3(s_o_sc[b], DType::F32, 4u, 16u, W),
+                    };
+                    const uint32_t ssm[3] = {t_in_sl, uint32_t(kWinSize), f32_bits(kAttnScale)};
+                    const int tt_sm[9] = {-1, -1, use_fixed_sink ? -1 : 2, ci_sl_tag, pt_mp(15), -1, -1, -1, -1};
+                    const int st_sm[3] = {(multi_p && UH < uint32_t(kWinSize)) ? (30 + int(w)) : -1,
+                                          (ratio == 1) ? 0 : -1, -1};
+                    acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_softmax_split_f8, t_sm, ssm, (uint32_t(kNumHeads) >> 2) * W,
+                                                   sob_mme[b], acc_mme[b], sob_tpc[b], 24, tt_sm,
+                                                   need_srf_sm ? std::span<const int>(st_sm) : std::span<const int>{}, f_buf);
+                } else if (use_fp8_qk) {
+                    DirectTpcTensor t_sm[8] = {
+                        t3(s_S_win[b], DType::F32, 256u, kNumHeads, W),
+                        t3(s_S_cmp[b], DType::F32, 512u, kNumHeads, W),
+                        t1(use_fixed_sink ? sc_.cur_attn_sink : shared_w_->addr("l2.attn.sink"), DType::F32, kNumHeads),
+                        t2(ci_sl, DType::I32, kIdxTopK, uint32_t(kWinSize)),
+                        t1(pos_sl, DType::I32, 1),
+                        t3(s_q_sc[b], DType::F32, 4u, 16u, W),
+                        t3(s_P_win[b], DType::BF16, 256u, kNumHeads, W),
+                        t3(s_P_cmp[b], DType::BF16, 512u, kNumHeads, W),
+                    };
+                    const uint32_t ssm[3] = {t_in_sl, uint32_t(kWinSize), f32_bits(kAttnScale)};
+                    const int tt_sm[8] = {-1, -1, use_fixed_sink ? -1 : 2, ci_sl_tag, pt_mp(15), -1, -1, -1};
+                    const int st_sm[3] = {(multi_p && UH < uint32_t(kWinSize)) ? (30 + int(w)) : -1,
+                                          (ratio == 1) ? 0 : -1, -1};
+                    acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_softmax_split_qsc, t_sm, ssm, uint32_t(kNumHeads) * W,
+                                                   sob_mme[b], acc_mme[b], sob_tpc[b], 24, tt_sm,
+                                                   need_srf_sm ? std::span<const int>(st_sm) : std::span<const int>{}, f_buf);
+                } else {
+                    DirectTpcTensor t_sm[7] = {
+                        t3(s_S_win[b], DType::F32, 256u, kNumHeads, W),
+                        t3(s_S_cmp[b], DType::F32, 512u, kNumHeads, W),
+                        t1(use_fixed_sink ? sc_.cur_attn_sink : shared_w_->addr("l2.attn.sink"), DType::F32, kNumHeads),
+                        t2(ci_sl, DType::I32, kIdxTopK, uint32_t(kWinSize)),
+                        t1(pos_sl, DType::I32, 1),
+                        t3(s_P_win[b], DType::BF16, 256u, kNumHeads, W),
+                        t3(s_P_cmp[b], DType::BF16, 512u, kNumHeads, W),
+                    };
+                    const uint32_t ssm[3] = {t_in_sl, uint32_t(kWinSize), f32_bits(kAttnScale)};
+                    const int tt_sm[7] = {-1, -1, use_fixed_sink ? -1 : 2, ci_sl_tag, pt_mp(15), -1, -1};
+                    const int st_sm[3] = {(multi_p && UH < uint32_t(kWinSize)) ? (30 + int(w)) : -1,
+                                          (ratio == 1) ? 0 : -1, -1};
+                    acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_softmax_split, t_sm, ssm, (uint32_t(kNumHeads) >> 2) * W,
+                                                   sob_mme[b], acc_mme[b], sob_tpc[b], 24, tt_sm,
+                                                   need_srf_sm ? std::span<const int>(st_sm) : std::span<const int>{}, f_buf);
+                }
             };
             auto emit_pv = [&](uint32_t w) {
                 const uint32_t b = w & 1u;
                 const int f_buf = (b == 0u) ? 3 : 2;
-                const uint32_t sl = w >> 3;
-                for (uint32_t k = 0; k < 2u; ++k) {
-                    pl.add_mme(mme_p_att_pv_512_256_,
-                               s_P_win[b] + uint64_t(k) * 512ull * 256ull * 2ull,
-                               s_kv_win[sl],
-                               s_O_win[b] + uint64_t(k) * 512ull * kHeadDim * 2ull,
-                               0, (k == 0) ? sob_tpc[b] : -1, (k == 0) ? acc_tpc[b] : 0u, sob_mme[b],
-                               {-1, -1, -1, -1}, f_buf);
-                }
-                if (bg_pv) {
-                    const uint32_t n_bg = W / bg_B;
-                    for (uint32_t g = 0; g < n_bg; ++g) {
-                        pl.add_mme(*bg_pv,
-                                   s_P_cmp[b] + uint64_t(g * bg_B) * kNumHeads * 512ull * 2ull,
-                                   s_kv_cmp[b] + uint64_t(g * bg_B) * 512ull * kHeadDim * 2ull,
-                                   s_O_cmp[b] + uint64_t(g * bg_B) * kNumHeads * kHeadDim * 2ull,
-                                   0, -1, 0u, sob_mme[b], {-1, -1, -1, -1}, f_buf);
+                const uint32_t sl = (w * W) >> 7;
+                const uint32_t n_win_calls = W / 8u;
+                if (use_fp8_pv) {
+                    for (uint32_t k = 0; k < n_win_calls; ++k) {
+                        pl.add_mme(mme_p_att_pv_f8_win_,
+                                   s_P_win[b] + uint64_t(k) * 512ull * 256ull * 1ull,
+                                   s_kv_win_f8[sl],
+                                   s_O_win[b] + uint64_t(k) * 512ull * kHeadDim * 2ull,
+                                   0, (k == 0) ? sob_tpc[b] : -1, (k == 0) ? acc_tpc[b] : 0u, sob_mme[b],
+                                   {-1, -1, -1, -1}, f_buf);
                     }
-                    acc_mme[b] += 2u * mme_p_att_pv_512_256_.signal_count + n_bg * bg_pv->signal_count;
+                    pl.add_mme(*bg_pv, s_P_cmp[b], s_kv_cmp_f8[b], s_O_cmp[b],
+                               0, -1, 0u, sob_mme[b], {-1, -1, -1, -1}, f_buf);
+                    acc_mme[b] += n_win_calls * mme_p_att_pv_f8_win_.signal_count + bg_pv->signal_count;
                 } else {
-                    for (uint32_t g = 0; g < W; ++g) {
-                        pl.add_mme(mme_att_pv_64_512_,
-                                   s_P_cmp[b] + uint64_t(g) * kNumHeads * 512ull * 2ull,
-                                   s_kv_cmp[b] + uint64_t(g) * 512ull * kHeadDim * 2ull,
-                                   s_O_cmp[b] + uint64_t(g) * kNumHeads * kHeadDim * 2ull,
-                                   0, -1, 0u, sob_mme[b], {-1, -1, -1, -1}, f_buf);
+                    for (uint32_t k = 0; k < n_win_calls; ++k) {
+                        pl.add_mme(mme_p_att_pv_512_256_,
+                                   s_P_win[b] + uint64_t(k) * 512ull * 256ull * 2ull,
+                                   s_kv_win[sl],
+                                   s_O_win[b] + uint64_t(k) * 512ull * kHeadDim * 2ull,
+                                   0, (k == 0) ? sob_tpc[b] : -1, (k == 0) ? acc_tpc[b] : 0u, sob_mme[b],
+                                   {-1, -1, -1, -1}, f_buf);
                     }
-                    acc_mme[b] += 2u * mme_p_att_pv_512_256_.signal_count + W * mme_att_pv_64_512_.signal_count;
+                    if (bg_pv) {
+                        const uint32_t n_bg = W / bg_B;
+                        for (uint32_t g = 0; g < n_bg; ++g) {
+                            pl.add_mme(*bg_pv,
+                                       s_P_cmp[b] + uint64_t(g * bg_B) * kNumHeads * 512ull * 2ull,
+                                       s_kv_cmp[b] + uint64_t(g * bg_B) * 512ull * kHeadDim * 2ull,
+                                       s_O_cmp[b] + uint64_t(g * bg_B) * kNumHeads * kHeadDim * 2ull,
+                                       0, -1, 0u, sob_mme[b], {-1, -1, -1, -1}, f_buf);
+                        }
+                        acc_mme[b] += n_win_calls * mme_p_att_pv_512_256_.signal_count + n_bg * bg_pv->signal_count;
+                    } else {
+                        for (uint32_t g = 0; g < W; ++g) {
+                            pl.add_mme(mme_att_pv_64_512_,
+                                       s_P_cmp[b] + uint64_t(g) * kNumHeads * 512ull * 2ull,
+                                       s_kv_cmp[b] + uint64_t(g) * 512ull * kHeadDim * 2ull,
+                                       s_O_cmp[b] + uint64_t(g) * kNumHeads * kHeadDim * 2ull,
+                                       0, -1, 0u, sob_mme[b], {-1, -1, -1, -1}, f_buf);
+                        }
+                        acc_mme[b] += n_win_calls * mme_p_att_pv_512_256_.signal_count + W * mme_att_pv_64_512_.signal_count;
+                    }
                 }
             };
             auto emit_ir = [&](uint32_t w, bool is_final) {
@@ -2560,7 +2704,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 const int ssob = is_final ? -1 : sob_ir[b];
                 uint32_t cr = 0u;
                 if (fuse_pf_o_f8) {
-                    DirectTpcTensor t_ir[7] = {
+                    DirectTpcTensor t_ir[8] = {
                         t3(s_O_cmp[b], DType::BF16, kHeadDim, kNumHeads, W),
                         t3(s_O_win[b], DType::BF16, kHeadDim, kNumHeads, W),
                         rope_tensor(cos_cmp, rope_, 0x3f800000u),
@@ -2568,14 +2712,34 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         t1(pos_h + uint64_t(t_base) * 4ull, DType::I32, W),
                         t3(sc_.act_f8, DType::U8, 4096u, hm_att * UT, kOGroups),
                         t3(sc_.dense_x_scale, DType::F32, 64u, UT, kOGroups),
+                        use_fp8_pv ? t3(s_o_sc[b], DType::F32, 4u, 16u, W)
+                                   : t3(sc_.dense_x_scale, DType::F32, 1u, 1u, 1u),
                     };
                     const uint32_t sir[3] = {UT, h_off + t_base, pf_woa_hilo ? 1u : 0u};
-                    const int tt_ir[7] = {-1, -1, -1, -1, pt_mp(12), -1, -1};
+                    const int tt_ir[8] = {-1, -1, -1, -1, pt_mp(12), -1, -1, -1};
                     const int st_ir[3] = {-1, pt_mp(10 + int(w)), -1};
                     cr = sob.add_tpc_into(pl, k_.o_invrope_add_f8, t_ir, sir, uint32_t(kOGroups) * W,
                                           sob_mme[b], acc_mme[b], ssob, 24,
                                           multi_p ? std::span<const int>(tt_ir) : std::span<const int>{},
                                           multi_p ? std::span<const int>(st_ir) : std::span<const int>{}, f_buf);
+                } else if (use_fp8_pv) {
+                    DirectTpcTensor t_ogrp = t3(sc_.o_grp + uint64_t(h_off + t_base) * 4096ull * 2ull, DType::BF16, 4096, W, kOGroups);
+                    t_ogrp.strides[0] = 1;
+                    t_ogrp.strides[1] = 4096;
+                    t_ogrp.strides[2] = UT * 4096u;
+                    DirectTpcTensor t_ir[7] = {
+                        t3(s_O_cmp[b], DType::BF16, kHeadDim, kNumHeads, W),
+                        t3(s_O_win[b], DType::BF16, kHeadDim, kNumHeads, W),
+                        rope_tensor(cos_cmp, rope_, 0x3f800000u),
+                        rope_tensor(sin_cmp, rope_),
+                        t1(pos_h + uint64_t(t_base) * 4ull, DType::I32, W),
+                        t3(s_o_sc[b], DType::F32, 4u, 16u, W),
+                        t_ogrp,
+                    };
+                    const int tt_ir[7] = {-1, -1, -1, -1, pt_mp(12), -1, pt_mp(14)};
+                    cr = sob.add_tpc_into(pl, k_.o_invrope_add_tr_sc, t_ir, {}, uint32_t(kNumHeads) * W,
+                                          sob_mme[b], acc_mme[b], ssob, 24,
+                                          multi_p ? std::span<const int>(tt_ir) : std::span<const int>{}, {}, f_buf);
                 } else {
                     DirectTpcTensor t_ogrp = t3(sc_.o_grp + uint64_t(h_off + t_base) * 4096ull * 2ull, DType::BF16, 4096, W, kOGroups);
                     t_ogrp.strides[0] = 1;
@@ -2650,6 +2814,9 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
             const uint32_t plan_uh = safe_hk_uh(base_uh, 2);
             pf.n_sp640_plans = int(UT / plan_uh);
             pf.sp640_plan_uh = int(plan_uh);
+            pf.sp640_wave_w = (can_split_attn && pf_attn_fp8_ >= 2 && linear_win && kv_.compact_cmp &&
+                               mme_p_att_pv_f8_b32_.signal_count > 0 && plan_uh >= 64u && (plan_uh % 64u) == 0u)
+                                  ? 32u : 16u;
             // Phase 4B W1.3 (#2A / Blueprint C-1): Merge pf2048(8->1) & pf1024(4->1) on 4c to save 10.5 MiB;
             // Phase 9B W9B.1: Keep dedicated p=0..n-1 on 8c for pf512 (2) and pf1024 (4, +3 MiB << 85 MiB cap) -> 0 host syncs!
             const bool ded_sp640 = (pf.n_sp640_plans == 2) ||
@@ -2667,6 +2834,9 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
             const uint32_t plan_uh = std::min(safe_hk_uh(uint32_t(kWinSize), 2), safe_hk_uh(uint32_t(kWinSize), 1));
             pf.n_sp640_plans = int(UT / plan_uh);
             pf.sp640_plan_uh = int(plan_uh);
+            pf.sp640_wave_w = (can_split_attn && pf_attn_fp8_ >= 2 && linear_win && kv_.compact_cmp &&
+                               mme_p_att_pv_f8_b32_.signal_count > 0 && plan_uh >= 64u && (plan_uh % 64u) == 0u)
+                                  ? 32u : 16u;
             pf.att_sp640_r2 = build_att_sparse(2, 0u, plan_uh, pf.n_sp640_plans > 1);
             log_pf_cp("11_sp640_r2");
             pf.att_sp640_r1 = build_att_sparse(1, 0u, plan_uh, pf.n_sp640_plans > 1);

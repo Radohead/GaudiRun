@@ -1,6 +1,7 @@
 // DSV4.1f Prefill 1-Token-Per-Workitem Indexer Top-K Phase 2 (100% Vector-Gather Streaming seg>0 Emit!).
-// 100% hardware-coherent handoff from pf1 (0 same-kernel st_tnsr -> ld_g, 0 scalar s_f32_ld_g, 0 VLM spills!).
-// Early-returns in 10 cycles when !stream_mode || is_first_seg.
+// W2b V1-3b: 64-lane SIMD Butterfly Left-Pack + arbitrary-offset shift-append (COMPACT64_PAIR + APPEND_COMPACTED_OUTVLM)
+// eliminates the 511-iter scalar bcast_lane64 bottleneck whenever rev_mode S emits >=1 winner (out_k % 64 != 0)!
+// 100% hardware-coherent handoff from pf1, 0 same-kernel st_tnsr -> ld_g, 0 VLM spill regression, 100% bit-exact!
 //
 // Tensors (identical binding to pf0/pf1):
 //   0: scores          f32 [isc_stride, T]   (read via 64-lane vector load for n_sw == -3/-1)
@@ -18,13 +19,81 @@
 #include "g2m_math_gaudi2.h"
 
 __local__ float64 out_vlm_f[8];  // 2,048 B VLM
-__local__ int64   out_vlm_i[8];  // 2,048 B VLM (total VLM = 4 KiB << 80 KiB -> 0 spills!)
+__local__ int64   out_vlm_i[8];  // 2,048 B VLM (total VLM = 4 KiB << 80 KiB!)
 __local__ unsigned int p0_slm[64]; // 256 B SLM (mode-6 n_sw==-3 >512 overflow chunk exact p0 fallback)
 
 static inline int chunk24_sc_base(int ci) {
     const int t8 = (ci * 43) >> 7;  // exact floor(ci / 3) for ci in 0..23
     const int sb = ci - t8 * 3;
     return (t8 << 13) + ((sb == 0) ? 0 : ((sb == 1) ? 2816 : 5504));
+}
+
+static inline int g2m_popcnt32(unsigned int x) {
+    x = x - ((x >> 1) & 0x55555555u);
+    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+    x = (x + (x >> 4)) & 0x0f0f0f0fu;
+    x = x + (x >> 8);
+    x = x + (x >> 16);
+    return (int)(x & 0x3fu);
+}
+
+// 0-multiply, 0-%D-register 64-lane intra-group rotation shuffle mask using 1-byte lane ID!
+static inline uchar256 g2m_shuf8_rot_u8(uchar256 l1b, unsigned char add8) {
+    return ((((l1b >> (unsigned char)2) + add8) & (unsigned char)7) | (l1b & (unsigned char)0x20) | (unsigned char)0x80);
+}
+
+static inline int64 pull_plus_16_raw(int64 x) {
+    return v_i32_mov_dual_group_all_b(x, 0xffffffff, 1, 2, 3, 3, MkWrA(3, 3, 3, 3), 0);
+}
+
+static inline int64 pull_minus_16_raw(int64 x) {
+    return v_i32_mov_dual_group_all_b(x, 0xffffffff, 0, 0, 1, 2, MkWrA(3, 3, 3, 3), 0);
+}
+
+static inline int64 pull_plus_8_raw(int64 x, int64 l16_i, int swap_g) {
+    const int64 sw = v_i32_mov_group_b(x, 0xffffffff, swap_g, x);
+    const int64 sw_n = v_i32_mov_dual_group_all_b(sw, 0xffffffff, 1, 2, 3, 3, MkWrA(3, 3, 3, 3), 0);
+    return v_i32_sel_less_i32_b(l16_i, 8, sw, sw_n);
+}
+
+static inline int64 pull_minus_8_raw(int64 x, int64 l16_i, int swap_g) {
+    const int64 sw = v_i32_mov_group_b(x, 0xffffffff, swap_g, x);
+    const int64 sw_p = v_i32_mov_dual_group_all_b(sw, 0xffffffff, 0, 0, 1, 2, MkWrA(3, 3, 3, 3), 0);
+    return v_i32_sel_geq_i32_b(l16_i, 8, sw, sw_p);
+}
+
+static inline int64 pull_plus_small_raw(int64 x, uchar256 sh_p, int64 l16_i, int64 l8_i, int swap_g, int lim8) {
+    const int64 x8 = pull_plus_8_raw(x, l16_i, swap_g);
+    const int64 a = v_i32_shuffle_b(x, sh_p, 0, x);
+    const int64 b = v_i32_shuffle_b(x8, sh_p, 0, x8);
+    return v_i32_sel_less_i32_b(l8_i, lim8, a, b);
+}
+
+static inline int64 pull_minus_small_raw(int64 x, uchar256 sh_m, int64 l16_i, int64 l8_i, int swap_g, int d) {
+    const int64 x8 = pull_minus_8_raw(x, l16_i, swap_g);
+    const int64 a = v_i32_shuffle_b(x, sh_m, 0, x);
+    const int64 b = v_i32_shuffle_b(x8, sh_m, 0, x8);
+    return v_i32_sel_geq_i32_b(l8_i, d, a, b);
+}
+
+static inline int64 shift_right_k64(int64 x, int k, int64 lane_id, uchar256 l1b, int64 l16_i, int64 l8_i, int swap_g) {
+    if (k & 1)  x = v_i32_sel_geq_i32_b(lane_id, 1,  pull_minus_small_raw(x, g2m_shuf8_rot_u8(l1b, 7), l16_i, l8_i, swap_g, 1), 0);
+    if (k & 2)  x = v_i32_sel_geq_i32_b(lane_id, 2,  pull_minus_small_raw(x, g2m_shuf8_rot_u8(l1b, 6), l16_i, l8_i, swap_g, 2), 0);
+    if (k & 4)  x = v_i32_sel_geq_i32_b(lane_id, 4,  pull_minus_small_raw(x, g2m_shuf8_rot_u8(l1b, 4), l16_i, l8_i, swap_g, 4), 0);
+    if (k & 8)  x = v_i32_sel_geq_i32_b(lane_id, 8,  pull_minus_8_raw(x, l16_i, swap_g), 0);
+    if (k & 16) x = v_i32_sel_geq_i32_b(lane_id, 16, pull_minus_16_raw(x), 0);
+    if (k & 32) x = v_i32_sel_geq_i32_b(lane_id, 32, v_i32_mov_dual_group_all_b(x, 0xffffffff, 0, 0, 0, 1, MkWrA(3, 3, 3, 3), 0), 0);
+    return x;
+}
+
+static inline int64 shift_left_k64(int64 x, int k, int64 lane_id, uchar256 l1b, int64 l16_i, int64 l8_i, int swap_g) {
+    if (k & 1)  x = v_i32_sel_less_i32_b(lane_id, 63, pull_plus_small_raw(x, g2m_shuf8_rot_u8(l1b, 1), l16_i, l8_i, swap_g, 7), 0);
+    if (k & 2)  x = v_i32_sel_less_i32_b(lane_id, 62, pull_plus_small_raw(x, g2m_shuf8_rot_u8(l1b, 2), l16_i, l8_i, swap_g, 6), 0);
+    if (k & 4)  x = v_i32_sel_less_i32_b(lane_id, 60, pull_plus_small_raw(x, g2m_shuf8_rot_u8(l1b, 4), l16_i, l8_i, swap_g, 4), 0);
+    if (k & 8)  x = v_i32_sel_less_i32_b(lane_id, 56, pull_plus_8_raw(x, l16_i, swap_g), 0);
+    if (k & 16) x = v_i32_sel_less_i32_b(lane_id, 48, pull_plus_16_raw(x), 0);
+    if (k & 32) x = v_i32_sel_less_i32_b(lane_id, 32, v_i32_mov_dual_group_all_b(x, 0xffffffff, 2, 3, 2, 3, MkWrA(3, 3, 3, 3), 0), 0);
+    return x;
 }
 
 static inline float64 bcast_lane64_f32(float64 v, float64 v_sw, int lane64) {
@@ -41,6 +110,164 @@ static inline float64 bcast_lane64_f32(float64 v, float64 v_sw, int lane64) {
 static inline int64 bcast_lane64_i32(int64 v, int64 v_sw, int lane64) {
     return as_int64(bcast_lane64_f32(as_float64(v), as_float64(v_sw), lane64));
 }
+
+#define SELECT_TIES_MASK64(GT0, GT1, EQ0, EQ1, TIES, M0, M1) do { \
+    unsigned int te0_ = 0u, te1_ = 0u; \
+    if ((TIES) > 0 && ((EQ0) | (EQ1)) != 0u) { \
+        if ((EQ0) != 0u) { \
+            const int c0_ = g2m_popcnt32((EQ0)); \
+            if ((TIES) >= c0_) { te0_ = (EQ0); (TIES) -= c0_; } \
+            else { \
+                unsigned int e_ = (EQ0); \
+                while ((TIES) > 0 && e_ != 0u) { \
+                    const unsigned int b_ = e_ & (0u - e_); \
+                    te0_ |= b_; e_ ^= b_; --(TIES); \
+                } \
+            } \
+        } \
+        if ((TIES) > 0 && (EQ1) != 0u) { \
+            const int c1_ = g2m_popcnt32((EQ1)); \
+            if ((TIES) >= c1_) { te1_ = (EQ1); (TIES) -= c1_; } \
+            else { \
+                unsigned int e_ = (EQ1); \
+                while ((TIES) > 0 && e_ != 0u) { \
+                    const unsigned int b_ = e_ & (0u - e_); \
+                    te1_ |= b_; e_ ^= b_; --(TIES); \
+                } \
+            } \
+        } \
+    } \
+    (M0) = (GT0) | te0_; \
+    (M1) = (GT1) | te1_; \
+} while (0)
+
+#define COMPACT64_PAIR(M0, M1, V_IO, I_IO) do { \
+    if (!((M0) == 0xffffffffu && (M1) == 0xffffffffu)) { \
+        const uint64 wm_ = v_u32_sel_less_i32_b(lane_id, 32, (uint64)(M0), (uint64)(M1)); \
+        const bool64 act_ = v_u32_cmp_neq_b(wm_ & bit32_u, 0u); \
+        int64 pz_ = v_i32_mov_vb((int64)0, 0, (int64)1, act_, 0); \
+        pz_ += v_i32_sel_geq_i32_b(lane_id, 1,  pull_minus_small_raw(pz_, g2m_shuf8_rot_u8(l1b, 7), l16_i, l8_i, swap_g, 1), 0); \
+        pz_ += v_i32_sel_geq_i32_b(lane_id, 2,  pull_minus_small_raw(pz_, g2m_shuf8_rot_u8(l1b, 6), l16_i, l8_i, swap_g, 2), 0); \
+        pz_ += v_i32_sel_geq_i32_b(lane_id, 4,  pull_minus_small_raw(pz_, g2m_shuf8_rot_u8(l1b, 4), l16_i, l8_i, swap_g, 4), 0); \
+        pz_ += v_i32_sel_geq_i32_b(lane_id, 8,  pull_minus_8_raw(pz_, l16_i, swap_g), 0); \
+        pz_ += v_i32_sel_geq_i32_b(lane_id, 16, pull_minus_16_raw(pz_), 0); \
+        pz_ += v_i32_sel_geq_i32_b(lane_id, 32, v_i32_mov_dual_group_all_b(pz_, 0xffffffff, 0, 0, 0, 1, MkWrA(3, 3, 3, 3), 0), 0); \
+        int64 sh_ = v_i32_mov_vb(pz_, 0, (int64)0, act_, 0); \
+        { \
+            const uchar256 sp_ = g2m_shuf8_rot_u8(l1b, 1); \
+            const int64 sr_ = v_i32_sel_less_i32_b(lane_id, 63, pull_plus_small_raw(sh_, sp_, l16_i, l8_i, swap_g, 7), 0); \
+            const bool64 mv_ = v_i32_cmp_neq_b(sr_ & 1, 0); \
+            sh_ = v_i32_mov_vb(sr_, 0, v_i32_sel_eq_i32_b(sh_ & 1, 0, sh_, 0), mv_, 0); \
+            (V_IO) = v_f32_mov_vb(as_float64(pull_plus_small_raw(as_int64((V_IO)), sp_, l16_i, l8_i, swap_g, 7)), 0, (V_IO), mv_, 0); \
+            (I_IO) = v_i32_mov_vb(pull_plus_small_raw((I_IO), sp_, l16_i, l8_i, swap_g, 7), 0, (I_IO), mv_, 0); \
+        } \
+        { \
+            const uchar256 sp_ = g2m_shuf8_rot_u8(l1b, 2); \
+            const int64 sr_ = v_i32_sel_less_i32_b(lane_id, 62, pull_plus_small_raw(sh_, sp_, l16_i, l8_i, swap_g, 6), 0); \
+            const bool64 mv_ = v_i32_cmp_neq_b(sr_ & 2, 0); \
+            sh_ = v_i32_mov_vb(sr_, 0, v_i32_sel_eq_i32_b(sh_ & 2, 0, sh_, 0), mv_, 0); \
+            (V_IO) = v_f32_mov_vb(as_float64(pull_plus_small_raw(as_int64((V_IO)), sp_, l16_i, l8_i, swap_g, 6)), 0, (V_IO), mv_, 0); \
+            (I_IO) = v_i32_mov_vb(pull_plus_small_raw((I_IO), sp_, l16_i, l8_i, swap_g, 6), 0, (I_IO), mv_, 0); \
+        } \
+        { \
+            const uchar256 sp_ = g2m_shuf8_rot_u8(l1b, 4); \
+            const int64 sr_ = v_i32_sel_less_i32_b(lane_id, 60, pull_plus_small_raw(sh_, sp_, l16_i, l8_i, swap_g, 4), 0); \
+            const bool64 mv_ = v_i32_cmp_neq_b(sr_ & 4, 0); \
+            sh_ = v_i32_mov_vb(sr_, 0, v_i32_sel_eq_i32_b(sh_ & 4, 0, sh_, 0), mv_, 0); \
+            (V_IO) = v_f32_mov_vb(as_float64(pull_plus_small_raw(as_int64((V_IO)), sp_, l16_i, l8_i, swap_g, 4)), 0, (V_IO), mv_, 0); \
+            (I_IO) = v_i32_mov_vb(pull_plus_small_raw((I_IO), sp_, l16_i, l8_i, swap_g, 4), 0, (I_IO), mv_, 0); \
+        } \
+        { \
+            const int64 sr_ = v_i32_sel_less_i32_b(lane_id, 56, pull_plus_8_raw(sh_, l16_i, swap_g), 0); \
+            const bool64 mv_ = v_i32_cmp_neq_b(sr_ & 8, 0); \
+            sh_ = v_i32_mov_vb(sr_, 0, v_i32_sel_eq_i32_b(sh_ & 8, 0, sh_, 0), mv_, 0); \
+            (V_IO) = v_f32_mov_vb(as_float64(pull_plus_8_raw(as_int64((V_IO)), l16_i, swap_g)), 0, (V_IO), mv_, 0); \
+            (I_IO) = v_i32_mov_vb(pull_plus_8_raw((I_IO), l16_i, swap_g), 0, (I_IO), mv_, 0); \
+        } \
+        { \
+            const int64 sr_ = v_i32_sel_less_i32_b(lane_id, 48, pull_plus_16_raw(sh_), 0); \
+            const bool64 mv_ = v_i32_cmp_neq_b(sr_ & 16, 0); \
+            sh_ = v_i32_mov_vb(sr_, 0, v_i32_sel_eq_i32_b(sh_ & 16, 0, sh_, 0), mv_, 0); \
+            (V_IO) = v_f32_mov_vb(as_float64(pull_plus_16_raw(as_int64((V_IO)))), 0, (V_IO), mv_, 0); \
+            (I_IO) = v_i32_mov_vb(pull_plus_16_raw((I_IO)), 0, (I_IO), mv_, 0); \
+        } \
+        { \
+            const int64 sr_ = v_i32_sel_less_i32_b(lane_id, 32, v_i32_mov_dual_group_all_b(sh_, 0xffffffff, 2, 3, 2, 3, MkWrA(3, 3, 3, 3), 0), 0); \
+            const bool64 mv_ = v_i32_cmp_neq_b(sr_ & 32, 0); \
+            (V_IO) = v_f32_mov_vb(as_float64(v_i32_mov_dual_group_all_b(as_int64((V_IO)), 0xffffffff, 2, 3, 2, 3, MkWrA(3, 3, 3, 3), 0)), 0, (V_IO), mv_, 0); \
+            (I_IO) = v_i32_mov_vb(v_i32_mov_dual_group_all_b((I_IO), 0xffffffff, 2, 3, 2, 3, MkWrA(3, 3, 3, 3), 0), 0, (I_IO), mv_, 0); \
+        } \
+    } \
+} while (0)
+
+#define APPEND_COMPACTED_OUTVLM(CV, CI, RAW_CNT, LIM, OUT_N, OB_V, OB_I) do { \
+    int cnt_ = (RAW_CNT); \
+    const int rem_lim_ = (LIM) - (OUT_N); \
+    if (cnt_ > rem_lim_) cnt_ = rem_lim_; \
+    if (cnt_ > 0) { \
+        const int sl_ = (OUT_N) & 63; \
+        const int rem_s_ = 64 - sl_; \
+        const int tk1_ = (cnt_ < rem_s_) ? cnt_ : rem_s_; \
+        const float64 rvs_ = (sl_ > 0) ? as_float64(shift_right_k64(as_int64((CV)), sl_, lane_id, l1b, l16_i, l8_i, swap_g)) : (CV); \
+        const int64   ris_ = (sl_ > 0) ? shift_right_k64((CI), sl_, lane_id, l1b, l16_i, l8_i, swap_g) : (CI); \
+        const bool64 m1_ = v_i32_cmp_geq_b(lane_id, sl_) & v_i32_cmp_less_b(lane_id, sl_ + tk1_); \
+        (OB_V) = v_f32_mov_vb(rvs_, 0, (OB_V), m1_, 0); \
+        (OB_I) = v_i32_mov_vb(ris_, 0, (OB_I), m1_, 0); \
+        if (sl_ + tk1_ == 64) { \
+            const int ovi_ = (OUT_N) >> 6; \
+            out_vlm_f[ovi_] = (OB_V); \
+            out_vlm_i[ovi_] = (OB_I); \
+            const int sp_ = cnt_ - rem_s_; \
+            if (sp_ > 0) { \
+                const float64 lvs_ = as_float64(shift_left_k64(as_int64((CV)), rem_s_, lane_id, l1b, l16_i, l8_i, swap_g)); \
+                const int64   lis_ = shift_left_k64((CI), rem_s_, lane_id, l1b, l16_i, l8_i, swap_g); \
+                const bool64 m2_ = v_i32_cmp_less_b(lane_id, sp_); \
+                (OB_V) = v_f32_mov_vb(lvs_, 0, (float64)(-1.0e30f), m2_, 0); \
+                (OB_I) = v_i32_mov_vb(lis_, 0, (int64)(-1), m2_, 0); \
+            } else { \
+                (OB_V) = (float64)(-1.0e30f); \
+                (OB_I) = (int64)(-1); \
+            } \
+        } \
+        (OUT_N) += cnt_; \
+    } \
+} while (0)
+
+// Emit selected lanes of (V_IN, I_IN) into out_vlm_f/i:
+//   - cnt >= 4 (incl. cnt == 64 0-compaction fast shift!): SIMD COMPACT64_PAIR + APPEND_COMPACTED_OUTVLM
+//   - 1 <= cnt <= 3: ultra-fast 1-3 iter scalar bcast_lane64 (beats butterfly on sparse vectors!)
+#define EMIT_MASKED64_OUTVLM(V_IN, I_IN, M0, M1, LIM, OUT_N, OB_V, OB_I) do { \
+    const int cnt64_ = g2m_popcnt32((M0)) + g2m_popcnt32((M1)); \
+    if (cnt64_ >= 4) { \
+        float64 cv_ = (V_IN); \
+        int64   ci_ = (I_IN); \
+        COMPACT64_PAIR((M0), (M1), cv_, ci_); \
+        APPEND_COMPACTED_OUTVLM(cv_, ci_, cnt64_, (LIM), (OUT_N), (OB_V), (OB_I)); \
+    } else if (cnt64_ > 0) { \
+        const float64 vs_ = v_f32_mov_group_b((V_IN), 0xffffffff, swap_g, (V_IN)); \
+        const int64   is_ = v_i32_mov_group_b((I_IN), 0xffffffff, swap_g, (I_IN)); \
+        for (int hw_ = 0; hw_ < 2 && (OUT_N) < (LIM); ++hw_) { \
+            unsigned int act_ = (hw_ == 0) ? (M0) : (M1); \
+            const int loff_ = hw_ << 5; \
+            while (act_ != 0u && (OUT_N) < (LIM)) { \
+                const int b_ = s_u32_find_first(act_, SW_FIND_ONE | SW_LSB); \
+                act_ &= (act_ - 1u); \
+                const int l64_ = loff_ + b_; \
+                const int sl_ = (OUT_N) & 63; \
+                (OB_V) = v_f32_sel_eq_i32_b(lane_id, sl_, bcast_lane64_f32((V_IN), vs_, l64_), (OB_V)); \
+                (OB_I) = v_i32_sel_eq_i32_b(lane_id, sl_, bcast_lane64_i32((I_IN), is_, l64_), (OB_I)); \
+                ++(OUT_N); \
+                if (((OUT_N) & 63) == 0) { \
+                    const int ovi_ = ((OUT_N) >> 6) - 1; \
+                    out_vlm_f[ovi_] = (OB_V); \
+                    out_vlm_i[ovi_] = (OB_I); \
+                    (OB_V) = (float64)(-1.0e30f); \
+                    (OB_I) = (int64)(-1); \
+                } \
+            } \
+        } \
+    } \
+} while (0)
 
 void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, tensor cand_bmax,
           tensor bm_buf, tensor meta_buf, tensor c_idxs, tensor stream_topk_val, tensor stream_cand_val,
@@ -59,7 +286,12 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
 
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
-    const int64 lane_id = (int64)read_lane_id_4b_b();
+    const uint64 lanes_u = read_lane_id_4b_b();
+    const int64 lane_id = (int64)lanes_u;
+    const uchar256 l1b = read_lane_id_1b_b();
+    const int64 l16_i = lane_id & 15;
+    const int64 l8_i = lane_id & 7;
+    const uint64 bit32_u = ((uint64)1u) << (lanes_u & 31u);
     const int swap_g = SW_GROUP0_EN | SW_GROUP1_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN |
                        SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN;
 
@@ -95,48 +327,13 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                         mc[0] = 16 + w0_i + 1;
                         eq_w1 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(mc, meta_buf));
                     }
-                    if (((gt_w0 | eq_w0) | (gt_w1 | eq_w1)) == 0u) continue;
+                    unsigned int m0 = 0u, m1 = 0u;
+                    SELECT_TIES_MASK64(gt_w0, gt_w1, eq_w0, eq_w1, ties_k, m0, m1);
+                    if ((m0 | m1) == 0u) continue;
                     int5 rc = {v << 6, t, 0, 0, 0};
                     const float64 rv = v_f32_ld_tnsr_b(rc, stream_topk_val, SW_L0CS);
                     const int64   ri = v_i32_ld_tnsr_b(rc, c_idxs, SW_L0CS);
-                    if (gt_w0 == 0xffffffffu && gt_w1 == 0xffffffffu && (out_k & 63) == 0 && out_k + 64 <= topk) {
-                        const int oi_v = out_k >> 6;
-                        out_vlm_f[oi_v] = rv;
-                        out_vlm_i[oi_v] = ri;
-                        out_k += 64;
-                        continue;
-                    }
-                    const float64 rv_sw = v_f32_mov_group_b(rv, 0xffffffff, swap_g, rv);
-                    const int64   ri_sw = v_i32_mov_group_b(ri, 0xffffffff, swap_g, ri);
-                    for (int hw = 0; hw < 2 && out_k < topk; ++hw) {
-                        const unsigned int gt_w = (hw == 0) ? gt_w0 : gt_w1;
-                        const unsigned int eq_w = (ties_k > 0) ? ((hw == 0) ? eq_w0 : eq_w1) : 0u;
-                        unsigned int active = gt_w | eq_w;
-                        if (active == 0u) continue;
-                        const int l_off = hw << 5;
-                        while (active != 0u && out_k < topk) {
-                            const int bit = s_u32_find_first(active, SW_FIND_ONE | SW_LSB);
-                            const unsigned int bm = 1u << bit;
-                            active ^= bm;
-                            if ((gt_w & bm) == 0u) {
-                                if (ties_k <= 0) { active &= gt_w; continue; }
-                                --ties_k;
-                                if (ties_k == 0) active &= gt_w;
-                            }
-                            const int lane64 = l_off + bit;
-                            const int sl = out_k & 63;
-                            ov_f = v_f32_sel_eq_i32_b(lane_id, sl, bcast_lane64_f32(rv, rv_sw, lane64), ov_f);
-                            ov_i = v_i32_sel_eq_i32_b(lane_id, sl, bcast_lane64_i32(ri, ri_sw, lane64), ov_i);
-                            ++out_k;
-                            if ((out_k & 63) == 0) {
-                                const int oi_v = (out_k >> 6) - 1;
-                                out_vlm_f[oi_v] = ov_f;
-                                out_vlm_i[oi_v] = ov_i;
-                                ov_f = (float64)(-1.0e30f);
-                                ov_i = (int64)(-1);
-                            }
-                        }
-                    }
+                    EMIT_MASKED64_OUTVLM(rv, ri, m0, m1, topk, out_k, ov_f, ov_i);
                 }
             } else if (n_sw == -3) {
                 // Phase 1B.2 24-Chunk Zero-Imbalance Dual-SQZ bitmap-S emit (mode == 6):
@@ -195,49 +392,15 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                                 gc[0] = 6144 + w0_i + 1;
                                 eq_w1 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(gc, bm_buf));
                             }
-                            if (((gt_w0 | eq_w0) | (gt_w1 | eq_w1)) == 0u) continue;
+                            unsigned int m0 = 0u, m1 = 0u;
+                            SELECT_TIES_MASK64(gt_w0, gt_w1, eq_w0, eq_w1, ties_k, m0, m1);
+                            if (ties_k == 0) { active_vecs &= gt_vnz; active_c &= gt_cnz; }
+                            if ((m0 | m1) == 0u) continue;
                             int5 sc_v = {sc_b + (v << 6), t, 0, 0, 0};
                             const float64 sv = v_f32_ld_tnsr_b(sc_v, scores, SW_L0CS);
                             int5 id_v = {id_b + (v << 6), t, 0, 0, 0};
                             const int64   si = as_int64(v_f32_ld_tnsr_b(id_v, cand_bmax, SW_L0CS)) + k_seg;
-                            if (gt_w0 == 0xffffffffu && gt_w1 == 0xffffffffu && (out_k & 63) == 0 && out_k + 64 <= topk) {
-                                const int oi_v = out_k >> 6;
-                                out_vlm_f[oi_v] = sv;
-                                out_vlm_i[oi_v] = si;
-                                out_k += 64;
-                                continue;
-                            }
-                            const float64 sv_sw = v_f32_mov_group_b(sv, 0xffffffff, swap_g, sv);
-                            const int64   si_sw = v_i32_mov_group_b(si, 0xffffffff, swap_g, si);
-                            for (int hw = 0; hw < 2 && out_k < topk; ++hw) {
-                                const unsigned int gt_w = (hw == 0) ? gt_w0 : gt_w1;
-                                const unsigned int eq_w = (ties_k > 0) ? ((hw == 0) ? eq_w0 : eq_w1) : 0u;
-                                unsigned int active = gt_w | eq_w;
-                                if (active == 0u) continue;
-                                const int l_off = hw << 5;
-                                while (active != 0u && out_k < topk) {
-                                    const int bit = s_u32_find_first(active, SW_FIND_ONE | SW_LSB);
-                                    const unsigned int bm = 1u << bit;
-                                    active ^= bm;
-                                    if ((gt_w & bm) == 0u) {
-                                        if (ties_k <= 0) { active &= gt_w; continue; }
-                                        --ties_k;
-                                        if (ties_k == 0) { active &= gt_w; active_vecs &= gt_vnz; active_c &= gt_cnz; }
-                                    }
-                                    const int lane64 = l_off + bit;
-                                    const int sl = out_k & 63;
-                                    ov_f = v_f32_sel_eq_i32_b(lane_id, sl, bcast_lane64_f32(sv, sv_sw, lane64), ov_f);
-                                    ov_i = v_i32_sel_eq_i32_b(lane_id, sl, bcast_lane64_i32(si, si_sw, lane64), ov_i);
-                                    ++out_k;
-                                    if ((out_k & 63) == 0) {
-                                        const int oi_v = (out_k >> 6) - 1;
-                                        out_vlm_f[oi_v] = ov_f;
-                                        out_vlm_i[oi_v] = ov_i;
-                                        ov_f = (float64)(-1.0e30f);
-                                        ov_i = (int64)(-1);
-                                    }
-                                }
-                            }
+                            EMIT_MASKED64_OUTVLM(sv, si, m0, m1, topk, out_k, ov_f, ov_i);
                         }
                     } else {
                         const int t8 = (ci * 43) >> 7;
@@ -402,49 +565,15 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                             gc[0] = 10368 + w0_i + 1;
                             eq_w1 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(gc, bm_buf));
                         }
-                        if (((gt_w0 | eq_w0) | (gt_w1 | eq_w1)) == 0u) continue;
+                        unsigned int m0 = 0u, m1 = 0u;
+                        SELECT_TIES_MASK64(gt_w0, gt_w1, eq_w0, eq_w1, ties_k, m0, m1);
+                        if (ties_k == 0) active_vecs &= gt_vnz;
+                        if ((m0 | m1) == 0u) continue;
                         int5 bmc = {2048 + (v << 6), t, 0, 0, 0};
                         const float64 sv = v_f32_ld_tnsr_b(bmc, bm_buf, SW_L0CS);
                         bmc[0] = 6144 + (v << 6);
                         const int64   si = as_int64(v_f32_ld_tnsr_b(bmc, bm_buf, SW_L0CS));
-                        if (gt_w0 == 0xffffffffu && gt_w1 == 0xffffffffu && (out_k & 63) == 0 && out_k + 64 <= topk) {
-                            const int oi_v = out_k >> 6;
-                            out_vlm_f[oi_v] = sv;
-                            out_vlm_i[oi_v] = si;
-                            out_k += 64;
-                            continue;
-                        }
-                        const float64 sv_sw = v_f32_mov_group_b(sv, 0xffffffff, swap_g, sv);
-                        const int64   si_sw = v_i32_mov_group_b(si, 0xffffffff, swap_g, si);
-                        for (int hw = 0; hw < 2 && out_k < topk; ++hw) {
-                            const unsigned int gt_w = (hw == 0) ? gt_w0 : gt_w1;
-                            const unsigned int eq_w = (ties_k > 0) ? ((hw == 0) ? eq_w0 : eq_w1) : 0u;
-                            unsigned int active = gt_w | eq_w;
-                            if (active == 0u) continue;
-                            const int l_off = hw << 5;
-                            while (active != 0u && out_k < topk) {
-                                const int bit = s_u32_find_first(active, SW_FIND_ONE | SW_LSB);
-                                const unsigned int bm = 1u << bit;
-                                active ^= bm;
-                                if ((gt_w & bm) == 0u) {
-                                    if (ties_k <= 0) { active &= gt_w; continue; }
-                                    --ties_k;
-                                    if (ties_k == 0) { active &= gt_w; active_vecs &= gt_vnz; }
-                                }
-                                const int lane64 = l_off + bit;
-                                const int sl = out_k & 63;
-                                ov_f = v_f32_sel_eq_i32_b(lane_id, sl, bcast_lane64_f32(sv, sv_sw, lane64), ov_f);
-                                ov_i = v_i32_sel_eq_i32_b(lane_id, sl, bcast_lane64_i32(si, si_sw, lane64), ov_i);
-                                ++out_k;
-                                if ((out_k & 63) == 0) {
-                                    const int oi_v = (out_k >> 6) - 1;
-                                    out_vlm_f[oi_v] = ov_f;
-                                    out_vlm_i[oi_v] = ov_i;
-                                    ov_f = (float64)(-1.0e30f);
-                                    ov_i = (int64)(-1);
-                                }
-                            }
-                        }
+                        EMIT_MASKED64_OUTVLM(sv, si, m0, m1, topk, out_k, ov_f, ov_i);
                     }
                 }
             } else if (n_sw < 0) {
@@ -488,47 +617,15 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                                 gc[0] = 2048 + off_h + 1;
                                 eq_w1 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(gc, bm_buf));
                             }
-                            if (((gt_w0 | eq_w0) | (gt_w1 | eq_w1)) == 0u) continue;
+                            unsigned int m0 = 0u, m1 = 0u;
+                            SELECT_TIES_MASK64(gt_w0, gt_w1, eq_w0, eq_w1, ties_k, m0, m1);
+                            if (ties_k == 0) active_tiles &= gt_tnz;
+                            if ((m0 | m1) == 0u) continue;
                             const int j_base = t_base + (vh << 6);
                             int5 sc_v = {j_base, t, 0, 0, 0};
                             const float64 raw = v_f32_ld_tnsr_b(sc_v, scores, SW_L0CS);
-                            if (gt_w0 == 0xffffffffu && gt_w1 == 0xffffffffu && (out_k & 63) == 0 && out_k + 64 <= topk) {
-                                const int oi_v = out_k >> 6;
-                                out_vlm_f[oi_v] = raw;
-                                out_vlm_i[oi_v] = lane_id + (k_seg + j_base);
-                                out_k += 64;
-                                continue;
-                            }
-                            const float64 raw_sw = v_f32_mov_group_b(raw, 0xffffffff, swap_g, raw);
-                            for (int hw = 0; hw < 2 && out_k < topk; ++hw) {
-                                const unsigned int gt_w = (hw == 0) ? gt_w0 : gt_w1;
-                                const unsigned int eq_w = (ties_k > 0) ? ((hw == 0) ? eq_w0 : eq_w1) : 0u;
-                                unsigned int active = gt_w | eq_w;
-                                if (active == 0u) continue;
-                                const int l_off = hw << 5;
-                                while (active != 0u && out_k < topk) {
-                                    const int bit = s_u32_find_first(active, SW_FIND_ONE | SW_LSB);
-                                    const unsigned int bm = 1u << bit;
-                                    active ^= bm;
-                                    if ((gt_w & bm) == 0u) {
-                                        if (ties_k <= 0) { active &= gt_w; continue; }
-                                        --ties_k;
-                                        if (ties_k == 0) { active &= gt_w; active_tiles &= gt_tnz; }
-                                    }
-                                    const int lane64 = l_off + bit;
-                                    const int sl = out_k & 63;
-                                    ov_f = v_f32_sel_eq_i32_b(lane_id, sl, bcast_lane64_f32(raw, raw_sw, lane64), ov_f);
-                                    ov_i = v_i32_sel_eq_i32_b(lane_id, sl, k_seg + j_base + lane64, ov_i);
-                                    ++out_k;
-                                    if ((out_k & 63) == 0) {
-                                        const int oi_v = (out_k >> 6) - 1;
-                                        out_vlm_f[oi_v] = ov_f;
-                                        out_vlm_i[oi_v] = ov_i;
-                                        ov_f = (float64)(-1.0e30f);
-                                        ov_i = (int64)(-1);
-                                    }
-                                }
-                            }
+                            const int64   ri  = lane_id + (k_seg + j_base);
+                            EMIT_MASKED64_OUTVLM(raw, ri, m0, m1, topk, out_k, ov_f, ov_i);
                         }
                     }
                 }
@@ -549,49 +646,14 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                         mc[0] = 48 + w0_i + 1;
                         eq_w1 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(mc, meta_buf));
                     }
-                    if (((gt_w0 | eq_w0) | (gt_w1 | eq_w1)) == 0u) continue;
+                    unsigned int m0 = 0u, m1 = 0u;
+                    SELECT_TIES_MASK64(gt_w0, gt_w1, eq_w0, eq_w1, ties_k, m0, m1);
+                    if ((m0 | m1) == 0u) continue;
                     int5 sc = {v << 6, t, 0, 0, 0};
                     const float64 sv = v_f32_ld_tnsr_b(sc, bm_buf, SW_L0CS);
                     sc[0] = 512 + (v << 6);
                     const int64   si = as_int64(v_f32_ld_tnsr_b(sc, bm_buf, SW_L0CS));
-                    if (gt_w0 == 0xffffffffu && gt_w1 == 0xffffffffu && (out_k & 63) == 0 && out_k + 64 <= topk) {
-                        const int oi_v = out_k >> 6;
-                        out_vlm_f[oi_v] = sv;
-                        out_vlm_i[oi_v] = si;
-                        out_k += 64;
-                        continue;
-                    }
-                    const float64 sv_sw = v_f32_mov_group_b(sv, 0xffffffff, swap_g, sv);
-                    const int64   si_sw = v_i32_mov_group_b(si, 0xffffffff, swap_g, si);
-                    for (int hw = 0; hw < 2 && out_k < topk; ++hw) {
-                        const unsigned int gt_w = (hw == 0) ? gt_w0 : gt_w1;
-                        const unsigned int eq_w = (ties_k > 0) ? ((hw == 0) ? eq_w0 : eq_w1) : 0u;
-                        unsigned int active = gt_w | eq_w;
-                        if (active == 0u) continue;
-                        const int l_off = hw << 5;
-                        while (active != 0u && out_k < topk) {
-                            const int bit = s_u32_find_first(active, SW_FIND_ONE | SW_LSB);
-                            const unsigned int bm = 1u << bit;
-                            active ^= bm;
-                            if ((gt_w & bm) == 0u) {
-                                if (ties_k <= 0) { active &= gt_w; continue; }
-                                --ties_k;
-                                if (ties_k == 0) active &= gt_w;
-                            }
-                            const int lane64 = l_off + bit;
-                            const int sl = out_k & 63;
-                            ov_f = v_f32_sel_eq_i32_b(lane_id, sl, bcast_lane64_f32(sv, sv_sw, lane64), ov_f);
-                            ov_i = v_i32_sel_eq_i32_b(lane_id, sl, bcast_lane64_i32(si, si_sw, lane64), ov_i);
-                            ++out_k;
-                            if ((out_k & 63) == 0) {
-                                const int oi_v = (out_k >> 6) - 1;
-                                out_vlm_f[oi_v] = ov_f;
-                                out_vlm_i[oi_v] = ov_i;
-                                ov_f = (float64)(-1.0e30f);
-                                ov_i = (int64)(-1);
-                            }
-                        }
-                    }
+                    EMIT_MASKED64_OUTVLM(sv, si, m0, m1, topk, out_k, ov_f, ov_i);
                 }
             }
         }

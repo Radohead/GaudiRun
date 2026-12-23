@@ -1128,6 +1128,7 @@ int run_worker(const ServerArgs& args, int rank, int world_size, int module_id,
     cfg.ep8_dyn_replicas = args.ep8_dyn_replicas;
     cfg.pf_hilo_mask = args.pf_hilo_mask;
     cfg.pf_w2_1pass = args.pf_w2_1pass;
+    cfg.pf_attn_fp8 = args.pf_attn_fp8;
     if (!args.bias_vl_path.empty()) {
         cfg.bias_vl_path = args.bias_vl_path;
     } else if (!args.vision_endpoint.empty()) {

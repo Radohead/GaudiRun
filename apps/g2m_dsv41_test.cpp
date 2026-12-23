@@ -126,6 +126,7 @@ struct TestArgs {
     int ep8_dyn_replicas = -1;           // Phase 9C-3 CLI (--ep8-dyn-replicas -1/0/4/8): -1=auto on 8c Track B
     int pf_hilo_mask = 15;               // Track S CLI (--pf-hilo-mask 0..63): prefill selective HiLo bitmask (default 15 = wo_b+sh 1-pass)
     bool pf_w2_1pass = false;            // Track S CLI (--pf-w2-1pass 0|1): prefill MoE W2 1-pass FP8
+    int pf_attn_fp8 = 2;                 // W2b V1-1 CLI (--pf-attn-fp8 0|1|2): 0=BF16, 1=QK FP8+PV BF16, 2=QK+PV FP8 W=32 (default)
     std::string engram_pack_path;
     double engram_cache_gb = 0.0;
     bool engram_cache_share = true;
@@ -186,6 +187,7 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
     cfg.ep8_dyn_replicas = args.ep8_dyn_replicas;
     cfg.pf_hilo_mask = args.pf_hilo_mask;
     cfg.pf_w2_1pass = args.pf_w2_1pass;
+    cfg.pf_attn_fp8 = args.pf_attn_fp8;
     cfg.max_seq_len = args.max_seq_len;
     if (args.max_slots > 0) {
         cfg.max_slots = args.max_slots;
@@ -5672,6 +5674,8 @@ int main(int argc, char** argv) {
             args.pf_hilo_mask = std::clamp(std::atoi(argv[++i]), 0, 63);
         } else if (a == "--pf-w2-1pass" && i + 1 < argc) {
             args.pf_w2_1pass = (std::atoi(argv[++i]) != 0);
+        } else if (a == "--pf-attn-fp8" && i + 1 < argc) {
+            args.pf_attn_fp8 = std::clamp(std::atoi(argv[++i]), 0, 2);
         }
     }
 

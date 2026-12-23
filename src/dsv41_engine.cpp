@@ -273,6 +273,7 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
     use_pf_w2_1pass_ = cfg_.pf_w2_1pass;
     use_pf_sp4_512_tail_ = true;
     use_pf_split_attn_ = true;
+    pf_attn_fp8_ = std::clamp(cfg_.pf_attn_fp8, 0, 2);
     use_pf_union_attn_ = false;
     pf_union_q_ = 64;
     use_pf_1cat_moe_ = true;
@@ -503,6 +504,30 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         ld_opt("p_att_bgemm_pv_8_64_512",  mme_p_att_bgemm_pv_8_64_512_);
         ld_opt("p_att_bgemm_qk_4_64_512",  mme_p_att_bgemm_qk_4_64_512_);
         ld_opt("p_att_bgemm_pv_4_64_512",  mme_p_att_bgemm_pv_4_64_512_);
+        if (pf_attn_fp8_ > 0) {
+            auto synth_att_f8 = [](uint32_t M, uint32_t K, uint32_t N, uint32_t batch,
+                                   bool tb, DType dt_out, const char* name) {
+                GemmParams gp{};
+                gp.M = M; gp.K = K; gp.N = N;
+                gp.dtype_in = DType::F8; gp.dtype_out = dt_out;
+                gp.trans_a = false; gp.trans_b = tb;
+                gp.batch = batch;
+                gp.stride_a = (batch > 1u) ? int64_t(uint64_t(M) * K) : -1;
+                gp.stride_b = (batch > 1u) ? int64_t(uint64_t(K) * N) : -1;
+                gp.stride_c = (batch > 1u) ? int64_t(uint64_t(M) * N) : -1;
+                gp.fp8_bias_a = 7; gp.fp8_bias_b = 7;
+                gp.name = name;
+                return MmeTemplate::synthesize(gp);
+            };
+            mme_p_att_qk_f8_b16_ = synth_att_f8(64u, 512u, 512u, 16u, true,  DType::F32,  "p_att_qk_f8_b16");
+            mme_p_att_qk_f8_b32_ = synth_att_f8(64u, 512u, 512u, 32u, true,  DType::F32,  "p_att_qk_f8_b32");
+            mme_p_att_qk_f8_win_ = synth_att_f8(512u, 512u, 256u, 1u, true,  DType::F32,  "p_att_qk_f8_win");
+            if (pf_attn_fp8_ >= 2) {
+                mme_p_att_pv_f8_b16_ = synth_att_f8(64u, 512u, 512u, 16u, false, DType::BF16, "p_att_pv_f8_b16");
+                mme_p_att_pv_f8_b32_ = synth_att_f8(64u, 512u, 512u, 32u, false, DType::BF16, "p_att_pv_f8_b32");
+                mme_p_att_pv_f8_win_ = synth_att_f8(512u, 256u, 512u, 1u, false, DType::BF16, "p_att_pv_f8_win");
+            }
+        }
         ld_opt("p_comp_512",         mme_p_comp_512_);
         ld_opt("p_comp_bf16_512",    mme_p_comp_bf16_512_);
         ld_opt("p_idxwk_512",        mme_p_idxwk_512_);
@@ -1982,6 +2007,7 @@ void Dsv41Engine::load_kernels() {
     k_.mme_attn_pack_kv = ld("dsv41_mme_attn_pack_kv_gaudi2");
     k_.mme_attn_pack_kv_f4 = ld("dsv41_mme_attn_pack_kv_f4_gaudi2");
     k_.mme_attn_pack_kv_f4_p1 = ld("dsv41_mme_attn_pack_kv_f4_p1_gaudi2");
+    k_.mme_attn_pack_kv_f8 = ld("dsv41_mme_attn_pack_kv_f8_gaudi2");
     if (use_compact_win_) {
         k_.csa2_attn_swa = ld("dsv41_csa2_attn_swa_gaudi2");
         k_.csa2_attn_h4_swa = ld("dsv41_csa2_attn_h4_swa_gaudi2");
@@ -1989,8 +2015,11 @@ void Dsv41Engine::load_kernels() {
     }
     k_.mme_attn_softmax = ld("dsv41_mme_attn_softmax_gaudi2");
     k_.mme_attn_softmax_split = ld("dsv41_mme_attn_softmax_split_gaudi2");
+    k_.mme_attn_softmax_split_f8 = ld("dsv41_mme_attn_softmax_split_f8_gaudi2");
+    k_.mme_attn_softmax_split_qsc = ld("dsv41_mme_attn_softmax_split_qsc_gaudi2");
     k_.o_invrope_tr = ld("dsv41_o_invrope_tr_gaudi2");
     k_.o_invrope_add_tr = ld("dsv41_o_invrope_add_tr_gaudi2");
+    k_.o_invrope_add_tr_sc = ld("dsv41_o_invrope_add_tr_sc_gaudi2");
     k_.o_invrope_add_f8 = ld("dsv41_o_invrope_add_f8_gaudi2");
     k_.h_mean4 = ld("dsv41_h_mean4_gaudi2");
     k_.dspark_attn = ld("dsv41_dspark_attn_gaudi2");

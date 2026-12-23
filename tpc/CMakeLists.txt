@@ -141,7 +141,11 @@ set(G2M_TPC_DSV41_KERNELS
   dsv41_moe_swiglu_flat_f8_gaudi2
   dsv41_moe_reduce_flat_f8_gaudi2
   dsv41_mme_attn_softmax_split_gaudi2
+  dsv41_mme_attn_pack_kv_f8_gaudi2
+  dsv41_mme_attn_softmax_split_f8_gaudi2
+  dsv41_mme_attn_softmax_split_qsc_gaudi2
   dsv41_o_invrope_add_tr_gaudi2
+  dsv41_o_invrope_add_tr_sc_gaudi2
   dsv41_o_invrope_add_f8_gaudi2
   dsv41_conf_head_gaudi2
   dsv41_indexer_score_f4_gaudi2

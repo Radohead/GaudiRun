@@ -1,4 +1,4 @@
-// DSV4.1f Direct MME Indexer 128-Wide BF16->F32 ReLU*iw Head Reduction + Phase 1B.2 24-Chunk Zero-Imbalance Dual-SQZ Filter.
+// DSV4.1f Direct MME Indexer 128-Wide BF16->F32 ReLU*iw Head Reduction + W2b V1-3 24-Chunk Zero-Imbalance Dual-SQZ Filter.
 // Splits each 8192-key tile into 3 chunks (22+21+21 x 128-key tiles = 2816+2688+2688 keys; 24 chunks per 64K segment).
 // With TW=32 -> red_grid = 3 * 32 = 96 = 4.000 workitems/TPC across 24 TPCs (0.0% load imbalance!), using all 8
 // dedicated reset-once Gaudi2 hardware SQZ counters (2*wi for F32 scores, 2*wi+1 for i32 j_loc; 0 in-loop resets!):
@@ -6,7 +6,9 @@
 //   - cand_bmax[ci*1024..+cnt-1, t]:  squeezed local j_loc (VRF-guarded <=512 before 512-key quads -> <=1024, complete for cnt_ci<=512!)
 //   - bm_buf[ci*128..+127, t]:        raw p0_a/p0_b bitmask (hp=0: k=0..15, hp=1: k=16..n_k-1; only read when cnt_ci > 512!)
 //   - cand_bmax[24576+ci, t]:         chunk_cnt[ci] (ci=0..23)
-// Zero VLM spills, 100% table-free, 100% bit-exact!
+// W2b V1-3a: Deduplicated single-copy SQZ path (I-cache resident ~19 KiB vs 34.8 KiB), packed iw_pack[16] (halves SLM ld_l),
+// 8-head ping-pong software-pipelined h=0..31 reduction (exact 4-acc bit-exact order, hits 11.1 us MME floor on do_filt=0!),
+// flattened single k-loop, counter-interleaved st_tnsr_sqz. Zero VLM spills (0, 0), 100% table-free, 100% bit-exact!
 //
 // Tensors (TPC dim 0 fastest):
 //   0: dots_bf16 bf16 [TILE_N, 32, TW]      (SRAM output of Direct MME iq_wave @ ik_tile^T in BF16; TILE_N=8192 or 4096)
@@ -20,7 +22,7 @@
 // Params: t_base, k_base, ratio_flags (bits[0..7]=ratio 2/1, bits[8..15]=fuse_mode 0/1), is_prefill (0/1), is_pruned (0/1/2).
 #include "g2m_math_gaudi2.h"
 
-__local__ unsigned int iw_loc[32];
+__local__ unsigned int iw_pack[16];
 
 static inline unsigned int f32_to_bf16_bits(float x) {
     const unsigned int u = *(const unsigned int*)&x;
@@ -31,6 +33,78 @@ static inline unsigned int f32_to_bf16_bits(float x) {
 static inline bf16 u32_to_bf16(unsigned int bits) {
     const unsigned short s = (unsigned short)bits;
     return *(const bf16*)&s;
+}
+
+// Software-pipelined 32-head BF16 ReLU*iw reduction (8-head ping-pong: 0 register copies, exact 4-acc order).
+static inline float64_pair_t reduce_32h_nat(tensor dots_bf16, int dv, int wt) {
+    float128 a0 = {0}, a1 = {0}, a2 = {0}, a3 = {0};
+    const bfloat128 z_bf = (bfloat128)0;
+    int5 dc0 = {dv, 0, wt, 0, 0};
+    int5 dc1 = {dv, 1, wt, 0, 0};
+    int5 dc2 = {dv, 2, wt, 0, 0};
+    int5 dc3 = {dv, 3, wt, 0, 0};
+    bfloat128 r0 = v_bf16_ld_tnsr_b(dc0, dots_bf16, SW_L0CS);
+    bfloat128 r1 = v_bf16_ld_tnsr_b(dc1, dots_bf16, SW_L0CS);
+    bfloat128 r2 = v_bf16_ld_tnsr_b(dc2, dots_bf16, SW_L0CS);
+    bfloat128 r3 = v_bf16_ld_tnsr_b(dc3, dots_bf16, SW_L0CS);
+    unsigned int wp0 = iw_pack[0];
+    unsigned int wp1 = iw_pack[1];
+#pragma loop_unroll(1)
+    for (int h = 4; h < 28; h += 8) {
+        dc0[1] = h + 0; dc1[1] = h + 1; dc2[1] = h + 2; dc3[1] = h + 3;
+        const bfloat128 n0 = v_bf16_ld_tnsr_b(dc0, dots_bf16, SW_L0CS);
+        const bfloat128 b0 = v_bf16_max_b(r0, z_bf);
+        const bfloat128 n1 = v_bf16_ld_tnsr_b(dc1, dots_bf16, SW_L0CS);
+        const bfloat128 b1 = v_bf16_max_b(r1, z_bf);
+        const bfloat128 n2 = v_bf16_ld_tnsr_b(dc2, dots_bf16, SW_L0CS);
+        const bfloat128 b2 = v_bf16_max_b(r2, z_bf);
+        const bfloat128 n3 = v_bf16_ld_tnsr_b(dc3, dots_bf16, SW_L0CS);
+        const bfloat128 b3 = v_bf16_max_b(r3, z_bf);
+        const unsigned int np0 = iw_pack[(h >> 1) + 0];
+        const unsigned int np1 = iw_pack[(h >> 1) + 1];
+        a0 = v_bf16_mac_acc32_b(b0, (bfloat128)u32_to_bf16(wp0 & 0xffffu), a0, 0);
+        a1 = v_bf16_mac_acc32_b(b1, (bfloat128)u32_to_bf16(wp0 >> 16),     a1, 0);
+        a2 = v_bf16_mac_acc32_b(b2, (bfloat128)u32_to_bf16(wp1 & 0xffffu), a2, 0);
+        a3 = v_bf16_mac_acc32_b(b3, (bfloat128)u32_to_bf16(wp1 >> 16),     a3, 0);
+
+        dc0[1] = h + 4; dc1[1] = h + 5; dc2[1] = h + 6; dc3[1] = h + 7;
+        r0 = v_bf16_ld_tnsr_b(dc0, dots_bf16, SW_L0CS);
+        const bfloat128 c0 = v_bf16_max_b(n0, z_bf);
+        r1 = v_bf16_ld_tnsr_b(dc1, dots_bf16, SW_L0CS);
+        const bfloat128 c1 = v_bf16_max_b(n1, z_bf);
+        r2 = v_bf16_ld_tnsr_b(dc2, dots_bf16, SW_L0CS);
+        const bfloat128 c2 = v_bf16_max_b(n2, z_bf);
+        r3 = v_bf16_ld_tnsr_b(dc3, dots_bf16, SW_L0CS);
+        const bfloat128 c3 = v_bf16_max_b(n3, z_bf);
+        wp0 = iw_pack[(h >> 1) + 2];
+        wp1 = iw_pack[(h >> 1) + 3];
+        a0 = v_bf16_mac_acc32_b(c0, (bfloat128)u32_to_bf16(np0 & 0xffffu), a0, 0);
+        a1 = v_bf16_mac_acc32_b(c1, (bfloat128)u32_to_bf16(np0 >> 16),     a1, 0);
+        a2 = v_bf16_mac_acc32_b(c2, (bfloat128)u32_to_bf16(np1 & 0xffffu), a2, 0);
+        a3 = v_bf16_mac_acc32_b(c3, (bfloat128)u32_to_bf16(np1 >> 16),     a3, 0);
+    }
+    dc0[1] = 28; dc1[1] = 29; dc2[1] = 30; dc3[1] = 31;
+    const bfloat128 n0 = v_bf16_ld_tnsr_b(dc0, dots_bf16, SW_L0CS);
+    const bfloat128 b0 = v_bf16_max_b(r0, z_bf);
+    const bfloat128 n1 = v_bf16_ld_tnsr_b(dc1, dots_bf16, SW_L0CS);
+    const bfloat128 b1 = v_bf16_max_b(r1, z_bf);
+    const bfloat128 n2 = v_bf16_ld_tnsr_b(dc2, dots_bf16, SW_L0CS);
+    const bfloat128 b2 = v_bf16_max_b(r2, z_bf);
+    const bfloat128 n3 = v_bf16_ld_tnsr_b(dc3, dots_bf16, SW_L0CS);
+    const bfloat128 b3 = v_bf16_max_b(r3, z_bf);
+    const unsigned int np0 = iw_pack[14];
+    const unsigned int np1 = iw_pack[15];
+    a0 = v_bf16_mac_acc32_b(b0, (bfloat128)u32_to_bf16(wp0 & 0xffffu), a0, 0);
+    a1 = v_bf16_mac_acc32_b(b1, (bfloat128)u32_to_bf16(wp0 >> 16),     a1, 0);
+    a2 = v_bf16_mac_acc32_b(b2, (bfloat128)u32_to_bf16(wp1 & 0xffffu), a2, 0);
+    a3 = v_bf16_mac_acc32_b(b3, (bfloat128)u32_to_bf16(wp1 >> 16),     a3, 0);
+    a0 = v_bf16_mac_acc32_b(v_bf16_max_b(n0, z_bf), (bfloat128)u32_to_bf16(np0 & 0xffffu), a0, 0);
+    a1 = v_bf16_mac_acc32_b(v_bf16_max_b(n1, z_bf), (bfloat128)u32_to_bf16(np0 >> 16),     a1, 0);
+    a2 = v_bf16_mac_acc32_b(v_bf16_max_b(n2, z_bf), (bfloat128)u32_to_bf16(np1 & 0xffffu), a2, 0);
+    a3 = v_bf16_mac_acc32_b(v_bf16_max_b(n3, z_bf), (bfloat128)u32_to_bf16(np1 >> 16),     a3, 0);
+    const float64 acc_e = (a0.v1 + a1.v1) + (a2.v1 + a3.v1);
+    const float64 acc_o = (a0.v2 + a1.v2) + (a2.v2 + a3.v2);
+    return g2m_eo_to_nat(acc_e, acc_o);
 }
 
 void main(tensor dots_bf16, tensor iw, tensor pos_buf, tensor cand_cnt, tensor scores,
@@ -110,10 +184,13 @@ void main(tensor dots_bf16, tensor iw, tensor pos_buf, tensor cand_cnt, tensor s
                         cached_filt = 1;
                     }
                 }
-#pragma loop_unroll(8)
-                for (int h = 0; h < 32; ++h) {
-                    int5 wc = {h, t, 0, 0, 0};
-                    iw_loc[h] = f32_to_bf16_bits(s_f32_ld_g((__global__ float*)gen_addr(wc, iw)));
+#pragma loop_unroll(4)
+                for (int hp = 0; hp < 16; ++hp) {
+                    int5 wc0 = {(hp << 1) + 0, t, 0, 0, 0};
+                    int5 wc1 = {(hp << 1) + 1, t, 0, 0, 0};
+                    const unsigned int b0 = f32_to_bf16_bits(s_f32_ld_g((__global__ float*)gen_addr(wc0, iw)));
+                    const unsigned int b1 = f32_to_bf16_bits(s_f32_ld_g((__global__ float*)gen_addr(wc1, iw)));
+                    iw_pack[hp] = b0 | (b1 << 16);
                 }
             }
         }
@@ -135,34 +212,7 @@ void main(tensor dots_bf16, tensor iw, tensor pos_buf, tensor cand_cnt, tensor s
                     const int j0 = j_chunk + (k << 7);
                     if (j0 >= N_eff) break;
                     const int dv = dv_chunk + (k << 7);
-                    float128 a0 = {0}, a1 = {0}, a2 = {0}, a3 = {0};
-                    const bfloat128 z_bf = (bfloat128)0;
-#pragma loop_unroll(2)
-                    for (int h = 0; h < 32; h += 4) {
-                        int5 dc0 = {dv, h + 0, wt, 0, 0};
-                        int5 dc1 = {dv, h + 1, wt, 0, 0};
-                        int5 dc2 = {dv, h + 2, wt, 0, 0};
-                        int5 dc3 = {dv, h + 3, wt, 0, 0};
-                        const bfloat128 r0 = v_bf16_ld_tnsr_b(dc0, dots_bf16, SW_L0CS);
-                        const bfloat128 r1 = v_bf16_ld_tnsr_b(dc1, dots_bf16, SW_L0CS);
-                        const bfloat128 r2 = v_bf16_ld_tnsr_b(dc2, dots_bf16, SW_L0CS);
-                        const bfloat128 r3 = v_bf16_ld_tnsr_b(dc3, dots_bf16, SW_L0CS);
-                        const bfloat128 b0 = v_bf16_max_b(r0, z_bf);
-                        const bfloat128 b1 = v_bf16_max_b(r1, z_bf);
-                        const bfloat128 b2 = v_bf16_max_b(r2, z_bf);
-                        const bfloat128 b3 = v_bf16_max_b(r3, z_bf);
-                        const bf16 w0 = u32_to_bf16(iw_loc[h + 0]);
-                        const bf16 w1 = u32_to_bf16(iw_loc[h + 1]);
-                        const bf16 w2 = u32_to_bf16(iw_loc[h + 2]);
-                        const bf16 w3 = u32_to_bf16(iw_loc[h + 3]);
-                        a0 = v_bf16_mac_acc32_b(b0, (bfloat128)w0, a0, 0);
-                        a1 = v_bf16_mac_acc32_b(b1, (bfloat128)w1, a1, 0);
-                        a2 = v_bf16_mac_acc32_b(b2, (bfloat128)w2, a2, 0);
-                        a3 = v_bf16_mac_acc32_b(b3, (bfloat128)w3, a3, 0);
-                    }
-                    const float64 acc_e = (a0.v1 + a1.v1) + (a2.v1 + a3.v1);
-                    const float64 acc_o = (a0.v2 + a1.v2) + (a2.v2 + a3.v2);
-                    const float64_pair_t nat = g2m_eo_to_nat(acc_e, acc_o);
+                    const float64_pair_t nat = reduce_32h_nat(dots_bf16, dv, wt);
                     const bool64 v_lo = v_i32_cmp_less_b(lane_id + j0,        N_eff);
                     const bool64 v_hi = v_i32_cmp_less_b(lane_id + (j0 + 64), N_eff);
                     const float64 s_lo = v_f32_mov_vb(nat.v1, 0, (float64)(-1.0e30f), v_lo, 0);
@@ -182,79 +232,62 @@ void main(tensor dots_bf16, tensor iw, tensor pos_buf, tensor cand_cnt, tensor s
                 int5 sqz_sc = {j_loc_chunk, t, 0, 0, 0};
                 int5 sqz_id = {ci << 10, t, 0, 0, 0};  // ci * 1024
 
-#define RUN_SQZ_WORKITEM(C_SC, C_ID)                                                                   \
-    do {                                                                                               \
-        _Pragma("loop_unroll(1)")                                                                      \
-        for (int hp = 0; hp < 2; ++hp) {                                                               \
-            uint64 p0_cur = (uint64)0u;                                                                \
-            const int n_kp = (hp == 0) ? 4 : 2;                                                        \
-            _Pragma("loop_unroll(1)")                                                                  \
-            for (int kp_h = 0; kp_h < n_kp; ++kp_h) {                                                  \
-                const bool64 safe_idx = v_i32_cmp_leq_b(run_cnt, (int64)512);                          \
-                _Pragma("loop_unroll(1)")                                                              \
-                for (int sub = 0; sub < 4; ++sub) {                                                    \
-                    const int k_sub = (kp_h << 2) + sub;                                               \
-                    const int k = (hp << 4) + k_sub;                                                   \
-                    if (k >= n_k) break;                                                               \
-                    const int j0 = j_chunk + (k << 7);                                                 \
-                    if (j0 >= N_eff) break;                                                            \
-                    const int dv = dv_chunk + (k << 7);                                                \
-                    float128 a0 = {0}, a1 = {0}, a2 = {0}, a3 = {0};                                   \
-                    const bfloat128 z_bf = (bfloat128)0;                                               \
-                    _Pragma("loop_unroll(2)")                                                          \
-                    for (int h = 0; h < 32; h += 4) {                                                  \
-                        int5 dc0 = {dv, h + 0, wt, 0, 0};                                              \
-                        int5 dc1 = {dv, h + 1, wt, 0, 0};                                              \
-                        int5 dc2 = {dv, h + 2, wt, 0, 0};                                              \
-                        int5 dc3 = {dv, h + 3, wt, 0, 0};                                              \
-                        const bfloat128 r0 = v_bf16_ld_tnsr_b(dc0, dots_bf16, SW_L0CS);                \
-                        const bfloat128 r1 = v_bf16_ld_tnsr_b(dc1, dots_bf16, SW_L0CS);                \
-                        const bfloat128 r2 = v_bf16_ld_tnsr_b(dc2, dots_bf16, SW_L0CS);                \
-                        const bfloat128 r3 = v_bf16_ld_tnsr_b(dc3, dots_bf16, SW_L0CS);                \
-                        const bfloat128 b0 = v_bf16_max_b(r0, z_bf);                                   \
-                        const bfloat128 b1 = v_bf16_max_b(r1, z_bf);                                   \
-                        const bfloat128 b2 = v_bf16_max_b(r2, z_bf);                                   \
-                        const bfloat128 b3 = v_bf16_max_b(r3, z_bf);                                   \
-                        const bf16 w0 = u32_to_bf16(iw_loc[h + 0]);                                    \
-                        const bf16 w1 = u32_to_bf16(iw_loc[h + 1]);                                    \
-                        const bf16 w2 = u32_to_bf16(iw_loc[h + 2]);                                    \
-                        const bf16 w3 = u32_to_bf16(iw_loc[h + 3]);                                    \
-                        a0 = v_bf16_mac_acc32_b(b0, (bfloat128)w0, a0, 0);                             \
-                        a1 = v_bf16_mac_acc32_b(b1, (bfloat128)w1, a1, 0);                             \
-                        a2 = v_bf16_mac_acc32_b(b2, (bfloat128)w2, a2, 0);                             \
-                        a3 = v_bf16_mac_acc32_b(b3, (bfloat128)w3, a3, 0);                             \
-                    }                                                                                  \
-                    const float64 acc_e = (a0.v1 + a1.v1) + (a2.v1 + a3.v1);                           \
-                    const float64 acc_o = (a0.v2 + a1.v2) + (a2.v2 + a3.v2);                           \
-                    const float64_pair_t nat = g2m_eo_to_nat(acc_e, acc_o);                            \
-                    const bool64 v_lo = v_i32_cmp_less_b(lane_id + j0,        N_eff);                  \
-                    const bool64 v_hi = v_i32_cmp_less_b(lane_id + (j0 + 64), N_eff);                  \
-                    const bool64 gt0 = v_lo & v_f32_cmp_geq_b(nat.v1, tr_s);                           \
-                    const bool64 gt1 = v_hi & v_f32_cmp_geq_b(nat.v2, tr_s);                           \
-                    const int j_loc = j_loc_chunk + (k << 7);                                          \
-                    const float64 id0 = as_float64(lane_id + j_loc);                                   \
-                    const float64 id1 = as_float64(lane_id + (j_loc + 64));                            \
-                    v_f32_st_tnsr_sqz(sqz_sc, scores,    C_SC, nat.v1, 0, from_bool64(gt0), 0);        \
-                    v_f32_st_tnsr_sqz(sqz_sc, scores,    C_SC, nat.v2, 0, from_bool64(gt1), 0);        \
-                    v_f32_st_tnsr_sqz(sqz_id, cand_bmax, C_ID, id0,    0, from_bool64(gt0 & safe_idx), 0); \
-                    v_f32_st_tnsr_sqz(sqz_id, cand_bmax, C_ID, id1,    0, from_bool64(gt1 & safe_idx), 0); \
-                    tc_acc = v_i32_add_vb(tc_acc, 1, 0, tc_acc, gt0, 0);                               \
-                    tc_acc = v_i32_add_vb(tc_acc, 1, 0, tc_acc, gt1, 0);                               \
-                    p0_cur = v_u32_or_vb(p0_cur, 1u << k_sub,        0, p0_cur, gt0, 0);               \
-                    p0_cur = v_u32_or_vb(p0_cur, 1u << (16 + k_sub), 0, p0_cur, gt1, 0);               \
-                }                                                                                      \
-                if (hp != 0 || kp_h != 0) run_cnt = g2m_sum64_i32(tc_acc);                             \
-            }                                                                                          \
-            int5 bmc = {(ci << 7) + (hp << 6), t, 0, 0, 0};                                            \
-            v_f32_st_tnsr(bmc, bm_buf, as_float64(p0_cur));                                            \
-        }                                                                                              \
-    } while (0)
-
-                if (wi == 0)      RUN_SQZ_WORKITEM(0, 1);
-                else if (wi == 1) RUN_SQZ_WORKITEM(2, 3);
-                else if (wi == 2) RUN_SQZ_WORKITEM(4, 5);
-                else              RUN_SQZ_WORKITEM(6, 7);
-#undef RUN_SQZ_WORKITEM
+#pragma loop_unroll(1)
+                for (int hp = 0; hp < 2; ++hp) {
+                    uint64 p0_cur = (uint64)0u;
+                    const int n_kp = (hp == 0) ? 4 : 2;
+#pragma loop_unroll(1)
+                    for (int kp_h = 0; kp_h < n_kp; ++kp_h) {
+                        const bool64 safe_idx = v_i32_cmp_leq_b(run_cnt, (int64)512);
+#pragma loop_unroll(1)
+                        for (int sub = 0; sub < 4; ++sub) {
+                            const int k_sub = (kp_h << 2) + sub;
+                            const int k = (hp << 4) + k_sub;
+                            if (k >= n_k) break;
+                            const int j0 = j_chunk + (k << 7);
+                            if (j0 >= N_eff) break;
+                            const int dv = dv_chunk + (k << 7);
+                            const float64_pair_t nat = reduce_32h_nat(dots_bf16, dv, wt);
+                            const bool64 v_lo = v_i32_cmp_less_b(lane_id + j0,        N_eff);
+                            const bool64 v_hi = v_i32_cmp_less_b(lane_id + (j0 + 64), N_eff);
+                            const bool64 gt0 = v_lo & v_f32_cmp_geq_b(nat.v1, tr_s);
+                            const bool64 gt1 = v_hi & v_f32_cmp_geq_b(nat.v2, tr_s);
+                            const bool64 gid0 = gt0 & safe_idx;
+                            const bool64 gid1 = gt1 & safe_idx;
+                            const int j_loc = j_loc_chunk + (k << 7);
+                            const float64 id0 = as_float64(lane_id + j_loc);
+                            const float64 id1 = as_float64(lane_id + (j_loc + 64));
+                            if (wi == 0) {
+                                v_f32_st_tnsr_sqz(sqz_sc, scores,    0, nat.v1, 0, from_bool64(gt0),  0);
+                                v_f32_st_tnsr_sqz(sqz_id, cand_bmax, 1, id0,    0, from_bool64(gid0), 0);
+                                v_f32_st_tnsr_sqz(sqz_sc, scores,    0, nat.v2, 0, from_bool64(gt1),  0);
+                                v_f32_st_tnsr_sqz(sqz_id, cand_bmax, 1, id1,    0, from_bool64(gid1), 0);
+                            } else if (wi == 1) {
+                                v_f32_st_tnsr_sqz(sqz_sc, scores,    2, nat.v1, 0, from_bool64(gt0),  0);
+                                v_f32_st_tnsr_sqz(sqz_id, cand_bmax, 3, id0,    0, from_bool64(gid0), 0);
+                                v_f32_st_tnsr_sqz(sqz_sc, scores,    2, nat.v2, 0, from_bool64(gt1),  0);
+                                v_f32_st_tnsr_sqz(sqz_id, cand_bmax, 3, id1,    0, from_bool64(gid1), 0);
+                            } else if (wi == 2) {
+                                v_f32_st_tnsr_sqz(sqz_sc, scores,    4, nat.v1, 0, from_bool64(gt0),  0);
+                                v_f32_st_tnsr_sqz(sqz_id, cand_bmax, 5, id0,    0, from_bool64(gid0), 0);
+                                v_f32_st_tnsr_sqz(sqz_sc, scores,    4, nat.v2, 0, from_bool64(gt1),  0);
+                                v_f32_st_tnsr_sqz(sqz_id, cand_bmax, 5, id1,    0, from_bool64(gid1), 0);
+                            } else {
+                                v_f32_st_tnsr_sqz(sqz_sc, scores,    6, nat.v1, 0, from_bool64(gt0),  0);
+                                v_f32_st_tnsr_sqz(sqz_id, cand_bmax, 7, id0,    0, from_bool64(gid0), 0);
+                                v_f32_st_tnsr_sqz(sqz_sc, scores,    6, nat.v2, 0, from_bool64(gt1),  0);
+                                v_f32_st_tnsr_sqz(sqz_id, cand_bmax, 7, id1,    0, from_bool64(gid1), 0);
+                            }
+                            tc_acc = v_i32_add_vb(tc_acc, 1, 0, tc_acc, gt0, 0);
+                            tc_acc = v_i32_add_vb(tc_acc, 1, 0, tc_acc, gt1, 0);
+                            p0_cur = v_u32_or_vb(p0_cur, 1u << k_sub,        0, p0_cur, gt0, 0);
+                            p0_cur = v_u32_or_vb(p0_cur, 1u << (16 + k_sub), 0, p0_cur, gt1, 0);
+                        }
+                        if (hp != 0 || kp_h != 0) run_cnt = g2m_sum64_i32(tc_acc);
+                    }
+                    int5 bmc = {(ci << 7) + (hp << 6), t, 0, 0, 0};
+                    v_f32_st_tnsr(bmc, bm_buf, as_float64(p0_cur));
+                }
 
                 int5 bxc = {24576 + ci, t, 0, 0, 0};
                 v_f32_st_tnsr_partial(bxc, cand_bmax, as_float64(run_cnt), 0, 0);

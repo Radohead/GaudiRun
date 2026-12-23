@@ -628,6 +628,8 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
             if (!parse_int_flag("--pf-hilo-mask", args.pf_hilo_mask, 0, 63)) return false;
         } else if (a == "--pf-w2-1pass") {
             if (!parse_bool01_flag("--pf-w2-1pass", args.pf_w2_1pass)) return false;
+        } else if (a == "--pf-attn-fp8") {
+            if (!parse_int_flag("--pf-attn-fp8", args.pf_attn_fp8, 0, 2)) return false;
         } else if (a == "--prefix-cache-mb") {
             if (!parse_i64_flag("--prefix-cache-mb", args.prefix_cache_mb, 0, 16LL * 1024LL * 1024LL)) return false;
         } else if (a == "--prefix-disk-dir") {

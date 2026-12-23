@@ -502,16 +502,16 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                 thr16 = v_u16_sel_geq_u16_b(cnt16, (unsigned short)topk, trial, thr16);
             }
         } else {
-            // REGIME 1-EXT: 32,896 < N_eff <= 65,536 -> 2-stage 256-wide hi8+lo8 VLM!
+            // REGIME 1-EXT: 32,896 < N_eff <= 65,536 -> 2-stage 256-wide hi8+lo8 VLM (W2b V1-3d 0-SW_LINEAR + branch-free full tiles)!
             const int nt8_all = (nt16_all + 1) >> 1;  // <= 256
             const int n_vlm8 = (nt8_all < MAX_TILES16) ? nt8_all : MAX_TILES16;
             uchar256 ex8_0 = (uchar256)0, ex8_1 = (uchar256)0, ex8_2 = (uchar256)0, ex8_3 = (uchar256)0;
 #pragma loop_unroll(1)
             for (int ti8 = 0; ti8 < nt8_all; ++ti8) {
                 const int i0 = ti8 << 2;
+                const int j0 = i0 << 6;
                 uint64 h0 = (uint64)0u, h1 = (uint64)0u, h2 = (uint64)0u, h3 = (uint64)0u;
-                if (i0 + 4 <= nvec) {
-                    const int j0 = i0 << 6;
+                if (j0 + 256 <= N_valid) {
                     int5 s0 = {j0,       t, 0, 0, 0};
                     int5 s1 = {j0 +  64, t, 0, 0, 0};
                     int5 s2 = {j0 + 128, t, 0, 0, 0};
@@ -520,10 +520,10 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                     const float64 r1 = v_f32_ld_tnsr_b(s1, scores, SW_L0CS);
                     const float64 r2 = v_f32_ld_tnsr_b(s2, scores, SW_L0CS);
                     const float64 r3 = v_f32_ld_tnsr_b(s3, scores, SW_L0CS);
-                    h0 = v_u32_mov_vb(ord_u16_min256_fast(r0) >> 8, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + j0,        N_valid), 0);
-                    h1 = v_u32_mov_vb(ord_u16_min256_fast(r1) >> 8, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 +  64), N_valid), 0);
-                    h2 = v_u32_mov_vb(ord_u16_min256_fast(r2) >> 8, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 + 128), N_valid), 0);
-                    h3 = v_u32_mov_vb(ord_u16_min256_fast(r3) >> 8, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 + 192), N_valid), 0);
+                    h0 = ord_u16_min256_fast(r0) >> 8;
+                    h1 = ord_u16_min256_fast(r1) >> 8;
+                    h2 = ord_u16_min256_fast(r2) >> 8;
+                    h3 = ord_u16_min256_fast(r3) >> 8;
                 } else {
                     for (int q = 0; q < 4; ++q) {
                         const int iv = i0 + q;
@@ -535,9 +535,9 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                         if (q == 0) h0 = hv; else if (q == 1) h1 = hv; else if (q == 2) h2 = hv; else h3 = hv;
                     }
                 }
-                const ushort128 p01 = convert_uint128_to_ushort128((uint128){h0, h1}, SW_LINEAR);
-                const ushort128 p23 = convert_uint128_to_ushort128((uint128){h2, h3}, SW_LINEAR);
-                const uchar256 pk = convert_ushort256_to_uchar256((ushort256){p01, p23}, SW_LINEAR);
+                const ushort128 p01 = convert_uint128_to_ushort128((uint128){h0, h1}, 0);
+                const ushort128 p23 = convert_uint128_to_ushort128((uint128){h2, h3}, 0);
+                const uchar256 pk = convert_ushort256_to_uchar256((ushort256){p01, p23}, 0);
                 if (ti8 < MAX_TILES16) ((__local__ uchar256*)k16_buf)[ti8] = pk;
                 else {
                     const int e = ti8 - MAX_TILES16;
@@ -599,9 +599,9 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
 #pragma loop_unroll(1)
             for (int ti8 = 0; ti8 < nt8_all; ++ti8) {
                 const int i0 = ti8 << 2;
+                const int j0 = i0 << 6;
                 uint64 l0 = (uint64)0u, l1 = (uint64)0u, l2 = (uint64)0u, l3 = (uint64)0u;
-                if (i0 + 4 <= nvec) {
-                    const int j0 = i0 << 6;
+                if (j0 + 256 <= N_valid) {
                     int5 s0 = {j0,       t, 0, 0, 0};
                     int5 s1 = {j0 +  64, t, 0, 0, 0};
                     int5 s2 = {j0 + 128, t, 0, 0, 0};
@@ -612,10 +612,10 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                     const float64 r3 = v_f32_ld_tnsr_b(s3, scores, SW_L0CS);
                     const uint64 u0 = ord_u16_min256_fast(r0), u1 = ord_u16_min256_fast(r1);
                     const uint64 u2 = ord_u16_min256_fast(r2), u3 = ord_u16_min256_fast(r3);
-                    l0 = v_u32_mov_vb(u0 & 255u, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + j0,        N_valid) & v_u32_cmp_eq_b(u0 >> 8, thr8_u32), 0);
-                    l1 = v_u32_mov_vb(u1 & 255u, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 +  64), N_valid) & v_u32_cmp_eq_b(u1 >> 8, thr8_u32), 0);
-                    l2 = v_u32_mov_vb(u2 & 255u, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 + 128), N_valid) & v_u32_cmp_eq_b(u2 >> 8, thr8_u32), 0);
-                    l3 = v_u32_mov_vb(u3 & 255u, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 + 192), N_valid) & v_u32_cmp_eq_b(u3 >> 8, thr8_u32), 0);
+                    l0 = v_u32_mov_vb(u0 & 255u, 0, (uint64)0u, v_u32_cmp_eq_b(u0 >> 8, thr8_u32), 0);
+                    l1 = v_u32_mov_vb(u1 & 255u, 0, (uint64)0u, v_u32_cmp_eq_b(u1 >> 8, thr8_u32), 0);
+                    l2 = v_u32_mov_vb(u2 & 255u, 0, (uint64)0u, v_u32_cmp_eq_b(u2 >> 8, thr8_u32), 0);
+                    l3 = v_u32_mov_vb(u3 & 255u, 0, (uint64)0u, v_u32_cmp_eq_b(u3 >> 8, thr8_u32), 0);
                 } else {
                     for (int q = 0; q < 4; ++q) {
                         const int iv = i0 + q;
@@ -628,9 +628,9 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                         if (q == 0) l0 = lv; else if (q == 1) l1 = lv; else if (q == 2) l2 = lv; else l3 = lv;
                     }
                 }
-                const ushort128 p01 = convert_uint128_to_ushort128((uint128){l0, l1}, SW_LINEAR);
-                const ushort128 p23 = convert_uint128_to_ushort128((uint128){l2, l3}, SW_LINEAR);
-                const uchar256 pk = convert_ushort256_to_uchar256((ushort256){p01, p23}, SW_LINEAR);
+                const ushort128 p01 = convert_uint128_to_ushort128((uint128){l0, l1}, 0);
+                const ushort128 p23 = convert_uint128_to_ushort128((uint128){l2, l3}, 0);
+                const uchar256 pk = convert_ushort256_to_uchar256((ushort256){p01, p23}, 0);
                 if (ti8 < MAX_TILES16) ((__local__ uchar256*)k16_buf)[ti8] = pk;
                 else {
                     const int e = ti8 - MAX_TILES16;
@@ -741,19 +741,24 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                 uint64 e_vec = (uint64)0u;
 #pragma loop_unroll(1)
                 for (int ti = ti_g0; ti < ti_g1; ++ti) {
-                    const int i0 = ti << 1;
+                    const int j0 = ti << 7;
                     uint64 k0 = (uint64)0u, k1 = (uint64)0u;
-                    {
-                        const int j_base = i0 << 6;
-                        int5 sc = {j_base, t, 0, 0, 0};
-                        const float64 raw = v_f32_ld_tnsr_b(sc, scores, SW_L0CS);
-                        k0 = v_u32_mov_vb(ord_u16_min256_fast(raw), 0, (uint64)0u, v_i32_cmp_less_b(lane_id + j_base, N_valid), 0);
-                    }
-                    if (i0 + 1 < nvec) {
-                        const int j_base = (i0 + 1) << 6;
-                        int5 sc = {j_base, t, 0, 0, 0};
-                        const float64 raw = v_f32_ld_tnsr_b(sc, scores, SW_L0CS);
-                        k1 = v_u32_mov_vb(ord_u16_min256_fast(raw), 0, (uint64)0u, v_i32_cmp_less_b(lane_id + j_base, N_valid), 0);
+                    if (j0 + 128 <= N_valid) {
+                        int5 s0 = {j0,      t, 0, 0, 0};
+                        int5 s1 = {j0 + 64, t, 0, 0, 0};
+                        const float64 r0 = v_f32_ld_tnsr_b(s0, scores, SW_L0CS);
+                        const float64 r1 = v_f32_ld_tnsr_b(s1, scores, SW_L0CS);
+                        k0 = ord_u16_min256_fast(r0);
+                        k1 = ord_u16_min256_fast(r1);
+                    } else {
+                        int5 s0 = {j0, t, 0, 0, 0};
+                        const float64 r0 = v_f32_ld_tnsr_b(s0, scores, SW_L0CS);
+                        k0 = v_u32_mov_vb(ord_u16_min256_fast(r0), 0, (uint64)0u, v_i32_cmp_less_b(lane_id + j0, N_valid), 0);
+                        if ((ti << 1) + 1 < nvec) {
+                            int5 s1 = {j0 + 64, t, 0, 0, 0};
+                            const float64 r1 = v_f32_ld_tnsr_b(s1, scores, SW_L0CS);
+                            k1 = v_u32_mov_vb(ord_u16_min256_fast(r1), 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 + 64), N_valid), 0);
+                        }
                     }
                     const ushort128 ki = convert_uint128_to_ushort128((uint128){k0, k1}, SW_LINEAR);
                     const bool128 live = v_u16_cmp_grt_b(ki, (unsigned short)0);

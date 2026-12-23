@@ -2787,11 +2787,13 @@ Dsv41StepResult Dsv41Engine::run_prefill_chunk(Prefill128Plans& pf,
             if (uh < uint32_t(kWinSize)) {
                 att_pl->patch_addr_delta(16, int64_t(sl_base) * kIdxTopK * 4ll);
             }
-            const uint32_t nw = uh / 16u;
+            const uint32_t W = pf.sp640_wave_w;
+            const uint32_t nw = uh / W;
+            const uint32_t w_mask = (uint32_t(kWinSize) / W) - 1u;
             for (uint32_t w = 0u; w < nw; ++w) {
-                att_pl->patch_srf(10 + int(w), h_off + w * 16u);
+                att_pl->patch_srf(10 + int(w), h_off + w * W);
                 if (uh < uint32_t(kWinSize)) {
-                    att_pl->patch_srf(30 + int(w), (h_off & uint32_t(kWinSize - 1)) + (w & 7u) * 16u);
+                    att_pl->patch_srf(30 + int(w), (h_off & uint32_t(kWinSize - 1)) + (w & w_mask) * W);
                 }
             }
         };
