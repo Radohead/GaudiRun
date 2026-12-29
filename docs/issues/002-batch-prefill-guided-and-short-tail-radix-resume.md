@@ -75,7 +75,7 @@
 
 | 检查项 | 结果 | 关键实测指标 |
 | :--- | :--- | :--- |
-| `tools/check_phase4a_static_guards.py` | **PASS** | `0 violations`；`engine/src=16 (new=0)`, `g2m_server=18 (new=0)` |
+| `tools/check_static_guards.py` | **PASS** | `0 violations`；`engine/src=16 (new=0)`, `g2m_server=18 (new=0)` |
 | `tools/check_oss_hygiene.py` | **PASS** | `0 issues` |
 | `test_safety_guards` | **PASS** | `failures=0` |
 | `test_guided_decoding` | **PASS** | `129,280` 词表穷举 PDA `0` mismatch；all unit tests passed |

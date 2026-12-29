@@ -121,7 +121,7 @@
   - `cjk_cycle_32k`（32K 不重复汉字）: `34.6 ms`
   - 通用 STL fallback `"[a-z]+"` 对 `65,536` 字符：`13.6 ms` 通过
 - **静态与隔离门禁**：
-  - `check_phase4a_static_guards.py`：PASS（`0` 新增 `G2M_*`）
+  - `check_static_guards.py`：PASS（`0` 新增 `G2M_*`）
   - `check_oss_hygiene.py`：PASS（`0` 违规）
   - `test_guided_decoding`（`129,280` 词表穷举 PDA）：PASS（`0` mismatch）
   - `test_safety_guards`、`test_runtime_serving_isolation`（`nm` 校验 `0` `dsv41`/`engram` 符号泄漏）：PASS
