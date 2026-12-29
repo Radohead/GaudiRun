@@ -675,12 +675,15 @@ struct ExactTwoPassSampler {
 
 // Exact lossless Leviathan et al. residual verification step given filtered target
 // probabilities probs[0..keep-1] (unnormalized total `sum`) and proposed draft token `dk`.
-// - If q_dist != nullptr: accepts dk with min(1, p(dk)/q(dk)); else samples residual ~ max(0, p(x) - q(x)).
-// - If q_dist == nullptr: Dirac proposal q(dk)=1 (MTP argmax / Prompt Lookup deterministic draft).
+// - If q_dist != nullptr && !q_dist->entries.empty(): accepts dk with min(1, p(dk)/q(dk));
+//   else samples residual ~ max(0, p(x) - q(x)).
+// - If q_dist == nullptr or q_dist->entries.empty(): Dirac proposal q(dk)=1
+//   (MTP argmax / Prompt Lookup deterministic draft / empty-table fail-safe).
 inline bool leviathan_verify_step(const std::vector<std::pair<float, int32_t>>& probs, double sum, size_t keep,
                                   int32_t dk, const DraftSparseDist* q_dist, std::mt19937_64& rng,
                                   int32_t& out_tok) {
     if (keep == 0 || sum <= 0.0) return false;
+    if (q_dist && q_dist->entries.empty()) q_dist = nullptr;
     std::uniform_real_distribution<double> u01(0.0, 1.0);
     double p_dk = 0.0;
     for (size_t i = 0; i < keep; ++i) {
@@ -755,6 +758,7 @@ inline int leviathan_verify_tree2_root(const std::vector<std::pair<float, int32_
                                        int32_t rA, int32_t rB, const DraftSparseDist* q_dist, std::mt19937_64& rng,
                                        int32_t& out_tok) {
     if (keep == 0 || sum <= 0.0) return -1;
+    if (q_dist && q_dist->entries.empty()) q_dist = nullptr;
     std::uniform_real_distribution<double> u01(0.0, 1.0);
     const double inv_sum = 1.0 / sum;
     double p_rA = 0.0;

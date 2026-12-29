@@ -151,12 +151,8 @@ struct Dsv41BatchResult {
     double step_ms = 0.0;
 };
 
-struct Dsv41DraftResult {
-    std::vector<int32_t> draft_tokens;  // size B_local * 5 (5 proposed tokens d0..d4 per local stream!)
-    std::vector<float> conf_probs;      // optional size B_local * 5 (per-step mtp2.conf.proj sigmoid confidences)
-    bool is_tree = false;               // Phase 3C: true when C1 emitted S=6 Top-2 Root Tree [rA, a1, a2, rB, b1]
-    double draft_ms = 0.0;
-};
+// Issue #10: Dsv41BatchStoch*, dsv41_unpack_markov_top192_q_dist*, Dsv41DraftResult,
+// and RPC batch-stochastic glue SSOT helpers live in g2m/dsv41_control_laws.hpp (pure-CPU L0 testable).
 
 struct Dsv41VerifyResult {
     std::vector<int32_t> target_tokens;  // size B_local * 6 (target argmax for positions 0..5 per local stream!)
@@ -612,8 +608,10 @@ public:
     void dspark_commit_c1_t12(int start_pos, int committed);
 
     // Multi-stream DP/TP4 DSpark (B_local in {1, 2, 4, 8, 16, 32, 64}; slot_base for F2 2x FB96 split):
+    // When stoch_cfg == nullptr or all slots are T=0 greedy, runs the original zero-overhead greedy path.
     Dsv41DraftResult dspark_draft_batch(const int32_t* anchor_toks, const int32_t* next_positions, int B_local,
-                                        int slot_base = 0, int max_steps_override = 0);
+                                        int slot_base = 0, int max_steps_override = 0,
+                                        const Dsv41BatchStochDraftConfig* stoch_cfg = nullptr);
     // Phase 9C W9C-4A: Multi-stream 0Tr-FGCB-Tree (N=6, width-2) for 8c Track B (B_local in {4, 8})
     bool batch_tree_supported(int B_local) const {
         return !use_tp4_dense_ && cfg_.world_size == 8 && !dfly2_enabled_ && dspark_enabled_ &&
@@ -1563,7 +1561,11 @@ private:
         std::unique_ptr<DirectPlan> draft_post_attn[3];
         std::unique_ptr<DirectPlan> draft_pre_g1[3];    // Phase 7 W1.3: DP2xTP4 Group-1 lightweight C1 draft pre (hc_attn)
         std::unique_ptr<DirectPlan> draft_head_base;
+        bool draft_fp8_head_used = false;
         std::unique_ptr<DirectPlan> draft_markov[5];
+        bool draft_stoch_built = false;                  // Issue #10: lazy (+0 B code_pool when greedy)
+        std::unique_ptr<DirectPlan> draft_markov_stoch[5];
+        std::unique_ptr<DirectPlan> draft_markov_stoch_reduce[5];
         std::unique_ptr<DirectPlan> verify_post_attn[40];
         std::unique_ptr<DirectPlan> verify_post_attn_db[2];
         std::unique_ptr<DirectPlan> verify_post_attn_hilo_db[2];
@@ -2834,6 +2836,7 @@ private:
     void dspark_seed_prefill_context_range(int kv_slot, int t_off, int n_toks);
     void prepare_hybrid_plans(int t_budget, bool need_dp);
     void ensure_dspark_dp_l21_seam(DsparkDpBucket& bk, int T_ver);
+    void ensure_dspark_dp_stoch_draft(DsparkDpBucket& bk);
     void ensure_t6_mme_idx_plans();
     void ensure_dspark_c1_ctx(int ctx_bucket);
     void prepare_dspark_c1_t12();

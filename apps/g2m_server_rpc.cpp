@@ -134,6 +134,26 @@ SparseVerifyScratch& tls_sparse_verify_scratch() {
     return s;
 }
 
+// Issue #10: Persistent per-worker verification thread pool & reusable host scratch buffers.
+// Lazily constructed inside each worker process strictly AFTER fork() (never pre-fork).
+struct WorkerVerifyRuntime {
+    g2m::StochasticVerifyPool pool;
+    std::vector<g2m::VerifyWorkerScratch> scratches;
+    std::vector<float> batch_sp_vals;
+    std::vector<int32_t> batch_sp_idxs;
+    std::vector<std::vector<float>> dense_slot_bufs;
+    std::vector<std::vector<float>> tp4_span_bufs;
+
+    WorkerVerifyRuntime() : pool(g2m::StochasticVerifyPool::default_worker_count()) {
+        scratches.resize(pool.num_workers());
+    }
+};
+
+WorkerVerifyRuntime& worker_verify_runtime() {
+    static WorkerVerifyRuntime rt;
+    return rt;
+}
+
 // NC-4: Exact two-pass sparse distribution builder (`ATTEMPTS = [false, true]`, `FLOOR = 1e-5`,
 // `HEAD = 256 -> 1024 -> ...`, strict `min_p -> top_k -> top_p` ordering).
 void build_filtered_dist_span(const float* logits, size_t n, const SamplingParams& sp,
@@ -2736,17 +2756,24 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
             if (!dp.all_prefill && !dp.all_pre_draft && k_draft_eff > 0) {
                 int32_t draft_tok[kMaxSlotsPerRank];
                 int32_t draft_pos[kMaxSlotsPerRank];
+                g2m::Dsv41BatchStochSlotParams stoch_slots[kMaxSlotsPerRank]{};
                 for (int i = 0; i < B; ++i) {
                     const int s = sb + i;
-                    if (dp.slot_active(eff_r, s) && !dslots[s].is_prefill) {
+                    const bool act_s = dp.slot_active(eff_r, s);
+                    if (act_s && !dslots[s].is_prefill) {
                         draft_tok[i] = dslots[s].in_tok;
                         draft_pos[i] = dslots[s].in_pos;
                     } else {
                         draft_tok[i] = 0;
                         draft_pos[i] = 0;
                     }
+                    stoch_slots[i] = g2m::dsv41_make_rpc_batch_stoch_slot(
+                        act_s, dslots[s].is_prefill != 0, dslots[s].has_pre_draft != 0,
+                        dslots[s].sp.temperature, dslots[s].sp.top_k, dslots[s].sp.top_p,
+                        dslots[s].sp.seed, dslots[s].in_pos);
                 }
-                dr = engine.dspark_draft_batch(draft_tok, draft_pos, B, sb, k_draft_eff);
+                const g2m::Dsv41BatchStochDraftConfig stoch_cfg{stoch_slots, B};
+                dr = engine.dspark_draft_batch(draft_tok, draft_pos, B, sb, k_draft_eff, &stoch_cfg);
                 if (is_dp_leader && !dr.conf_probs.empty()) {
                     const int n_conf_steps = std::clamp(k_draft_eff, 1, 5);
                     for (int i = 0; i < B; ++i) {
@@ -2883,6 +2910,16 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                 if (any_need_full_logits || (any_stoch_lin && !tp4_can_sparse)) {
                     engine.gather_tp4_logits(0, T_ver);
                     tp4_gathered_all = true;
+                    if (is_dp_leader) {
+                        rpc->res.step_tp4_gather_calls[eff_r] += 1u;
+                        rpc->res.step_tp4_gather_rows_actual[eff_r] += uint32_t(T_ver);
+                        rpc->res.step_tp4_gather_rows_full_batch[eff_r] += uint32_t(T_ver);
+                        rpc->telemetry.tp4_gather_calls_total.fetch_add(1u, std::memory_order_relaxed);
+                        rpc->telemetry.tp4_gather_rows_actual_total.fetch_add(
+                            uint64_t(T_ver), std::memory_order_relaxed);
+                        rpc->telemetry.tp4_gather_rows_full_batch_total.fetch_add(
+                            uint64_t(T_ver), std::memory_order_relaxed);
+                    }
                 } else if (tp4_can_sparse && any_need_argmax) {
                     // Mixed greedy + stochastic batch: verify_argmax_reduce produced vr.target_tokens,
                     // now gather sparse top-k for stochastic slots without full-vocab gather!
@@ -2896,6 +2933,34 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
             for (int i = 0; i < B; ++i) dp_g_fix_slot[i] = -1;
             if (is_dp_leader) {
                 rpc->res.dp_guided_need_gather[eff_r] = 0;
+                std::memset(rpc->res.dp_gather_row_mask[eff_r], 0, sizeof(rpc->res.dp_gather_row_mask[eff_r]));
+
+                struct LinearVerifyTask {
+                    int i = 0;
+                    int s = 0;
+                    int logit_base = 0;
+                    int max_draft = 0;
+                    int n_rows = 1;
+                    bool try_sparse = false;
+                    bool tp4_lazy_fallback = false;
+                    GuidedDecoder* gd = nullptr;
+                };
+                struct LinearVerifyOut {
+                    int n_emit = -1;
+                    int32_t emitted[12]{};
+                    float emitted_lp[12]{};
+                    GuidedMaskStats gs{};
+                    GuidedDecoder guided_after;
+                    bool has_guided_after = false;
+                };
+                LinearVerifyTask stoch_tasks[kMaxSlotsPerRank];
+                LinearVerifyOut stoch_outs[kMaxSlotsPerRank];
+                int n_stoch_tasks = 0;
+                int sparse_task_ids[kMaxSlotsPerRank];
+                int n_sparse_tasks = 0;
+                int dense_task_ids[kMaxSlotsPerRank];
+                int n_dense_tasks = 0;
+
                 for (int i = 0; i < B; ++i) {
                     const int s = sb + i;
                     if (!dp.slot_active(eff_r, s)) {
@@ -2943,6 +3008,8 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                                     guided_ctx->schedule_shadow_prefetch(gd);
                                 } else {
                                     dp_g_fix_slot[i] = slot_idx;
+                                    (void)g2m::Tp4GatherMask256::set_row(
+                                        rpc->res.dp_gather_row_mask[eff_r], slot_idx, T_ver);
                                     rpc->res.dp_guided_need_gather[eff_r] = 1;
                                     defer_tp4_fix = true;
                                 }
@@ -2961,29 +3028,18 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                     GuidedMaskStats gs{};
                     int n_emit = 0;
                     if (dslots[s].sp.need_cpu_logits()) {
-                        int32_t emitted[6];
-                        float emitted_lp[6]{};
-                        float* lp_out = dslots[s].sp.want_logprobs ? emitted_lp : nullptr;
                         const bool use_tp4_sparse_slot =
                             tp4_can_sparse && !tp4_gathered_all &&
                             dslots[s].sp.temperature > 1e-4f && !dslots[s].sp.want_logprobs;
-                        n_emit = verify_dspark_stochastic(engine, i * k_ver, &toks_ver[i * k_ver + 1], dslots[s].sp,
-                                                          &slot_hist[s], logits_tmp, emitted, lp_out, max_draft,
-                                                          nullptr,
-                                                          /*allow_sparse_topk=*/(!tp4 || use_tp4_sparse_slot),
-                                                          /*allow_full_fallback=*/(!use_tp4_sparse_slot),
-                                                          gd, &gs);
-                        if (n_emit < 0) {
-                            dp_stoch_fallback[i] = 1;
-                            dp_stoch_max_draft[i] = max_draft;
-                            rpc->res.dp_guided_need_gather[eff_r] = 1;
-                            continue;
-                        }
-                        for (int k = 0; k < n_emit; ++k) {
-                            rpc->res.out_multi[eff_r][s][k] = emitted[k];
-                            rpc->res.out_multi_logprobs[eff_r][s][k] = emitted_lp[k];
-                        }
-                        if (gd) { rpc->telemetry.guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed); flush_gstats(gs); }
+                        const bool try_sparse =
+                            (!tp4 || use_tp4_sparse_slot) &&
+                            dslots[s].sp.temperature > 1e-4f && !dslots[s].sp.want_logprobs;
+                        const int tidx = n_stoch_tasks++;
+                        stoch_tasks[tidx] = LinearVerifyTask{
+                            i, s, i * k_ver, max_draft, max_draft + 1, try_sparse, use_tp4_sparse_slot, gd};
+                        if (try_sparse) sparse_task_ids[n_sparse_tasks++] = tidx;
+                        else dense_task_ids[n_dense_tasks++] = tidx;
+                        continue;
                     } else if (gd != nullptr) {
                         bool violated = false;
                         for (int k = 0; k <= max_draft; ++k) {
@@ -3003,8 +3059,11 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                                 flush_gstats(gs);
                                 break;
                             } else {
-                                dp_g_fix_slot[i] = i * k_ver + k;
+                                const int fix_row = i * k_ver + k;
+                                dp_g_fix_slot[i] = fix_row;
                                 rpc->res.out_count[eff_r][s] = -(n_emit + 1);
+                                (void)g2m::Tp4GatherMask256::set_row(
+                                    rpc->res.dp_gather_row_mask[eff_r], fix_row, T_ver);
                                 rpc->res.dp_guided_need_gather[eff_r] = 1;
                                 violated = true;
                                 break;
@@ -3022,48 +3081,302 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                     rpc->res.out_count[eff_r][s] = n_emit;
                     for (int k = 0; k < n_emit; ++k) slot_hist[s].add_gen(rpc->res.out_multi[eff_r][s][k]);
                 }
+
+                // Issue #10: Single-thread batched PDMA D2H + multi-core deterministic CPU verify
+                // across all B >= 2 stochastic / CPU-logits slots (ZERO PDMA calls inside worker threads).
+                if (n_stoch_tasks > 0) {
+                    auto& vrt = worker_verify_runtime();
+                    constexpr int32_t kVocabSize = 129280;
+
+                    if (n_sparse_tasks > 0) {
+                        rpc->res.step_sparse_verify_attempts[eff_r] += uint32_t(n_sparse_tasks);
+                        rpc->telemetry.sparse_verify_attempts_total.fetch_add(
+                            uint64_t(n_sparse_tasks), std::memory_order_relaxed);
+
+                        const int sp_base_row =
+                            (n_sparse_tasks == 1) ? stoch_tasks[sparse_task_ids[0]].logit_base : 0;
+                        const int sp_dl_rows =
+                            (n_sparse_tasks == 1) ? stoch_tasks[sparse_task_ids[0]].n_rows : T_ver;
+                        int batch_k_part = 0;
+                        const bool sp_ok_dl = engine.download_verify_topk_sparse_range(
+                            sp_base_row, sp_dl_rows, vrt.batch_sp_vals, vrt.batch_sp_idxs, batch_k_part);
+                        const size_t row_stride =
+                            (sp_ok_dl && sp_dl_rows > 0) ? (vrt.batch_sp_vals.size() / size_t(sp_dl_rows)) : 0u;
+                        const int n_parts = int(row_stride / 64u);
+                        const bool sp_valid = sp_ok_dl && batch_k_part > 0 && n_parts > 0 &&
+                                              row_stride == size_t(n_parts) * 64u &&
+                                              vrt.batch_sp_vals.size() == size_t(sp_dl_rows) * row_stride &&
+                                              vrt.batch_sp_idxs.size() == vrt.batch_sp_vals.size();
+
+                        if (sp_valid) {
+                            vrt.pool.parallel_for(size_t(n_sparse_tasks), [&](size_t idx, size_t wid) {
+                                const int tidx = sparse_task_ids[idx];
+                                const auto& t = stoch_tasks[tidx];
+                                auto& out = stoch_outs[tidx];
+                                auto& wscratch = vrt.scratches[wid];
+                                GuidedDecoder g_local;
+                                GuidedDecoder* g_ptr = nullptr;
+                                if (t.gd && t.gd->active()) {
+                                    g_local = *t.gd;
+                                    g_ptr = &g_local;
+                                }
+                                const size_t rel_row = size_t(t.logit_base - sp_base_row);
+                                const g2m::DraftSparseDist* slot_q =
+                                    g2m::dsv41_select_slot_q_dists(dslots[t.s].has_pre_draft != 0, dr, t.i);
+                                out.n_emit = g2m::verify_linear_sparse_cpu(
+                                    vrt.batch_sp_vals.data() + rel_row * row_stride,
+                                    vrt.batch_sp_idxs.data() + rel_row * row_stride,
+                                    row_stride, n_parts, batch_k_part, kVocabSize,
+                                    &toks_ver[t.logit_base + 1], dslots[t.s].sp, &slot_hist[t.s],
+                                    t.max_draft, slot_q, g_ptr, &out.gs, wscratch, out.emitted);
+                                if (out.n_emit > 0 && g_ptr != nullptr) {
+                                    out.guided_after = std::move(g_local);
+                                    out.has_guided_after = true;
+                                }
+                            });
+                        }
+
+                        uint32_t sp_hits = 0;
+                        uint32_t sp_fbs = 0;
+                        for (int k = 0; k < n_sparse_tasks; ++k) {
+                            const int tidx = sparse_task_ids[k];
+                            const auto& t = stoch_tasks[tidx];
+                            if (stoch_outs[tidx].n_emit > 0) {
+                                ++sp_hits;
+                            } else {
+                                ++sp_fbs;
+                                if (t.tp4_lazy_fallback) {
+                                    dp_stoch_fallback[t.i] = 1;
+                                    dp_stoch_max_draft[t.i] = t.max_draft;
+                                    (void)g2m::Tp4GatherMask256::set_range(
+                                        rpc->res.dp_gather_row_mask[eff_r], t.logit_base, t.n_rows, T_ver);
+                                    rpc->res.dp_guided_need_gather[eff_r] = 1;
+                                } else {
+                                    dense_task_ids[n_dense_tasks++] = tidx;
+                                }
+                            }
+                        }
+                        rpc->res.step_sparse_verify_hits[eff_r] += sp_hits;
+                        rpc->res.step_sparse_verify_fallbacks[eff_r] += sp_fbs;
+                        if (sp_hits) {
+                            rpc->telemetry.sparse_verify_hits_total.fetch_add(sp_hits, std::memory_order_relaxed);
+                        }
+                        if (sp_fbs) {
+                            rpc->telemetry.sparse_verify_fallbacks_total.fetch_add(sp_fbs, std::memory_order_relaxed);
+                        }
+                    }
+
+                    if (n_dense_tasks > 0) {
+                        if (vrt.dense_slot_bufs.size() < size_t(n_dense_tasks)) {
+                            vrt.dense_slot_bufs.resize(size_t(n_dense_tasks));
+                        }
+                        // Main thread ONLY performs all PDMA D2H downloads into disjoint per-task host buffers.
+                        for (int k = 0; k < n_dense_tasks; ++k) {
+                            const auto& t = stoch_tasks[dense_task_ids[k]];
+                            engine.download_slot_logits_range(t.logit_base, t.n_rows, vrt.dense_slot_bufs[size_t(k)]);
+                        }
+                        vrt.pool.parallel_for(size_t(n_dense_tasks), [&](size_t k, size_t wid) {
+                            const int tidx = dense_task_ids[k];
+                            const auto& t = stoch_tasks[tidx];
+                            auto& out = stoch_outs[tidx];
+                            auto& wscratch = vrt.scratches[wid];
+                            auto& lbuf = vrt.dense_slot_bufs[k];
+                            const size_t vocab = lbuf.size() / size_t(t.n_rows);
+                            out.gs = GuidedMaskStats{};
+                            GuidedDecoder g_local;
+                            GuidedDecoder* g_ptr = nullptr;
+                            if (t.gd && t.gd->active()) {
+                                g_local = *t.gd;
+                                g_ptr = &g_local;
+                            }
+                            float* lp_out = dslots[t.s].sp.want_logprobs ? out.emitted_lp : nullptr;
+                            const g2m::DraftSparseDist* slot_q =
+                                g2m::dsv41_select_slot_q_dists(dslots[t.s].has_pre_draft != 0, dr, t.i);
+                            out.n_emit = g2m::verify_linear_dense_cpu(
+                                lbuf.data(), vocab, &toks_ver[t.logit_base + 1], dslots[t.s].sp,
+                                &slot_hist[t.s], t.max_draft, slot_q, g_ptr, &out.gs, wscratch,
+                                out.emitted, lp_out, build_guided_filtered_dist_span, greedy_guided_argmax_span);
+                            if (out.n_emit > 0 && g_ptr != nullptr) {
+                                out.guided_after = std::move(g_local);
+                                out.has_guided_after = true;
+                            }
+                        });
+                    }
+
+                    // Main thread ONLY commits results, GuidedDecoder state, SlotHistory, and telemetry.
+                    for (int tidx = 0; tidx < n_stoch_tasks; ++tidx) {
+                        const auto& t = stoch_tasks[tidx];
+                        auto& out = stoch_outs[tidx];
+                        if (out.n_emit < 0) continue;  // Deferred to TP4 minimal-span fallback below.
+                        for (int k = 0; k < out.n_emit; ++k) {
+                            rpc->res.out_multi[eff_r][t.s][k] = out.emitted[k];
+                            rpc->res.out_multi_logprobs[eff_r][t.s][k] = out.emitted_lp[k];
+                            slot_hist[t.s].add_gen(out.emitted[k]);
+                        }
+                        comm[t.i] = out.n_emit;
+                        rpc->res.out_count[eff_r][t.s] = out.n_emit;
+                        if (t.gd) {
+                            if (out.has_guided_after) *t.gd = std::move(out.guided_after);
+                            rpc->telemetry.guided_steps_total.fetch_add(
+                                uint64_t(out.n_emit), std::memory_order_relaxed);
+                            flush_gstats(out.gs);
+                            guided_ctx->schedule_shadow_prefetch(t.gd);
+                        }
+                    }
+                }
             }
             if (tp4) {
                 coord.barrier();
-                bool any_dp_g_fix = false;
+                g2m::Tp4GatherPlan dp_plans[kMaxRanks]{};
+                int max_spans = 0;
                 for (int rr = 0; rr < engine.dp_groups(); ++rr) {
-                    if (rpc->res.dp_guided_need_gather[rr] != 0) any_dp_g_fix = true;
-                }
-                if (any_dp_g_fix) {
-                    if (rpc->res.dp_guided_need_gather[eff_r] != 0) {
-                        engine.gather_tp4_logits(0, T_ver);
+                    if (rpc->res.dp_guided_need_gather[rr] != 0) {
+                        dp_plans[rr] = g2m::plan_tp4_gather_spans(rpc->res.dp_gather_row_mask[rr], T_ver);
+                        if (!dp_plans[rr].valid || dp_plans[rr].n_spans == 0) {
+                            // Fail-closed: all 4 ranks of rr read identical mask & T_ver -> identical full span.
+                            dp_plans[rr].spans[0] = {0, T_ver};
+                            dp_plans[rr].n_spans = 1;
+                            dp_plans[rr].total_rows_gathered = T_ver;
+                            dp_plans[rr].valid = true;
+                        }
+                        if (dp_plans[rr].n_spans > max_spans) max_spans = dp_plans[rr].n_spans;
                     }
-                    if (is_dp_leader && rpc->res.dp_guided_need_gather[eff_r] != 0) {
+                }
+                if (max_spans > 0) {
+                    const auto& my_plan = dp_plans[eff_r];
+                    auto* vrt_ptr = (is_dp_leader && my_plan.n_spans > 0) ? &worker_verify_runtime() : nullptr;
+                    if (vrt_ptr && vrt_ptr->tp4_span_bufs.size() < size_t(my_plan.n_spans)) {
+                        vrt_ptr->tp4_span_bufs.resize(size_t(my_plan.n_spans));
+                    }
+                    // Symmetric collective loop across ALL world ranks (safe on both 4c TP4 and 8c DP2xTP4):
+                    // Each TP4 group invokes gather_tp4_logits identically on all 4 ranks for each merged span;
+                    // leader drains PDMA D2H for span `sp_i` BEFORE the inter-span barrier allows span `sp_i+1`
+                    // to overwrite sc_.tp4_logits_full (+0 B HBM).
+                    for (int sp_i = 0; sp_i < max_spans; ++sp_i) {
+                        if (sp_i < my_plan.n_spans) {
+                            const auto& sp_rng = my_plan.spans[sp_i];
+                            engine.gather_tp4_logits(sp_rng.first_row, sp_rng.row_count);
+                            if (vrt_ptr) {
+                                engine.download_slot_logits_range(sp_rng.first_row, sp_rng.row_count,
+                                                                  vrt_ptr->tp4_span_bufs[size_t(sp_i)]);
+                            }
+                        }
+                        if (sp_i + 1 < max_spans) {
+                            coord.barrier();
+                        }
+                    }
+                    if (vrt_ptr) {
+                        rpc->res.step_tp4_gather_calls[eff_r] += uint32_t(my_plan.n_spans);
+                        rpc->res.step_tp4_gather_rows_actual[eff_r] += uint32_t(my_plan.total_rows_gathered);
+                        rpc->res.step_tp4_gather_rows_full_batch[eff_r] += uint32_t(T_ver);
+                        rpc->telemetry.tp4_gather_calls_total.fetch_add(
+                            uint64_t(my_plan.n_spans), std::memory_order_relaxed);
+                        rpc->telemetry.tp4_gather_rows_actual_total.fetch_add(
+                            uint64_t(my_plan.total_rows_gathered), std::memory_order_relaxed);
+                        rpc->telemetry.tp4_gather_rows_full_batch_total.fetch_add(
+                            uint64_t(T_ver), std::memory_order_relaxed);
+
+                        auto locate_host_rows = [&](int row0, int n_rows, size_t& out_vocab) -> float* {
+                            for (int sp_i = 0; sp_i < my_plan.n_spans; ++sp_i) {
+                                const auto& sp_rng = my_plan.spans[sp_i];
+                                if (row0 >= sp_rng.first_row &&
+                                    row0 + n_rows <= sp_rng.first_row + sp_rng.row_count) {
+                                    auto& buf = vrt_ptr->tp4_span_bufs[size_t(sp_i)];
+                                    out_vocab = buf.size() / size_t(sp_rng.row_count);
+                                    return buf.data() + size_t(row0 - sp_rng.first_row) * out_vocab;
+                                }
+                            }
+                            out_vocab = 0u;
+                            return nullptr;
+                        };
+
+                        // Resolve all stochastic sparse fallbacks in parallel over disjoint host slices in tp4_span_bufs.
+                        struct FbTask {
+                            int i = 0;
+                            int s = 0;
+                            int logit_base = 0;
+                            int max_draft = 0;
+                            int n_rows = 1;
+                            float* host_ptr = nullptr;
+                            size_t vocab = 0;
+                            GuidedDecoder* gd = nullptr;
+                        };
+                        struct FbOut {
+                            int n_emit = 0;
+                            int32_t emitted[12]{};
+                            GuidedMaskStats gs{};
+                            GuidedDecoder guided_after;
+                            bool has_guided_after = false;
+                        };
+                        FbTask fb_tasks[kMaxSlotsPerRank];
+                        FbOut fb_outs[kMaxSlotsPerRank];
+                        int n_fb_tasks = 0;
+                        for (int i = 0; i < B; ++i) {
+                            if (dp_stoch_fallback[i] == 0) continue;
+                            const int s = sb + i;
+                            const int md = dp_stoch_max_draft[i];
+                            const int nr = md + 1;
+                            size_t vocab = 0;
+                            float* ptr = locate_host_rows(i * k_ver, nr, vocab);
+                            if (ptr && vocab > 0) {
+                                fb_tasks[n_fb_tasks++] = FbTask{
+                                    i, s, i * k_ver, md, nr, ptr, vocab,
+                                    guided_ctx ? guided_ctx->get(s) : nullptr};
+                            }
+                        }
+                        if (n_fb_tasks > 0) {
+                            vrt_ptr->pool.parallel_for(size_t(n_fb_tasks), [&](size_t idx, size_t wid) {
+                                const auto& ft = fb_tasks[idx];
+                                auto& fo = fb_outs[idx];
+                                auto& wscratch = vrt_ptr->scratches[wid];
+                                GuidedDecoder g_local;
+                                GuidedDecoder* g_ptr = nullptr;
+                                if (ft.gd && ft.gd->active()) {
+                                    g_local = *ft.gd;
+                                    g_ptr = &g_local;
+                                }
+                                const g2m::DraftSparseDist* slot_q =
+                                    g2m::dsv41_select_slot_q_dists(dslots[ft.s].has_pre_draft != 0, dr, ft.i);
+                                fo.n_emit = g2m::verify_linear_dense_cpu(
+                                    ft.host_ptr, ft.vocab, &toks_ver[ft.logit_base + 1], dslots[ft.s].sp,
+                                    &slot_hist[ft.s], ft.max_draft, slot_q, g_ptr, &fo.gs, wscratch,
+                                    fo.emitted, nullptr, build_guided_filtered_dist_span,
+                                    greedy_guided_argmax_span);
+                                if (fo.n_emit > 0 && g_ptr != nullptr) {
+                                    fo.guided_after = std::move(g_local);
+                                    fo.has_guided_after = true;
+                                }
+                            });
+                            for (int idx = 0; idx < n_fb_tasks; ++idx) {
+                                const auto& ft = fb_tasks[idx];
+                                auto& fo = fb_outs[idx];
+                                for (int k = 0; k < fo.n_emit; ++k) {
+                                    rpc->res.out_multi[eff_r][ft.s][k] = fo.emitted[k];
+                                    rpc->res.out_multi_logprobs[eff_r][ft.s][k] = 0.0f;
+                                    slot_hist[ft.s].add_gen(fo.emitted[k]);
+                                }
+                                rpc->res.out_count[eff_r][ft.s] = fo.n_emit;
+                                if (ft.gd) {
+                                    if (fo.has_guided_after) *ft.gd = std::move(fo.guided_after);
+                                    rpc->telemetry.guided_steps_total.fetch_add(
+                                        uint64_t(fo.n_emit), std::memory_order_relaxed);
+                                    flush_gstats(fo.gs);
+                                    guided_ctx->schedule_shadow_prefetch(ft.gd);
+                                }
+                            }
+                        }
+
+                        // Resolve any deferred greedy/prefill guided fixes directly from host tp4_span_bufs (0 PDMA!).
                         GuidedMaskStats gs{};
                         for (int i = 0; i < B; ++i) {
+                            if (dp_stoch_fallback[i] != 0 || dp_g_fix_slot[i] < 0) continue;
                             const int s = sb + i;
-                            if (dp_stoch_fallback[i] != 0) {
-                                int32_t emitted[6];
-                                float emitted_lp[6]{};
-                                GuidedDecoder* gd = guided_ctx ? guided_ctx->get(s) : nullptr;
-                                GuidedMaskStats sgs{};
-                                const int n_emit = verify_dspark_stochastic(
-                                    engine, i * k_ver, &toks_ver[i * k_ver + 1], dslots[s].sp,
-                                    &slot_hist[s], logits_tmp, emitted, nullptr, dp_stoch_max_draft[i],
-                                    nullptr, /*allow_sparse_topk=*/false, /*allow_full_fallback=*/true,
-                                    gd, &sgs);
-                                for (int k = 0; k < n_emit; ++k) {
-                                    rpc->res.out_multi[eff_r][s][k] = emitted[k];
-                                    rpc->res.out_multi_logprobs[eff_r][s][k] = emitted_lp[k];
-                                    slot_hist[s].add_gen(emitted[k]);
-                                }
-                                rpc->res.out_count[eff_r][s] = n_emit;
-                                if (gd) {
-                                    rpc->telemetry.guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed);
-                                    flush_gstats(sgs);
-                                }
-                                continue;
-                            }
-                            if (dp_g_fix_slot[i] < 0) continue;
+                            size_t vocab = 0;
+                            float* row_ptr = locate_host_rows(dp_g_fix_slot[i], 1, vocab);
+                            if (!row_ptr || vocab == 0) continue;
                             GuidedDecoder* gd = guided_ctx ? guided_ctx->get(s) : nullptr;
-                            engine.download_slot_logits(dp_g_fix_slot[i], logits_tmp);
-                            const int32_t fixed = gd ? gd->argmax_allowed_logits(logits_tmp.data(), logits_tmp.size(), &gs)
-                                                     : argmax_logits(logits_tmp);
+                            const int32_t fixed = gd ? gd->argmax_allowed_logits(row_ptr, vocab, &gs)
+                                                     : argmax_logits_span(row_ptr, vocab);
                             if (gd) {
                                 gd->advance(fixed);
                                 guided_ctx->schedule_shadow_prefetch(gd);

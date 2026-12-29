@@ -115,6 +115,14 @@ struct RpcTelemetryBoard {
     std::atomic<uint64_t> guided_mask_cache_misses{0};
     std::atomic<uint64_t> guided_mask_total_ns{0};
 
+    // Issue #10: cross-rank sparse verify & TP4 minimal-span logit gather telemetry (+0 B HBM)
+    std::atomic<uint64_t> sparse_verify_attempts_total{0};
+    std::atomic<uint64_t> sparse_verify_hits_total{0};
+    std::atomic<uint64_t> sparse_verify_fallbacks_total{0};
+    std::atomic<uint64_t> tp4_gather_calls_total{0};
+    std::atomic<uint64_t> tp4_gather_rows_actual_total{0};
+    std::atomic<uint64_t> tp4_gather_rows_full_batch_total{0};
+
     // Host-table residency & tiered cache telemetry (written by parent; read by Rank 0 /health & /metrics)
     std::atomic<uint64_t> engram_total_bytes{0};
     std::atomic<uint64_t> engram_locked_bytes{0};

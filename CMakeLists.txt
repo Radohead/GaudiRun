@@ -918,3 +918,15 @@ target_include_directories(test_ep8_fp32_and_kv_scratch PRIVATE include third_pa
 target_compile_options(test_ep8_fp32_and_kv_scratch PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME test_ep8_fp32_and_kv_scratch COMMAND test_ep8_fp32_and_kv_scratch)
 set_tests_properties(test_ep8_fp32_and_kv_scratch PROPERTIES LABELS "cpu_l0")
+
+# Issue #10: SmartDynK T=0/T>0 isolation & mixed-context cost model, TP4 minimal-span
+# gather planner & symmetry guard, persistent StochasticVerifyPool bit-exactness,
+# batch stochastic drafting RPC glue, GuidedDecoder & TSan stress.
+add_executable(test_issue10_t1_verify_and_dynk
+  tools/test_issue10_t1_verify_and_dynk.cpp
+)
+target_include_directories(test_issue10_t1_verify_and_dynk PRIVATE include third_party)
+target_link_libraries(test_issue10_t1_verify_and_dynk PRIVATE g2m_text Threads::Threads)
+target_compile_options(test_issue10_t1_verify_and_dynk PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME test_issue10_t1_verify_and_dynk COMMAND test_issue10_t1_verify_and_dynk)
+set_tests_properties(test_issue10_t1_verify_and_dynk PROPERTIES LABELS "cpu_l0")

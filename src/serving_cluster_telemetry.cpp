@@ -106,6 +106,25 @@ void ClusterServingRuntime::populate_health(ojson& j) const {
         j["smart_dyn_k_tree6_steps"] = smart_dyn_k_tree6_steps.load(std::memory_order_relaxed);
         j["smart_dyn_k_transitions"] = smart_dyn_k_transitions.load(std::memory_order_relaxed);
         j["smart_dyn_k_k1_probes"] = smart_dyn_k_k1_probes.load(std::memory_order_relaxed);
+        j["smart_dyn_k_regime"] =
+            (dp_skew.smart_dyn_k_regime.load(std::memory_order_relaxed) != 0u) ? "stoch" : "greedy";
+    }
+    {
+        const uint64_t sp_att = dp_skew.sparse_verify_attempts.load(std::memory_order_relaxed);
+        const uint64_t sp_hit = dp_skew.sparse_verify_hits.load(std::memory_order_relaxed);
+        const uint64_t sp_fb = dp_skew.sparse_verify_fallbacks.load(std::memory_order_relaxed);
+        const uint64_t g_calls = dp_skew.tp4_gather_calls.load(std::memory_order_relaxed);
+        const uint64_t g_act = dp_skew.tp4_gather_rows_actual.load(std::memory_order_relaxed);
+        const uint64_t g_full = dp_skew.tp4_gather_rows_full_batch.load(std::memory_order_relaxed);
+        j["sparse_verify_attempts_total"] = sp_att;
+        j["sparse_verify_hits_total"] = sp_hit;
+        j["sparse_verify_fallbacks_total"] = sp_fb;
+        j["sparse_verify_hit_rate"] = (sp_att > 0) ? (double(sp_hit) / double(sp_att)) : 1.0;
+        j["tp4_gather_calls_total"] = g_calls;
+        j["tp4_gather_rows_actual_total"] = g_act;
+        j["tp4_gather_rows_full_batch_total"] = g_full;
+        j["tp4_gather_rows_saved_ratio"] =
+            (g_full > 0 && g_act <= g_full) ? (double(g_full - g_act) / double(g_full)) : 0.0;
     }
     j["low_accept_streams"] = low_accept_gauge.load(std::memory_order_relaxed);
     j["spec_paused_streams"] = spec_paused_gauge.load(std::memory_order_relaxed);
@@ -559,6 +578,23 @@ void ClusterServingRuntime::append_prometheus_metrics(std::string& m) const {
     add_u64("g2m_smart_dyn_k_tree6_steps_total", "counter", smart_dyn_k_tree6_steps.load(std::memory_order_relaxed));
     add_u64("g2m_smart_dyn_k_transitions_total", "counter", smart_dyn_k_transitions.load(std::memory_order_relaxed));
     add_u64("g2m_smart_dyn_k_k1_probes_total", "counter", smart_dyn_k_k1_probes.load(std::memory_order_relaxed));
+    {
+        const uint64_t sp_att = dp_skew.sparse_verify_attempts.load(std::memory_order_relaxed);
+        const uint64_t sp_hit = dp_skew.sparse_verify_hits.load(std::memory_order_relaxed);
+        const uint64_t sp_fb = dp_skew.sparse_verify_fallbacks.load(std::memory_order_relaxed);
+        const uint64_t g_calls = dp_skew.tp4_gather_calls.load(std::memory_order_relaxed);
+        const uint64_t g_act = dp_skew.tp4_gather_rows_actual.load(std::memory_order_relaxed);
+        const uint64_t g_full = dp_skew.tp4_gather_rows_full_batch.load(std::memory_order_relaxed);
+        const double saved_ratio =
+            (g_full > 0 && g_act <= g_full) ? (double(g_full - g_act) / double(g_full)) : 0.0;
+        add_u64("g2m_sparse_verify_attempts_total", "counter", sp_att);
+        add_u64("g2m_sparse_verify_hits_total", "counter", sp_hit);
+        add_u64("g2m_sparse_verify_fallbacks_total", "counter", sp_fb);
+        add_u64("g2m_tp4_gather_calls_total", "counter", g_calls);
+        add_u64("g2m_tp4_gather_rows_actual_total", "counter", g_act);
+        add_u64("g2m_tp4_gather_rows_full_batch_total", "counter", g_full);
+        add_f64("g2m_tp4_gather_rows_saved_ratio", "gauge", saved_ratio);
+    }
     add_u64("g2m_prefix_cache_hits_total", "counter", pfx_hits_gauge.load(std::memory_order_relaxed));
     add_u64("g2m_prefix_cache_misses_total", "counter", pfx_misses_gauge.load(std::memory_order_relaxed));
     add_u64("g2m_prefix_cache_saved_tokens_total", "counter", saved_t);

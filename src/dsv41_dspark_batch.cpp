@@ -4,13 +4,15 @@ namespace g2m {
 using namespace dsv41_detail;
 
 Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, const int32_t* next_positions, int B_local,
-                                                 int slot_base, int max_steps_override) {
+                                                 int slot_base, int max_steps_override,
+                                                 const Dsv41BatchStochDraftConfig* stoch_cfg) {
     drain_c1_commit();
     if (use_draft_tp_moe_) {
         throw std::logic_error("dsv41: dspark_draft_batch requires EP MTP weights (incompatible with C1-only --draft-tp-moe 1)");
     }
     if (dfly2_enabled_) return dfly2_draft_batch(anchor_toks, next_positions, B_local);
     validate_dspark_draft_batch_bounds(B_local, slot_base, cfg_.max_slots, use_tp4_dense_);
+    const bool use_batch_stoch = (stoch_cfg != nullptr && stoch_cfg->any_stochastic(B_local));
     EpCommunicator* const tpc = tp_comm_eff();
     const bool use_t2 = (cfg_.world_size > 1 && comm_ && comm_->tier() == 2 && comm_->hw_chain_supported());
     const bool use_t2_tp = (tpc && tpc->tier() == 2 && tpc->hw_chain_supported());
@@ -54,8 +56,14 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
             p_draft_moe_ovf_red = bk_sel.draft_moe_ovf_red.get();
             p_draft_post_moe = bk_sel.draft_post_moe.get();
             p_draft_head_base = bk_sel.draft_head_base.get();
-            p_draft_markov = bk_sel.draft_markov;
-            p_draft_markov_reduce = bk_sel.draft_markov_reduce;
+            if (use_batch_stoch) {
+                ensure_dspark_dp_stoch_draft(bk_sel);
+                p_draft_markov = bk_sel.draft_markov_stoch;
+                p_draft_markov_reduce = bk_sel.draft_markov_stoch_reduce;
+            } else {
+                p_draft_markov = bk_sel.draft_markov;
+                p_draft_markov_reduce = bk_sel.draft_markov_reduce;
+            }
             use_dyn_moe = bk_sel.draft_use_dyn_moe;
             sh13_credits = bk_sel.draft_sh13_credits;
         };
@@ -64,14 +72,14 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
                                       ? std::clamp(max_steps_override, 1, kBlockSize)
                                       : ((B_local > 16) ? (k_fold_for_batch(B_local) - 1) : kBlockSize);
         bool selected = false;
-        if (!is_dp2_tp4() && B_local == 64 && !cp_hyst_.fb128_degraded_to_f2) {
+        if (!use_batch_stoch && !is_dp2_tp4() && B_local == 64 && !cp_hyst_.fb128_degraded_to_f2) {
             prepare_dspark_dp(64);
             auto& bk64 = dspark_dp_[dp_bucket_index(64)];
             if (!cp_hyst_.fb128_degraded_to_f2 && bk64.built && bk64.draft_embed) {
                 bind_dp_bucket(bk64);
                 selected = true;
             }
-        } else if (!is_dp2_tp4() && B_local > 16 && B_local <= 48 && eff_max_steps <= 2 &&
+        } else if (!use_batch_stoch && !is_dp2_tp4() && B_local > 16 && B_local <= 48 && eff_max_steps <= 2 &&
                    prepare_dspark_draft_b32()) {
             auto& b32 = dspark_draft_b32_;
             b32.last_used_seq = ++dp_lru_clock_;
@@ -111,11 +119,21 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
         const uint64_t win_slot_bytes = uint64_t(kWinCap) * kHeadDim * 2ull;
         Dsv41DraftResult res;
         res.draft_tokens.assign(size_t(B_local) * kBlockSize, 0);
+        const Dsv41BatchStochScratchSlice stoch_sl =
+            use_batch_stoch ? dsv41_batch_stoch_scratch_slice(sc_.dfly_cand_ids, B_plan)
+                            : Dsv41BatchStochScratchSlice{};
+        std::vector<uint8_t> cand_raw_h;
+        if (use_batch_stoch && tp_rank_ == 0) {
+            res.batch_q_dists.resize(size_t(B_local) * kBlockSize);
+            res.batch_slot_is_stoch.assign(size_t(B_local), 0u);
+            cand_raw_h.resize(size_t(stoch_sl.total_cand_bytes));
+        }
 
         int32_t draft_in[kDraftMicroBatchMax * kBlockSize];
         int32_t draft_pos[kDraftMicroBatchMax * kBlockSize];
         int32_t next_pos_h[kDraftMicroBatchMax];
         int32_t anchor_h[kDraftMicroBatchMax];
+        float stoch_params_h[kDsv41BatchStochMaxPlanB * 64];
 
         const int e_loc = kMtpExperts / cfg_.world_size;
         const int e_half = e_loc / 2;
@@ -160,15 +178,22 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
                 draft_in[b * kBlockSize] = atok;
                 for (int k = 1; k < kBlockSize; ++k) draft_in[b * kBlockSize + k] = kNoiseTokenId;
                 for (int k = 0; k < kBlockSize; ++k) draft_pos[b * kBlockSize + k] = np + k;
+                if (use_batch_stoch) {
+                    Dsv41BatchStochSlotParams sp_b{};
+                    if (valid_b && stoch_cfg && lb < stoch_cfg->count) sp_b = stoch_cfg->slots[lb];
+                    else sp_b.greedy = true;
+                    dsv41_pack_batch_stoch_params_row(stoch_params_h + size_t(b) * 64u, sp_b);
+                }
             }
 
-            DirectRuntime::PdmaH2D h2ds[4] = {
+            DirectRuntime::PdmaH2D h2ds[5] = {
                 {draft_in, sc_.tok_ids, uint32_t(T_drf * 4)},
                 {draft_pos, sc_.pos_buf, uint32_t(T_drf * 4)},
                 {next_pos_h, sc_.next_pos_buf, uint32_t(B_plan * 4)},
                 {anchor_h, sc_.markov_prev, uint32_t(B_plan * 4)},
+                {stoch_params_h, stoch_sl.params_addr, uint32_t(B_plan * 64 * 4)},
             };
-            rt_.pdma_h2d_scatter_sync(h2ds);
+            rt_.pdma_h2d_scatter_sync(std::span<const DirectRuntime::PdmaH2D>(h2ds, use_batch_stoch ? 5u : 4u));
 
             p_draft_embed->run();
 
@@ -482,13 +507,14 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
                     }
                 }
             }
+            const size_t mk_ag_elems = use_batch_stoch ? (size_t(3 * B_plan) * 64u) : (size_t(B_plan) * 64u);
             if (use_t2_all && use_t2_tp) {
                 rt_.wait_host_credits(1);
                 DirectPlan* mk0[2] = {p_draft_head_base, p_draft_markov[0].get()};
                 uint64_t seq_mk = rt_.submit_chain_signal_hcl(mk0, /*also_fence63=*/true, /*also_host=*/false);
                 for (int step = 0; step < max_steps; ++step) {
                     tpc->wait_long_so(rt_.hcl_out_long_so(), seq_mk);
-                    tpc->all_gather(sc_.tp4_ag_part, sc_.tp4_ag_recv, size_t(B_plan) * 64u, hcclFloat32);
+                    tpc->all_gather(sc_.tp4_ag_part, sc_.tp4_ag_recv, mk_ag_elems, hcclFloat32);
                     const auto ev_mk = tpc->record_long_so();
                     if (step + 1 < max_steps) {
                         DirectPlan* next_mk[2] = {p_draft_markov_reduce[step].get(), p_draft_markov[step + 1].get()};
@@ -506,7 +532,7 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
                 for (int step = 0; step < max_steps; ++step) {
                     p_draft_markov[step]->run();
                     if (tpc) {
-                        tpc->all_gather(sc_.tp4_ag_part, sc_.tp4_ag_recv, size_t(B_plan) * 64u, hcclFloat32);
+                        tpc->all_gather(sc_.tp4_ag_part, sc_.tp4_ag_recv, mk_ag_elems, hcclFloat32);
                         tpc->synchronize();
                     }
                     p_draft_markov_reduce[step]->run();
@@ -518,6 +544,24 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
                 rt_.pdma_d2h_sync(sc_.dfly_out_toks,
                                   res.draft_tokens.data() + size_t(local_off) * kBlockSize,
                                   uint32_t(size_t(copy_b) * kBlockSize * 4));
+                if (use_batch_stoch && tp_rank_ == 0) {
+                    rt_.pdma_d2h_sync(stoch_sl.cand_prob_addr, cand_raw_h.data(), uint32_t(stoch_sl.total_cand_bytes));
+                    const size_t half_bytes = size_t(B_plan) * size_t(kDsv41BatchStochSlotBytes);
+                    const uint8_t* prob_bytes = cand_raw_h.data();
+                    const uint8_t* id_bytes = cand_raw_h.data() + half_bytes;
+                    for (int b = 0; b < copy_b; ++b) {
+                        const int lb = local_off + b;
+                        if (!stoch_cfg->slot_is_stochastic(lb)) continue;
+                        res.batch_slot_is_stoch[size_t(lb)] = 1u;
+                        for (int step = 0; step < max_steps; ++step) {
+                            const size_t byte_off = (size_t(b) * size_t(kBlockSize) + size_t(step)) *
+                                                    size_t(kDsv41BatchStochTopK) * sizeof(float);
+                            dsv41_unpack_markov_top192_q_dist_bytes(
+                                prob_bytes + byte_off, id_bytes + byte_off,
+                                res.batch_q_dists[size_t(lb) * size_t(kBlockSize) + size_t(step)]);
+                        }
+                    }
+                }
             }
         }
 
@@ -539,6 +583,7 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
     prepare_dspark_dp(B_plan);
     auto& bk = dspark_dp_[dp_bucket_index(B_plan)];
     bk.last_used_seq = ++dp_lru_clock_;
+    if (use_batch_stoch) ensure_dspark_dp_stoch_draft(bk);
     const double t0 = now_ms();
 
     const int n_halves = (B_local + B_plan - 1) / B_plan;
@@ -552,9 +597,19 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
     int32_t draft_pos[kDraftMicroBatchMax * kBlockSize];
     int32_t next_pos_h[kDraftMicroBatchMax];
     int32_t anchor_h[kDraftMicroBatchMax];
+    float stoch_params_h[kDsv41BatchStochMaxPlanB * 64];
 
     Dsv41DraftResult res;
     res.draft_tokens.assign(size_t(B_local) * kBlockSize, 0);
+    const Dsv41BatchStochScratchSlice stoch_sl =
+        use_batch_stoch ? dsv41_batch_stoch_scratch_slice(sc_.dfly_cand_ids, B_plan)
+                        : Dsv41BatchStochScratchSlice{};
+    std::vector<uint8_t> cand_raw_h;
+    if (use_batch_stoch) {
+        res.batch_q_dists.resize(size_t(B_local) * kBlockSize);
+        res.batch_slot_is_stoch.assign(size_t(B_local), 0u);
+        cand_raw_h.resize(size_t(stoch_sl.total_cand_bytes));
+    }
 
     for (int half = 0; half < n_halves; ++half) {
         const int local_off = half * B_plan;
@@ -582,15 +637,22 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
             draft_in[b * kBlockSize] = atok;
             for (int k = 1; k < kBlockSize; ++k) draft_in[b * kBlockSize + k] = kNoiseTokenId;
             for (int k = 0; k < kBlockSize; ++k) draft_pos[b * kBlockSize + k] = np + k;
+            if (use_batch_stoch) {
+                Dsv41BatchStochSlotParams sp_b{};
+                if (valid_b && stoch_cfg && lb < stoch_cfg->count) sp_b = stoch_cfg->slots[lb];
+                else sp_b.greedy = true;
+                dsv41_pack_batch_stoch_params_row(stoch_params_h + size_t(b) * 64u, sp_b);
+            }
         }
 
-        DirectRuntime::PdmaH2D h2ds[4] = {
+        DirectRuntime::PdmaH2D h2ds[5] = {
             {draft_in, sc_.tok_ids, uint32_t(T_drf * 4)},
             {draft_pos, sc_.pos_buf, uint32_t(T_drf * 4)},
             {next_pos_h, sc_.next_pos_buf, uint32_t(B_plan * 4)},
             {anchor_h, sc_.markov_prev, uint32_t(B_plan * 4)},
+            {stoch_params_h, stoch_sl.params_addr, uint32_t(B_plan * 64 * 4)},
         };
-        rt_.pdma_h2d_scatter_sync(h2ds);
+        rt_.pdma_h2d_scatter_sync(std::span<const DirectRuntime::PdmaH2D>(h2ds, use_batch_stoch ? 5u : 4u));
 
         bk.draft_embed->run();
 
@@ -797,11 +859,12 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
             }
         }
 
-        // Hardware-chained base LM head + max_steps sequential batched Markov steps (ZERO host syncs + 1 tiny PDMA D2H!)
+        // Hardware-chained base LM head + max_steps sequential batched Markov steps (ZERO host syncs + minimal PDMA D2H!)
+        auto* mk_arr = use_batch_stoch ? bk.draft_markov_stoch : bk.draft_markov;
         DirectPlan* mk_chain[6] = {
             bk.draft_head_base.get(),
-            bk.draft_markov[0].get(), bk.draft_markov[1].get(), bk.draft_markov[2].get(),
-            bk.draft_markov[3].get(), bk.draft_markov[4].get(),
+            mk_arr[0].get(), mk_arr[1].get(), mk_arr[2].get(),
+            mk_arr[3].get(), mk_arr[4].get(),
         };
         rt_.run_chain(std::span<DirectPlan* const>(mk_chain, size_t(1 + max_steps)));
 
@@ -810,6 +873,24 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
             rt_.pdma_d2h_sync(sc_.dfly_out_toks,
                               res.draft_tokens.data() + size_t(local_off) * kBlockSize,
                               uint32_t(size_t(take_b) * kBlockSize * 4u));
+            if (use_batch_stoch) {
+                rt_.pdma_d2h_sync(stoch_sl.cand_prob_addr, cand_raw_h.data(), uint32_t(stoch_sl.total_cand_bytes));
+                const size_t half_bytes = size_t(B_plan) * size_t(kDsv41BatchStochSlotBytes);
+                const uint8_t* prob_bytes = cand_raw_h.data();
+                const uint8_t* id_bytes = cand_raw_h.data() + half_bytes;
+                for (int b = 0; b < take_b; ++b) {
+                    const int lb = local_off + b;
+                    if (!stoch_cfg->slot_is_stochastic(lb)) continue;
+                    res.batch_slot_is_stoch[size_t(lb)] = 1u;
+                    for (int step = 0; step < max_steps; ++step) {
+                        const size_t byte_off = (size_t(b) * size_t(kBlockSize) + size_t(step)) *
+                                                size_t(kDsv41BatchStochTopK) * sizeof(float);
+                        dsv41_unpack_markov_top192_q_dist_bytes(
+                            prob_bytes + byte_off, id_bytes + byte_off,
+                            res.batch_q_dists[size_t(lb) * size_t(kBlockSize) + size_t(step)]);
+                    }
+                }
+            }
         }
     }
     if (B_local <= 16) {

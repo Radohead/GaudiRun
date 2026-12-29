@@ -2186,6 +2186,7 @@ void Dsv41Engine::prepare_dspark_dp(int B_local, bool allow_c1_t12) {
         ? pick_draft_mme_checked(B_local, mme_lmhead_tp4_f8_t6_, mme_lmhead_tp4_f8_t12_, mme_lmhead_tp4_f8_t24_, mme_lmhead_tp4_f8_t40_, mme_lmhead_tp4_f8_t80_)
         : pick_draft_mme_checked(B_local, mme_lmhead_f8_t8_,     mme_lmhead_f8_t12_,     mme_lmhead_f8_t24_,     mme_lmhead_f8_t40_,     mme_lmhead_f8_t80_);
     const bool use_fp8_draft_head = draft_fp8_head_ && fp8_head_addr_ != 0 && (tmpl_lm_f8.signal_count > 0);
+    bk.draft_fp8_head_used = use_fp8_draft_head;
     bk.draft_head_base = std::make_unique<DirectPlan>(rt_);
     {
         DirectTpcTensor t_fn[4] = {
@@ -2882,6 +2883,118 @@ void Dsv41Engine::ensure_dspark_dp_l21_seam(DsparkDpBucket& bk, int T_ver) {
         sob.add_tpc(*bk.l21_seam, k_.final_norm, t_fn, s_fn, UT, /*is_final=*/true);
     }
     bk.l21_seam->prepare();
+}
+
+void Dsv41Engine::ensure_dspark_dp_stoch_draft(DsparkDpBucket& bk) {
+    if (bk.draft_stoch_built) return;
+    const int B_local = bk.B_local;
+    const char* bad_reason = nullptr;
+    if (!dsv41_validate_batch_stoch_scratch(B_local, cfg_.max_slots, use_tp4_dense_, dfly2_enabled_,
+                                            sc_.dfly_cand_ids, sc_.tp4_ag_part, sc_.tp4_ag_recv,
+                                            k_.markov_sample_top192, &bad_reason)) {
+        throw std::logic_error(std::string("dsv41: batch stochastic draft invariant violated: ") +
+                               (bad_reason ? bad_reason : "unknown"));
+    }
+    ensure_code_pool_headroom(64ull << 10, dp_bucket_index(B_local), nullptr, -1, /*allow_pf=*/true);
+
+    const uint32_t UB = uint32_t(B_local);
+    const uint32_t UTD = uint32_t(kBlockSize * B_local);
+    const uint32_t V_loc = uint32_t(tp4_vocab());
+    const uint32_t v_off = uint32_t(tp4_vocab_off());
+    const uint32_t dp_mk_flags = (bk.draft_fp8_head_used ? 2u : 0u) | 4u;  // bit 2 = Top-8/part (192 cands)
+    const int varlen_min_b = use_tp4_dense_ ? 2 : 4;
+    const bool emit_conf_head = (((use_mtp_varlen_ || smart_dyn_k_conf_) && B_local >= varlen_min_b) || mtp_conf_debug_) &&
+                                (mtp2_conf_proj_addr_ != 0) && (k_.conf_head != 0);
+    const MmeTemplate& tmpl_mk = use_tp4_dense_
+        ? pick_verify_b_mme_checked(B_local, mme_markov_tp4_t1_, mme_markov_tp4_t2_, mme_markov_tp4_t4_, mme_markov_tp4_t8_, mme_markov_tp4_t16_)
+        : pick_verify_b_mme_checked(B_local, mme_markov_t1_,     mme_markov_t2_,     mme_markov_t4_,     mme_markov_t8_,     mme_markov_t16_);
+    const Dsv41BatchStochScratchSlice sl = dsv41_batch_stoch_scratch_slice(sc_.dfly_cand_ids, B_local);
+
+    for (int step = 0; step < kBlockSize; ++step) {
+        bk.draft_markov_stoch[step] = std::make_unique<DirectPlan>(rt_);
+        auto& pm = *bk.draft_markov_stoch[step];
+        const uint32_t c_me = std::min<uint32_t>(24u, 2u * UB);
+        DirectTpcTensor t_me[3] = {
+            t1(sc_.markov_prev, DType::I32, UB),
+            t2(shared_w_->addr("mtp2.markov.embed"), DType::BF16, 256, kVocab),
+            t2(sc_.markov_emb, DType::BF16, 256, UB),
+        };
+        pm.add_tpc_grid(k_.markov_embed, t_me, {}, {2u * UB, 1, 1, 1, 1}, 0, 24, -1, 0, 0);
+        pm.add_mme(tmpl_mk, sc_.markov_emb, shared_w_->addr("mtp2.markov.head"), sc_.markov_bias, 0,
+                   0, c_me, 1);
+        uint32_t wait_dp_mk = tmpl_mk.signal_count;
+        if (emit_conf_head) {
+            DirectTpcTensor t_cf[5] = {
+                t3(sc_.h, DType::BF16, kDim, 4, UTD),
+                t2(sc_.pre_mix_a, DType::F32, 4, UTD),
+                t2(sc_.markov_emb, DType::BF16, 256, UB),
+                t1(mtp2_conf_proj_addr_, DType::BF16, kDim + 256),
+                t3(sc_.mtp_conf, DType::F32, 64u, kBlockSize, UB),
+            };
+            const uint32_t s_cf[2] = {uint32_t(step), f32_bits(1.0f / mtp_conf_temp_[size_t(step)])};
+            pm.add_tpc_grid(k_.conf_head, t_cf, s_cf, {UB, 1, 1, 1, 1}, 0, 24, 0, c_me, 1);
+            wait_dp_mk += std::min<uint32_t>(24u, UB);
+        }
+        DirectTpcTensor t_ma[4] = {
+            t3(sc_.logits, DType::F32, V_loc, kBlockSize, UB),
+            t2(sc_.markov_bias, DType::F32, V_loc, UB),
+            t3(sc_.argmax_val, DType::F32, 64, 24, UB),
+            t3(sc_.argmax_idx, DType::I32, 64, 24, UB),
+        };
+        const uint32_t s_ma[4] = {V_loc, uint32_t(step), dp_mk_flags, v_off};
+        pm.add_tpc_grid(k_.markov_add_argmax, t_ma, s_ma, {24u * UB, 1, 1, 1, 1}, 0, 24,
+                        1, wait_dp_mk, 2);
+
+        if (use_tp4_dense_) {
+            // Stage A (TP4): pack per-rank Top-48 (16-lane DG0 val + DG1 id) -> sc_.tp4_ag_part[64, 3*UB]
+            DirectTpcTensor t_ms[8] = {
+                t3(sc_.argmax_val, DType::F32, 64, 24, UB),
+                t3(sc_.argmax_idx, DType::I32, 64, 24, UB),
+                t2(sl.params_addr, DType::F32, 64, UB),
+                t1(sc_.markov_prev, DType::I32, UB),
+                t2(sc_.tp4_ag_part, DType::I32, 64, 3u * UB),
+                t3(sl.cand_prob_addr, DType::F32, kDsv41BatchStochTopK, kBlockSize, UB),
+                t3(sl.cand_id_addr, DType::I32, kDsv41BatchStochTopK, kBlockSize, UB),
+                t3(sc_.argmax_idx, DType::I32, 64, 24, 1),
+            };
+            const uint32_t s_ms[1] = {dsv41_pack_markov_sample_step(step, kDsv41MarkovSampleModeTp4Pack, false)};
+            pm.add_tpc_grid(k_.markov_sample_top192, t_ms, s_ms, {UB, 1, 1, 1, 1}, 0, 24, 2, 24u, -1);
+            pm.prepare();
+
+            // Stage B (TP4): after 4-rank AllGather [64, 3*UB, 4], parallel Top-192 softmax+sample+q_dist
+            bk.draft_markov_stoch_reduce[step] = std::make_unique<DirectPlan>(rt_);
+            DirectTpcTensor t_mr[8] = {
+                t3(sc_.tp4_ag_recv, DType::F32, 64, 3u * UB, 4u),
+                t3(sc_.argmax_idx, DType::I32, 64, 24, UB),
+                t2(sl.params_addr, DType::F32, 64, UB),
+                t1(sc_.markov_prev, DType::I32, UB),
+                t1(sc_.dfly_out_toks, DType::I32, kBlockSize * UB),
+                t3(sl.cand_prob_addr, DType::F32, kDsv41BatchStochTopK, kBlockSize, UB),
+                t3(sl.cand_id_addr, DType::I32, kDsv41BatchStochTopK, kBlockSize, UB),
+                t3(sc_.argmax_idx, DType::I32, 64, 24, 1),
+            };
+            const uint32_t s_mr[1] = {dsv41_pack_markov_sample_step(step, kDsv41MarkovSampleModeBatchLin, true)};
+            bk.draft_markov_stoch_reduce[step]->add_tpc_grid(k_.markov_sample_top192, t_mr, s_mr,
+                                                             {UB, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+            bk.draft_markov_stoch_reduce[step]->prepare();
+        } else {
+            // Single-rank DP: parallel Top-192 softmax + top_k/top_p + per-slot RNG + q_dist output
+            DirectTpcTensor t_ms[8] = {
+                t3(sc_.argmax_val, DType::F32, 64, 24, UB),
+                t3(sc_.argmax_idx, DType::I32, 64, 24, UB),
+                t2(sl.params_addr, DType::F32, 64, UB),
+                t1(sc_.markov_prev, DType::I32, UB),
+                t1(sc_.dfly_out_toks, DType::I32, kBlockSize * UB),
+                t3(sl.cand_prob_addr, DType::F32, kDsv41BatchStochTopK, kBlockSize, UB),
+                t3(sl.cand_id_addr, DType::I32, kDsv41BatchStochTopK, kBlockSize, UB),
+                t3(sc_.argmax_idx, DType::I32, 64, 24, 1),
+            };
+            const uint32_t s_ms[1] = {dsv41_pack_markov_sample_step(step, kDsv41MarkovSampleModeBatchLin, false)};
+            pm.add_tpc_grid(k_.markov_sample_top192, t_ms, s_ms, {UB, 1, 1, 1, 1}, 0, 24, 2, 24u, -1);
+            pm.prepare();
+        }
+    }
+    bk.draft_stoch_built = true;
 }
 
 }  // namespace g2m

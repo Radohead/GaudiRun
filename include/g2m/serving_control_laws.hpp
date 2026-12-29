@@ -8,6 +8,7 @@
 #pragma once
 
 #include "g2m/kv_pages.hpp"
+#include "g2m/spec_sampling.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,8 +16,12 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace g2m {
@@ -1854,6 +1859,9 @@ struct DynKDecision {
     bool switched = false;      // True when k_ver or tree mode changed vs previous decode step
     double est_tps_sel = 0.0;   // Predicted batch tokens/s for selected K
     double est_tps_k6  = 0.0;   // Predicted batch tokens/s for baseline K=6 / tree6
+    bool is_stoch_regime = false; // True when any active decode slot runs T>0 (isolated timing regime 1)
+    int eff_ctx_pos = 0;        // Effective batch context length (straggler-weighted mean across active slots)
+    double prior_ms_sel = 0.0;  // Batch-weighted prior step ms for (B_local, k_ver, use_batch_tree, slots)
 };
 
 struct DynKSlotView {
@@ -1884,6 +1892,7 @@ inline constexpr uint32_t kDynKResidencyValidBit = (1u << 31);
 
 class SmartDynKController {
 public:
+    static constexpr int kNumRegimes = 2;  // 0: greedy (T<=1e-4), 1: stochastic (T>1e-4)
     static constexpr int kNumB = 5;    // B_local in {4, 6, 8, 12, 16}
     static constexpr int kNumK = 6;    // slots: 0->K1, 1->K2, 2->K3, 3->K4, 4->K6, 5->tree6
     static constexpr int kNumCtx = 6;  // ctx buckets: 0 (<=512), 1 (<=8K), 2 (<=48K), 3 (<=160K), 4 (<=384K), 5 (>384K)
@@ -1891,6 +1900,7 @@ public:
     static constexpr double kDeadband     = 0.025;  // +2.5% net TPS required to change K
     static constexpr double kFastSwitch   = 0.080;  // >= +8.0% gain allows faster 2-step dwell
     static constexpr double kItlTieMargin = 0.010;  // Prefer lower K if within 1% of max TPS
+    static constexpr double kMixedCtxMaxWeight = 0.15;  // 85% bandwidth-proportional mean + 15% straggler max
     static constexpr int    kMinDwell     = 3;
     static constexpr double kCostEmaAlpha = 0.25;
     static constexpr double kPlGlobalGamma = 0.92;
@@ -1918,21 +1928,25 @@ public:
         k1_steps_since_probe_ = 0;
         k1_probe_interval_ = kInitK1Probe;
         in_k1_probe_ = false;
+        has_last_regime_ = false;
+        last_is_stoch_ = false;
         last_active_hash_ = 0;
         last_active_cnt_ = 0;
         k_built_mask_ = (1u << 4);  // K=6 base segment always assumed allocatable/first
         b_plan_built_mask_ = 0u;
         pl_s_ = kPlPriorS;
         pl_m_ = kPlPriorM;
-        for (int b = 0; b < kNumB; ++b) {
-            for (int c = 0; c < kNumCtx; ++c) {
-                scale_ema_[b][c] = 1.0;
-                scale_cnt_[b][c] = 0;
-            }
-            for (int k = 0; k < kNumK; ++k) {
+        for (int rg = 0; rg < kNumRegimes; ++rg) {
+            for (int b = 0; b < kNumB; ++b) {
                 for (int c = 0; c < kNumCtx; ++c) {
-                    r_ema_[b][k][c] = 1.0;
-                    t_cnt_[b][k][c] = 0;
+                    scale_ema_[rg][b][c] = 1.0;
+                    scale_cnt_[rg][b][c] = 0;
+                }
+                for (int k = 0; k < kNumK; ++k) {
+                    for (int c = 0; c < kNumCtx; ++c) {
+                        r_ema_[rg][b][k][c] = 1.0;
+                        t_cnt_[rg][b][k][c] = 0;
+                    }
                 }
             }
         }
@@ -1942,6 +1956,37 @@ public:
     DynKMode mode() const noexcept { return mode_; }
     int current_k() const noexcept { return cur_k_; }
     bool current_tree() const noexcept { return cur_tree_; }
+    bool last_is_stoch() const noexcept { return last_is_stoch_; }
+    bool has_last_regime() const noexcept { return has_last_regime_; }
+    int dwell_count() const noexcept { return dwell_cnt_; }
+
+    static constexpr int timing_regime_index(bool is_stoch) noexcept {
+        return is_stoch ? 1 : 0;
+    }
+
+    static bool batch_is_stochastic(const DynKSlotView* slots, int n_slots) noexcept {
+        if (!slots || n_slots <= 0) return false;
+        for (int i = 0; i < n_slots; ++i) {
+            if (slots[i].is_stoch) return true;
+        }
+        return false;
+    }
+
+    // Straggler-aware effective context length for HL-225 paged KV attention & indexer:
+    // HBM traffic scales with mean(ctx_pos) across active slots while TPC straggler tail adds
+    // a bounded max_ctx contribution. Exact identity on any uniform-context batch (16x4K, 16x520K).
+    static int effective_batch_ctx(const DynKSlotView* slots, int n_slots) noexcept {
+        if (!slots || n_slots <= 0) return 0;
+        int64_t sum = 0;
+        int mx = 0;
+        for (int i = 0; i < n_slots; ++i) {
+            const int c = std::max(0, slots[i].ctx_pos);
+            sum += int64_t(c);
+            if (c > mx) mx = c;
+        }
+        const double mean = double(sum) / double(n_slots);
+        return int(std::llround((1.0 - kMixedCtxMaxWeight) * mean + kMixedCtxMaxWeight * double(mx)));
+    }
 
     double global_pl_accept_rate() const noexcept {
         const double p = (pl_m_ > 1e-9) ? (pl_s_ / pl_m_) : 0.85;
@@ -2208,24 +2253,54 @@ public:
         return a[4] + slope * double(clamped_pos - 524288);
     }
 
-    double estimated_step_ms(int B_local, int K, int ctx_pos, bool is_tree6 = false) const noexcept {
-        const double p_ms = prior_step_ms(topo_, B_local, K, ctx_pos, is_tree6);
+    // Jensen-exact per-slot prior step time for mixed long/short batches (e.g., 1x520K + 15x4K):
+    // Evaluates piecewise-linear prior_step_ms per slot so short 4K slots are not falsely charged
+    // the >16K paged cliff or 520K KV scan cost, blending 85% mean + 15% max for TPC straggler tail.
+    // Exact identity on any uniform-context batch (pure 16x4K or pure 16x520K).
+    static double batch_prior_step_ms(DynKTopology topo, int B_local, int K,
+                                      const DynKSlotView* slots, int n_slots,
+                                      bool is_tree6 = false) noexcept {
+        if (!slots || n_slots <= 0) return prior_step_ms(topo, B_local, K, 0, is_tree6);
+        double sum_ms = 0.0;
+        double max_ms = 0.0;
+        for (int i = 0; i < n_slots; ++i) {
+            const double m = prior_step_ms(topo, B_local, K, std::max(0, slots[i].ctx_pos), is_tree6);
+            sum_ms += m;
+            if (m > max_ms) max_ms = m;
+        }
+        const double mean_ms = sum_ms / double(n_slots);
+        return (1.0 - kMixedCtxMaxWeight) * mean_ms + kMixedCtxMaxWeight * max_ms;
+    }
+
+    double regime_ratio_scale(int B_local, int K, int ctx_pos, bool is_tree6, bool is_stoch) const noexcept {
+        const int rg = timing_regime_index(is_stoch);
         const int bi = b_slot_index(B_local);
         const int ki = k_slot_index(K, is_tree6);
         const int ci = ctx_bucket_index(ctx_pos);
-        if (bi < 0 || ki < 0) return p_ms;
-        if (t_cnt_[bi][ki][ci] >= 3 && r_ema_[bi][ki][ci] > 0.1) {
-            // W4.5: Normalized ratio EMA avoids cross-length ms contamination inside a ctx bucket!
-            const double r_blend = std::clamp(0.60 * r_ema_[bi][ki][ci] + 0.40 * 1.0, 0.55, 1.45);
-            return p_ms * r_blend;
+        if (bi < 0 || ki < 0) return 1.0;
+        if (t_cnt_[rg][bi][ki][ci] >= 3 && r_ema_[rg][bi][ki][ci] > 0.1) {
+            // Issue #10: Regime-isolated normalized ratio EMA eliminates cross-temperature
+            // (T=0 vs T>0) and cross-length ms contamination inside a ctx bucket.
+            return std::clamp(0.60 * r_ema_[rg][bi][ki][ci] + 0.40 * 1.0, 0.55, 1.45);
         }
-        if (scale_cnt_[bi][ci] >= 3 && scale_ema_[bi][ci] > 0.1) {
-            // Common-mode regime calibration for unvisited K: preserves exact silicon relative K ratios
-            // (e.g. cb=0 short-context speedup vs 4K prior) without asymmetrically penalizing unvisited lower K.
-            const double sc = std::clamp(0.60 * scale_ema_[bi][ci] + 0.40 * 1.0, 0.55, 1.45);
-            return p_ms * sc;
+        if (scale_cnt_[rg][bi][ci] >= 3 && scale_ema_[rg][bi][ci] > 0.1) {
+            // Common-mode regime calibration for unvisited K within the SAME temperature regime.
+            return std::clamp(0.60 * scale_ema_[rg][bi][ci] + 0.40 * 1.0, 0.55, 1.45);
         }
-        return p_ms;
+        return 1.0;
+    }
+
+    double estimated_step_ms(int B_local, int K, int ctx_pos, bool is_tree6 = false,
+                             bool is_stoch = false) const noexcept {
+        const double p_ms = prior_step_ms(topo_, B_local, K, ctx_pos, is_tree6);
+        return p_ms * regime_ratio_scale(B_local, K, ctx_pos, is_tree6, is_stoch);
+    }
+
+    double estimated_batch_step_ms(int B_local, int K, const DynKSlotView* slots, int n_slots,
+                                   bool is_tree6 = false, bool is_stoch = false) const noexcept {
+        const double p_ms = batch_prior_step_ms(topo_, B_local, K, slots, n_slots, is_tree6);
+        const int eff_ctx = effective_batch_ctx(slots, n_slots);
+        return p_ms * regime_ratio_scale(B_local, K, eff_ctx, is_tree6, is_stoch);
     }
 
     // Estimate exact unbuilt code_pool allocation bytes needed to execute (B_local, K) across all ranks.
@@ -2282,7 +2357,8 @@ public:
     }
 
     void observe_step_timing(int B_local, int K, bool is_tree6, int ctx_pos, double step_ms,
-                             uint64_t code_pool_used_bytes = 0u, bool skip_timing_ema = false) noexcept {
+                             uint64_t code_pool_used_bytes = 0u, bool skip_timing_ema = false,
+                             bool is_stoch = false, double prior_ms_override = 0.0) noexcept {
         const int bi = b_slot_index(B_local);
         const int ki = k_slot_index(K, is_tree6);
         if (bi >= 0 && ki >= 0) {
@@ -2293,19 +2369,22 @@ public:
             const int bpi = dp_plan_bucket_idx(B_plan);
             if (bpi >= 0) b_plan_built_mask_ |= (1u << bpi);
             if (!skip_timing_ema && step_ms > 0.5) {
-                const double p_ms = prior_step_ms(topo_, B_local, K, ctx_pos, is_tree6);
+                const double p_ms = (prior_ms_override > 0.1)
+                    ? prior_ms_override
+                    : prior_step_ms(topo_, B_local, K, ctx_pos, is_tree6);
                 // Outlier filter: ignore cold-compile / OS jitter spikes outside [0.45x, 2.0x] prior
                 if (step_ms >= 0.45 * p_ms && step_ms <= 2.0 * p_ms) {
+                    const int rg = timing_regime_index(is_stoch);
                     const int ci = ctx_bucket_index(ctx_pos);
                     const double ratio = std::clamp(step_ms / p_ms, 0.55, 1.45);
-                    r_ema_[bi][ki][ci] = (t_cnt_[bi][ki][ci] == 0)
+                    r_ema_[rg][bi][ki][ci] = (t_cnt_[rg][bi][ki][ci] == 0)
                         ? ratio
-                        : ((1.0 - kCostEmaAlpha) * r_ema_[bi][ki][ci] + kCostEmaAlpha * ratio);
-                    ++t_cnt_[bi][ki][ci];
-                    scale_ema_[bi][ci] = (scale_cnt_[bi][ci] == 0)
+                        : ((1.0 - kCostEmaAlpha) * r_ema_[rg][bi][ki][ci] + kCostEmaAlpha * ratio);
+                    ++t_cnt_[rg][bi][ki][ci];
+                    scale_ema_[rg][bi][ci] = (scale_cnt_[rg][bi][ci] == 0)
                         ? ratio
-                        : ((1.0 - kCostEmaAlpha) * scale_ema_[bi][ci] + kCostEmaAlpha * ratio);
-                    ++scale_cnt_[bi][ci];
+                        : ((1.0 - kCostEmaAlpha) * scale_ema_[rg][bi][ci] + kCostEmaAlpha * ratio);
+                    ++scale_cnt_[rg][bi][ci];
                 }
             }
         }
@@ -2324,17 +2403,23 @@ public:
         DynKDecision dec{};
         const int k_def = k_fold_for_batch(B_local);
         const bool tree_def = batch_tree_avail && (topo_ == DynKTopology::TrackB_8c) && (B_local == 4 || B_local == 8);
+        const bool cur_is_stoch = batch_is_stochastic(slots, n_slots);
+        const int eff_ctx = effective_batch_ctx(slots, n_slots);
+        dec.is_stoch_regime = cur_is_stoch;
+        dec.eff_ctx_pos = eff_ctx;
 
         // Prefill batches, 100% L3 Prompt Lookup batches, B<=1 (non-foldable T=6 verify plan),
         // or B>16 (FB96/FB128) always keep default K=k_def / tree_def (fail-closed against B_local=1 throw!).
         if (any_prefill || all_pre_draft || B_local <= 1 || B_local > 16) {
             dec.k_ver = k_def;
             dec.use_batch_tree = tree_def;
+            dec.prior_ms_sel = batch_prior_step_ms(topo_, B_local, dec.k_ver, slots, n_slots, dec.use_batch_tree);
             return dec;
         }
         if (mode_ == DynKMode::Off || mode_ == DynKMode::Fixed6) {
             dec.k_ver = k_def;
             dec.use_batch_tree = tree_def;
+            dec.prior_ms_sel = batch_prior_step_ms(topo_, B_local, dec.k_ver, slots, n_slots, dec.use_batch_tree);
             return dec;
         }
         if (mode_ != DynKMode::Auto) {
@@ -2345,6 +2430,7 @@ public:
             else if (mode_ == DynKMode::Fixed4) fk = 4;
             dec.k_ver = std::min(k_def, fk);
             dec.use_batch_tree = (dec.k_ver >= 6) && tree_def;
+            dec.prior_ms_sel = batch_prior_step_ms(topo_, B_local, dec.k_ver, slots, n_slots, dec.use_batch_tree);
             return dec;
         }
 
@@ -2352,20 +2438,19 @@ public:
         if (b_slot_index(B_local) < 0 || n_slots <= 0 || !slots) {
             dec.k_ver = k_def;
             dec.use_batch_tree = tree_def;
+            dec.prior_ms_sel = batch_prior_step_ms(topo_, B_local, dec.k_ver, slots, n_slots, dec.use_batch_tree);
             return dec;
         }
 
-        // Compute effective batch context length (max ctx across active slots; Indexer/Paged cost is max-bound),
-        // detect new request arrivals or </think> -> structured phase transitions (for immediate K=1 wake-up).
-        int max_ctx = 0;
+        // Detect new request arrivals or </think> -> structured phase transitions (for immediate K=1 wake-up).
         uint64_t act_hash = 14695981039346656037ull;
         bool has_fresh_req = false;
         int n_pl_hits = 0;
         int n_fresh_guided = 0;
         for (int i = 0; i < n_slots; ++i) {
-            if (slots[i].ctx_pos > max_ctx) max_ctx = slots[i].ctx_pos;
             const uint64_t phase_bits = (slots[i].in_thinking ? 1ull : 0ull) |
-                                        (slots[i].guided_constrained ? 2ull : 0ull);
+                                        (slots[i].guided_constrained ? 2ull : 0ull) |
+                                        (slots[i].is_stoch ? 4ull : 0ull);
             act_hash ^= (slots[i].req_uid * 1099511628211ull) ^ (phase_bits << 56);
             act_hash *= 1099511628211ull;
             if (slots[i].tracker) {
@@ -2391,6 +2476,8 @@ public:
             in_k1_probe_ = false;
         }
 
+        const bool regime_switched = has_last_regime_ && (last_is_stoch_ != cur_is_stoch);
+
         // Candidate list strictly pruned by Step-1b 135-point silicon Pareto analysis:
         //   B=16: {1, 3, 6}
         //   B=8:  {1, 3, 6(or tree6)}
@@ -2415,9 +2502,8 @@ public:
         }
         cands[nc++] = {6, tree_def, 0.0};
 
-        // Evaluate Jensen-exact batch TPS(K) = (sum_s E_s(K)) / T_hat(topo, B, K, max_ctx).
-        // W4.5: Honest Prompt Lookup E_PL(K) from pre_draft_len & online pl_acc_ema (no 3.6 hard cap!),
-        // and phase-aware MTP acceptance (<think> isolated from post-</think> structured/guided output).
+        // Evaluate Jensen-exact batch TPS(K) = (sum_s E_s(K)) / T_hat(topo, B, K, slots, cur_is_stoch).
+        // Issue #10: Uses temperature-regime-isolated timing EMA AND straggler-weighted mixed-context prior.
         const double g_pl_p = global_pl_accept_rate();
         auto eval_tps = [&](int K, bool is_tree) -> double {
             double sum_e = 0.0;
@@ -2440,7 +2526,7 @@ public:
                     sum_e += std::min<double>(double(K), 2.2);
                 }
             }
-            const double t_ms = estimated_step_ms(B_local, K, max_ctx, is_tree);
+            const double t_ms = estimated_batch_step_ms(B_local, K, slots, n_slots, is_tree, cur_is_stoch);
             return (t_ms > 0.1) ? (sum_e / (t_ms * 1e-3)) : 0.0;
         };
 
@@ -2477,6 +2563,23 @@ public:
         const int prev_k = cur_k_;
         const bool prev_tree = cur_tree_;
 
+        auto finish_dec = [&](int sel_k, bool sel_tree, bool is_probe, double est_sel) noexcept -> DynKDecision {
+            dec.k_ver = sel_k;
+            dec.use_batch_tree = sel_tree;
+            dec.is_probe = is_probe;
+            dec.switched = is_probe || (sel_k != prev_k || sel_tree != prev_tree);
+            dec.est_tps_sel = est_sel;
+            dec.est_tps_k6 = tps_k6;
+            dec.is_stoch_regime = cur_is_stoch;
+            dec.eff_ctx_pos = eff_ctx;
+            dec.prior_ms_sel = batch_prior_step_ms(topo_, B_local, sel_k, slots, n_slots, sel_tree);
+            last_active_hash_ = act_hash;
+            last_active_cnt_ = n_slots;
+            has_last_regime_ = true;
+            last_is_stoch_ = cur_is_stoch;
+            return dec;
+        };
+
         // Enforce candidate-set legality immediately (prevents sticky pruned K=1 on 8cB B=4 or
         // unallocatable cur_k_ after CL-5 code_pool eviction!).
         if (!cur_in_cands) {
@@ -2487,14 +2590,7 @@ public:
             cand_tree_ = cur_tree_;
             in_k1_probe_ = false;
             k1_steps_since_probe_ = 0;
-            dec.k_ver = cur_k_;
-            dec.use_batch_tree = cur_tree_;
-            dec.switched = (cur_k_ != prev_k || cur_tree_ != prev_tree);
-            dec.est_tps_sel = best_sel_tps;
-            dec.est_tps_k6 = tps_k6;
-            last_active_hash_ = act_hash;
-            last_active_cnt_ = n_slots;
-            return dec;
+            return finish_dec(cur_k_, cur_tree_, false, best_sel_tps);
         }
 
         // If a majority of active decode slots have L3 Prompt Lookup hits (or just exited </think> into
@@ -2508,16 +2604,26 @@ public:
             cur_k_ = 6;
             cur_tree_ = tree_def;
             dwell_cnt_ = 0;
+            cand_k_ = cur_k_;
+            cand_tree_ = cur_tree_;
             in_k1_probe_ = false;
             k1_steps_since_probe_ = 0;
-            dec.k_ver = 6;
-            dec.use_batch_tree = tree_def;
-            dec.switched = (cur_k_ != prev_k || cur_tree_ != prev_tree);
-            dec.est_tps_sel = tps_k6;
-            dec.est_tps_k6 = tps_k6;
-            last_active_hash_ = act_hash;
-            last_active_cnt_ = n_slots;
-            return dec;
+            return finish_dec(6, tree_def, false, tps_k6);
+        }
+
+        // Issue #10: Temperature regime transition (T=0 <-> T>0) invalidates the previous regime's
+        // sticky K & dwell state. Clear dwell_cnt_ and adopt the new regime's Pareto optimum on step 1
+        // so switching from T=1 (settled at K=3/K=1) back to pure T=0 immediately recovers K=6.
+        if (regime_switched) {
+            cur_k_ = best_k;
+            cur_tree_ = best_tree;
+            dwell_cnt_ = 0;
+            cand_k_ = cur_k_;
+            cand_tree_ = cur_tree_;
+            in_k1_probe_ = false;
+            k1_steps_since_probe_ = 0;
+            k1_probe_interval_ = kInitK1Probe;
+            return finish_dec(cur_k_, cur_tree_, false, best_sel_tps);
         }
 
         // Handle post-K1-probe immediate decision (no 3-step drag penalty if probe shows entropy still high!).
@@ -2538,14 +2644,8 @@ public:
                 k1_steps_since_probe_ = 0;
                 dwell_cnt_ = 0;
             }
-            dec.k_ver = cur_k_;
-            dec.use_batch_tree = cur_tree_;
-            dec.switched = (cur_k_ != prev_k || cur_tree_ != prev_tree);
-            dec.est_tps_sel = (cur_k_ == best_k) ? best_sel_tps : eval_tps(cur_k_, cur_tree_);
-            dec.est_tps_k6 = tps_k6;
-            last_active_hash_ = act_hash;
-            last_active_cnt_ = n_slots;
-            return dec;
+            return finish_dec(cur_k_, cur_tree_, false,
+                              (cur_k_ == best_k) ? best_sel_tps : eval_tps(cur_k_, cur_tree_));
         }
 
         // Zero-lockout K=1 recovery probe:
@@ -2557,15 +2657,7 @@ public:
             if (active_changed_new || k1_steps_since_probe_ >= k1_probe_interval_) {
                 in_k1_probe_ = true;
                 k1_steps_since_probe_ = 0;
-                dec.k_ver = 3;
-                dec.use_batch_tree = false;
-                dec.is_probe = true;
-                dec.switched = true;
-                dec.est_tps_sel = eval_tps(3, false);
-                dec.est_tps_k6 = tps_k6;
-                last_active_hash_ = act_hash;
-                last_active_cnt_ = n_slots;
-                return dec;
+                return finish_dec(3, false, true, eval_tps(3, false));
             }
         }
 
@@ -2598,14 +2690,8 @@ public:
             dwell_cnt_ = 0;
         }
 
-        dec.k_ver = cur_k_;
-        dec.use_batch_tree = cur_tree_;
-        dec.switched = (cur_k_ != prev_k || cur_tree_ != prev_tree);
-        dec.est_tps_sel = (cur_k_ == best_k && cur_tree_ == best_tree) ? best_sel_tps : tps_cur;
-        dec.est_tps_k6 = tps_k6;
-        last_active_hash_ = act_hash;
-        last_active_cnt_ = n_slots;
-        return dec;
+        return finish_dec(cur_k_, cur_tree_, false,
+                          (cur_k_ == best_k && cur_tree_ == best_tree) ? best_sel_tps : tps_cur);
     }
 
     // Pure deterministic multi-rank vote reduction (sums predicted batch TPS across all ranks for K in {1,3,6},
@@ -2674,17 +2760,647 @@ private:
     int k1_steps_since_probe_ = 0;
     int k1_probe_interval_ = kInitK1Probe;
     bool in_k1_probe_ = false;
+    bool has_last_regime_ = false;
+    bool last_is_stoch_ = false;
     uint64_t last_active_hash_ = 0;
     int last_active_cnt_ = 0;
     uint32_t k_built_mask_ = (1u << 4);
     uint32_t b_plan_built_mask_ = 0u;
     double pl_s_ = kPlPriorS;
     double pl_m_ = kPlPriorM;
-    double r_ema_[kNumB][kNumK][kNumCtx]{};
-    int    t_cnt_[kNumB][kNumK][kNumCtx]{};
-    double scale_ema_[kNumB][kNumCtx]{};
-    int    scale_cnt_[kNumB][kNumCtx]{};
+    double r_ema_[kNumRegimes][kNumB][kNumK][kNumCtx]{};
+    int    t_cnt_[kNumRegimes][kNumB][kNumK][kNumCtx]{};
+    double scale_ema_[kNumRegimes][kNumB][kNumCtx]{};
+    int    scale_cnt_[kNumRegimes][kNumB][kNumCtx]{};
 };
+
+// ============================================================================
+// Issue #10: TP4 Minimal-Span Logit Gather Planner (Pure-Function SSOT)
+// ============================================================================
+// Converts a per-DP-group 256-bit fallback row mask (published by DP leader before
+// coord.barrier() and read identically by all 4 TP4 ranks after barrier) into minimal
+// contiguous [first_row, row_count) spans for symmetric collective gather_tp4_logits().
+// Fails closed (valid == false) on invalid total_rows or any out-of-bounds set bit.
+
+struct Tp4GatherMask256 {
+    static constexpr int kMaxRows = 256;
+    uint64_t words[4] = {};
+
+    void clear() noexcept {
+        words[0] = words[1] = words[2] = words[3] = 0ull;
+    }
+
+    bool empty() const noexcept {
+        return (words[0] | words[1] | words[2] | words[3]) == 0ull;
+    }
+
+    static bool set_row(uint64_t w[4], int row, int total_rows) noexcept {
+        if (!w || row < 0 || total_rows <= 0 || total_rows > kMaxRows || row >= total_rows) {
+            return false;
+        }
+        w[size_t(row >> 6)] |= (uint64_t{1} << uint32_t(row & 63));
+        return true;
+    }
+
+    static bool set_range(uint64_t w[4], int first_row, int count, int total_rows) noexcept {
+        if (!w || first_row < 0 || count <= 0 || total_rows <= 0 || total_rows > kMaxRows ||
+            first_row + count > total_rows) {
+            return false;
+        }
+        for (int r = first_row; r < first_row + count; ++r) {
+            w[size_t(r >> 6)] |= (uint64_t{1} << uint32_t(r & 63));
+        }
+        return true;
+    }
+
+    static bool test_row(const uint64_t w[4], int row) noexcept {
+        if (!w || row < 0 || row >= kMaxRows) return false;
+        return ((w[size_t(row >> 6)] >> uint32_t(row & 63)) & 1ull) != 0ull;
+    }
+};
+
+struct Tp4GatherSpan {
+    int first_row = 0;
+    int row_count = 0;
+};
+
+struct Tp4GatherPlan {
+    static constexpr int kMaxSpans = 32;
+    Tp4GatherSpan spans[kMaxSpans]{};
+    int n_spans = 0;
+    int total_rows_gathered = 0;
+    bool valid = true;
+
+    static Tp4GatherPlan make_full(int total_rows) noexcept {
+        Tp4GatherPlan p{};
+        if (total_rows <= 0 || total_rows > Tp4GatherMask256::kMaxRows) {
+            p.valid = false;
+            return p;
+        }
+        p.spans[0] = {0, total_rows};
+        p.n_spans = 1;
+        p.total_rows_gathered = total_rows;
+        p.valid = true;
+        return p;
+    }
+
+    bool operator==(const Tp4GatherPlan& o) const noexcept {
+        if (valid != o.valid || n_spans != o.n_spans ||
+            total_rows_gathered != o.total_rows_gathered) {
+            return false;
+        }
+        for (int i = 0; i < n_spans; ++i) {
+            if (spans[i].first_row != o.spans[i].first_row ||
+                spans[i].row_count != o.spans[i].row_count) {
+                return false;
+            }
+        }
+        return true;
+    }
+    bool operator!=(const Tp4GatherPlan& o) const noexcept { return !(*this == o); }
+};
+
+inline Tp4GatherPlan plan_tp4_gather_spans(const uint64_t mask_words[4], int total_rows) noexcept {
+    Tp4GatherPlan plan{};
+    if (!mask_words || total_rows < 0 || total_rows > Tp4GatherMask256::kMaxRows) {
+        plan.valid = false;
+        return plan;
+    }
+    // Fail-closed OOB audit: reject any set bit at index >= total_rows.
+    for (int r = total_rows; r < Tp4GatherMask256::kMaxRows; ++r) {
+        if (Tp4GatherMask256::test_row(mask_words, r)) {
+            plan.valid = false;
+            return plan;
+        }
+    }
+    int r = 0;
+    while (r < total_rows) {
+        if (!Tp4GatherMask256::test_row(mask_words, r)) {
+            ++r;
+            continue;
+        }
+        const int start = r;
+        while (r < total_rows && Tp4GatherMask256::test_row(mask_words, r)) {
+            ++r;
+        }
+        const int cnt = r - start;
+        if (plan.n_spans < Tp4GatherPlan::kMaxSpans) {
+            plan.spans[plan.n_spans++] = {start, cnt};
+        } else {
+            // Bounded coalescing fallback if synthetic mask exceeds kMaxSpans disjoint runs.
+            auto& last = plan.spans[Tp4GatherPlan::kMaxSpans - 1];
+            last.row_count = r - last.first_row;
+        }
+    }
+    int sum = 0;
+    for (int i = 0; i < plan.n_spans; ++i) {
+        sum += plan.spans[i].row_count;
+    }
+    plan.total_rows_gathered = sum;
+    return plan;
+}
+
+// Verify all `tp_size` ranks in a TP group computed byte-identical gather plans (collective deadlock guard).
+inline bool validate_tp4_gather_symmetry(const Tp4GatherPlan* rank_plans, int tp_size) noexcept {
+    if (!rank_plans || tp_size <= 0) return false;
+    if (!rank_plans[0].valid) return false;
+    for (int r = 1; r < tp_size; ++r) {
+        if (rank_plans[r] != rank_plans[0]) return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// Issue #10: Pure-CPU Deterministic Linear Speculative Verifiers
+// ============================================================================
+// Zero HPU / zero PDMA calls — safe to invoke concurrently across distinct slots
+// on a persistent worker thread pool with disjoint VerifyWorkerScratch buffers.
+
+struct VerifyWorkerScratch {
+    std::vector<float> cand_v;
+    std::vector<int32_t> cand_id;
+    std::vector<std::pair<float, int32_t>> probs;
+};
+
+template <typename ParamsT, typename HistoryT>
+inline void apply_penalties_sparse_cpu(float* vals, const int32_t* ids, size_t n,
+                                       const ParamsT& sp, const HistoryT* hist,
+                                       const int32_t* extra_toks = nullptr, int n_extra = 0) {
+    if (!hist || !sp.has_penalties()) return;
+    const bool do_rp = std::fabs(sp.repetition_penalty - 1.0f) > 1e-5f;
+    const bool do_pf = std::fabs(sp.presence_penalty) > 1e-5f || std::fabs(sp.frequency_penalty) > 1e-5f;
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t tid = ids[i];
+        int extra_cnt = 0;
+        for (int k = 0; k < n_extra; ++k) {
+            if (extra_toks[k] == tid) ++extra_cnt;
+        }
+        auto git = hist->gen_counts.find(tid);
+        const int gen_cnt = (git != hist->gen_counts.end()) ? git->second : 0;
+        if (do_rp) {
+            if (gen_cnt > 0 || extra_cnt > 0 || hist->prompt_set.find(tid) != hist->prompt_set.end()) {
+                vals[i] = (vals[i] > 0.0f) ? (vals[i] / sp.repetition_penalty) : (vals[i] * sp.repetition_penalty);
+            }
+        }
+        if (do_pf && (gen_cnt + extra_cnt > 0)) {
+            vals[i] -= sp.frequency_penalty * float(gen_cnt + extra_cnt) + sp.presence_penalty;
+        }
+    }
+}
+
+template <typename ParamsT, typename HistoryT>
+inline void apply_penalties_dense_cpu(float* logits, size_t vocab, const ParamsT& sp,
+                                      const HistoryT* hist, const int32_t* extra_toks = nullptr,
+                                      int n_extra = 0) {
+    if (!hist || !sp.has_penalties()) return;
+    const bool do_rp = std::fabs(sp.repetition_penalty - 1.0f) > 1e-5f;
+    const bool do_pf = std::fabs(sp.presence_penalty) > 1e-5f || std::fabs(sp.frequency_penalty) > 1e-5f;
+
+    auto apply_rp_one = [&](int32_t tid) {
+        if (tid < 0 || size_t(tid) >= vocab) return;
+        float& v = logits[size_t(tid)];
+        v = (v > 0.0f) ? (v / sp.repetition_penalty) : (v * sp.repetition_penalty);
+    };
+
+    if (do_rp) {
+        for (int32_t tid : hist->prompt_set) apply_rp_one(tid);
+        for (const auto& kv : hist->gen_counts) {
+            if (kv.second > 0 && hist->prompt_set.find(kv.first) == hist->prompt_set.end()) {
+                apply_rp_one(kv.first);
+            }
+        }
+        for (int k = 0; k < n_extra; ++k) {
+            const int32_t tid = extra_toks[k];
+            bool dup = (hist->prompt_set.find(tid) != hist->prompt_set.end()) ||
+                       (hist->gen_counts.find(tid) != hist->gen_counts.end());
+            for (int j = 0; !dup && j < k; ++j) {
+                if (extra_toks[j] == tid) dup = true;
+            }
+            if (!dup) apply_rp_one(tid);
+        }
+    }
+
+    if (do_pf) {
+        for (const auto& kv : hist->gen_counts) {
+            const int32_t tid = kv.first;
+            const int cnt = kv.second;
+            if (cnt <= 0 || tid < 0 || size_t(tid) >= vocab) continue;
+            int total = cnt;
+            for (int k = 0; k < n_extra; ++k) {
+                if (extra_toks[k] == tid) ++total;
+            }
+            logits[size_t(tid)] -= sp.frequency_penalty * float(total) + sp.presence_penalty;
+        }
+        for (int k = 0; k < n_extra; ++k) {
+            const int32_t tid = extra_toks[k];
+            if (tid < 0 || size_t(tid) >= vocab) continue;
+            if (hist->gen_counts.find(tid) != hist->gen_counts.end()) continue;
+            bool seen_prev = false;
+            for (int j = 0; j < k; ++j) {
+                if (extra_toks[j] == tid) { seen_prev = true; break; }
+            }
+            if (seen_prev) continue;
+            int cnt = 1;
+            for (int j = k + 1; j < n_extra; ++j) {
+                if (extra_toks[j] == tid) ++cnt;
+            }
+            logits[size_t(tid)] -= sp.frequency_penalty * float(cnt) + sp.presence_penalty;
+        }
+    }
+}
+
+inline int32_t argmax_logits_cpu(const float* logits, size_t n) noexcept {
+    int32_t best = 0;
+    float bv = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < n; ++i) {
+        const float v = logits[i];
+        if (v > bv && std::isfinite(v)) {
+            bv = v;
+            best = int32_t(i);
+        }
+    }
+    return best;
+}
+
+inline float compute_token_logprob_cpu(const float* logits, size_t n, int32_t tok) noexcept {
+    if (!logits || n == 0 || tok < 0 || size_t(tok) >= n) return -100.0f;
+    float max_f = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < n; ++i) {
+        const float v = logits[i];
+        if (v > max_f && std::isfinite(v)) max_f = v;
+    }
+    if (!std::isfinite(max_f)) return -100.0f;
+    const double max_v = double(max_f);
+    const float cut = max_f - 30.0f;
+    double sum_exp = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const float v = logits[i];
+        if (v >= cut && std::isfinite(v)) sum_exp += std::exp(double(v) - max_v);
+    }
+    const double lse = max_v + std::log(std::max(sum_exp, 1.0e-300));
+    const double tv = std::isfinite(logits[size_t(tok)]) ? double(logits[size_t(tok)]) : -1.0e30;
+    return float(tv - lse);
+}
+
+template <typename ParamsT>
+inline void build_filtered_dist_sparse_cpu(const float* vals, const int32_t* ids, size_t n,
+                                           const ParamsT& sp,
+                                           std::vector<std::pair<float, int32_t>>& probs,
+                                           double& out_sum, size_t& out_keep) {
+    probs.clear();
+    float mx = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < n; ++i) {
+        if (ids[i] >= 0 && std::isfinite(vals[i]) && vals[i] > mx) mx = vals[i];
+    }
+    if (!std::isfinite(mx)) {
+        out_sum = 0.0;
+        out_keep = 0;
+        return;
+    }
+    const float inv_t = 1.0f / sp.temperature;
+    const float cut = mx - 20.0f * sp.temperature;
+    double sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const float v = vals[i];
+        if (ids[i] >= 0 && v >= cut && std::isfinite(v)) {
+            const float p = std::exp((v - mx) * inv_t);
+            sum += p;
+            probs.emplace_back(p, ids[i]);
+        }
+    }
+    finish_filtered_dist(probs, sum, sp.top_k, sp.top_p, out_sum, out_keep, sp.min_p);
+}
+
+// Pure-CPU sparse top-K linear speculative verifier (0 PDMA calls, 100% deterministic for given seed).
+// Returns emitted token count in [1 .. max_draft+1] on sparse hit, or -1 if any step requires full-vocab fallback.
+// On return -1, *guided is left untouched so caller can deterministically re-run on full logits.
+template <typename ParamsT, typename HistoryT, typename GuidedT, typename StatsT>
+inline int verify_linear_sparse_cpu(const float* sp_vals_slot,
+                                    const int32_t* sp_idxs_slot,
+                                    size_t row_stride,
+                                    int n_parts,
+                                    int k_part,
+                                    int32_t vocab_size,
+                                    const int32_t* draft5,
+                                    const ParamsT& sp,
+                                    const HistoryT* hist,
+                                    int max_draft,
+                                    const DraftSparseDist* q_dists,
+                                    GuidedT* guided,
+                                    StatsT* gstats,
+                                    VerifyWorkerScratch& scratch,
+                                    int32_t* out_toks) {
+    max_draft = std::clamp(max_draft, 0, 11);
+    if (!sp_vals_slot || !sp_idxs_slot || n_parts <= 0 || k_part <= 0 ||
+        row_stride != size_t(n_parts) * 64u || sp.temperature <= 1e-4f || !out_toks) {
+        return -1;
+    }
+    const int n_cand_slot = n_parts * k_part;
+    scratch.cand_v.resize(size_t(n_cand_slot));
+    scratch.cand_id.resize(size_t(n_cand_slot));
+    scratch.probs.reserve(size_t(n_cand_slot));
+
+    std::mt19937_64 rng(sp.seed);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+    bool has_guided = false;
+    [[maybe_unused]] typename std::conditional_t<std::is_same_v<GuidedT, std::nullptr_t>, int, GuidedT> g_cur{};
+    if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+        has_guided = (guided != nullptr && guided->active());
+        if (has_guided) g_cur = *guided;
+    }
+
+    auto eval_slot = [&](int k, bool need_draft_check, bool& ok_sparse,
+                         double& sum_out, size_t& keep_out) {
+        bool g_con = false;
+        if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+            g_con = has_guided && !g_cur.is_unconstrained();
+        }
+        const float* sv = sp_vals_slot + size_t(k) * row_stride;
+        const int32_t* si = sp_idxs_slot + size_t(k) * row_stride;
+        int n_c = 0;
+        float raw_max = -std::numeric_limits<float>::infinity();
+        float allowed_max = -std::numeric_limits<float>::infinity();
+        float worst_part_min = -std::numeric_limits<float>::infinity();
+        bool draft_seen = !need_draft_check;
+        const int32_t target_dk = need_draft_check ? draft5[k] : -1;
+        if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+            if (g_con && need_draft_check && !g_cur.is_token_allowed(target_dk)) {
+                draft_seen = true;
+            }
+        }
+        for (int p = 0; p < n_parts; ++p) {
+            const float* pv = sv + size_t(p) * 64u;
+            const int32_t* pi = si + size_t(p) * 64u;
+            float part_min = std::numeric_limits<float>::infinity();
+            int p_cnt = 0;
+            for (int c = 1; c <= k_part; ++c) {
+                const int32_t tid = pi[c];
+                const float val = pv[c];
+                if (tid < 0 || tid >= vocab_size || !std::isfinite(val)) continue;
+                if (val > raw_max) raw_max = val;
+                if (val < part_min) part_min = val;
+                ++p_cnt;
+                if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+                    if (g_con && !g_cur.is_token_allowed(tid)) continue;
+                }
+                scratch.cand_id[size_t(n_c)] = tid;
+                scratch.cand_v[size_t(n_c)] = val;
+                if (val > allowed_max) allowed_max = val;
+                if (tid == target_dk) draft_seen = true;
+                ++n_c;
+            }
+            if (p_cnt < k_part) {
+                ok_sparse = false;
+                return;
+            }
+            if (part_min > worst_part_min) worst_part_min = part_min;
+        }
+        const float ref_max = g_con ? allowed_max : raw_max;
+        const double tail_rel = (n_c > 0 && std::isfinite(ref_max) && std::isfinite(worst_part_min))
+            ? std::exp(double(worst_part_min - ref_max) / double(sp.temperature))
+            : 1.0;
+        int n_strictly_above = 0;
+        if (sp.top_k > 0 && !sp.has_penalties()) {
+            for (int ci = 0; ci < n_c; ++ci) {
+                if (scratch.cand_v[size_t(ci)] > worst_part_min) ++n_strictly_above;
+            }
+        }
+        const bool exact_exempt = sparse_topk_exact_exempt(
+            sp.top_k, sp.min_p, sp.has_penalties(), n_strictly_above, tail_rel);
+        const double tail_lim = sp.has_penalties() ? 1e-5 : 1e-3;
+        if (n_c == 0 || (!exact_exempt && (tail_rel > tail_lim || !draft_seen))) {
+            ok_sparse = false;
+            return;
+        }
+        apply_penalties_sparse_cpu(scratch.cand_v.data(), scratch.cand_id.data(),
+                                   size_t(n_c), sp, hist, out_toks, k);
+        build_filtered_dist_sparse_cpu(scratch.cand_v.data(), scratch.cand_id.data(),
+                                       size_t(n_c), sp, scratch.probs, sum_out, keep_out);
+        ok_sparse = (keep_out > 0 && sum_out > 0.0);
+    };
+
+    for (int k = 0; k < max_draft; ++k) {
+        double sum = 0.0;
+        size_t keep = 0;
+        bool ok_sparse = false;
+        eval_slot(k, /*need_draft_check=*/true, ok_sparse, sum, keep);
+        if (!ok_sparse) return -1;
+        if constexpr (!std::is_same_v<StatsT, std::nullptr_t>) {
+            if (has_guided && gstats) ++gstats->fast_accepts;
+        }
+        const int32_t dk = draft5[k];
+        bool dk_ok = true;
+        bool g_con = false;
+        if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+            g_con = has_guided && !g_cur.is_unconstrained();
+            dk_ok = !g_con || g_cur.is_token_allowed(dk);
+        }
+        int32_t picked = scratch.probs[0].second;
+        bool accepted = false;
+        if (dk_ok) {
+            accepted = leviathan_verify_step(
+                scratch.probs, sum, keep, dk, g_con ? nullptr : (q_dists ? &q_dists[k] : nullptr),
+                rng, picked);
+        } else {
+            double target = u01(rng) * sum;
+            for (size_t i = 0; i < keep; ++i) {
+                picked = scratch.probs[i].second;
+                target -= scratch.probs[i].first;
+                if (target <= 0.0) break;
+            }
+        }
+        out_toks[k] = picked;
+        if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+            if (has_guided) g_cur.advance(picked);
+        }
+        if (!accepted) {
+            if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+                if (has_guided) *guided = std::move(g_cur);
+            }
+            return k + 1;
+        }
+    }
+
+    double sum = 0.0;
+    size_t keep = 0;
+    bool ok_sparse = false;
+    eval_slot(max_draft, /*need_draft_check=*/false, ok_sparse, sum, keep);
+    if (!ok_sparse) return -1;
+    if constexpr (!std::is_same_v<StatsT, std::nullptr_t>) {
+        if (has_guided && gstats) ++gstats->fast_accepts;
+    }
+    double target = u01(rng) * sum;
+    int32_t picked = scratch.probs[0].second;
+    for (size_t i = 0; i < keep; ++i) {
+        picked = scratch.probs[i].second;
+        target -= scratch.probs[i].first;
+        if (target <= 0.0) break;
+    }
+    out_toks[max_draft] = picked;
+    if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+        if (has_guided) {
+            g_cur.advance(picked);
+            *guided = std::move(g_cur);
+        }
+    }
+    return max_draft + 1;
+}
+
+// Pure-CPU dense full-vocab linear speculative verifier (0 PDMA calls, 100% deterministic for given seed).
+// Mutates `logits_rows[0 .. (max_draft+1)*vocab - 1]` in place (disjoint per slot).
+template <typename ParamsT, typename HistoryT, typename GuidedT, typename StatsT,
+          typename BuildGuidedDistFn, typename GreedyGuidedArgmaxFn>
+inline int verify_linear_dense_cpu(float* logits_rows,
+                                   size_t vocab,
+                                   const int32_t* draft5,
+                                   const ParamsT& sp,
+                                   const HistoryT* hist,
+                                   int max_draft,
+                                   const DraftSparseDist* q_dists,
+                                   GuidedT* guided,
+                                   StatsT* gstats,
+                                   VerifyWorkerScratch& scratch,
+                                   int32_t* out_toks,
+                                   float* out_lps,
+                                   BuildGuidedDistFn&& build_guided_dist,
+                                   GreedyGuidedArgmaxFn&& greedy_guided_argmax) {
+    max_draft = std::clamp(max_draft, 0, 11);
+    if (!logits_rows || vocab == 0 || !out_toks) return 0;
+
+    bool has_guided = false;
+    [[maybe_unused]] typename std::conditional_t<std::is_same_v<GuidedT, std::nullptr_t>, int, GuidedT> g_cur{};
+    if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+        has_guided = (guided != nullptr && guided->active());
+        if (has_guided) g_cur = *guided;
+    }
+
+    auto guided_ptr = [&]() noexcept -> GuidedT* {
+        if constexpr (std::is_same_v<GuidedT, std::nullptr_t>) {
+            return nullptr;
+        } else {
+            return has_guided ? &g_cur : nullptr;
+        }
+    };
+
+    if (sp.temperature <= 1e-4f) {
+        for (int k = 0; k < max_draft; ++k) {
+            float* row = logits_rows + size_t(k) * vocab;
+            apply_penalties_dense_cpu(row, vocab, sp, hist, out_toks, k);
+            const int32_t best = greedy_guided_argmax(row, vocab, guided_ptr(), gstats);
+            out_toks[k] = best;
+            if (out_lps) out_lps[k] = compute_token_logprob_cpu(row, vocab, best);
+            if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+                if (has_guided) g_cur.advance(best);
+            }
+            if (best != draft5[k]) {
+                if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+                    if (has_guided) *guided = std::move(g_cur);
+                }
+                return k + 1;
+            }
+        }
+        float* last_row = logits_rows + size_t(max_draft) * vocab;
+        apply_penalties_dense_cpu(last_row, vocab, sp, hist, out_toks, max_draft);
+        out_toks[max_draft] = greedy_guided_argmax(last_row, vocab, guided_ptr(), gstats);
+        if (out_lps) out_lps[max_draft] = compute_token_logprob_cpu(last_row, vocab, out_toks[max_draft]);
+        if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+            if (has_guided) {
+                g_cur.advance(out_toks[max_draft]);
+                *guided = std::move(g_cur);
+            }
+        }
+        return max_draft + 1;
+    }
+
+    std::mt19937_64 rng(sp.seed);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    scratch.probs.reserve(512);
+
+    for (int k = 0; k < max_draft; ++k) {
+        float* row = logits_rows + size_t(k) * vocab;
+        apply_penalties_dense_cpu(row, vocab, sp, hist, out_toks, k);
+        double sum = 0.0;
+        size_t keep = 0;
+        build_guided_dist(row, vocab, sp, scratch.probs, sum, keep, guided_ptr(), gstats);
+        if (keep == 0 || sum <= 0.0) {
+            out_toks[k] = argmax_logits_cpu(row, vocab);
+            if (out_lps) out_lps[k] = compute_token_logprob_cpu(row, vocab, out_toks[k]);
+            if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+                if (has_guided) {
+                    g_cur.advance(out_toks[k]);
+                    *guided = std::move(g_cur);
+                }
+            }
+            return k + 1;
+        }
+        const int32_t dk = draft5[k];
+        bool dk_ok = true;
+        bool g_con = false;
+        if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+            g_con = has_guided && !g_cur.is_unconstrained();
+            dk_ok = !g_con || g_cur.is_token_allowed(dk);
+        }
+        int32_t picked = scratch.probs[0].second;
+        bool accepted = false;
+        if (dk_ok) {
+            accepted = leviathan_verify_step(
+                scratch.probs, sum, keep, dk, g_con ? nullptr : (q_dists ? &q_dists[k] : nullptr),
+                rng, picked);
+        } else {
+            double target = u01(rng) * sum;
+            for (size_t i = 0; i < keep; ++i) {
+                picked = scratch.probs[i].second;
+                target -= scratch.probs[i].first;
+                if (target <= 0.0) break;
+            }
+        }
+        out_toks[k] = picked;
+        if (out_lps) out_lps[k] = compute_token_logprob_cpu(row, vocab, picked);
+        if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+            if (has_guided) g_cur.advance(picked);
+        }
+        if (!accepted) {
+            if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+                if (has_guided) *guided = std::move(g_cur);
+            }
+            return k + 1;
+        }
+    }
+
+    float* bonus_row = logits_rows + size_t(max_draft) * vocab;
+    apply_penalties_dense_cpu(bonus_row, vocab, sp, hist, out_toks, max_draft);
+    double sum = 0.0;
+    size_t keep = 0;
+    build_guided_dist(bonus_row, vocab, sp, scratch.probs, sum, keep, guided_ptr(), gstats);
+    if (keep == 0 || sum <= 0.0) {
+        out_toks[max_draft] = argmax_logits_cpu(bonus_row, vocab);
+        if (out_lps) out_lps[max_draft] = compute_token_logprob_cpu(bonus_row, vocab, out_toks[max_draft]);
+        if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+            if (has_guided) {
+                g_cur.advance(out_toks[max_draft]);
+                *guided = std::move(g_cur);
+            }
+        }
+        return max_draft + 1;
+    }
+    double target = u01(rng) * sum;
+    int32_t picked = scratch.probs[0].second;
+    for (size_t i = 0; i < keep; ++i) {
+        picked = scratch.probs[i].second;
+        target -= scratch.probs[i].first;
+        if (target <= 0.0) break;
+    }
+    out_toks[max_draft] = picked;
+    if (out_lps) out_lps[max_draft] = compute_token_logprob_cpu(bonus_row, vocab, picked);
+    if constexpr (!std::is_same_v<GuidedT, std::nullptr_t>) {
+        if (has_guided) {
+            g_cur.advance(picked);
+            *guided = std::move(g_cur);
+        }
+    }
+    return max_draft + 1;
+}
 
 // Cross-rank CL-5 -> F2 lockstep consensus helper (OR-reduction across all ranks after barrier).
 inline bool cl5_f2_any_rank_degraded(const uint8_t* rank_votes, int world_size) noexcept {

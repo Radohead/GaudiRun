@@ -278,7 +278,6 @@ void ClusterScheduler::run_dp_decode_step(int B, int max_slot_p1, bool run_spec_
 
     if (run_spec_dp) {
         g2m::DynKDecision dk_dec{};
-        int max_dk_ctx = 0;
         if (!use_f2_dp && B_eff <= 16) {
             const auto telem_pre = backend.cluster_telemetry();
             g2m::DynKSlotView dk_views[kClusterMaxRanks * kClusterMaxSlotsPerRank];
@@ -296,7 +295,6 @@ void ClusterScheduler::run_dp_decode_step(int B, int max_slot_p1, bool run_spec_
                     dk_views[n_dk].pre_draft_len = dp_pre_draft_len[r][s];
                     dk_views[n_dk].in_thinking = rq->in_thinking;
                     dk_views[n_dk].guided_constrained = (telem_pre.out_guided_constrained[r][s] != 0);
-                    if (rq->pos > max_dk_ctx) max_dk_ctx = rq->pos;
                     ++n_dk;
                 }
             }
@@ -590,8 +588,11 @@ void ClusterScheduler::run_dp_decode_step(int B, int max_slot_p1, bool run_spec_
             }
             const bool actual_tree6 = (dk_dec.k_ver == 6) && (step_res.out_used_batch_tree != 0);
             const bool skip_t_ema = (dec.all_pre_draft != 0);
-            ctx.smart_dyn_k.observe_step_timing(B_eff, dk_dec.k_ver, actual_tree6, max_dk_ctx, dk_step_ms,
-                                                max_cp_after, skip_t_ema);
+            ctx.smart_dyn_k.observe_step_timing(B_eff, dk_dec.k_ver, actual_tree6, dk_dec.eff_ctx_pos,
+                                                dk_step_ms, max_cp_after, skip_t_ema,
+                                                dk_dec.is_stoch_regime, dk_dec.prior_ms_sel);
+            ctx.dp_skew.smart_dyn_k_regime.store(dk_dec.is_stoch_regime ? uint8_t{1} : uint8_t{0},
+                                                 std::memory_order_relaxed);
             ctx.smart_dyn_k_cur_gauge.store(dk_dec.k_ver, std::memory_order_relaxed);
             ctx.smart_dyn_k_k_sum.fetch_add(uint64_t(dk_dec.k_ver), std::memory_order_relaxed);
             ctx.smart_dyn_k_steps_total.fetch_add(1, std::memory_order_relaxed);
@@ -660,6 +661,32 @@ void ClusterScheduler::run_dp_decode_step(int B, int max_slot_p1, bool run_spec_
                 }
             }
             act_slots_r[r] = act_r;
+        }
+        {
+            uint64_t sp_att = 0, sp_hit = 0, sp_fb = 0, g_calls = 0, g_act = 0, g_full = 0;
+            for (int r = 0; r < sched_world && r < int(g2m::kStepFrameMaxRanks); ++r) {
+                sp_att += step_res.step_sparse_verify_attempts[r];
+                sp_hit += step_res.step_sparse_verify_hits[r];
+                sp_fb += step_res.step_sparse_verify_fallbacks[r];
+                g_calls += step_res.step_tp4_gather_calls[r];
+                g_act += step_res.step_tp4_gather_rows_actual[r];
+                g_full += step_res.step_tp4_gather_rows_full_batch[r];
+            }
+            ctx.dp_skew.record_sparse_verify(sp_att, sp_hit, sp_fb, g_calls, g_act, g_full);
+            if (sp_fb > 0) {
+                const uint64_t tot_fb = ctx.dp_skew.sparse_verify_fallbacks.load(std::memory_order_relaxed);
+                if (tot_fb <= 10u || (tot_fb % 100u) < sp_fb) {
+                    const double saved_pct = (g_full > 0 && g_act <= g_full)
+                        ? (100.0 * double(g_full - g_act) / double(g_full))
+                        : 0.0;
+                    std::fprintf(stderr,
+                                 "[g2m][sparse-verify] fallback slots=%llu (cum=%llu) hits=%llu/%llu "
+                                 "tp4_gather_rows=%llu/%llu (saved=%.1f%%)\n",
+                                 (unsigned long long)sp_fb, (unsigned long long)tot_fb,
+                                 (unsigned long long)sp_hit, (unsigned long long)sp_att,
+                                 (unsigned long long)g_act, (unsigned long long)g_full, saved_pct);
+                }
+            }
         }
         publish_dp_skew();
     } else {

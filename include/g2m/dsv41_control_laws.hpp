@@ -2057,4 +2057,254 @@ struct PfIdxPoolPolicyDecision {
 // SpecTreeAdaptiveController, SP4/SP8 alignment helpers, DynKSlotTracker, SmartDynKController
 // hoisted to Layer-2 g2m/serving_control_laws.hpp.
 
+// ---------------------------------------------------------------------------
+// Issue #10: Pure-CPU DSV4.1 B >= 2 parallel HPU stochastic Markov drafting
+// ABI, +0 B scratch SSOT, byte unpacker, and RPC slot/q_dist selection SSOT.
+// Kept free of SynapseAI dependencies so pure-CPU L0 / Sanitizer tests share
+// the exact production definitions.
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kDsv41MarkovSampleModeLegacyC1 = 0u;
+inline constexpr uint32_t kDsv41MarkovSampleModeBatchLin = 1u;
+inline constexpr uint32_t kDsv41MarkovSampleModeTp4Pack  = 2u;
+inline constexpr uint32_t kDsv41BatchStochFlagGreedy     = 1u;
+inline constexpr uint32_t kDsv41BatchStochFlagUseSeedRng = 2u;
+inline constexpr int      kDsv41BatchStochMaxPlanB       = 16;
+inline constexpr int      kDsv41BatchStochTopK           = 192;
+inline constexpr int      kDsv41BatchStochBlockSteps     = 5;
+inline constexpr uint64_t kDsv41BatchStochParamsOffBytes = 0ull;
+inline constexpr uint64_t kDsv41BatchStochProbOffBytes   = 4096ull;  // >= 16 * 64 * 4 B, 256B-aligned
+inline constexpr uint64_t kDsv41BatchStochSlotBytes      =
+    uint64_t(kDsv41BatchStochTopK) * uint64_t(kDsv41BatchStochBlockSteps) * 4ull;  // 3840 B (exact 15*256 B)
+
+inline constexpr uint32_t dsv41_pack_markov_sample_step(int step, uint32_t mode,
+                                                        bool packed_tp4 = false) noexcept {
+    return uint32_t(step & 7) | ((mode & 3u) << 8) | (packed_tp4 ? (1u << 10) : 0u);
+}
+
+struct Dsv41BatchStochScratchSlice {
+    uint64_t params_addr = 0;       // f32 [64, B_plan] inside sc_.dfly_cand_ids
+    uint64_t cand_prob_addr = 0;    // f32 [192, 5, B_plan] inside sc_.dfly_cand_ids
+    uint64_t cand_id_addr = 0;      // i32 [192, 5, B_plan] contiguous after cand_prob_addr
+    uint64_t total_cand_bytes = 0;  // 2 * B_plan * 3840 B (<= 122,880 B at B_plan=16)
+    uint64_t total_bytes = 0;       // 4096 + total_cand_bytes (<= 126,976 B << 288 KiB min dfly_cand_ids)
+};
+
+inline Dsv41BatchStochScratchSlice dsv41_batch_stoch_scratch_slice(uint64_t dfly_cand_ids_addr,
+                                                                   int B_plan) noexcept {
+    Dsv41BatchStochScratchSlice s{};
+    if (dfly_cand_ids_addr == 0 || B_plan < 1 || B_plan > kDsv41BatchStochMaxPlanB) return s;
+    const uint64_t half_bytes = uint64_t(B_plan) * kDsv41BatchStochSlotBytes;
+    s.params_addr = dfly_cand_ids_addr + kDsv41BatchStochParamsOffBytes;
+    s.cand_prob_addr = dfly_cand_ids_addr + kDsv41BatchStochProbOffBytes;
+    s.cand_id_addr = s.cand_prob_addr + half_bytes;
+    s.total_cand_bytes = 2ull * half_bytes;
+    s.total_bytes = kDsv41BatchStochProbOffBytes + s.total_cand_bytes;
+    return s;
+}
+
+// Fail-Closed validator for +0 B HBM scratch reuse (sc_.dfly_cand_ids + sc_.tp4_ag_part/recv).
+inline bool dsv41_validate_batch_stoch_scratch(int B_plan,
+                                               int max_slots,
+                                               bool use_tp4_dense,
+                                               bool dfly2_enabled,
+                                               uint64_t dfly_cand_ids_addr,
+                                               uint64_t tp4_ag_part_addr,
+                                               uint64_t tp4_ag_recv_addr,
+                                               uint64_t markov_sample_kernel,
+                                               const char** out_reason = nullptr) noexcept {
+    auto fail = [&](const char* r) {
+        if (out_reason) *out_reason = r;
+        return false;
+    };
+    if (dfly2_enabled) return fail("incompatible with dfly2_enabled");
+    if (B_plan < 1 || B_plan > kDsv41BatchStochMaxPlanB) return fail("B_plan out of [1..16]");
+    if (max_slots < 1) return fail("max_slots < 1");
+    if (markov_sample_kernel == 0) return fail("markov_sample_top192 kernel missing");
+    if (dfly_cand_ids_addr == 0) return fail("dfly_cand_ids scratch addr is null");
+    // Mirrors init_scratch_impl exact lower bound across ALL topologies (including FB128 K=2):
+    // S = max(48, cap_verify_tokens(max_slots)) >= 48 -> dfly_cand_ids >= 48 * 24 * 64 * 4 = 294,912 B,
+    // and tp4_ag_part holds S >= 48 rows of 64 f32 (mode 2 uses 3 * B_plan <= 48 rows per rank).
+    constexpr uint64_t kMinScratchS = 48ull;
+    const uint64_t dfly_cid_cap_min = kMinScratchS * 24ull * 64ull * 4ull;
+    const auto sl = dsv41_batch_stoch_scratch_slice(dfly_cand_ids_addr, B_plan);
+    if (sl.total_bytes == 0 || sl.total_bytes > dfly_cid_cap_min) return fail("dfly_cand_ids capacity exceeded");
+    if (((sl.params_addr | sl.cand_prob_addr | sl.cand_id_addr) & 255ull) != 0ull) {
+        return fail("scratch sub-slice not 256B aligned");
+    }
+    if (use_tp4_dense) {
+        if (tp4_ag_part_addr == 0 || tp4_ag_recv_addr == 0) return fail("tp4_ag scratch addr is null");
+        if (uint64_t(3 * B_plan) > kMinScratchS) return fail("3 * B_plan exceeds tp4_ag_part row capacity");
+    }
+    if (out_reason) *out_reason = nullptr;
+    return true;
+}
+
+// Per-slot stochastic/greedy drafting config for Dsv41Engine::dspark_draft_batch().
+// NOTE for TP4 callers: all 4 TP ranks in a DP group MUST pass identical slot parameters and seeds
+// (e.g. `sp.seed ^ (uint64_t(in_pos) * 0x9e3779b97f4a7c15ull)`) so every rank draws the exact same
+// draft token into sc_.markov_prev for steps 1..4.
+struct Dsv41BatchStochSlotParams {
+    float temperature = 0.0f;    // <= 1e-4f -> greedy slot inside mixed batch
+    int32_t top_k = 0;           // <= 0 -> full Top-192
+    float top_p = 1.0f;          // in (0, 1) -> nucleus cutoff
+    float cut_n = 20.0f;         // logit cutoff span below max
+    uint64_t seed = 0;           // per-slot RNG seed (used when use_seed_rng == true)
+    float u5[5] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f};  // explicit U[0,1) draws when use_seed_rng == false
+    bool greedy = false;         // force greedy T=0 even if temperature > 0
+    bool use_seed_rng = true;    // default: on-device Murmur3 PRNG(seed, slot_b, step)
+
+    bool is_stochastic() const noexcept {
+        return !greedy && std::isfinite(temperature) && temperature > 1e-4f;
+    }
+};
+
+struct Dsv41BatchStochDraftConfig {
+    const Dsv41BatchStochSlotParams* slots = nullptr;  // array of length >= count
+    int count = 0;
+
+    bool slot_is_stochastic(int b) const noexcept {
+        if (!slots || b < 0 || b >= count) return false;
+        return slots[b].is_stochastic();
+    }
+    bool any_stochastic(int B_local) const noexcept {
+        if (!slots || B_local <= 0 || count <= 0) return false;
+        const int n = std::min(B_local, count);
+        for (int b = 0; b < n; ++b) {
+            if (slots[b].is_stochastic()) return true;
+        }
+        return false;
+    }
+};
+
+inline constexpr uint64_t dsv41_batch_stoch_slot_seed(uint64_t sp_seed, int32_t in_pos) noexcept {
+    return sp_seed ^ (uint64_t(in_pos) * 0x9e3779b97f4a7c15ull);
+}
+
+// Single-SSOT RPC slot parameter builder: depends ONLY on shared-memory SpecDecodeSlotDesc fields
+// so all 4 TP ranks in a DP group construct bit-identical drafting parameters and seeds.
+inline Dsv41BatchStochSlotParams dsv41_make_rpc_batch_stoch_slot(bool slot_active,
+                                                                 bool is_prefill,
+                                                                 bool has_pre_draft,
+                                                                 float temperature,
+                                                                 int32_t top_k,
+                                                                 float top_p,
+                                                                 uint64_t sp_seed,
+                                                                 int32_t in_pos) noexcept {
+    Dsv41BatchStochSlotParams p{};
+    if (slot_active && !is_prefill && !has_pre_draft &&
+        std::isfinite(temperature) && temperature > 1e-4f) {
+        p.temperature = temperature;
+        p.top_k = top_k;
+        p.top_p = top_p;
+        p.seed = dsv41_batch_stoch_slot_seed(sp_seed, in_pos);
+        p.greedy = false;
+    } else {
+        p.greedy = true;
+    }
+    return p;
+}
+
+inline void dsv41_pack_batch_stoch_params_row(float* row64, const Dsv41BatchStochSlotParams& p) noexcept {
+    std::memset(row64, 0, 64u * sizeof(float));
+    const bool eff_greedy = !p.is_stochastic();
+    const float inv_t = eff_greedy ? 0.0f : (1.0f / p.temperature);
+    const int32_t top_k = (p.top_k > 0) ? p.top_k : 0;
+    const float top_p = (std::isfinite(p.top_p) && p.top_p > 0.0f && p.top_p < 1.0f) ? p.top_p : 1.0f;
+    const float cut_n = (std::isfinite(p.cut_n) && p.cut_n > 0.0f) ? p.cut_n : 20.0f;
+    const uint32_t flags = (eff_greedy ? kDsv41BatchStochFlagGreedy : 0u) |
+                           (p.use_seed_rng ? kDsv41BatchStochFlagUseSeedRng : 0u);
+    const uint32_t slo = uint32_t(p.seed & 0xffffffffull);
+    const uint32_t shi = uint32_t((p.seed >> 32) & 0xffffffffull);
+    row64[0] = inv_t;
+    std::memcpy(&row64[1], &top_k, 4u);
+    row64[2] = top_p;
+    row64[3] = cut_n;
+    for (int s = 0; s < kDsv41BatchStochBlockSteps; ++s) {
+        float u = p.u5[s];
+        if (!std::isfinite(u) || u < 0.0f) u = 0.0f;
+        if (u >= 1.0f) u = 0.99999994f;
+        row64[4 + s] = u;
+    }
+    std::memcpy(&row64[9], &flags, 4u);
+    std::memcpy(&row64[10], &slo, 4u);
+    std::memcpy(&row64[11], &shi, 4u);
+}
+
+inline void dsv41_unpack_markov_top192_q_dist(const float* prob192,
+                                              const int32_t* id192,
+                                              DraftSparseDist& out) {
+    out.entries.clear();
+    if (!prob192 || !id192) return;
+    double sum = 0.0;
+    out.entries.reserve(kDsv41BatchStochTopK);
+    for (int i = 0; i < kDsv41BatchStochTopK; ++i) {
+        const int32_t id = id192[i];
+        const float p = prob192[i];
+        if (id < 0 || !(p > 0.0f) || !std::isfinite(p)) break;
+        out.entries.emplace_back(id, p);
+        sum += double(p);
+    }
+    if (out.entries.empty() || !(sum > 0.0)) {
+        out.entries.clear();
+        return;
+    }
+    if (std::abs(sum - 1.0) > 1.0e-6) {
+        const double inv_s = 1.0 / sum;
+        for (auto& e : out.entries) e.second = float(double(e.second) * inv_s);
+    }
+    std::sort(out.entries.begin(), out.entries.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    // Defensive dedup merge in case of duplicate token IDs so lower_bound lookup is always exact.
+    size_t wr = 0u;
+    for (size_t i = 0u; i < out.entries.size(); ++i) {
+        if (wr > 0u && out.entries[wr - 1u].first == out.entries[i].first) {
+            out.entries[wr - 1u].second += out.entries[i].second;
+        } else {
+            out.entries[wr++] = out.entries[i];
+        }
+    }
+    out.entries.resize(wr);
+}
+
+// Strict-aliasing-safe byte-buffer wrapper for PDMA D2H readback of contiguous [cand_prob, cand_id].
+inline void dsv41_unpack_markov_top192_q_dist_bytes(const uint8_t* prob192_bytes,
+                                                    const uint8_t* id192_bytes,
+                                                    DraftSparseDist& out) {
+    if (!prob192_bytes || !id192_bytes) {
+        out.entries.clear();
+        return;
+    }
+    float prob192[kDsv41BatchStochTopK];
+    int32_t id192[kDsv41BatchStochTopK];
+    std::memcpy(prob192, prob192_bytes, sizeof(prob192));
+    std::memcpy(id192, id192_bytes, sizeof(id192));
+    dsv41_unpack_markov_top192_q_dist(prob192, id192, out);
+}
+
+struct Dsv41DraftResult {
+    std::vector<int32_t> draft_tokens;           // size B_local * 5 (5 proposed tokens d0..d4 per local stream)
+    std::vector<float> conf_probs;               // optional size B_local * 5 (per-step mtp2.conf.proj sigmoid confidences)
+    std::vector<DraftSparseDist> batch_q_dists;  // empty on greedy path; size B_local * 5 when batch stochastic ran
+    std::vector<uint8_t> batch_slot_is_stoch;    // empty on greedy path; size B_local (1 = slot b has batch_q_dists[b*5..])
+    bool is_tree = false;                        // true when C1 emitted S=6 Top-2 Root Tree [rA, a1, a2, rB, b1]
+    double draft_ms = 0.0;
+
+    // Convenience accessor for linear stochastic verification:
+    // returns nullptr for greedy slots / greedy path and &batch_q_dists[b * 5] for stochastic slots.
+    const DraftSparseDist* slot_q_dists(int b) const noexcept {
+        if (b < 0 || size_t(b) >= batch_slot_is_stoch.size() || !batch_slot_is_stoch[size_t(b)]) return nullptr;
+        const size_t off = size_t(b) * 5u;
+        if (off + 5u > batch_q_dists.size()) return nullptr;
+        return batch_q_dists.data() + off;
+    }
+};
+
+// Single-SSOT RPC q_dists selector shared across all 3 verify_linear_*_cpu call sites:
+// masks out Prompt Lookup (`has_pre_draft`) slots to nullptr (Dirac verification).
+inline const DraftSparseDist* dsv41_select_slot_q_dists(bool has_pre_draft,
+                                                        const Dsv41DraftResult& dr,
+                                                        int local_idx) noexcept {
+    return has_pre_draft ? nullptr : dr.slot_q_dists(local_idx);
+}
+
 }  // namespace g2m

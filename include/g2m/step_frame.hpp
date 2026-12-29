@@ -355,6 +355,14 @@ struct alignas(64) StepFrameResult {
     uint8_t res_ok[kStepFrameMaxRanks] = {};
     uint8_t rank_fb128_f2[kStepFrameMaxRanks] = {};
     uint8_t dp_guided_need_gather[kStepFrameMaxRanks] = {};
+    // Issue #10: per-DP-group exact TP4 fallback row mask (256 rows cap) & sparse verify deltas.
+    uint64_t dp_gather_row_mask[kStepFrameMaxRanks][4] = {};
+    uint32_t step_sparse_verify_attempts[kStepFrameMaxRanks] = {};
+    uint32_t step_sparse_verify_hits[kStepFrameMaxRanks] = {};
+    uint32_t step_sparse_verify_fallbacks[kStepFrameMaxRanks] = {};
+    uint32_t step_tp4_gather_rows_actual[kStepFrameMaxRanks] = {};
+    uint32_t step_tp4_gather_rows_full_batch[kStepFrameMaxRanks] = {};
+    uint32_t step_tp4_gather_calls[kStepFrameMaxRanks] = {};
 
     void reset() noexcept { std::memset(static_cast<void*>(this), 0, sizeof(*this)); }
 };
