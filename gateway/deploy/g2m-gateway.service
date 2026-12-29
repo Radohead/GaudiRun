@@ -1,0 +1,19 @@
+[Unit]
+Description=G2M-V2 Optional Standalone Rust L7 Gateway (Shadow :8090)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/g2m-gateway/target/release/g2m-gateway --config %h/g2m-gateway/config/gateway.local.toml
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGTERM
+# Optional: load backend/tenant API key env vars from a mode-0600 file outside the repo
+# EnvironmentFile=-%h/.config/g2m-gateway/secrets.env
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

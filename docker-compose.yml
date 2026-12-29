@@ -15,6 +15,8 @@
 #        docker compose up -d
 #      Or launch with zero-HBM host-CPU image & video understanding:
 #        G2M_VISION_ENDPOINT=unix:///tmp/g2m_vision.sock docker compose --profile vision up -d
+#      Or launch with optional standalone Rust L7 prefix-aware gateway sidecar:
+#        docker compose --profile gateway up -d
 #      Or launch Mistral 5 (zero MME capture required; set M5_MODULES=0 | 0,1 | 0,1,2,3):
 #        docker compose --profile mistral5 up -d
 
@@ -199,4 +201,28 @@ services:
       - "${M5_VISION_ENDPOINT:-}"
       - "--shutdown-timeout-sec"
       - "30"
+    restart: unless-stopped
+
+  gateway:
+    profiles:
+      - gateway
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    image: "${GAUDIRUN_GATEWAY_IMAGE:-gaudirun-gateway:latest}"
+    container_name: gaudirun-gateway
+    network_mode: host
+    stop_signal: SIGTERM
+    stop_grace_period: 15s
+    environment:
+      # Must match server.listen_addr port in HOST_GATEWAY_CONFIG (used by container HEALTHCHECK).
+      GATEWAY_PORT: "${GATEWAY_PORT:-8090}"
+      G2M_GATEWAY_CONFIG: "${G2M_GATEWAY_CONFIG:-/etc/g2m-gateway/gateway.toml}"
+      RUST_LOG: "${G2M_GATEWAY_RUST_LOG:-info}"
+    volumes:
+      # Mount a mode-0644 config readable by UID 10001 (zero secrets: keys use api_key_env env vars).
+      - "${HOST_GATEWAY_CONFIG:-./gateway/config/gateway.example.toml}:/etc/g2m-gateway/gateway.toml:ro"
+    command:
+      - "--config"
+      - "${G2M_GATEWAY_CONFIG:-/etc/g2m-gateway/gateway.toml}"
     restart: unless-stopped

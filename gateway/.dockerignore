@@ -1,0 +1,7 @@
+target/
+*.local.toml
+.env
+.env.*
+.git
+__pycache__/
+*.pyc

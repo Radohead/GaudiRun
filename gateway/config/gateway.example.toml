@@ -1,0 +1,150 @@
+# g2m-gateway configuration template (NO secrets — api_key_env only)
+# Copy to config/gateway.local.toml before customizing (gateway.local.toml is git-ignored).
+# Documentation IPs follow RFC 5737 (192.0.2.0/24, 198.51.100.0/24).
+
+[server]
+listen_addr = "127.0.0.1:8090"
+max_body_bytes = 33554432 # 32 MiB
+shutdown_grace_ms = 10000
+
+[auth]
+# Set require_auth = true and configure tenants for multi-user / cross-host deployments.
+require_auth = false
+# Anonymous shared bucket applies ONLY when Authorization, x-api-key, X-G2M-Tenant, AND body.user are all absent.
+trusted_lan_anonymous = true
+
+# Example tenant entry (keys are read from env vars at startup and SHA-256 hashed in memory):
+# [[auth.tenants]]
+# tenant_id = "dev_local"
+# api_key_env = "G2M_GW_DEV_KEY"
+# # Or provide precomputed lowercase 64-hex SHA-256 instead of an env var:
+# # token_sha256 = "0000..."
+# tier = "interactive"
+# max_priority = "interactive"
+# max_queue = 32
+# allowed_models = ["*"]
+# allowed_subtenants = ["cli", "agent"]
+# allow_cloud = false
+
+[discovery]
+poll_interval_ms = 500
+probe_timeout_ms = 1500
+# Optional monitor discovery URL (same-host SSRF-guarded; entries with is_gateway=true are ignored)
+# monitor_discovery_url = "http://192.0.2.10:8086/api/state"
+allowed_discovery_port_min = 8080
+allowed_discovery_port_max = 8099
+# Protected production ports & self-port are always excluded from dynamic discovery
+excluded_ports = [8091]
+# Probe GET /v1/radix_digest (404 explicitly falls back to local LRU with metrics + /health alert)
+radix_digest_enabled = true
+radix_digest_stale_ms = 15000
+radix_digest_reprobe_404_ms = 60000
+
+[prefix]
+max_entries = 100000
+ttl_secs = 1800
+overflow_threshold_interactive = 0.85
+overflow_threshold_batch = 0.95
+sticky_wait_budget_ms = 4000
+hysteresis_delta = 0.15
+# Hard unconditional overflow redline when backend KV utilization >= 90%
+kv_overflow_threshold = 0.90
+anti_oscillation_cooldown_ms = 2000
+
+[scheduler]
+max_total_inflight = 512
+max_cluster_queue = 128
+max_tenant_queue = 32
+default_queue_wait_ms = 120000
+aging_promote_ms = 15000
+express_max_new_tokens = 2048
+express_cached_tail_tokens = 512
+
+[retry]
+max_retry_body_bytes = 8388608          # 8 MiB per request
+max_global_retry_buffer_bytes = 268435456 # 256 MiB global cap
+restart_buffer_max_ms = 30000           # 30s covers ~10s backend upgrade restart window
+backoff_ms = [500, 1500, 3000, 5000, 5000]
+
+[timeouts]
+# Progress-Aware timeouts: TTFT (prefill) separated from per-token streaming stall timeout
+connect_timeout_ms = 5000
+ttft_timeout_ms = 300000       # 300s covers 128K+ cold prefill
+stream_idle_timeout_ms = 120000 # 120s max gap between substantive SSE data chunks
+non_stream_timeout_ms = 600000 # 600s for non-streaming generation
+keepalive_interval_ms = 10000
+
+# Local G2M backends: omit `models`, `max_concurrency`, `prefill_cap`, `max_model_len`,
+# `supports_vision`, `supports_video`, `supports_function_calling`, `supports_guided_decoding`
+# so g2m-gateway auto-probes live capabilities from `/health` + `/v1/models` every poll cycle.
+# Any omitted field can still be explicitly set here as an operator override.
+[[backends]]
+id = "dsv41-gaudi2-8081"
+base_url = "http://127.0.0.1:8081"
+kind = "g2m_dsv41"
+virtual_groups = ["deepseek-auto", "auto"]
+thinking_param_style = "g2m"
+peer_shm_group = "gaudi2-node0"
+remote = false
+
+[[backends]]
+id = "dsv41-gaudi2-8082"
+base_url = "http://127.0.0.1:8082"
+kind = "g2m_dsv41"
+virtual_groups = ["deepseek-auto", "auto"]
+thinking_param_style = "g2m"
+peer_shm_group = "gaudi2-node0"
+remote = false
+
+[[backends]]
+id = "gaudi2-g2e-27b"
+base_url = "http://192.0.2.10:8000"
+kind = "generic"
+models = ["gaudi-27b-fp8"]
+virtual_groups = []
+thinking_param_style = "none"
+max_concurrency = 8
+prefill_cap = 2
+max_model_len = 262144
+supports_vision = true
+supports_video = false
+supports_function_calling = true
+supports_guided_decoding = false
+prefill_tps = 8000.0
+remote = false
+
+[[backends]]
+id = "qwen4-peer"
+base_url = "http://198.51.100.20:8000"
+kind = "vllm"
+models = ["qwen4-35b-a3b-nvfp4"]
+virtual_groups = []
+thinking_param_style = "none"
+max_concurrency = 8
+prefill_cap = 2
+max_model_len = 262144
+supports_vision = false
+supports_video = false
+supports_function_calling = true
+supports_guided_decoding = true
+prefill_tps = 10000.0
+remote = false
+
+# Optional remote cloud fallback (activated ONLY when all local backends are down/saturated
+# AND tenant explicitly has allow_cloud = true; secret read strictly from env var)
+# [[backends]]
+# id = "dsv41-cloud-fallback"
+# base_url = "https://api.example.com"
+# kind = "generic"
+# models = ["deepseek-v4.1-flash"]
+# virtual_groups = ["deepseek-auto"]
+# thinking_param_style = "g2m"
+# max_concurrency = 16
+# prefill_cap = 4
+# max_model_len = 524288
+# supports_vision = true
+# supports_video = false
+# supports_function_calling = true
+# supports_guided_decoding = true
+# remote = true
+# api_key_env = "G2M_CLOUD_FALLBACK_API_KEY"

@@ -1,0 +1,42 @@
+[package]
+name = "g2m-gateway"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Optional standalone Rust/Axum L7 gateway and prefix-aware cluster router for G2M-V2"
+
+[lib]
+name = "g2m_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "g2m-gateway"
+path = "src/main.rs"
+
+[dependencies]
+arc-swap = "1"
+axum = "0.8"
+bytes = "1"
+futures-util = "0.3"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio"] }
+lru = "0.12"
+parking_lot = "0.12"
+prometheus-client = "0.23"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "limit", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+panic = "abort"
