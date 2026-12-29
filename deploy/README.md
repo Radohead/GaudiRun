@@ -9,7 +9,7 @@ Generic systemd service templates for 7×24 unattended operation of `g2m_server`
 
 ## Installation
 
-1. Copy and customize paths (`WorkingDirectory`, `--weights`, `--ckpt`, `--mme-desc`, `User`/`Group`):
+1. Copy and customize all placeholder paths (`WorkingDirectory`, `--weights`, `--ckpt`, `--engram-meta`, `--mme-desc`, `--prefix-disk-dir`, `User`/`Group`) for your host layout:
    ```bash
    sudo cp deploy/g2m-vision-sidecar.service.example /etc/systemd/system/g2m-vision-sidecar.service
    sudo cp deploy/g2m-server.service.example /etc/systemd/system/g2m-server.service

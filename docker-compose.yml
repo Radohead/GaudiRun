@@ -9,8 +9,8 @@
 #        docker run --rm --runtime=habana -e HABANA_VISIBLE_MODULES=0 \
 #          -v "$PWD/mme_descs:/out" --entrypoint /opt/gaudirun/bin/g2m_direct_tool \
 #          gaudirun:latest capture /out 0
-#   2) Pack safetensors into .g2w shards under /dev/shm/g2m/dsv41_ep8 (or NVMe on 64 GiB hosts):
-#        python3 tools/pack_dsv41_g2w.py --ckpt ./models/DeepSeek-V4.1-Flash --out-dir /dev/shm/g2m/dsv41_ep8
+#   2) Pack safetensors into .g2w shards under ./weights/dsv41_ep8 (or /dev/shm/g2m/dsv41_ep8 on 512 GiB+ hosts):
+#        python3 tools/pack_dsv41_g2w.py --ckpt ./models/DeepSeek-V4.1-Flash --out-dir ./weights/dsv41_ep8
 #   3) Launch text-only serving:
 #        docker compose up -d
 #      Or launch with zero-HBM host-CPU image & video understanding:
@@ -56,9 +56,9 @@ services:
       G2M_PORT: "${G2M_PORT:-8080}"
     volumes:
       - "${HOST_MODELS_DIR:-./models}:/models:ro"
-      - "${HOST_WEIGHTS_DIR:-/dev/shm/g2m}:/weights:ro"
+      - "${HOST_WEIGHTS_DIR:-./weights}:/weights:ro"
       - "${HOST_MME_DESCS_DIR:-./mme_descs}:/opt/gaudirun/mme_descs:ro"
-      - "${HOST_PREFIX_CACHE_DIR:-/var/cache/g2m}:/var/cache/g2m"
+      - "${HOST_PREFIX_CACHE_DIR:-./cache/g2m}:/var/cache/g2m"
       - "/tmp:/tmp"
     command:
       - "--modules"
@@ -118,7 +118,7 @@ services:
       VISION_PORT: "${VISION_PORT:-8091}"
     volumes:
       - "/tmp:/tmp"
-      - "${HOST_VISION_DIR:-/dev/shm/g2m/vision}:/var/lib/g2m/vision:ro"
+      - "${HOST_VISION_DIR:-./weights/vision}:/var/lib/g2m/vision:ro"
     command:
       - "--bundle"
       - "/var/lib/g2m/vision/dsv41_vision.bin"
@@ -130,8 +130,9 @@ services:
       - "${VISION_PORT:-8091}"
       - "--cache-mb"
       - "${VISION_CACHE_MB:-512}"
+      # Auto-detects host CPU topology by default (override e.g. 32-39,...,120-127 on 128-core dual-socket hosts).
       - "--core-groups"
-      - "${VISION_CORE_GROUPS:-32-39,40-47,48-55,56-63,96-103,104-111,112-119,120-127}"
+      - "${VISION_CORE_GROUPS:-auto}"
     restart: unless-stopped
 
   gaudirun-mistral5:
@@ -166,8 +167,8 @@ services:
       G2M_API_KEY: "${G2M_API_KEY:-}"
     volumes:
       - "${HOST_MODELS_DIR:-./models}:/models:ro"
-      - "${HOST_WEIGHTS_DIR:-/dev/shm/g2m}:/weights:ro"
-      - "${HOST_PREFIX_CACHE_DIR:-/var/cache/g2m}:/var/cache/g2m"
+      - "${HOST_WEIGHTS_DIR:-./weights}:/weights:ro"
+      - "${HOST_PREFIX_CACHE_DIR:-./cache/g2m}:/var/cache/g2m"
       - "/tmp:/tmp"
     # Native host MME synthesis (zero Synapse capture needed).
     # Set M5_MODULES=0 (1c), 0,1 (2c TP2), or 0,1,2,3 (4c TP4, or M5_PROFILE=throughput for DP4/DP2xTP2).

@@ -139,11 +139,11 @@ Under heavy parallel image bursts, deploy the same sidecar remotely with `--visi
 docker compose build gaudirun
 
 # DeepSeek-V4.1-Flash: one-time MME capture (1 idle card) + weight packing
-mkdir -p ./mme_descs
+mkdir -p ./mme_descs ./weights
 docker run --rm --runtime=habana -e HABANA_VISIBLE_MODULES=0 \
   -v "$PWD/mme_descs:/out" --entrypoint /opt/gaudirun/bin/g2m_direct_tool \
   gaudirun:latest capture /out 0
-python3 tools/pack_dsv41_g2w.py --ckpt ./models/DeepSeek-V4.1-Flash --out-dir /dev/shm/g2m/dsv41_ep8
+python3 tools/pack_dsv41_g2w.py --ckpt ./models/DeepSeek-V4.1-Flash --out-dir ./weights/dsv41_ep8
 
 docker compose up -d                                                                     # pure engine (:8080, 100% unchanged)
 docker compose --profile gateway up -d                                                   # optional: + Rust L7 gateway (:8090)
@@ -151,7 +151,7 @@ G2M_VISION_ENDPOINT=unix:///tmp/g2m_vision.sock docker compose --profile vision 
 M5_MODULES=0,1 docker compose --profile mistral5 up -d                                   # Mistral 5 (no MME capture!)
 ```
 
-Customize `HOST_MODELS_DIR`, `HOST_WEIGHTS_DIR`, `HABANA_VISIBLE_MODULES`, `G2M_PROFILE`, or `M5_MODULES` (`0` / `0,1` / `0,1,2,3`) via shell or `.env`. Pass `--build-arg BUILD_VISION=1` to bundle the vision venv inside the main image.
+Customize `HOST_MODELS_DIR` (default `./models`), `HOST_WEIGHTS_DIR` (default `./weights`; set `/dev/shm/g2m` on 512 GiB+ hosts for faster load), `HOST_PREFIX_CACHE_DIR` (default `./cache/g2m`), `HABANA_VISIBLE_MODULES`, `G2M_PROFILE`, or `M5_MODULES` (`0` / `0,1` / `0,1,2,3`) via shell or `.env`. Pass `--build-arg BUILD_VISION=1` to bundle the vision venv inside the main image.
 
 #### Option 2: Prebuilt Release Tarball
 
@@ -162,42 +162,42 @@ Download `gaudirun-<version>-synapse1.24.1-ubuntu24.04-x86_64.tar.gz` (or build 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ./build/g2m_direct_tool capture ./mme_descs 0   # DSV4.1 only, one-time per node
-python3 tools/pack_dsv41_g2w.py --ckpt /mnt/models/DeepSeek-V4.1-Flash --out-dir /dev/shm/g2m/dsv41_ep8
+python3 tools/pack_dsv41_g2w.py --ckpt /path/to/DeepSeek-V4.1-Flash --out-dir ./weights/dsv41_ep8
 ```
 
 ### Recommended Launch Presets
 
-Defaults already enable port `8080`, 32 GiB proportionally planned `/dev/shm` prefix cache, adaptive speculation (`--smart-dyn-k auto`), Prompt Lookup, Guided JSON, 30 s graceful shutdown, and native ScaleUpArc RDMA collectives (`--comm-backend auto` -> `native` on 4c/8c DSV4.1 and TP4 Mistral 5; pass `--comm-backend hcl` to override). On 8-card EP8 topologies, FP32 MoE collectives (`--comm-rs-fp32 1`) are enabled by default (`--comm-rs-fp32 0` to opt out).
+Replace `/path/to/...` with your local checkpoint directory (storing packed `./weights/...` on fast NVMe persists across reboots and avoids filling `/dev/shm` on `<= 256 GiB` hosts; `512 GiB+` hosts may optionally pack into `/dev/shm/g2m/...` for faster cold starts). Defaults already enable port `8080`, 32 GiB proportionally planned `/dev/shm` prefix cache, adaptive speculation (`--smart-dyn-k auto`), Prompt Lookup, Guided JSON, 30 s graceful shutdown, and native ScaleUpArc RDMA collectives (`--comm-backend auto` -> `native` on 4c/8c DSV4.1 and TP4 Mistral 5; pass `--comm-backend hcl` to override). On 8-card EP8 topologies, FP32 MoE collectives (`--comm-rs-fp32 1`) are enabled by default (`--comm-rs-fp32 0` to opt out).
 
 **DeepSeek-V4.1-Flash:**
 
 - **8-card interactive + multimodal + 1M** (start `tools/vision_sidecar/server.py &` first if using the CPU sidecar):
   ```bash
-  ./build/g2m_server --ckpt /mnt/models/DeepSeek-V4.1-Flash \
+  ./build/g2m_server --ckpt /path/to/DeepSeek-V4.1-Flash --weights ./weights/dsv41_ep8 \
     --max-seq-len 1048576 --max-slots 64 --kv-paged 1 \
-    --vision-endpoint unix:///tmp/g2m_vision.sock --prefix-disk-dir /var/cache/g2m/prefix_cache
+    --vision-endpoint unix:///tmp/g2m_vision.sock --prefix-disk-dir ./cache/prefix_cache
   ```
 - **8-card high-concurrency (`C=32–128`)** — add `--max-seq-len 1048576 --max-slots 4 --kv-paged 0` for pure-HBM `32x1M`:
   ```bash
-  ./build/g2m_server --ckpt /mnt/models/DeepSeek-V4.1-Flash \
+  ./build/g2m_server --ckpt /path/to/DeepSeek-V4.1-Flash --weights ./weights/dsv41_ep8 \
     --profile throughput --max-seq-len 131072 --max-slots 16 --kv-paged 0
   ```
 - **4-card compact 1M** (host-RAM KV offload; recommended `--chunk-active-slice-toks 4096` sustains `16.5K tok/s` unaligned cache-hit tail prefill; use `--max-seq-len 131072` for lower-latency short-context):
   ```bash
   HABANA_VISIBLE_MODULES=0,1,2,3 ./build/g2m_server --modules 0,1,2,3 \
-    --ckpt /mnt/models/DeepSeek-V4.1-Flash --max-seq-len 1048576 --max-slots 64 --kv-paged 1 \
-    --chunk-active-slice-toks 4096
+    --ckpt /path/to/DeepSeek-V4.1-Flash --weights ./weights/dsv41_ep8 \
+    --max-seq-len 1048576 --max-slots 64 --kv-paged 1 --chunk-active-slice-toks 4096
   ```
 
 **Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`) — zero MME capture:**
 
 ```bash
-python3 tools/pack_mistral5_g2w.py --model-dir /mnt/models/NemoChonk-Nano-95B-A7B-Preview --out /dev/shm/g2m/mistral5_nano.g2w
+python3 tools/pack_mistral5_g2w.py --model-dir /path/to/NemoChonk-Nano-95B-A7B-Preview --out ./weights/mistral5_nano.g2w
 # Optional on-HPU Pixtral vision bundle:
-python3 tools/extract_mistral5_vision.py --ckpt /mnt/models/NemoChonk-Nano-95B-A7B-Preview --out-dir /var/lib/g2m/vision --shm-dir /dev/shm/g2m/vision
+python3 tools/extract_mistral5_vision.py --ckpt /path/to/NemoChonk-Nano-95B-A7B-Preview --out-dir ./weights/vision --shm-dir ./weights/vision
 
 ./build/g2m_server --arch mistral5 --modules 0,1 \
-  --ckpt /mnt/models/NemoChonk-Nano-95B-A7B-Preview --weights /dev/shm/g2m/mistral5_nano.g2w \
+  --ckpt /path/to/NemoChonk-Nano-95B-A7B-Preview --weights ./weights/mistral5_nano.g2w \
   --port 8082 --max-seq-len 262144 --prefix-cache-mb 16384
 ```
 
@@ -206,7 +206,7 @@ Best parameters by card count:
 - **2-card `TP2` (`262K`, best 2c interactive & prefill)**: `--modules 0,1 --max-seq-len 262144`
 - **4-card `TP4` (`1M`, best long-context)**: `--modules 0,1,2,3 --max-seq-len 1048576`
 - **4-card throughput**: add `--profile throughput` (auto-picks `DP4` at `262K` or `DP2xTP2` at `512K`)
-- **Optional**: add `--vision-endpoint hpu:///dev/shm/g2m/vision/mistral5_vision.bin` for on-HPU Pixtral images (pair with `--vision-fallback-endpoint unix:///tmp/g2m_vision.sock` for video/remote URLs; `--vision-hpu-mode stream` and `--video-decoder libav` are DeepSeek-V4.1-only). TP4 defaults to native ScaleUpArc RDMA via `--comm-backend auto`.
+- **Optional**: add `--vision-endpoint hpu://./weights/vision/mistral5_vision.bin` (or an absolute `hpu:///path/to/mistral5_vision.bin`) for on-HPU Pixtral images (pair with `--vision-fallback-endpoint unix:///tmp/g2m_vision.sock` for video/remote URLs; `--vision-hpu-mode stream` and `--video-decoder libav` are DeepSeek-V4.1-only). TP4 defaults to native ScaleUpArc RDMA via `--comm-backend auto`.
 
 ### Optional Rust Async Sidecar Gateway (`gateway/`)
 
@@ -220,10 +220,10 @@ Direct `docker compose up -d` remains 100% pure-engine; opt in with `docker comp
 
 ### Engram RAM Residency & Low-RAM NVMe Tiering
 
-On hosts below 512 GiB RAM, pack DeepSeek-V4.1's `~203 GiB` Engram tables once into a `188.83 GiB` single-file archive (`./build/g2m_pack_engram --ckpt ... --engram-meta ... --out /mnt/nvme/dsv41_engram.g2ep`). At runtime, shared TinyLFU caching + cross-rank singleflight + `io_uring` `O_DIRECT` eliminate duplicate TP4 reads and cut miss I/O in half:
+On hosts below 512 GiB RAM, pack DeepSeek-V4.1's `~203 GiB` Engram tables once into a `188.83 GiB` single-file archive (`./build/g2m_pack_engram --ckpt ... --engram-meta ... --out /path/to/dsv41_engram.g2ep`). At runtime, shared TinyLFU caching + cross-rank singleflight + `io_uring` `O_DIRECT` eliminate duplicate TP4 reads and cut miss I/O in half:
 
 - **`>= 512 GiB` (default)**: `--engram-residency auto` prewarms and 2 MiB-locks tables while budgeting `--prefix-cache-mb` headroom (plus `32 GiB` reserve), with background rewarm monitoring and optional `g2m_engram_keeper` for `0 s` restart reuse.
-- **`~128 GiB` budget (sweet spot)**: append `--engram-pack /mnt/nvme/dsv41_engram.g2ep --engram-cache-gb 128 --engram-residency prewarm --engram-io-qd 0` — pins full L1 in RAM and caches L14 on NVMe, holding **`99.6%` of full-RAM C=1 decode** (`135.6` vs `136.1 tok/s`, exact PPL, `+0 B` HBM).
+- **`~128 GiB` budget (sweet spot)**: append `--engram-pack /path/to/dsv41_engram.g2ep --engram-cache-gb 128 --engram-residency prewarm --engram-io-qd 0` — pins full L1 in RAM and caches L14 on NVMe, holding **`99.6%` of full-RAM C=1 decode** (`135.6` vs `136.1 tok/s`, exact PPL, `+0 B` HBM).
 - **`16–64 GiB` budget**: same flags with `--engram-cache-gb 64 --engram-residency off` (`92.4%` C=1 decode, `0` I/O errors). Full architecture: [`docs/architecture.md`](docs/architecture.md).
 
 ### Beyond-64K Partial Prefix Recovery (Issue #5)

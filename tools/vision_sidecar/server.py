@@ -65,8 +65,44 @@ MAX_IMAGES_PER_REQ = 64
 
 
 # ---------- Core-pinning parser ----------
-def parse_core_groups(spec: str) -> List[List[int]]:
-    """Parses e.g. '32-62:2,64-94:2,96-126:2' into [[32,34,...,62], [64,...], [96,...]]."""
+def auto_core_groups(avail_cores: List[int] | None = None) -> List[List[int]]:
+    """Builds balanced worker CPU core groups from the host's available CPUs.
+
+    On a standard 128-core dual-socket node (cores 0..127), preserves the optimal
+    disjoint 8x8 upper-half layout (`32-63, 96-127`) away from HPU serving cores.
+    On smaller or cpuset-constrained hosts, partitions the upper half (or all cores
+    when <= 15) into up to 8 balanced groups without referencing nonexistent CPUs.
+    """
+    if avail_cores is None:
+        if hasattr(os, "sched_getaffinity"):
+            avail = sorted(os.sched_getaffinity(0))
+        else:
+            avail = list(range(os.cpu_count() or 8))
+    else:
+        avail = sorted(set(int(c) for c in avail_cores))
+    if not avail:
+        avail = [0]
+    if len(avail) == 128 and avail[0] == 0 and avail[-1] == 127:
+        return [
+            list(range(32, 40)), list(range(40, 48)), list(range(48, 56)), list(range(56, 64)),
+            list(range(96, 104)), list(range(104, 112)), list(range(112, 120)), list(range(120, 128)),
+        ]
+    pool = avail[len(avail) // 2:] if len(avail) >= 16 else avail
+    n_workers = min(8, max(1, len(pool) // 4))
+    groups: List[List[int]] = []
+    q, rem = divmod(len(pool), n_workers)
+    off = 0
+    for i in range(n_workers):
+        sz = q + (1 if i < rem else 0)
+        groups.append(pool[off:off + sz])
+        off += sz
+    return groups
+
+
+def parse_core_groups(spec: str, avail_cores: List[int] | None = None) -> List[List[int]]:
+    """Parses 'auto' or e.g. '32-62:2,64-94:2,96-126:2' into per-worker core ID lists."""
+    if spec.strip().lower() in ("", "auto"):
+        return auto_core_groups(avail_cores)
     groups: List[List[int]] = []
     for part in spec.split(","):
         part = part.strip()
@@ -303,7 +339,7 @@ class VisionSidecarEngine:
                 flush=True,
             )
         elif self.backend == "remote-gpu":
-            # Remote CUDA GPU vision worker (e.g. .106 GPU node; serves BF16 via inline HTTP transport)
+            # Remote CUDA GPU vision worker (serves BF16 via inline HTTP transport)
             try:
                 import torch
                 dev_str = self.device if self.device.startswith("cuda") else "cuda"
@@ -781,8 +817,8 @@ def main() -> int:
     ap.add_argument("--backend", choices=["local-cpu", "remote-gpu", "spare-hpu"], default="local-cpu")
     ap.add_argument("--device", default="", help="cpu, cuda[:N], or hpu[:N] (auto by backend if empty)")
     ap.add_argument("--dtype", choices=["", "fp32", "bf16"], default="")
-    ap.add_argument("--core-groups", default="32-39,40-47,48-55,56-63,96-103,104-111,112-119,120-127",
-                    help="Comma-separated CPU core groups per worker (default: 4S0+4S1 8x8 disjoint from HPU 0..31,64..95)")
+    ap.add_argument("--core-groups", default="auto",
+                    help="Comma-separated CPU core groups per worker, or 'auto' to detect host CPUs (default: auto)")
     ap.add_argument("--unix-socket", default="/tmp/g2m_vision.sock")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8091)

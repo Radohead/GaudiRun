@@ -135,11 +135,11 @@
 docker compose build gaudirun
 
 # DeepSeek-V4.1-Flash：每节点一次性捕获 MME（1 张空闲卡）并打包权重
-mkdir -p ./mme_descs
+mkdir -p ./mme_descs ./weights
 docker run --rm --runtime=habana -e HABANA_VISIBLE_MODULES=0 \
   -v "$PWD/mme_descs:/out" --entrypoint /opt/gaudirun/bin/g2m_direct_tool \
   gaudirun:latest capture /out 0
-python3 tools/pack_dsv41_g2w.py --ckpt ./models/DeepSeek-V4.1-Flash --out-dir /dev/shm/g2m/dsv41_ep8
+python3 tools/pack_dsv41_g2w.py --ckpt ./models/DeepSeek-V4.1-Flash --out-dir ./weights/dsv41_ep8
 
 docker compose up -d                                                                     # 纯引擎模式（:8080，零网关依赖）
 docker compose --profile gateway up -d                                                   # 可选：加启 Rust 异步边车网关（:8090）
@@ -147,7 +147,7 @@ G2M_VISION_ENDPOINT=unix:///tmp/g2m_vision.sock docker compose --profile vision 
 M5_MODULES=0,1 docker compose --profile mistral5 up -d                                   # Mistral 5（无需 MME 捕获）
 ```
 
-可通过 `.env` 或环境变量调整 `HOST_MODELS_DIR`、`HOST_WEIGHTS_DIR`、`HABANA_VISIBLE_MODULES`、`G2M_PROFILE`、`M5_MODULES`（`0` / `0,1` / `0,1,2,3`）。加 `--build-arg BUILD_VISION=1` 可将视觉依赖打进主镜像。
+可通过 `.env` 或环境变量调整 `HOST_MODELS_DIR`（默认 `./models`）、`HOST_WEIGHTS_DIR`（默认 `./weights`；`512 GiB+` 大内存主机可改设 `/dev/shm/g2m` 加速加载）、`HOST_PREFIX_CACHE_DIR`（默认 `./cache/g2m`）、`HABANA_VISIBLE_MODULES`、`G2M_PROFILE`、`M5_MODULES`（`0` / `0,1` / `0,1,2,3`）。加 `--build-arg BUILD_VISION=1` 可将视觉依赖打进主镜像。
 
 #### 方式二：预编译发行包
 
@@ -158,42 +158,42 @@ M5_MODULES=0,1 docker compose --profile mistral5 up -d                          
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ./build/g2m_direct_tool capture ./mme_descs 0   # 仅 DeepSeek-V4.1 需要，每节点一次
-python3 tools/pack_dsv41_g2w.py --ckpt /mnt/models/DeepSeek-V4.1-Flash --out-dir /dev/shm/g2m/dsv41_ep8
+python3 tools/pack_dsv41_g2w.py --ckpt /path/to/DeepSeek-V4.1-Flash --out-dir ./weights/dsv41_ep8
 ```
 
 ### 最佳启动参数速查
 
-默认值已启用 `8080` 端口、32 GiB 按比例规划的共享内存前缀缓存、自适应推测（`--smart-dyn-k auto`）、Prompt Lookup、结构化 JSON、30 秒优雅停机，以及原生 ScaleUpArc RDMA 集合通信（`--comm-backend auto`，默认在 4/8 卡 DeepSeek-V4.1 与 TP4 Mistral 5 启用 `native`，可用 `--comm-backend hcl` 回退）；8 卡 EP8 拓扑默认启用 FP32 MoE 集合归约（`--comm-rs-fp32 1`，可用 `0` 关闭）。
+请将下方 `/path/to/...` 替换为你的本地权重目录（打包后的 `./weights/...` 放在高速 NVMe 上可跨重启持久保存，避免在 `<= 256 GiB` 主机上撑爆 `/dev/shm`；`512 GiB+` 大内存主机可按需放进 `/dev/shm/g2m/...` 提速冷启动）。默认值已启用 `8080` 端口、32 GiB 按比例规划的共享内存前缀缓存、自适应推测（`--smart-dyn-k auto`）、Prompt Lookup、结构化 JSON、30 秒优雅停机，以及原生 ScaleUpArc RDMA 集合通信（`--comm-backend auto`，默认在 4/8 卡 DeepSeek-V4.1 与 TP4 Mistral 5 启用 `native`，可用 `--comm-backend hcl` 回退）；8 卡 EP8 拓扑默认启用 FP32 MoE 集合归约（`--comm-rs-fp32 1`，可用 `0` 关闭）。
 
 **DeepSeek-V4.1-Flash：**
 
 - **8 卡日常交互 + 多模态 + 1M**（启用 CPU 视觉侧车时先后台起 `tools/vision_sidecar/server.py &`）：
   ```bash
-  ./build/g2m_server --ckpt /mnt/models/DeepSeek-V4.1-Flash \
+  ./build/g2m_server --ckpt /path/to/DeepSeek-V4.1-Flash --weights ./weights/dsv41_ep8 \
     --max-seq-len 1048576 --max-slots 64 --kv-paged 1 \
-    --vision-endpoint unix:///tmp/g2m_vision.sock --prefix-disk-dir /var/cache/g2m/prefix_cache
+    --vision-endpoint unix:///tmp/g2m_vision.sock --prefix-disk-dir ./cache/prefix_cache
   ```
 - **8 卡高并发（`C=32~128`）**——纯显存 `32×1M` 改为 `--max-seq-len 1048576 --max-slots 4 --kv-paged 0`：
   ```bash
-  ./build/g2m_server --ckpt /mnt/models/DeepSeek-V4.1-Flash \
+  ./build/g2m_server --ckpt /path/to/DeepSeek-V4.1-Flash --weights ./weights/dsv41_ep8 \
     --profile throughput --max-seq-len 131072 --max-slots 16 --kv-paged 0
   ```
 - **4 卡紧凑 1M**（自动启用主机内存分页卸载；推荐显式加 `--chunk-active-slice-toks 4096` 保持并发非对齐前缀命中尾预填在 `16.5K tok/s` 快路径；短文低延迟改用 `--max-seq-len 131072`）：
   ```bash
   HABANA_VISIBLE_MODULES=0,1,2,3 ./build/g2m_server --modules 0,1,2,3 \
-    --ckpt /mnt/models/DeepSeek-V4.1-Flash --max-seq-len 1048576 --max-slots 64 --kv-paged 1 \
-    --chunk-active-slice-toks 4096
+    --ckpt /path/to/DeepSeek-V4.1-Flash --weights ./weights/dsv41_ep8 \
+    --max-seq-len 1048576 --max-slots 64 --kv-paged 1 --chunk-active-slice-toks 4096
   ```
 
 **Mistral 5（`NemoChonk-Nano-95B-A7B-Preview`）—— 零 MME 捕获：**
 
 ```bash
-python3 tools/pack_mistral5_g2w.py --model-dir /mnt/models/NemoChonk-Nano-95B-A7B-Preview --out /dev/shm/g2m/mistral5_nano.g2w
+python3 tools/pack_mistral5_g2w.py --model-dir /path/to/NemoChonk-Nano-95B-A7B-Preview --out ./weights/mistral5_nano.g2w
 # 可选：提取 HPU 原生 Pixtral 视觉权重包
-python3 tools/extract_mistral5_vision.py --ckpt /mnt/models/NemoChonk-Nano-95B-A7B-Preview --out-dir /var/lib/g2m/vision --shm-dir /dev/shm/g2m/vision
+python3 tools/extract_mistral5_vision.py --ckpt /path/to/NemoChonk-Nano-95B-A7B-Preview --out-dir ./weights/vision --shm-dir ./weights/vision
 
 ./build/g2m_server --arch mistral5 --modules 0,1 \
-  --ckpt /mnt/models/NemoChonk-Nano-95B-A7B-Preview --weights /dev/shm/g2m/mistral5_nano.g2w \
+  --ckpt /path/to/NemoChonk-Nano-95B-A7B-Preview --weights ./weights/mistral5_nano.g2w \
   --port 8082 --max-seq-len 262144 --prefix-cache-mb 16384
 ```
 
@@ -202,7 +202,7 @@ python3 tools/extract_mistral5_vision.py --ckpt /mnt/models/NemoChonk-Nano-95B-A
 - **2 卡 `TP2`（`262K`，最佳双卡交互与预填）**：`--modules 0,1 --max-seq-len 262144`
 - **4 卡 `TP4`（`1M`，最佳长文）**：`--modules 0,1,2,3 --max-seq-len 1048576`
 - **4 卡高吞吐**：追加 `--profile throughput`（`262K` 自动选 `DP4`，`512K` 自动选 `DP2×TP2`）
-- **可选能力**：`--vision-endpoint hpu:///dev/shm/g2m/vision/mistral5_vision.bin` 开启 HPU 原生 Pixtral 看图（视频与远端图床可配 `--vision-fallback-endpoint unix:///tmp/g2m_vision.sock`；`--vision-hpu-mode stream` 与 `--video-decoder libav` 仅适用于 DeepSeek-V4.1）；`--comm-backend auto` 默认在 TP4 启用原生 RoCEv2。
+- **可选能力**：`--vision-endpoint hpu://./weights/vision/mistral5_vision.bin`（或绝对路径 `hpu:///path/to/mistral5_vision.bin`）开启 HPU 原生 Pixtral 看图（视频与远端图床可配 `--vision-fallback-endpoint unix:///tmp/g2m_vision.sock`；`--vision-hpu-mode stream` 与 `--video-decoder libav` 仅适用于 DeepSeek-V4.1）；`--comm-backend auto` 默认在 TP4 启用原生 RoCEv2。
 
 ### 可选 Rust 异步边车网关（`gateway/`）
 
@@ -219,7 +219,7 @@ v2.1.0 新增独立 Rust/Axum 异步 L7 边车网关（位于 [`gateway/`](gatew
 内存不足 512 GiB 时，先用 `g2m_pack_engram` 将 DeepSeek-V4.1 约 `203 GiB` 的 Engram 词表一次性打包为 `188.83 GiB` 单文件 `G2EP0001`。运行时通过共享 TinyLFU 行缓存、跨卡请求合并与 `io_uring` `O_DIRECT` 消除 TP4 重复读盘并把冷 miss I/O 减半：
 
 - **`>= 512 GiB`（默认）**：`--engram-residency auto` 自动预热并按 2 MiB 锁定（自动计入 `--prefix-cache-mb` 与 `32 GiB` 预留余量），后台巡检防回收，可配合 `g2m_engram_keeper` 实现重启 `0 秒` 复用。
-- **`~128 GiB` 预算（甜点档）**：追加 `--engram-pack /mnt/nvme/dsv41_engram.g2ep --engram-cache-gb 128 --engram-residency prewarm --engram-io-qd 0`，自动将 L1 常驻内存、L14 走 NVMe 缓存，C=1 解码达满内存 **`99.6%`**（`135.6` vs `136.1 tok/s`，困惑度无损，`+0 B` HBM）。
+- **`~128 GiB` 预算（甜点档）**：追加 `--engram-pack /path/to/dsv41_engram.g2ep --engram-cache-gb 128 --engram-residency prewarm --engram-io-qd 0`，自动将 L1 常驻内存、L14 走 NVMe 缓存，C=1 解码达满内存 **`99.6%`**（`135.6` vs `136.1 tok/s`，困惑度无损，`+0 B` HBM）。
 - **`16~64 GiB` 预算**：同上改为 `--engram-cache-gb 64 --engram-residency off`（C=1 解码 `92.4%`，`0` I/O 错误）。完整设计见 [`docs/architecture.md`](docs/architecture.md)。
 
 ### 超 64K 部分前缀缓存恢复（Issue #5）
