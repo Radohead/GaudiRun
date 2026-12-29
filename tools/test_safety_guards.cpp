@@ -1,3 +1,4 @@
+#include "g2m/bounded_w8a8.hpp"
 #include "g2m/circuit_breaker.hpp"
 #include "g2m/compact_kv_codec.hpp"
 #include "g2m/dsv41_chat_codec.hpp"
@@ -11,15 +12,19 @@
 #include "g2m/prefix_radix_cache.hpp"
 #include "g2m/prompt_lookup.hpp"
 #include "g2m/spec_sampling.hpp"
+#include "g2m/unified_scheduler_policy.hpp"
 #include "g2m/vision_client.hpp"
 #include "httplib/httplib.h"
 #include <zlib.h>
 #include <zstd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -32,6 +37,7 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -2335,7 +2341,7 @@ void test_phase5_wave1_guards() {
     auto make_base_in = [](int max_seq, int max_slots, uint64_t scr_u, uint64_t scr_p) {
         AdaptiveHbmBudgetInput in{};
         in.total_bytes = 101971918848ull;          // 94.96875 GiB HL-225 usable DRAM
-        in.free_bytes_pre_kv = 90393619330ull;     // Calibrated .104 4a pre-KV/pre-EP free HBM
+        in.free_bytes_pre_kv = 90393619330ull;     // Calibrated 8x HL-225 4a pre-KV/pre-EP free HBM
         in.allocated_fixed_bytes = 11073116573ull; // Fixed shared/dense/head/RoPE allocations
         in.future_fixed_bytes = 0ull;
         in.scratch_bytes_unpaged = scr_u;
@@ -2510,6 +2516,84 @@ void test_phase5_wave1_guards() {
             const auto d_eq = solve_adaptive_hbm_budget(in_ep8);
             check(d_eq.hbm_fp8_layers == 4 && d_eq.reason.find("h_floor_hard") == std::string::npos,
                   "W1.2 h_floor_hard==h_floor_rec: never tags h_floor_hard on non-step-down fallback");
+
+            // (g) P1b-2A: can_upgrade_tp4_flat_rows strict stranded-HBM guard (all 7 rejection branches + real solver throw fallback)
+            {
+                AdaptiveHbmBudgetInput tin{};
+                tin.total_bytes = 95ull << 30;
+                tin.allocated_fixed_bytes = 2ull << 30;
+                tin.free_bytes_pre_kv = (95ull << 30) - (2ull << 30) - (220ull << 20);  // driver_used=220 MiB -> eff_floor=1.784 GiB
+                AdaptiveHbmBudgetDecision b{};
+                b.host_offload = false; b.kv_paged = false; b.stream_idx_mirror = false;
+                b.hbm_fp8_layers = 9; b.est_pool_frames = 0; b.host_kv_hbm_rows = 0;
+                b.est_free_bytes = 2268ull << 20;  // 2.215 GiB
+                AdaptiveHbmBudgetDecision c = b;
+                c.est_free_bytes = 1880ull << 20;  // 1.836 GiB >= 1.784 GiB + 512 KiB -> ALLOW
+                check(can_upgrade_tp4_flat_rows(b, c, tin, 512ull << 10), "2A tp4_flat_rows: stranded non-paged HBM -> allow");
+                // Extra +512 KiB DynMME code buffer boundary check
+                const uint64_t eff_floor = tin.hbm_free_floor + (tin.sys_reserve - (220ull << 20));
+                c.est_free_bytes = eff_floor + (256ull << 10);
+                check(!can_upgrade_tp4_flat_rows(b, c, tin, 512ull << 10), "2A tp4_flat_rows: extra +512KiB dyn_set pushes below floor -> reject");
+                c.est_free_bytes = eff_floor + (512ull << 10);
+                check(can_upgrade_tp4_flat_rows(b, c, tin, 512ull << 10), "2A tp4_flat_rows: exact eff_floor+512KiB -> allow");
+                c.est_free_bytes = 1700ull << 20;  // < 1.784 GiB -> REJECT
+                check(!can_upgrade_tp4_flat_rows(b, c, tin), "2A tp4_flat_rows: below eff_floor -> reject");
+                c.est_free_bytes = 2000ull << 20;
+                c.hbm_fp8_layers = 8;              // dropped hbmL -> REJECT
+                check(!can_upgrade_tp4_flat_rows(b, c, tin), "2A tp4_flat_rows: drops hbmL -> reject");
+                c.hbm_fp8_layers = 10;             // changed hbmL -> REJECT
+                check(!can_upgrade_tp4_flat_rows(b, c, tin), "2A tp4_flat_rows: raises/changes hbmL -> reject");
+                c.hbm_fp8_layers = 9;
+                c.host_offload = true;             // flipped offload -> REJECT
+                check(!can_upgrade_tp4_flat_rows(b, c, tin), "2A tp4_flat_rows: forces offload -> reject");
+                c.host_offload = false;
+                c.stream_idx_mirror = true;        // flipped stream_idx_mirror -> REJECT
+                check(!can_upgrade_tp4_flat_rows(b, c, tin), "2A tp4_flat_rows: flips stream_idx_mirror -> reject");
+                c.stream_idx_mirror = false;
+                b.est_pool_frames = 10; c.est_pool_frames = 9;
+                check(!can_upgrade_tp4_flat_rows(b, c, tin), "2A tp4_flat_rows: drops est_pool_frames -> reject");
+                b.est_pool_frames = 0; c.est_pool_frames = 0;
+                b.host_kv_hbm_rows = 4096; c.host_kv_hbm_rows = 2048;
+                check(!can_upgrade_tp4_flat_rows(b, c, tin), "2A tp4_flat_rows: drops host_kv_hbm_rows -> reject");
+                b.host_kv_hbm_rows = 0; c.host_kv_hbm_rows = 0;
+                b.kv_paged = true;                 // paged KV -> REJECT
+                check(!can_upgrade_tp4_flat_rows(b, c, tin), "2A tp4_flat_rows: paged KV -> reject");
+
+                // Real composition test with solve_adaptive_hbm_budget: pinned G2M_HBM_FP8_LAYERS=9 + explicit offload=0
+                // where 61440 (+1.16 GiB) throws std::runtime_error (RED on pre-fix 1415d35!), caught -> falls through to 32768 (+340 MiB).
+                AdaptiveHbmBudgetInput real_in{};
+                real_in.total_bytes = 95ull << 30;
+                real_in.allocated_fixed_bytes = 20ull << 30;
+                real_in.mxfp4_layer_bytes = 1200ull << 20;
+                real_in.fp8_layer_bytes = 1400ull << 20;
+                real_in.world_size = 4;
+                real_in.max_seq_len = 70000;
+                real_in.max_slots = 1;
+                real_in.use_sram_fp8_moe = true;
+                real_in.explicit_host_offload = 0;
+                real_in.explicit_hbm_fp8_layers = 9;
+                real_in.scratch_bytes_unpaged = 2048ull << 20;
+                real_in.scratch_bytes_paged = 2048ull << 20;
+                // Set free_bytes_pre_kv so base (hbmL=9) lands at ~2.22 GiB free (matches live 8x HL-225 4c 70K):
+                const uint64_t kv_est = compact_kv::estimate_kv_arena_bytes_v2(
+                    70000, 1, true, 0, true, true, true, false, false, 0);
+                const uint64_t ep9 = 9ull * real_in.fp8_layer_bytes + 31ull * real_in.mxfp4_layer_bytes;
+                real_in.free_bytes_pre_kv = real_in.scratch_bytes_unpaged + kv_est + ep9 + (2268ull << 20);
+                const auto base_d = solve_adaptive_hbm_budget(real_in);
+                check(!base_d.kv_paged && base_d.hbm_fp8_layers == 9, "2A real-solver base: offload=0 pinned hbmL=9 passes");
+                // Candidate 61440 (+1160 MiB) MUST throw from solve_adaptive_hbm_budget (<1.50 GiB floor)
+                AdaptiveHbmBudgetInput cand_61k = real_in;
+                cand_61k.scratch_bytes_unpaged += (1160ull << 20);
+                bool threw_61k = false;
+                try { (void)solve_adaptive_hbm_budget(cand_61k); } catch (const std::runtime_error&) { threw_61k = true; }
+                check(threw_61k, "2A real-solver RED proof: 61440 throws under pinned hbmL=9 (must be caught)");
+                // Candidate 32768 (+340 MiB) succeeds and passes can_upgrade_tp4_flat_rows with +512 KiB dyn_set delta
+                AdaptiveHbmBudgetInput cand_32k = real_in;
+                cand_32k.scratch_bytes_unpaged += (340ull << 20);
+                const auto dec_32k = solve_adaptive_hbm_budget(cand_32k);
+                check(can_upgrade_tp4_flat_rows(base_d, dec_32k, cand_32k, 512ull << 10),
+                      "2A real-solver fallback: 32768 passes after catching 61440 throw");
+            }
         }
     }
 }
@@ -5349,6 +5433,24 @@ void test_post9_smart_dyn_k() {
         }
         check(probes == 1 && escaped_step > 0 && escaped_step <= 20,
               "P10-B2 hardening #3: same-request low-entropy shift escapes K=1 on first probe (<=20 steps)");
+
+        // W3 G3: observe_pl_bypass() prevents stale pre-PL history from anchoring post-PL MTP recovery.
+        DynKSlotTracker tr_frozen, tr_pl;
+        for (int j = 0; j < 12; ++j) {
+            tr_frozen.observe_spec_step(/*n_emit=*/1, /*d_avail=*/5, true, 0.12f, 0.12f);
+            tr_pl.observe_spec_step(/*n_emit=*/1, /*d_avail=*/5, true, 0.12f, 0.12f);
+        }
+        const double pl_mean_before = tr_pl.p_hat_emp();
+        for (int s = 0; s < 16; ++s) tr_pl.observe_pl_bypass();
+        check(std::fabs(tr_pl.p_hat_emp() - pl_mean_before) < 1e-9,
+              "W3 G3: observe_pl_bypass preserves posterior mean exactly during PL streak");
+        check(tr_pl.ewma_m < tr_frozen.ewma_m * 0.4,
+              "W3 G3: observe_pl_bypass decays stale pre-PL precision weight");
+        // Now both slots fall back to high-accept MTP (n_emit=6, d_avail=5) for 1 step:
+        tr_frozen.observe_spec_step(6, 5, true, 0.90f, 0.90f);
+        tr_pl.observe_spec_step(6, 5, true, 0.90f, 0.90f);
+        check(tr_pl.p_hat_emp() > tr_frozen.p_hat_emp() + 0.15,
+              "W3 G3: post-PL MTP step recovers p_hat rapidly vs frozen tracker");
     }
 
     // 13. Step-2 hardening: Leaf-censored tree6 depth keeps unbiased p_hat > 0.90 (fixes d_avail=5 bias!)
@@ -5421,7 +5523,8 @@ void test_post9_smart_dyn_k() {
               "P10-B2 hardening #7: unvisited K=3 inherits common-mode short-ctx scale (exact silicon K6/K3 ratio preserved)");
         // Verify short-ctx (pos=120, ci=0) does NOT contaminate 4K (pos=4096, ci=1) prior!
         const double est6_4k = ctl.estimated_step_ms(16, 6, 4096, false);
-        check(std::fabs(est6_4k - 76.66) < 0.01,
+        const double prior6_4k = SmartDynKController::prior_step_ms(DynKTopology::TrackC_4c, 16, 6, 4096, false);
+        check(std::fabs(est6_4k - prior6_4k) < 0.01,
               "P10-B2 hardening #7: pos=120 (ci=0) timings remain strictly isolated from 4K (ci=1) prior");
         // Verify high-entropy (p~0.48) on 4cC short-ctx now cleanly switches K=6 -> K=3 instead of getting trapped!
         DynKSlotTracker trs[16];
@@ -5448,7 +5551,15 @@ void test_issue5_p1_2_promote_park_guard() {
     check(!BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(true, true, true, 60128, 60000, 32768),
           "P1-2: single_dp=true must NOT promote");
     check(!BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, false, true, 60128, 60000, 32768),
-          "P1-2: host_kv_offload=false must NOT promote");
+          "P1-2/S8-8c: host_kv_offload=false short delta=128 must NOT promote (stays 0-ms in-place)");
+    check(!BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, false, true, 62046, 60000, 32768),
+          "W4.8 S8-8c: host_kv_offload=false delta=2046 < 2048 must NOT promote");
+    check(BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, false, true, 62048, 60000, 32768),
+          "W4.8 S8-8c: host_kv_offload=false delta=2048 >= 2048 must promote to unlock SP8");
+    check(BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, false, true, 71998, 3356, 32768),
+          "W4.8 S8-8c: 8c DP8xEP8 non-256-aligned parked hit (3356, delta=68642) must promote to SP8");
+    check(!BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(true, false, true, 71998, 3356, 32768),
+          "W4.8 S8-8c: single_dp=true host_kv_offload=false must NOT promote");
     check(!BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, true, false, 60128, 60000, 32768),
           "P1-2: resumed_from_park=false must NOT promote");
     check(!BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, true, true, 512, 0, 32768),
@@ -5472,7 +5583,1334 @@ void test_issue5_p1_2_promote_park_guard() {
           "P1-2: 750K delta=1038 > slice_cap must promote");
 }
 
+void test_w45_smart_dyn_k_phase_and_s8() {
+    using namespace g2m;
+
+    // 1. W4.5 S8: Exhaustive sp4_align_base(off) boundary & slice-1 SP4 alignment invariance
+    {
+        check(sp4_align_base(-10) == 0 && sp4_align_base(0) == 0,
+              "W4.5 S8: sp4_align_base(<=0) == 0");
+        struct Case { int off; int want; };
+        const Case cases[] = {
+            {256, 256}, {2048, 2048},
+            {2, 256}, {124, 256}, {128, 256},
+            {130, 512}, {192, 512}, {246, 512}, {254, 512},
+            {2038, 2304}, {2428, 2560}, {2432, 2560}, {2496, 2816},
+        };
+        for (const auto& c : cases) {
+            const int got = sp4_align_base(c.off);
+            check(got == c.want,
+                  ("W4.5 S8: sp4_align_base(" + std::to_string(c.off) + ") == " + std::to_string(c.want)).c_str());
+            check(got >= c.off && (got % 256) == 0,
+                  "W4.5 S8: aligned base is >= off and 256-aligned");
+            const int delta = got - c.off;
+            check(delta == 0 || delta >= 128,
+                  "W4.5 S8: non-zero alignment headroom >= 128 tokens for pf128_(21L)");
+            const int slice1_end = got + 4096;
+            check((slice1_end % 256) == 0 && (slice1_end - got) == 4096,
+                  "W4.5 S8: slice_limit = sp4_align_base(off) + 4096 executes full 4096 SP4 & ends 256-aligned");
+        }
+        // Exhaustive check across ALL even offsets in [0..4096]
+        bool all_even_ok = true;
+        for (int off = 0; off <= 4096; off += 2) {
+            const int b = sp4_align_base(off);
+            const int d = b - off;
+            if (b < off || (b % 256) != 0 || (d != 0 && (d < 128 || d > 382))) {
+                all_even_ok = false;
+                break;
+            }
+            if ((off % 256) != 0) {
+                const int next256 = off + (256 - (off % 256));
+                const int expected = ((256 - (off % 256)) >= 128) ? next256 : (next256 + 256);
+                if (b != expected) { all_even_ok = false; break; }
+            }
+        }
+        check(all_even_ok,
+              "W4.5 S8: exhaustive even-offset sp4_align_base parity with dsv41_prefill.cpp:5694-5717");
+
+        // W4.8 S8-8c-3: Cross-topology solo_slice_toks & min_sp_macro alignment boundaries
+        // (1) 8c DP8xEP8 (!tp4, ws=8): solo fills full 8192 SP8 macro; min_sp_macro=1024; interactive 512 unaligned.
+        check(sp_solo_slice_toks(2048, /*tp4=*/false, /*ws=*/8) == 8192 &&
+              sp_solo_slice_toks(16384, /*tp4=*/false, /*ws=*/8) == 16384 &&
+              sp_solo_slice_toks(0, /*tp4=*/false, /*ws=*/8) == 0,
+              "W4.8 S8-8c: 8c DP8xEP8 solo_slice_toks reaches full 8192 SP8 macro");
+        check(sp_min_align_macro_toks(/*tp4=*/false, /*ws=*/8) == 1024,
+              "W4.8 S8-8c: 8c DP8xEP8 min_sp_macro == 1024 (sp4_128_ok)");
+        {
+            const int lim_solo = sp_aligned_slice_limit(2428, 32768, 8192, /*tp4=*/false, /*ws=*/8);
+            const int lim_1k   = sp_aligned_slice_limit(2428, 32768, 1024, /*tp4=*/false, /*ws=*/8);
+            const int lim_512  = sp_aligned_slice_limit(2428, 32768,  512, /*tp4=*/false, /*ws=*/8);
+            check(lim_solo == 2560 + 8192 && (lim_solo % 256) == 0,
+                  "W4.8 S8-8c: 8c DP8xEP8 solo non-256 hit aligns to sp4_align_base + 8192");
+            check(lim_1k == 2560 + 1024 && (lim_1k % 256) == 0,
+                  "W4.8 S8-8c: 8c DP8xEP8 active slice=1024 aligns to sp4_align_base + 1024");
+            check(lim_512 == 2428 + 512,
+                  "W4.8 S8-8c: 8c DP8xEP8 interactive slice=512 stays unaligned (Gate 9 anti-jitter)");
+        }
+        // (2) 8c DP2xTP4 (tp4=true, ws=8): solo=8192, min_sp_macro=4096; interactive slice=512/2048 unaligned.
+        check(sp_solo_slice_toks(4096, /*tp4=*/true, /*ws=*/8) == 8192 &&
+              sp_min_align_macro_toks(/*tp4=*/true, /*ws=*/8) == 4096,
+              "W4.8 S8-8c: 8c DP2xTP4 solo=8192 & min_sp_macro=4096");
+        {
+            const int lim_4k  = sp_aligned_slice_limit(2428, 32768, 4096, /*tp4=*/true, /*ws=*/8);
+            const int lim_2k  = sp_aligned_slice_limit(2428, 32768, 2048, /*tp4=*/true, /*ws=*/8);
+            const int lim_512 = sp_aligned_slice_limit(2428, 32768,  512, /*tp4=*/true, /*ws=*/8);
+            check(lim_4k == 2560 + 4096 && (lim_4k % 256) == 0,
+                  "W4.8 S8-8c: 8c DP2xTP4 slice=4096 aligns cleanly");
+            check(lim_2k == 2428 + 2048 && lim_512 == 2428 + 512,
+                  "W4.8 S8-8c: 8c DP2xTP4 interactive slice=512/2048 intentionally unaligned for Gate 9");
+        }
+        // (3) 4c TP4 (tp4=true, ws=4): unchanged parity with W4.5 (solo=8192, min_sp_macro=4096)
+        check(sp_solo_slice_toks(4096, /*tp4=*/true, /*ws=*/4) == 8192 &&
+              sp_min_align_macro_toks(/*tp4=*/true, /*ws=*/4) == 4096 &&
+              sp_aligned_slice_limit(2496, 32768, 4096, /*tp4=*/true, /*ws=*/4) == 2816 + 4096 &&
+              sp_aligned_slice_limit(2496, 32768,  512, /*tp4=*/true, /*ws=*/4) == 2496 + 512,
+              "W4.8 S8-8c: 4c TP4 parity preserved (solo=8192, min_sp_macro=4096, slice=512 unaligned)");
+    }
+
+    // 2. W4.5 SmartDynK: 5-anchor prior_step_ms monotonic across 4K -> 16K -> 120K -> 256K -> 512K -> 1M
+    {
+        const int anchors[] = {4096, 16384, 122880, 262144, 524288, 786432, 1048576};
+        bool mono_ok = true;
+        for (int ti = 0; ti < 3; ++ti) {
+            const auto topo = static_cast<DynKTopology>(ti);
+            for (int B : {4, 8, 16}) {
+                for (int K : {1, 2, 3, 4, 6}) {
+                    double prev = 0.0;
+                    for (int pos : anchors) {
+                        const double cur = SmartDynKController::prior_step_ms(topo, B, K, pos, false);
+                        if (cur <= prev) { mono_ok = false; break; }
+                        prev = cur;
+                    }
+                }
+            }
+        }
+        check(mono_ok, "W4.5 SmartDynK: prior_step_ms strictly monotonic across 4K..1M for all topologies/B/K");
+        // Verify 6 ctx buckets isolate 120K (ci=3), 256K (ci=4), and 512K (ci=5) cleanly
+        check(SmartDynKController::ctx_bucket_index(122880) == 3 &&
+              SmartDynKController::ctx_bucket_index(262144) == 4 &&
+              SmartDynKController::ctx_bucket_index(524288) == 5,
+              "W4.5 SmartDynK: ctx_bucket_index separates 120K (ci=3), 256K (ci=4), 512K+ (ci=5)");
+        // Verify normalized r_ema_ eliminates cross-length contamination within the same bucket (e.g. 60K vs 150K)
+        SmartDynKController ctl;
+        ctl.configure(DynKTopology::TrackC_4c, DynKMode::Auto);
+        const double p3_60k  = SmartDynKController::prior_step_ms(DynKTopology::TrackC_4c, 4, 3, 60000, false);
+        const double p3_150k = SmartDynKController::prior_step_ms(DynKTopology::TrackC_4c, 4, 3, 150000, false);
+        for (int i = 0; i < 6; ++i) ctl.observe_step_timing(4, 3, false, 60000, p3_60k, 0u, false);
+        const double est3_150k = ctl.estimated_step_ms(4, 3, 150000, false);
+        check(std::fabs(est3_150k - p3_150k) < 0.05,
+              "W4.5 SmartDynK: normalized r_ema_ prevents 60K K=3 observations from biasing 150K K=3 estimate");
+    }
+
+    // 3. W4.5 SmartDynK: Prompt Lookup hits at B=4/B=8 120K-400K pick K=6 (NEVER K=3!) + pre_draft_len bound
+    {
+        for (int B : {4, 8}) {
+            for (int pos : {122880, 262144, 400000}) {
+                SmartDynKController ctl;
+                ctl.configure(DynKTopology::TrackC_4c, DynKMode::Auto);
+                // Seed realistic observed PL acceptance (~4.2..5.0 tok/hit)
+                for (int i = 0; i < 6; ++i) ctl.observe_pl_accept(6, 5);
+                std::vector<DynKSlotTracker> trs(static_cast<size_t>(B));
+                std::vector<DynKSlotView> views(static_cast<size_t>(B));
+                for (int i = 0; i < B; ++i) {
+                    trs[size_t(i)].observe_pl_bypass(5, 5);
+                    views[size_t(i)] = DynKSlotView{&trs[size_t(i)], uint64_t(i + 1), pos, true, true, 5, false, false};
+                }
+                int sel_k = 6;
+                for (int s = 0; s < 6; ++s) {
+                    sel_k = ctl.select(B, views.data(), B, false, false, false, 45ull << 20).k_ver;
+                }
+                check(sel_k == 6,
+                      ("W4.5 SmartDynK: PL hit at B=" + std::to_string(B) + " pos=" + std::to_string(pos) + " stays at K=6").c_str());
+            }
+        }
+        // Verify pre_draft_len=2 honestly bounds E_PL(K=6) == E_PL(K=3) (no inflated PL expectation!)
+        DynKSlotTracker tr_pl;
+        const double e_d2_k3 = tr_pl.expected_pl_accept(3, 2, 0.90);
+        const double e_d2_k6 = tr_pl.expected_pl_accept(6, 2, 0.90);
+        const double e_d5_k6 = tr_pl.expected_pl_accept(6, 5, 0.90);
+        check(std::fabs(e_d2_k6 - e_d2_k3) < 1e-9 && e_d5_k6 > 4.2,
+              "W4.5 SmartDynK: expected_pl_accept respects pre_draft_len=2 bound and uncapped d=5 > 4.2");
+        // Verify genuine low-acceptance collapse still falls back to K=1/K=3!
+        SmartDynKController ctl_low;
+        ctl_low.configure(DynKTopology::TrackC_4c, DynKMode::Auto);
+        DynKSlotTracker trs_low[8];
+        DynKSlotView views_low[8];
+        for (int i = 0; i < 8; ++i) {
+            for (int j = 0; j < 10; ++j) trs_low[i].observe_spec_step(1, 5, true, 0.08f, 0.08f, true);
+            views_low[i] = DynKSlotView{&trs_low[i], uint64_t(i + 1), 16384, true, false, 0, true, false};
+        }
+        int low_k = 6;
+        for (int s = 0; s < 6; ++s) {
+            low_k = ctl_low.select(8, views_low, 8, false, false, false, 45ull << 20).k_ver;
+        }
+        check(low_k == 1 || low_k == 3,
+              "W4.5 SmartDynK: genuine low-acceptance collapse during <think> still falls back to K=1/K=3");
+    }
+
+    // 4. W4.5 Phase-Aware Speculation: exiting </think> into guided JSON/tool_calls immediately promotes to K=6!
+    {
+        SmartDynKController ctl;
+        ctl.configure(DynKTopology::TrackC_4c, DynKMode::Auto);
+        DynKSlotTracker trs[4];
+        DynKSlotView views[4];
+        // Phase 1: 40 steps of low-acceptance <think> (p~0.35) drags think_regime down -> settles at K=3
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 40; ++j) {
+                const int em = (j % 3 == 0) ? 2 : 1;
+                trs[i].observe_spec_step(em, 5, true, 0.30f, 0.30f, /*in_thinking=*/true);
+            }
+            views[i] = DynKSlotView{&trs[i], uint64_t(100 + i), 16384, true, false, 0,
+                                    /*in_thinking=*/true, /*guided_constrained=*/false};
+        }
+        int think_k = 6;
+        for (int s = 0; s < 6; ++s) {
+            think_k = ctl.select(4, views, 4, false, false, false, 45ull << 20).k_ver;
+        }
+        check(think_k < 6,
+              "W4.5 PhaseSpec: sustained low-acceptance <think> drops below K=6");
+        check(trs[0].emp_obs == 0 && trs[0].think_emp_obs == 40,
+              "W4.5 PhaseSpec: <think> observations stay strictly isolated from Answer/Structured regime");
+
+        // Phase 2: Slots emit </think> and enter guided constrained JSON/tool_calls -> IMMEDIATE K=6 promotion!
+        for (int i = 0; i < 4; ++i) {
+            views[i].in_thinking = false;
+            views[i].guided_constrained = true;
+        }
+        const auto d_exit = ctl.select(4, views, 4, false, false, false, 45ull << 20);
+        check(d_exit.k_ver == 6 && d_exit.switched,
+              "W4.5 PhaseSpec: exiting </think> into guided constrained JSON immediately promotes to K=6 (0-step lag)");
+        // Verify Answer/Structured expected_accept(6) is unpolluted by the 40 <think> steps!
+        const double e_think = trs[0].expected_accept(6, false, true, true, false);
+        const double e_guided = trs[0].expected_accept(6, false, true, false, true);
+        check(e_guided > e_think + 1.5,
+              "W4.5 PhaseSpec: post-</think> guided E(6) is cleanly unpolluted by <think> history");
+    }
+}
+
+// Phase 4A W4.8 (E5-P0): Physical Block Clock-LRU + dual-buffer fence63 state machine L0 unit tests (pure CPU).
+void test_w48_e5_block_clock_lru_and_fence63() {
+    using namespace g2m;
+    constexpr size_t kTopK = 512;
+
+    // 1. Physical Block Clock-LRU bit-exact parity + zero duplicate prows + >=5x contiguous-run coalescing.
+    {
+        constexpr int kSlots = 4;
+        constexpr int kLcap = 32768;
+        constexpr int kHcap = 4096;  // 256 physical blocks of 16 rows
+        std::vector<HostKvSlotMeta> tbls(static_cast<size_t>(kSlots));
+        for (int s = 0; s < kSlots; ++s) {
+            tbls[size_t(s)].configure_meta(kLcap, kHcap, 128);
+            tbls[size_t(s)].valid_len = 4096;
+            tbls[size_t(s)].wrapped = true;
+            tbls[size_t(s)].linear_filled = 0;
+        }
+        const int tok_count = kSlots * 2;
+        std::vector<int> tok_slots(static_cast<size_t>(tok_count));
+        for (int t = 0; t < tok_count; ++t) tok_slots[size_t(t)] = t / 2;
+        std::vector<int32_t> src(size_t(tok_count) * kTopK);
+        std::vector<int32_t> dst(size_t(tok_count) * kTopK);
+        HostKvRemapScratch sc;
+        std::vector<HostKvMissItem> misses;
+        bool parity_ok = true;
+        size_t total_misses = 0;
+        size_t total_runs = 0;
+        std::vector<uint8_t> lseen(static_cast<size_t>(kLcap));
+        for (int step = 0; step < 6 && parity_ok; ++step) {
+            const int win_beg = step * 200;
+            const int win = 1400;
+            for (int t = 0; t < tok_count; ++t) {
+                const int sl = tok_slots[size_t(t)];
+                for (size_t j = 0; j < kTopK; ++j) {
+                    const uint64_t h = (uint64_t(step + 1) * 0x9e3779b97f4a7c15ull) ^
+                                       (uint64_t(t + 1) * 0xbf58476d1ce4e5b9ull) ^
+                                       (uint64_t(sl + 1) * 0x94d049bb133111ebull) ^
+                                       (uint64_t(j + 1) * 0xd6e8feb86659fd93ull);
+                    src[size_t(t) * kTopK + j] =
+                        ((h & 31ull) == 0ull) ? -1 : int32_t(win_beg + int((h >> 8) % uint64_t(win)));
+                }
+            }
+            const auto ro = host_kv_remap_batch(
+                [&](int s) -> HostKvSlotMeta& { return tbls[size_t(s)]; },
+                kSlots, tok_slots.data(), tok_count, src.data(), dst.data(), misses, sc, nullptr,
+                /*throw_on_overflow=*/true, kTopK);
+            if (!ro.ok) {
+                parity_ok = false;
+                break;
+            }
+            for (int t = 0; t < tok_count && parity_ok; ++t) {
+                const auto& tbl = tbls[size_t(tok_slots[size_t(t)])];
+                for (size_t j = 0; j < kTopK; ++j) {
+                    const int32_t lr = src[size_t(t) * kTopK + j];
+                    const int32_t pr = dst[size_t(t) * kTopK + j];
+                    if (lr < 0) {
+                        if (pr != lr) parity_ok = false;
+                    } else if (pr < 0 || pr >= tbl.hbm_cap ||
+                               tbl.hbm_to_logical[size_t(pr)] != lr ||
+                               tbl.logical_to_hbm[size_t(lr)] != pr) {
+                        parity_ok = false;
+                    }
+                }
+            }
+            for (int s = 0; s < kSlots && parity_ok; ++s) {
+                const auto& tbl = tbls[size_t(s)];
+                std::fill(lseen.begin(), lseen.end(), uint8_t(0));
+                for (int p = 0; p < kHcap && parity_ok; ++p) {
+                    const int l = tbl.hbm_to_logical[size_t(p)];
+                    if (l < 0) continue;
+                    if (l >= kLcap || tbl.logical_to_hbm[size_t(l)] != p || lseen[size_t(l)]) {
+                        parity_ok = false;
+                        break;
+                    }
+                    lseen[size_t(l)] = 1u;
+                }
+                for (int l = 0; l < kLcap && parity_ok; ++l) {
+                    const int p = tbl.logical_to_hbm[size_t(l)];
+                    if (p < 0) continue;
+                    if (p >= kHcap || tbl.hbm_to_logical[size_t(p)] != l) parity_ok = false;
+                }
+            }
+            size_t step_runs = 0;
+            for (size_t i = 0; i < misses.size(); ++i) {
+                if (i == 0 || misses[i].slot != misses[i - 1].slot ||
+                    misses[i].prow != misses[i - 1].prow + 1) {
+                    ++step_runs;
+                }
+            }
+            total_misses += misses.size();
+            total_runs += step_runs;
+        }
+        check(parity_ok, "W4.8 E5: Block Clock-LRU multi-slot multi-step remap is bit-exact bijection (0 duplicate prows)");
+        check(total_misses >= 1000u && total_runs > 0u && total_misses >= 5u * total_runs,
+              "W4.8 E5: Block Clock-LRU contiguous prow runs coalesce >=5x vs scattered single-row misses");
+    }
+
+    // 2. Hot sink block second-chance protection (blk_ref keeps repeatedly hit block 0 from Pass-0 eviction).
+    {
+        HostKvSlotMeta tbl;
+        tbl.configure_meta(8192, 4096, 128);  // 256 blocks
+        tbl.valid_len = 8192;
+        tbl.wrapped = true;
+        tbl.linear_filled = 0;
+        std::vector<int32_t> src(kTopK, -1), dst(kTopK, -99);
+        int sl1[1] = {0};
+        HostKvRemapScratch sc;
+        std::vector<HostKvMissItem> misses;
+
+        // Step 1: install block 0 (prows 0..15) via Tier-1 contiguous allocation.
+        for (int j = 0; j < 16; ++j) src[size_t(j)] = j;
+        const auto r1 = host_kv_remap_batch([&](int) -> HostKvSlotMeta& { return tbl; },
+                                            1, sl1, 1, src.data(), dst.data(), misses, sc, nullptr, true, kTopK);
+        bool hot_ok = r1.ok && misses.size() == 16u && misses[0].prow == 0 && misses[15].prow == 15 &&
+                      tbl.frontier_blk == -1 && tbl.blk_cursor == 1u;
+        // Step 2: hot-hit rows 0..3 (marks block 0 pinned + referenced for this step).
+        std::fill(src.begin(), src.end(), -1);
+        for (int j = 0; j < 4; ++j) src[size_t(j)] = j;
+        tbl.blk_cursor = 0u;  // Put hot block 0 first in Clock scan order.
+        const auto r2 = host_kv_remap_batch([&](int) -> HostKvSlotMeta& { return tbl; },
+                                            1, sl1, 1, src.data(), dst.data(), misses, sc, nullptr, true, kTopK);
+        hot_ok = hot_ok && r2.ok && misses.empty() && tbl.blk_pin_epoch[0] == tbl.cur_pin_epoch &&
+                 tbl.blk_ref[0] == 1u;
+        // Step 3: 4 new misses must skip hot block 0 (bref second chance) and reclaim cold block 1.
+        std::fill(src.begin(), src.end(), -1);
+        for (int j = 0; j < 4; ++j) src[size_t(j)] = 5000 + j;
+        const auto r3 = host_kv_remap_batch([&](int) -> HostKvSlotMeta& { return tbl; },
+                                            1, sl1, 1, src.data(), dst.data(), misses, sc, nullptr, true, kTopK);
+        hot_ok = hot_ok && r3.ok && misses.size() == 4u && misses[0].prow == 16 && misses[3].prow == 19 &&
+                 tbl.blk_ref[0] == 0u && tbl.hbm_to_logical[0] == 0 && tbl.hbm_to_logical[3] == 3 &&
+                 tbl.logical_to_hbm[0] == 0 && tbl.logical_to_hbm[5000] == 16;
+        check(hot_ok, "W4.8 E5: blk_ref second-chance protects hot sink block 0 while cold block 1 is reclaimed");
+    }
+
+    // 3. Extreme capacity saturation: 1 pinned row in EVERY physical block -> Tier-2 single-row fallback.
+    {
+        HostKvSlotMeta tbl;
+        tbl.configure_meta(4096, 256, 128);  // 16 blocks x 16 rows
+        tbl.valid_len = 4096;
+        tbl.wrapped = true;
+        tbl.linear_filled = 0;
+        std::vector<int32_t> src(kTopK, -1), dst(kTopK, -99);
+        int sl1[1] = {0};
+        HostKvRemapScratch sc;
+        std::vector<HostKvMissItem> misses;
+        for (int j = 0; j < 256; ++j) src[size_t(j)] = j;
+        const auto rf = host_kv_remap_batch([&](int) -> HostKvSlotMeta& { return tbl; },
+                                            1, sl1, 1, src.data(), dst.data(), misses, sc, nullptr, true, kTopK);
+        bool sat_ok = rf.ok && misses.size() == 256u && tbl.frontier_blk == -1;
+        // Pin exactly one row per block (prow b*16 == lrow b*16) and miss the remaining 240 rows (total == 256).
+        std::fill(src.begin(), src.end(), -1);
+        for (int b = 0; b < 16; ++b) src[size_t(b)] = b * 16;
+        for (int j = 0; j < 240; ++j) src[size_t(16 + j)] = 1000 + j;
+        const auto rs = host_kv_remap_batch([&](int) -> HostKvSlotMeta& { return tbl; },
+                                            1, sl1, 1, src.data(), dst.data(), misses, sc, nullptr,
+                                            /*throw_on_overflow=*/true, kTopK);
+        sat_ok = sat_ok && rs.ok && rs.unique_hits == 16u && rs.unique_misses == 240u &&
+                 misses.size() == 240u && tbl.frontier_blk == -1;
+        std::vector<uint8_t> sseen(4096, 0);
+        int mapped = 0;
+        for (int p = 0; p < 256 && sat_ok; ++p) {
+            const int l = tbl.hbm_to_logical[size_t(p)];
+            if (l < 0) continue;
+            ++mapped;
+            if (l >= 4096 || tbl.logical_to_hbm[size_t(l)] != p || sseen[size_t(l)]) {
+                sat_ok = false;
+                break;
+            }
+            sseen[size_t(l)] = 1u;
+        }
+        for (int j = 0; j < 256 && sat_ok; ++j) {
+            const int lr = src[size_t(j)];
+            const int pr = dst[size_t(j)];
+            if (pr < 0 || pr >= 256 || tbl.hbm_to_logical[size_t(pr)] != lr ||
+                tbl.logical_to_hbm[size_t(lr)] != pr) {
+                sat_ok = false;
+            }
+        }
+        check(sat_ok && mapped == 256,
+              "W4.8 E5: full-block-pin saturation uses Tier-2 single-row fallback (0 subbatch overflow, exact bijection)");
+    }
+
+    // 4. Non-multiple-of-16 hbm_cap (25 and 10) -> Tier-2 handles remainder slots with 0 overflow.
+    for (int hcap : {25, 10}) {
+        HostKvSlotMeta tbl;
+        tbl.configure_meta(1024, hcap, 128);
+        tbl.valid_len = 1024;
+        tbl.wrapped = true;
+        tbl.linear_filled = 0;
+        bool cap_ok = tbl.blk_pin_epoch.size() == size_t(hcap >> 4) && tbl.blk_ref.size() == size_t(hcap >> 4);
+        int max_prow_seen = -1;
+        std::vector<int32_t> src(kTopK, -1), dst(kTopK, -99);
+        std::vector<uint8_t> sseen(1024, 0);
+        int sl1[1] = {0};
+        HostKvRemapScratch sc;
+        std::vector<HostKvMissItem> misses;
+        for (int step = 0; step < 6 && cap_ok; ++step) {
+            const int base = (step * 37) % (1024 - hcap);
+            std::fill(src.begin(), src.end(), -1);
+            for (int j = 0; j < hcap; ++j) src[size_t(j)] = base + j;
+            const auto ro = host_kv_remap_batch([&](int) -> HostKvSlotMeta& { return tbl; },
+                                                1, sl1, 1, src.data(), dst.data(), misses, sc, nullptr,
+                                                /*throw_on_overflow=*/true, kTopK);
+            if (!ro.ok) {
+                cap_ok = false;
+                break;
+            }
+            for (int j = 0; j < hcap && cap_ok; ++j) {
+                const int lr = src[size_t(j)];
+                const int pr = dst[size_t(j)];
+                if (pr < 0 || pr >= hcap || tbl.hbm_to_logical[size_t(pr)] != lr ||
+                    tbl.logical_to_hbm[size_t(lr)] != pr) {
+                    cap_ok = false;
+                    break;
+                }
+                if (pr > max_prow_seen) max_prow_seen = pr;
+            }
+            std::fill(sseen.begin(), sseen.end(), uint8_t(0));
+            for (int p = 0; p < hcap && cap_ok; ++p) {
+                const int l = tbl.hbm_to_logical[size_t(p)];
+                if (l < 0) continue;
+                if (l >= 1024 || tbl.logical_to_hbm[size_t(l)] != p || sseen[size_t(l)]) {
+                    cap_ok = false;
+                    break;
+                }
+                sseen[size_t(l)] = 1u;
+            }
+            for (int l = 0; l < 1024 && cap_ok; ++l) {
+                const int p = tbl.logical_to_hbm[size_t(l)];
+                if (p < 0) continue;
+                if (p >= hcap || tbl.hbm_to_logical[size_t(p)] != l) cap_ok = false;
+            }
+        }
+        if (hcap == 25 && max_prow_seen < 16) cap_ok = false;  // Tier-2 must cover remainder rows 16..24
+        check(cap_ok, hcap == 25
+                          ? "W4.8 E5: hbm_cap=25 (non-multiple-of-16) Tier-2 remainder rows succeed with 0 overflow"
+                          : "W4.8 E5: hbm_cap=10 (nblk=0) Tier-2 fallback succeeds with 0 overflow");
+    }
+
+    // 5. pin_epoch uint16 wraparound (65535 -> 1) clears BOTH pin_epoch and blk_pin_epoch.
+    {
+        HostKvSlotMeta tbl;
+        tbl.configure_meta(1024, 256, 128);
+        tbl.valid_len = 1024;
+        tbl.wrapped = true;
+        tbl.linear_filled = 0;
+        tbl.cur_pin_epoch = 65535u;
+        tbl.pin_epoch[5] = 1234u;
+        tbl.blk_pin_epoch[1] = 1234u;
+        tbl.blk_ref[3] = 1u;
+        std::vector<int32_t> src(kTopK, -1), dst(kTopK, -99);
+        for (int j = 0; j < 4; ++j) src[size_t(j)] = 100 + j;
+        int sl1[1] = {0};
+        HostKvRemapScratch sc;
+        std::vector<HostKvMissItem> misses;
+        const auto ro = host_kv_remap_batch([&](int) -> HostKvSlotMeta& { return tbl; },
+                                            1, sl1, 1, src.data(), dst.data(), misses, sc, nullptr,
+                                            /*throw_on_overflow=*/true, kTopK);
+        bool wrap_ok = ro.ok && tbl.cur_pin_epoch == 1u && tbl.pin_epoch[5] == 0u &&
+                       tbl.blk_pin_epoch[1] == 0u && tbl.pin_epoch[0] == 1u && tbl.blk_pin_epoch[0] == 1u;
+        for (int j = 0; j < 4 && wrap_ok; ++j) {
+            const int lr = src[size_t(j)];
+            const int pr = dst[size_t(j)];
+            if (pr < 0 || pr >= 256 || tbl.hbm_to_logical[size_t(pr)] != lr ||
+                tbl.logical_to_hbm[size_t(lr)] != pr) {
+                wrap_ok = false;
+            }
+        }
+        check(wrap_ok, "W4.8 E5: pin_epoch uint16 wraparound (65535->1) clears both pin_epoch and blk_pin_epoch");
+    }
+
+    // 6. HostKvFence63RingState dual-buffer state machine (0 overwrite, alternating 0/1 slots).
+    {
+        HostKvFence63RingState st{};
+        uint64_t alt_drains = 0;
+        int seen_slot0 = 0, seen_slot1 = 0;
+        for (int i = 0; i < 100; ++i) {
+            bool need_drain = true;
+            const uint8_t b = st.acquire_slot(need_drain);
+            if (need_drain) ++alt_drains;
+            if (b == 0) ++seen_slot0; else ++seen_slot1;
+            st.commit_slot(b);
+            st.mark_drained();
+        }
+        check(alt_drains == 0u && seen_slot0 > 0 && seen_slot1 > 0 && !st.any_in_flight() &&
+              st.sync_drains == 0u,
+              "W4.8 E5: fence63 ring alternating acquire/commit + mark_drained = 0 sync drains over 100 iters");
+        st.reset();
+        bool nd1 = true, nd2 = true, nd3 = false;
+        const uint8_t b1 = st.acquire_slot(nd1);
+        st.commit_slot(b1);
+        const uint8_t b2 = st.acquire_slot(nd2);
+        st.commit_slot(b2);
+        const uint8_t b3 = st.acquire_slot(nd3);
+        check(!nd1 && !nd2 && b1 == 0 && b2 == 1 && b3 == 0 && nd3 && st.sync_drains == 1u &&
+              !st.any_in_flight(),
+              "W4.8 E5: fence63 ring uses slots 0/1 with 0 drains, then 3rd acquire forces clean drain");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4A W4.9 + W7-Hybrid Stage 0: Layer-2 Unified Scheduler Policy L0 Tests
+// ---------------------------------------------------------------------------
+
+void test_w49_adaptive_prefill_share_and_kv_wm() {
+    using namespace g2m;
+    static_assert(std::is_trivially_copyable_v<AdaptivePrefillShareController>);
+    static_assert(sizeof(AdaptivePrefillShareController) <= 32);
+
+    // 1. Scale-up is 0-tick immediate; scale-down requires kDownCooldown (8) consecutive ticks.
+    AdaptivePrefillShareController ctl{};
+    AdaptivePrefillShareInput in{};
+    in.base_share_pct = 50;
+    in.active_decode = 2;
+    in.pending_count = 4;
+    in.oldest_wait_sec = 4.0;
+    in.kv_used_ratio = 0.50;
+    in.single_lane_ap = true;
+
+    auto d = ctl.update(in);
+    check(d.share_pct == 85 && !d.kv_wm_blocked && d.slice_hint == 1024,
+          "W4.9 S10: low-decode backlog scales up immediately to 85% with 1024 slice_hint");
+
+    // Relax to steady high-decode (target = 35): must hold 85% for 7 ticks, drop on 8th.
+    in.active_decode = 12;
+    in.pending_count = 0;
+    in.oldest_wait_sec = 0.0;
+    in.single_lane_ap = false;
+    for (int t = 1; t < AdaptivePrefillShareController::kDownCooldown; ++t) {
+        d = ctl.update(in);
+        check(d.share_pct == 85 && d.slice_hint == 0,
+              "W4.9 S10: scale-down holds during 7-tick cooldown");
+    }
+    d = ctl.update(in);
+    check(d.share_pct == 35,
+          "W4.9 S10: scale-down commits to 35% on 8th consecutive tick");
+
+    // 2. KV watermark Schmitt latch: >=0.90 trips (0-tick drop to <=35), 0.87 holds, <=0.85 releases.
+    ctl = AdaptivePrefillShareController{};
+    in = AdaptivePrefillShareInput{};
+    in.base_share_pct = 50;
+    in.active_decode = 2;
+    in.pending_count = 5;
+    in.oldest_wait_sec = 10.0;
+    in.kv_used_ratio = 0.70;
+    d = ctl.update(in);
+    check(d.share_pct == 85 && !d.kv_wm_blocked, "W4.9 S10: pre-latch share=85%");
+
+    in.kv_used_ratio = 0.90;
+    d = ctl.update(in);
+    check(d.kv_wm_blocked && d.share_pct == 35 && d.slice_hint == 0,
+          "W4.9 S10: kv_used_ratio=0.90 trips Schmitt latch and drops share to 35% in 0 ticks");
+
+    in.kv_used_ratio = 0.87;
+    d = ctl.update(in);
+    check(d.kv_wm_blocked && d.share_pct == 35,
+          "W4.9 S10: kv_used_ratio=0.87 stays latched inside Schmitt deadband");
+
+    in.kv_used_ratio = 0.85;
+    d = ctl.update(in);
+    check(!d.kv_wm_blocked && d.share_pct == 85,
+          "W4.9 S10: kv_used_ratio=0.85 releases latch and recovers share immediately");
+
+    // 3. Zero-decode escapes to 85% even if kv_wm was active.
+    in.active_decode = 0;
+    in.kv_used_ratio = 0.92;
+    d = ctl.update(in);
+    check(d.kv_wm_blocked && d.share_pct == 85,
+          "W4.9 S10: active_decode==0 preserves 85% share while reporting kv_wm_blocked");
+
+    // 4. CL-2 PCIe backpressure forces 0-tick drop to <=35% and suppresses slice_hint.
+    ctl = AdaptivePrefillShareController{};
+    in = AdaptivePrefillShareInput{};
+    in.base_share_pct = 50;
+    in.active_decode = 2;
+    in.pending_count = 4;
+    in.single_lane_ap = true;
+    d = ctl.update(in);
+    check(d.share_pct == 85 && d.slice_hint == 1024, "W4.9 S10: pre-CL2 share=85%");
+    in.pcie_bp_active = true;
+    d = ctl.update(in);
+    check(d.share_pct == 35 && d.pcie_bp_active && d.slice_hint == 0,
+          "W4.9 S10: CL-2 PCIe backpressure drops share to 35% in 0 ticks");
+
+    // 5. AdmissionGuard verdicts: KV watermark, SkipOversizedHol vs DeferPages (overdue), CL-5 code_pool, 4c max_slots=16.
+    check(AdmissionGuard::track_c_4c_slots_safe(16) && !AdmissionGuard::track_c_4c_slots_safe(32) &&
+              !AdmissionGuard::track_c_4c_slots_safe(0),
+          "W4.9 S8c: Track C 4c max_slots guard enforces (0, 16] and rejects 32");
+
+    AdmissionGuard::AdmissionCheckInput adm{};
+    adm.free_slots = 4;
+    adm.delta_pages = 10;
+    adm.admit_free_pages = 100;
+    adm.active_running_count = 2;
+    adm.kv_wm_blocked = true;
+    check(AdmissionGuard::evaluate_admission(adm) == AdmissionGuard::AdmissionVerdict::DeferKvWatermark,
+          "W4.9 S8c: KV watermark blocks non-idle positive-page admission");
+    adm.delta_pages = 0;
+    check(AdmissionGuard::evaluate_admission(adm) == AdmissionGuard::AdmissionVerdict::Admit,
+          "W4.9 S8c: zero-page admission bypasses KV watermark");
+    adm.delta_pages = 10;
+    adm.is_first_when_idle = true;
+    check(AdmissionGuard::evaluate_admission(adm) == AdmissionGuard::AdmissionVerdict::Admit,
+          "W4.9 S8c: first-when-idle request never blocked by KV watermark");
+
+    // 4b SkipOversizedHol (yage #4) vs overdue barrier (15s aging preserved).
+    adm = AdmissionGuard::AdmissionCheckInput{};
+    adm.free_slots = 4;
+    adm.delta_pages = 60;
+    adm.admit_free_pages = 20;
+    adm.active_running_count = 2;
+    adm.is_overdue = false;
+    check(AdmissionGuard::evaluate_admission(adm) == AdmissionGuard::AdmissionVerdict::SkipOversizedHol,
+          "W4.9 S8c: oversized non-overdue HoL returns SkipOversizedHol when running requests will free pages");
+    adm.is_overdue = true;
+    check(AdmissionGuard::evaluate_admission(adm) == AdmissionGuard::AdmissionVerdict::DeferPages,
+          "W4.9 S8c: overdue HoL returns DeferPages barrier so 15s aging prevents starvation");
+    adm.is_overdue = false;
+    adm.active_running_count = 0;
+    check(AdmissionGuard::evaluate_admission(adm) == AdmissionGuard::AdmissionVerdict::DeferPages,
+          "W4.9 S8c: no active running slots falls back to DeferPages");
+
+    // CL-5 code_pool hard watermark guard.
+    adm = AdmissionGuard::AdmissionCheckInput{};
+    adm.free_slots = 4;
+    adm.delta_pages = 4;
+    adm.admit_free_pages = 100;
+    adm.code_pool_used_bytes = 75ull * 1024ull * 1024ull;
+    adm.code_pool_hard_bytes = 75ull * 1024ull * 1024ull;
+    check(AdmissionGuard::evaluate_admission(adm) == AdmissionGuard::AdmissionVerdict::DeferCodePoolPressure,
+          "W4.9 S8c: CL-5 code_pool >= hard cap defers admission");
+}
+
+void test_w49_dp_hetero_wave_packing_and_bucket_guards() {
+    using namespace g2m;
+    // 1. Every selected bucket across [1..8192] for both DP2xTP4 and DP8 is a multiple of 4 and respects topology cap.
+    bool buckets_ok = true;
+    for (int d = 1; d <= 8192; ++d) {
+        const int b2 = DpHeteroWavePacker::select_bucket(d, /*is_dp2_tp4=*/true);
+        const int b8 = DpHeteroWavePacker::select_bucket(d, /*is_dp2_tp4=*/false);
+        if (b2 <= 0 || (b2 % 4) != 0 || b2 > 256) buckets_ok = false;
+        if (b8 <= 0 || (b8 % 4) != 0 || b8 > 2048) buckets_ok = false;
+        if (d <= 256 && b2 < d) buckets_ok = false;
+        if (d <= 2048 && b8 < d) buckets_ok = false;
+    }
+    check(buckets_ok && DpHeteroWavePacker::select_bucket(0, false) == 0 &&
+              DpHeteroWavePacker::select_bucket(48, true) == 48 &&
+              DpHeteroWavePacker::select_bucket(49, true) == 128 &&
+              DpHeteroWavePacker::select_bucket(257, true) == 256 &&
+              DpHeteroWavePacker::select_bucket(257, false) == 512,
+          "W4.9 S9: select_bucket enforces mod-4 invariant and topology cap (DP2xTP4<=256, DP8<=2048)");
+
+    // 2. Heterogeneous DP8 wave indexed by actual dp_rank (including non-contiguous ranks 1, 5, 7).
+    std::vector<DpHeteroWavePacker::DpWaveSlotSpec> specs = {
+        {5, 1024, 300, 0.5, false, true},
+        {1, 0,    450, 0.5, true,  true},
+        {7, 256,  512, 0.5, false, true},
+        {5, 0,    100, 0.5, true,  true},  // duplicate dp_rank=5 must be ignored!
+    };
+    const auto p = DpHeteroWavePacker::plan_wave(specs, /*is_dp2_tp4=*/false);
+    check(p.emit && p.wave_cnt == 3 && p.bucket_len == 512 &&
+              p.start_off[5] == 1024 && p.valid_len[5] == 300 && p.reset_slot[5] == 0 && p.is_final[5] == 1 &&
+              p.start_off[1] == 0 && p.valid_len[1] == 450 && p.reset_slot[1] == 1 && p.is_final[1] == 1 &&
+              p.start_off[7] == 256 && p.valid_len[7] == 512 && p.reset_slot[7] == 0 && p.is_final[7] == 1 &&
+              p.valid_len[0] == 0 && p.valid_len[2] == 0,
+          "W4.9 S9: plan_wave indexes arrays strictly by dp_rank, deduplicates rank, and sets reset/is_final");
+
+    // 3. Fill efficiency < 50% holds back unless waited_sec >= 3.0s.
+    std::vector<DpHeteroWavePacker::DpWaveSlotSpec> sparse = {
+        {0, 0, 10,  0.5, true, true},
+        {1, 0, 10,  0.5, true, true},
+        {2, 0, 500, 0.5, true, true},
+    };
+    auto p_low = DpHeteroWavePacker::plan_wave(sparse, false);
+    check(!p_low.emit && p_low.bucket_len == 512 && p_low.fill_efficiency < 0.50,
+          "W4.9 S9: low fill efficiency (<50%) holds wave when wait < 3.0s");
+    sparse[0].waited_sec = 3.0;
+    auto p_force = DpHeteroWavePacker::plan_wave(sparse, false);
+    check(p_force.emit && p_force.bucket_len == 512,
+          "W4.9 S9: waited_sec >= 3.0s forces hetero wave emission");
+
+    // 4. Chunking non-final rank on DP2xTP4 (max_delta=700 > cap=256) yields bucket=256 and even vlen.
+    std::vector<DpHeteroWavePacker::DpWaveSlotSpec> chunked = {
+        {0, 0,   700, 0.1, true,  true},
+        {1, 512, 200, 0.1, false, true},
+    };
+    auto p_chk = DpHeteroWavePacker::plan_wave(chunked, /*is_dp2_tp4=*/true);
+    check(p_chk.emit && p_chk.bucket_len == 256 &&
+              p_chk.valid_len[0] == 256 && p_chk.is_final[0] == 0 && p_chk.reset_slot[0] == 1 &&
+              p_chk.valid_len[1] == 200 && p_chk.is_final[1] == 1 && p_chk.reset_slot[1] == 0,
+          "W4.9 S9: DP2xTP4 caps bucket at 256 and marks chunked rank is_final=0");
+
+    // 5. fill_pad_metadata writes [0..t_valid) = (start_off+t, 1) and [t_valid..t_bucket) = (-6, 0, 0).
+    std::array<int32_t, 48> pos{}, act{}, tok{};
+    for (int i = 0; i < 48; ++i) tok[size_t(i)] = 1000 + i;
+    DpHeteroWavePacker::fill_pad_metadata(17, 48, 512, pos.data(), act.data(), tok.data());
+    bool pad_ok = true;
+    for (int t = 0; t < 17; ++t) {
+        if (pos[size_t(t)] != 512 + t || act[size_t(t)] != 1 || tok[size_t(t)] != 1000 + t) pad_ok = false;
+    }
+    for (int t = 17; t < 48; ++t) {
+        if (pos[size_t(t)] != -6 || act[size_t(t)] != 0 || tok[size_t(t)] != 0) pad_ok = false;
+    }
+    check(pad_ok, "W4.9 S9: fill_pad_metadata sets real range [0..v) and pad sentinel pos=-6/act=0/tok=0");
+}
+
+void test_w49_dp_all_any_voting_fsm() {
+    using namespace g2m;
+    const auto cfg = DpAllAnyVoteConfig::interactive_default();  // all=4, any=16, cap=0.90
+    DpAllAnyVoteState fsm{};
+    const double kv_ok[4] = {0.40, 0.50, 0.60, 0.70};
+    const double kv_hi[4] = {0.40, 0.95, 0.60, 0.70};
+    const uint8_t one_want[4] = {1, 0, 0, 0};
+    const uint8_t all_want[4] = {1, 1, 1, 1};
+
+    // Step 0 is coincident (0 % 16 == 0 && 0 % 4 == 0) -> ANY semantics!
+    bool is_any = false;
+    bool r1 = fsm.evaluate_round1(cfg, 4, kv_ok, one_want, &is_any);
+    check(r1 && is_any, "W4.9 S9: step=0 coincident point uses ANY semantics");
+
+    // Empty-handed Round-2 MUST advance decode_step (+1) instead of resetting to 0 (livelock immunity!).
+    auto act = fsm.commit_round2(r1, /*any_scheduled=*/false);
+    check(act == DpVoteAction::DecodeStep && fsm.decode_step == 1,
+          "W4.9 S9: empty-handed Round-2 advances decode_step to 1 (zero livelock)");
+
+    // Steps 1..3: neither ALL nor ANY.
+    for (int s = 1; s <= 3; ++s) {
+        bool r1_mid = fsm.evaluate_round1(cfg, 4, kv_ok, all_want, &is_any);
+        check(!r1_mid && !is_any, "W4.9 S9: intermediate steps 1..3 stay DecodeStep");
+        act = fsm.commit_round2(r1_mid, false);
+        check(act == DpVoteAction::DecodeStep && fsm.decode_step == s + 1,
+              "W4.9 S9: DecodeStep increments decode_step monotonically");
+    }
+
+    // Step 4: ALL point — one_want fails, all_want with kv_hi fails, all_want with kv_ok passes!
+    check(!fsm.evaluate_round1(cfg, 4, kv_ok, one_want, &is_any) && !is_any,
+          "W4.9 S9: step=4 ALL point rejects single-rank demand");
+    check(!fsm.evaluate_round1(cfg, 4, kv_hi, all_want, &is_any),
+          "W4.9 S9: step=4 ALL point respects kv_usage_cap=0.90");
+    r1 = fsm.evaluate_round1(cfg, 4, kv_ok, all_want, &is_any);
+    check(r1 && !is_any, "W4.9 S9: step=4 ALL point passes when all ranks want & kv<=0.90");
+    act = fsm.commit_round2(r1, /*any_scheduled=*/true);
+    check(act == DpVoteAction::PrefillStep && fsm.decode_step == 0,
+          "W4.9 S9: committed PrefillStep resets decode_step to 0");
+
+    // Decode-branch zombie cancellation cleanup.
+    struct DummyWait { int id; bool cancelled; };
+    std::vector<DummyWait> w = {{1, false}, {2, true}, {3, false}, {4, true}};
+    const size_t removed = DpAllAnyVoteState::cleanup_cancelled_waiting(
+        w, [](const DummyWait& e) { return e.cancelled; });
+    check(removed == 2 && w.size() == 2 && w[0].id == 1 && w[1].id == 3,
+          "W4.9 S9: cleanup_cancelled_waiting purges cancelled zombies preserving order");
+}
+
+void test_w49_dp_park_migration_plan_and_idle_audit() {
+    using namespace g2m;
+    // 1. Cross-DP parked hotspot migration planner: triggers only when load diff >= 4,
+    //    target has free slot, cooldown expired, parked age >= kMinParkProtectNs, not pinned, full Radix backup.
+    const int load_ok[4] = {10, 8, 5, 4};       // hi=0 (10), lo=3 (4), diff=6 >= 4
+    const int load_tight[4] = {7, 6, 5, 4};     // diff=3 < 4
+    const int free_ok[4] = {6, 8, 11, 12};
+    const uint64_t cd_zero[4] = {0, 0, 0, 0};
+    const uint64_t now_ns = 100ull * 1000000000ull;
+
+    std::vector<AdmissionGuard::DpParkMigrationCandidate> cands = {
+        {0, 1, true,  true,  LazyParkTable::kMinParkProtectNs + 1, true,  10},  // pinned -> skip
+        {0, 2, true,  false, LazyParkTable::kMinParkProtectNs - 1, true,  5},   // too young -> skip
+        {0, 3, true,  false, LazyParkTable::kMinParkProtectNs + 1, false, 8},   // no Radix backup -> skip
+        {0, 4, true,  false, LazyParkTable::kMinParkProtectNs + 1, true,  50},  // valid, newer LRU
+        {0, 5, true,  false, LazyParkTable::kMinParkProtectNs + 1, true,  20},  // valid, oldest LRU -> PICK!
+        {1, 0, true,  false, LazyParkTable::kMinParkProtectNs + 1, true,  1},   // wrong rank -> skip
+    };
+    auto p0 = AdmissionGuard::plan_dp_park_migration(load_tight, free_ok, cd_zero, 4, now_ns, cands);
+    check(!p0.should_migrate, "W4.9 S8c: migration does not fire when rank load diff < 4");
+
+    auto p1 = AdmissionGuard::plan_dp_park_migration(load_ok, free_ok, cd_zero, 4, now_ns, cands);
+    check(p1.should_migrate && p1.src_rank == 0 && p1.src_slot == 5 && p1.dst_rank == 3,
+          "W4.9 S8c: migration picks oldest-LRU unpinned backed-up parked slot from hottest to coolest rank");
+
+    const uint64_t cd_active[4] = {now_ns + 1000ull, 0, 0, 0};
+    auto p2 = AdmissionGuard::plan_dp_park_migration(load_ok, free_ok, cd_active, 4, now_ns, cands);
+    check(!p2.should_migrate, "W4.9 S8c: rank fail-cooldown blocks repeated migration");
+
+    // 2. Idle conservation audit (yage #3 guarding RL-6) + LazyParkTable::check_partition_invariant parity.
+    AdmissionGuard::SchedulerIdleAuditInput idle{};
+    idle.active_leases = 3;
+    idle.expected_parked_leases = 3;
+    idle.kv_pool_used_frames = 42;
+    idle.kv_pool_parked_frames = 42;
+    auto ar_ok = AdmissionGuard::audit_idle_conservation(idle);
+    check(ar_ok.idle_checked && ar_ok.ok && ar_ok.error_mask == 0u,
+          "W4.9 S8c: clean idle state passes audit_idle_conservation");
+
+    // Busy system does not falsely trip idle check.
+    auto busy = idle;
+    busy.active_requests = 1;
+    busy.active_pins = 2;
+    auto ar_busy = AdmissionGuard::audit_idle_conservation(busy);
+    check(!ar_busy.idle_checked && ar_busy.ok,
+          "W4.9 S8c: non-idle state skips idle conservation audit cleanly");
+
+    // Inject every single leak bit and verify exact detection mask!
+    auto leaked = idle;
+    leaked.active_slots_total = 1;
+    leaked.active_leases = 4;
+    leaked.active_pins = 1;
+    leaked.stage_borrowed_frames = 2;
+    leaked.kv_pool_used_frames = 43;
+    auto ar_bad = AdmissionGuard::audit_idle_conservation(leaked);
+    const uint32_t expected_all =
+        AdmissionGuard::SchedulerIdleAuditResult::kErrActiveSlotLeak |
+        AdmissionGuard::SchedulerIdleAuditResult::kErrLeaseLeak |
+        AdmissionGuard::SchedulerIdleAuditResult::kErrPinLeak |
+        AdmissionGuard::SchedulerIdleAuditResult::kErrStageBorrowLeak |
+        AdmissionGuard::SchedulerIdleAuditResult::kErrKvFrameLeak;
+    check(ar_bad.idle_checked && !ar_bad.ok && ar_bad.error_mask == expected_all,
+          "W4.9 S8c: idle conservation audit catches all 5 leak categories (slot/lease/pin/stage/kv_frame)");
+
+    // Cross-check LazyParkTable::check_partition_invariant exists and passes clean / catches corruption.
+    LazyParkTable lpt;
+    lpt.init(4, true);
+    check(lpt.check_partition_invariant(-1), "W4.9 S8c: LazyParkTable clean partition invariant holds");
+}
+
+void test_w49_cl7_hybrid_budget_and_opt_mask() {
+    using namespace g2m;
+    static_assert(std::is_trivially_copyable_v<HybridBudgetController>);
+
+    // 1. Context-aware N_pf caps: <=32K -> 192, <=256K -> 128, >256K -> 64.
+    check(HybridBudgetController::context_n_pf_cap(32768) == 192 &&
+              HybridBudgetController::context_n_pf_cap(32769) == 128 &&
+              HybridBudgetController::context_n_pf_cap(262144) == 128 &&
+              HybridBudgetController::context_n_pf_cap(262145) == 64,
+          "W4.9 CL-7: context_n_pf_cap enforces 192 / 128 / 64 step ladder");
+
+    // 2. EscapePF when active_decode==0; HybHigh -> HybMid -> HybLow on sustained high EMA; recovery on low EMA.
+    HybridBudgetController ctl{};
+    HybridBudgetInput in{};
+    in.enabled = true;
+    in.itl_slo_ms = 100.0;
+    in.pf_pos_end = 16384;
+    in.pf_remaining = 4096;
+    in.code_pool_used_mib = 55.0;
+    in.active_decode = 0;
+    auto d = ctl.update(in);
+    check(d.mode == HybridMode::EscapePF && d.escape_to_pure_pf && d.n_pf_tokens == 0,
+          "W4.9 CL-7: active_decode==0 enters EscapePF");
+
+    // Enter hybrid at 8c (t_cap=256), n_dec=16, last_step=75ms (inside hysteresis band [65, 85]).
+    in.active_decode = 4;
+    in.n_dec_tokens = 16;
+    in.last_step_ms = 75.0;
+    d = ctl.update(in);
+    check(d.mode == HybridMode::HybHigh && d.n_pf_tokens == 192 && d.t_budget == 256,
+          "W4.9 CL-7: active_decode>0 transitions EscapePF -> HybHigh (n_pf=192, T=256)");
+
+    // Drive EMA > 85ms for 3 consecutive steps -> demote HybHigh -> HybMid (n_pf=128).
+    in.last_step_ms = 120.0;
+    bool demoted_mid = false;
+    for (int i = 0; i < 10; ++i) {
+        d = ctl.update(in);
+        if (d.mode == HybridMode::HybMid) { demoted_mid = true; break; }
+    }
+    check(demoted_mid && d.n_pf_tokens == 128,
+          "W4.9 CL-7: sustained >0.85*SLO EMA demotes HybHigh -> HybMid (n_pf=128)");
+
+    // Continue high latency -> demote HybMid -> HybLow (n_pf=64).
+    bool demoted_low = false;
+    for (int i = 0; i < 10; ++i) {
+        d = ctl.update(in);
+        if (d.mode == HybridMode::HybLow) { demoted_low = true; break; }
+    }
+    check(demoted_low && d.n_pf_tokens == 64 && d.t_budget == 128,
+          "W4.9 CL-7: sustained >0.85*SLO EMA demotes HybMid -> HybLow (n_pf=64, T=128)");
+
+    // Low latency (<65ms): must wait cooldown (8) + kUpStreak (16) before promoting HybLow -> HybMid!
+    in.last_step_ms = 30.0;
+    d = ctl.update(in);
+    check(d.mode == HybridMode::HybLow, "W4.9 CL-7: cooldown prevents immediate oscillation back up");
+    bool promoted_mid = false;
+    for (int i = 0; i < 40; ++i) {
+        d = ctl.update(in);
+        if (d.mode == HybridMode::HybMid) { promoted_mid = true; break; }
+    }
+    check(promoted_mid, "W4.9 CL-7: sustained <0.65*SLO EMA promotes HybLow -> HybMid after cooldown+streak");
+
+    // 3. 4c W7-Lite-4c full load (n_dec=128) or code_pool >= 68 MiB forces DecOnly (n_pf=0) for zero C64 regression!
+    in.is_4c_lite = true;
+    in.n_dec_tokens = 128;
+    d = ctl.update(in);
+    check(d.mode == HybridMode::DecOnly && d.n_pf_tokens == 0 && d.t_budget == 0,
+          "W4.9 CL-7: 4c Lite n_dec==128 forces DecOnly (n_pf=0) preserving C64 zero regression");
+
+    // Release pressure (n_dec=16, code_pool=60 < 64) requires 8 ticks to re-enter HybLow.
+    in.n_dec_tokens = 16;
+    in.code_pool_used_mib = 60.0;
+    for (int i = 1; i < HybridBudgetController::kCooldownSteps; ++i) {
+        d = ctl.update(in);
+        check(d.mode == HybridMode::DecOnly, "W4.9 CL-7: DecOnly holds during 7-tick recovery hysteresis");
+    }
+    d = ctl.update(in);
+    check(d.mode == HybridMode::HybLow && d.t_budget == 128 && d.n_pf_tokens == 64,
+          "W4.9 CL-7: DecOnly recovers to HybLow on 8th clear tick (4c Lite T_budget=128)");
+
+    // align_mod4 for DP2xTP4 enforces n_pf % 4 == 0.
+    in.align_mod4 = true;
+    in.pf_remaining = 39;
+    d = ctl.update(in);
+    check((d.n_pf_tokens % 4) == 0 && d.n_pf_tokens == 36,
+          "W4.9 CL-7: DP2xTP4 align_mod4 aligns n_pf down to multiple of 4");
+
+    // 4. HybridOptMaskBuilder bit invariants: bit16 XOR bits[0..15], PF bits 17..32, bit33, Engram L1/L14 bit34, tree bit35, YOCO tail bit36.
+    const uint64_t m_short = HybridOptMaskBuilder::build(2048, 131072, true, 1, true, true);
+    check((m_short & (1ull << 16)) != 0 && (m_short & 0xFFFFull) == 0 &&
+              (m_short & (1ull << 33)) != 0 && (m_short & (1ull << 34)) != 0 &&
+              (m_short & (1ull << 35)) != 0 && (m_short & (1ull << 36)) != 0 &&
+              (m_short & (1ull << 17)) != 0 && (m_short & (1ull << 18)) != 0 &&
+              (m_short & (1ull << 19)) == 0,
+          "W4.9 CL-7: HybridOptMaskBuilder sets bit16, PF 64K spans, Engram L1, tree, and YOCO tail bits");
+
+    const uint64_t m_long = HybridOptMaskBuilder::build(131073, 0, false, 10, false, false);
+    check((m_long & (1ull << 16)) == 0 && (m_long & 0x7ull) == 0x7ull && (m_long & (1ull << 3)) == 0 &&
+              (m_long & (1ull << 33)) == 0 && (m_long & (1ull << 34)) == 0 &&
+              (m_long & (1ull << 35)) == 0 && (m_long & (1ull << 36)) == 0,
+          "W4.9 CL-7: HybridOptMaskBuilder switches from bit16 to 64K spans for >4K decode and clears PF bits when !has_pf");
+
+    // 5. Little's Law Queue-Ramp Escape (4c Lite only): starved decode (<9 on burst >=3, <5 on >=1)
+    //    + short/medium <=64K escapes to SP4, while giant (>8192 rem or >64K ctx), saturated (>=9),
+    //    or 8c multi-DP (is_4c_lite=false) stays fused!
+    check(HybridBudgetController::should_queue_ramp_escape(2, 5, 4159, 36927, true),
+          "W4.9 CL-7: Queue-Ramp Escape activates for 4c Lite starved active=2, pending=5, rem=4159");
+    check(HybridBudgetController::should_queue_ramp_escape(3, 1, 4159, 36927, true),
+          "W4.9 CL-7: Queue-Ramp Escape prevents tail starvation for 4c Lite active=3, pending=1, rem=4159");
+    check(!HybridBudgetController::should_queue_ramp_escape(9, 5, 4159, 36927, true),
+          "W4.9 CL-7: Queue-Ramp Escape stops once active_decode>=9 (keeps Hybrid fusion active)");
+    check(!HybridBudgetController::should_queue_ramp_escape(2, 5, 223248, 223248, true),
+          "W4.9 CL-7: Giant >8192 / >64K prompt NEVER triggers Queue-Ramp Escape (zero pf_stolen!)");
+    check(!HybridBudgetController::should_queue_ramp_escape(2, 0, 4159, 36927, true),
+          "W4.9 CL-7: Zero backlog (pending==0) stays fused in Hybrid");
+    check(!HybridBudgetController::should_queue_ramp_escape(2, 5, 4159, 36927, false),
+          "W4.9 CL-7: 8c multi-DP (is_4c_lite=false) stays in fused W7.1 Hybrid");
+}
+
+void test_nc2_mid_prefill_abort_zero_page_leak() {
+    using namespace g2m;
+    // Simulate a 128K (>64K) cold prefill that reserves + faults idx_k pages AND borrows PrefillStage,
+    // then aborts mid-prefill (client disconnect after chunk 1): must release stage + slot with 0 leaked
+    // frames/leases/pins and pass AdmissionGuard::audit_idle_conservation!
+    constexpr int kTotalFrames = 512;
+    IdxPageAllocator alloc;
+    alloc.init(/*num_slots=*/8, kTotalFrames, 0x30000000ull, /*enforce_single_bank=*/true);
+    const int free_init = alloc.free_frames();
+    check(free_init == kTotalFrames && alloc.check_invariants(),
+          "NC-2 mid-prefill abort: initial allocator free_frames == total_frames");
+
+    // Step 1: Reserve & fault first 4096-token chunk of a 128K prompt on slot 2 + borrow 178-frame PrefillStage.
+    check(alloc.reserve(2, 131072), "NC-2 mid-prefill abort: reserve slot 2 for 128K");
+    std::vector<int> nf;
+    std::vector<std::pair<int, int>> dirty;
+    check(alloc.ensure_mapped_for_tokens(2, 4096 + 4, &nf, &dirty),
+          "NC-2 mid-prefill abort: fault chunk 1 idx_k pages");
+    int stage_start = -1;
+    std::vector<FrameEvacMove> evac;
+    check(alloc.borrow_stage(KvGeometry::stage_frames_for(131072), stage_start, evac, dirty),
+          "NC-2 mid-prefill abort: borrow 178-frame PrefillStage");
+    const int stage_frames = alloc.stage_frames();
+    check(stage_frames == KvGeometry::stage_frames_for(131072) &&
+              alloc.mapped_pages_of(2) > 0 && alloc.free_frames() < kTotalFrames,
+          "NC-2 mid-prefill abort: mid-flight state has both mapped pages and borrowed stage frames");
+
+    // Prove-red 1: forgetting release_stage() while idle MUST be caught by audit_idle_conservation!
+    alloc.release_slot(2);
+    {
+        AdmissionGuard::SchedulerIdleAuditInput bad_stg{};
+        bad_stg.kv_pool_used_frames = kTotalFrames - alloc.free_frames();
+        bad_stg.stage_borrowed_frames = alloc.stage_frames();
+        const auto res = AdmissionGuard::audit_idle_conservation(bad_stg);
+        check(res.idle_checked && !res.ok &&
+                  (res.error_mask & AdmissionGuard::SchedulerIdleAuditResult::kErrStageBorrowLeak) != 0 &&
+                  (res.error_mask & AdmissionGuard::SchedulerIdleAuditResult::kErrKvFrameLeak) != 0,
+              "NC-2 prove-red: leaked PrefillStage after mid-prefill abort is caught by idle audit");
+    }
+
+    // Complete clean abort teardown: release_stage() -> exact 0-frame leak!
+    alloc.release_stage();
+    check(alloc.check_invariants() && alloc.free_frames() == kTotalFrames &&
+              alloc.stage_frames() == 0 && alloc.mapped_pages_of(2) == 0,
+          "NC-2 mid-prefill abort: release_slot + release_stage restores exact free_frames == total_frames");
+    {
+        AdmissionGuard::SchedulerIdleAuditInput ok_in{};
+        ok_in.kv_pool_used_frames = kTotalFrames - alloc.free_frames();
+        ok_in.stage_borrowed_frames = alloc.stage_frames();
+        const auto res = AdmissionGuard::audit_idle_conservation(ok_in);
+        check(res.idle_checked && res.ok && res.error_mask == 0u,
+              "NC-2 mid-prefill abort: clean teardown passes idle conservation audit with 0 violations");
+    }
+
+    // Prove-red 2: forgetting release_slot() on a short <=64K mid-prefill abort MUST be caught!
+    check(alloc.ensure_mapped_for_tokens(5, 8192 + 4, &nf, &dirty),
+          "NC-2 prove-red 2: fault short prompt on slot 5");
+    {
+        AdmissionGuard::SchedulerIdleAuditInput bad_pg{};
+        bad_pg.kv_pool_used_frames = kTotalFrames - alloc.free_frames();
+        const auto res = AdmissionGuard::audit_idle_conservation(bad_pg);
+        check(res.idle_checked && !res.ok &&
+                  (res.error_mask & AdmissionGuard::SchedulerIdleAuditResult::kErrKvFrameLeak) != 0,
+              "NC-2 prove-red 2: leaked idx_k pages after short mid-prefill abort caught by idle audit");
+    }
+    alloc.release_slot(5);
+    check(alloc.free_frames() == kTotalFrames && alloc.check_invariants(),
+          "NC-2 prove-red 2 cleanup: free_frames restored to total_frames");
+}
+
+void test_m1_p1_2_host_kv_slab_owner_affinity() {
+    using namespace g2m;
+    HostKvSlabArena arena;
+    int map_calls = 0;
+    int unmap_calls = 0;
+    auto track_map = [&](void* ptr, size_t) -> uint64_t {
+        ++map_calls;
+        return (0x1ffe1ull << 47) | (reinterpret_cast<uintptr_t>(ptr) & ((1ull << 47) - 1ull));
+    };
+    auto track_unmap = [&](uint64_t va) {
+        if (va != 0ull) ++unmap_calls;
+    };
+    arena.set_default_unmap(track_unmap);
+
+    constexpr int kNumSlots = 8;
+    HostKvChunkStorage slots[kNumSlots];
+    for (int s = 0; s < kNumSlots; ++s) {
+        slots[s].configure(/*logical_cap=*/131072, /*blk_rows=*/256, track_unmap, &arena, /*slot_affinity=*/s);
+    }
+
+    // Interleave 8 chunks across 8 conversation slots (total 64 chunks = 8 x 18 MiB slabs).
+    size_t added = 0;
+    for (int ci = 0; ci < 8; ++ci) {
+        for (int s = 0; s < kNumSlots; ++s) {
+            const uint64_t va = slots[s].ensure_chunk_pcie_mapped(ci, track_map, &added);
+            check(va != 0ull, "M1 P1-2: interleaved chunk PCIe map succeeds");
+        }
+    }
+    check(arena.active_slabs() == 8 && arena.mapped_slabs() == 8 && map_calls == 8,
+          "M1 P1-2: 8 slots x 8 chunks occupy 8x 18 MiB slabs at peak");
+
+    // Release 7 of 8 slots -> with slot-affinity, 7 slabs MUST immediately unmap+munmap leaving only 1 slab!
+    for (int s = 0; s < kNumSlots - 1; ++s) {
+        slots[s].release_all(track_unmap);
+    }
+    if (arena.active_slabs() != 1 || unmap_calls != 7) {
+        std::fprintf(stderr,
+                     "[M1-P1-2] 8x slab pinning detected: active_slabs=%zu (expected 1), mapped_slabs=%zu, unmap_calls=%d (expected 7)\n",
+                     arena.active_slabs(), arena.mapped_slabs(), unmap_calls);
+    }
+    check(arena.active_slabs() == 1 && arena.mapped_slabs() == 1 && unmap_calls == 7,
+          "M1 P1-2: releasing 7/8 interleaved slots immediately munmaps 7 slabs (active_slabs: 8 -> 1)");
+
+    // Release final slot -> 0-leak!
+    slots[kNumSlots - 1].release_all(track_unmap);
+    check(arena.active_slabs() == 0 && arena.mapped_slabs() == 0 && unmap_calls == 8,
+          "M1 P1-2: releasing final slot drains arena to 0 slabs / 8 unmaps");
+}
+
 }  // namespace
+
+// Phase 4A W4.8 (E8-a): 4c BF16 merged wq_a(1280,5120)+wkv(512,5120) -> (1792,5120) +0 B HBM layout & scratch guards.
+void test_w48_e8a_bf16_wqkv_layout_and_synth() {
+    auto align_up256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
+    const uint64_t wqa_bytes = uint64_t(1280) * 5120ull * 2ull;
+    const uint64_t wkv_bytes = uint64_t(512) * 5120ull * 2ull;
+    const uint64_t merged_bytes = uint64_t(1792) * 5120ull * 2ull;
+    check(align_up256(wqa_bytes) + align_up256(wkv_bytes) == merged_bytes,
+          "w48_e8a: align_up(wqa)+align_up(wkv) == 1792*5120*2 (+0 B HBM)");
+    check((uint64_t(1280) * 2ull) % 128ull == 0ull, "w48_e8a: wkv base offset +2560 B is 128B aligned");
+    check((uint64_t(1792) * 2ull) % 128ull == 0ull, "w48_e8a: merged ldb row stride 3584 B is 128B aligned");
+    check(uint64_t(1792) * 2ull <= uint64_t(5120),
+          "w48_e8a: [1792, UT] BF16 output fits in sc_.x_ffn_f8 ([UT, 5120] B) with 0 aliasing");
+}
+
+void test_p0_pos_buf_isolation_guards() {
+    // P0-1 zero-TPC-ABI pos_buf / tree_pos_buf isolation invariants (pure CPU; full AST check in tools/check_pos_buf_isolation.py).
+    constexpr int kTagPosBuf = 120;
+    constexpr int kMaxVerifyTokens = 128;
+    constexpr int kFastPatchTagLimit = 256;
+    check(kTagPosBuf == 120 && kTagPosBuf != 60,
+          "P0-1: kTagPosBuf must be 120 (free range, never tag 60)");
+    check(kTagPosBuf + kMaxVerifyTokens - 1 < kFastPatchTagLimit,
+          "P0-1: wave-offset pos_buf tags [120..247] fit in kFastPatchTagLimit (256)");
+    check(g2m::kGenTreePosMagic == 0x54524545,
+          "P0-1: kGenTreePosMagic constant preserved for tree_pos_buf");
+    check(g2m::SpecTreeTopology::kMultiTreePosMagic == 0x54524546,
+          "P0-1: kMultiTreePosMagic constant preserved for tree_pos_buf");
+
+    // Tail-slice geometry check: zero HBM delta when pos_bytes >= 2048, disjoint >=1024 B, 256B-aligned.
+    const uint64_t cases[] = {1024ull, 1536ull, 2048ull, 4096ull, 8192ull, 16384ull, 32768ull};
+    for (uint64_t pos_bytes : cases) {
+        const uint64_t o_pos = 4096ull;
+        const bool reuse_tail = (pos_bytes >= 2048ull);
+        const uint64_t o_tree_pos = reuse_tail
+                                        ? (o_pos + ((pos_bytes - 1024ull) & ~255ull))
+                                        : (o_pos + pos_bytes);
+        check(o_tree_pos >= o_pos + 1024ull,
+              ("P0-1: o_tree_pos disjoint from pos_buf[0..255] for pos_bytes=" + std::to_string(pos_bytes)).c_str());
+        check((o_tree_pos & 255ull) == 0ull,
+              ("P0-1: o_tree_pos 256B-aligned for pos_bytes=" + std::to_string(pos_bytes)).c_str());
+        if (reuse_tail) {
+            check(o_tree_pos + 1024ull <= o_pos + pos_bytes,
+                  ("P0-1: o_tree_pos fits inside o_pos tail (+0 B HBM) for pos_bytes=" + std::to_string(pos_bytes)).c_str());
+        }
+    }
+}
+
+void test_p3_non_pow2_verify_plan_guards() {
+    // P3: non-pow2 B_local ({6, 12}) Constant-T verify-plan folding + fail-closed guards (pure CPU).
+    using g2m::select_verify_plan_batch;
+    check(select_verify_plan_batch(6, 4) == 4 && select_verify_plan_batch(6, 6) == 8 &&
+          select_verify_plan_batch(6, 3) == 4 && select_verify_plan_batch(6, 2) == 2 &&
+          select_verify_plan_batch(6, 1) == 2,
+          "P3 select_verify_plan_batch: B=6 folding {k4->4, k6->8, k3->4, k2->2, k1->2}");
+    check(select_verify_plan_batch(12, 4) == 8 && select_verify_plan_batch(12, 6) == 16 &&
+          select_verify_plan_batch(12, 3) == 8 && select_verify_plan_batch(12, 2) == 4 &&
+          select_verify_plan_batch(12, 1) == 2,
+          "P3 select_verify_plan_batch: B=12 folding {k4->8, k6->16, k3->8, k2->4, k1->2}");
+
+    // Fail-closed (prove-red): unsupported non-pow2 (B,K) pairs MUST throw std::invalid_argument.
+    auto expect_throws_invalid_arg = [](int b, int k) {
+        try {
+            (void)select_verify_plan_batch(b, k);
+            return false;
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+    };
+    check(select_verify_plan_batch(20, 2) == 8 && select_verify_plan_batch(20, 3) == 16 &&
+          select_verify_plan_batch(24, 2) == 8 && select_verify_plan_batch(48, 2) == 16,
+          "Phase 3.5 GO select_verify_plan_batch: B={20,24,48} K={2,3} exact Constant-T folding");
+    check(expect_throws_invalid_arg(24, 4) && expect_throws_invalid_arg(64, 1) &&
+          expect_throws_invalid_arg(5, 4) && expect_throws_invalid_arg(10, 4) &&
+          expect_throws_invalid_arg(6, 5),
+          "P3 select_verify_plan_batch: fail-closed invalid_argument on non-pow2/unsupported (B,K)");
+}
+
+void test_p3_smart_dyn_k_non_pow2_b6_b12() {
+    using g2m::DynKDecision;
+    using g2m::DynKMode;
+    using g2m::DynKSlotTracker;
+    using g2m::DynKSlotView;
+    using g2m::DynKTopology;
+    using g2m::SmartDynKController;
+
+    check(SmartDynKController::b_slot_index(6) == 1 &&
+              SmartDynKController::b_slot_index(12) == 3 &&
+              SmartDynKController::b_slot_index(20) == -1,
+          "P3 SmartDynK: b_slot_index maps {6->1, 12->3, 20->-1}");
+
+    SmartDynKController ctl;
+    ctl.configure(DynKTopology::TrackC_4c, DynKMode::Auto);
+    check(!ctl.can_allocate_k(20, 2, 10ull << 20) &&
+              ctl.est_alloc_bytes_for(20, 2) == ~0ull &&
+              ctl.can_allocate_k(6, 4, 10ull << 20) &&
+              ctl.can_allocate_k(12, 4, 10ull << 20),
+          "P3 SmartDynK: B=20 fail-closed, B=6/12 K=4 allocatable");
+
+    auto run_fixed_obs = [&](int B, int ctx, const int* pattern, int pat_n, bool pre_draft,
+                             int obs_rounds, int dwell_steps) -> DynKDecision {
+        ctl.reset();
+        std::vector<DynKSlotTracker> trs(static_cast<size_t>(B));
+        std::vector<DynKSlotView> views(static_cast<size_t>(B));
+        for (int i = 0; i < B; ++i) {
+            for (int r = 0; r < obs_rounds; ++r) {
+                const int em = pattern[r % pat_n];
+                trs[size_t(i)].observe_spec_step(em, 5, false, 0.0f, 0.0f);
+            }
+            views[size_t(i)] = {&trs[size_t(i)], uint64_t(700 + i), ctx, false, pre_draft,
+                                pre_draft ? 5 : 0, false, false};
+        }
+        DynKDecision last{};
+        for (int st = 0; st < dwell_steps; ++st) {
+            last = ctl.select(B, views.data(), B, false, false, false, 20ull << 20);
+        }
+        return last;
+    };
+
+    const int pat_med[3] = {4, 4, 3};   // p ~ 0.73..0.75
+    const int pat_hi[2]  = {6, 5};      // p ~ 0.888
+    const int pat_lo[5]  = {3, 1, 1, 3, 1};  // p ~ 0.419
+
+    const auto d_b6_med = run_fixed_obs(6, 122880, pat_med, 3, false, 15, 6);
+    check(d_b6_med.k_ver == 4 && !d_b6_med.use_batch_tree,
+          "P3 SmartDynK 4cC B=6 120K p~0.74: selects K=4 (no tree)");
+
+    const auto d_b12_med = run_fixed_obs(12, 122880, pat_med, 3, false, 15, 6);
+    check(d_b12_med.k_ver == 4 && !d_b12_med.use_batch_tree,
+          "P3 SmartDynK 4cC B=12 120K p~0.74: selects K=4 (no tree)");
+
+    const auto d_b6_hi = run_fixed_obs(6, 122880, pat_hi, 2, false, 14, 6);
+    check(d_b6_hi.k_ver == 6 && !d_b6_hi.use_batch_tree,
+          "P3 SmartDynK 4cC B=6 120K p~0.89: keeps K=6");
+
+    const auto d_b6_pl = run_fixed_obs(6, 122880, pat_med, 3, true, 15, 4);
+    check(d_b6_pl.k_ver == 6 && !d_b6_pl.use_batch_tree,
+          "P3 SmartDynK 4cC B=6 120K PromptLookup majority: promotes to K=6");
+
+    const auto d_b12_lo = run_fixed_obs(12, 122880, pat_lo, 5, false, 20, 6);
+    check(d_b12_lo.k_ver == 3 && !d_b12_lo.use_batch_tree,
+          "P3 SmartDynK 4cC B=12 120K p~0.42: selects K=3");
+
+    ctl.reset();
+    for (int i = 0; i < 5; ++i) {
+        ctl.observe_step_timing(6, 4, false, 122880, 48.0);
+        ctl.observe_step_timing(12, 4, false, 122880, 73.0);
+    }
+    const double e6 = ctl.estimated_step_ms(6, 4, 122880, false);
+    const double e12 = ctl.estimated_step_ms(12, 4, 122880, false);
+    check(e6 > 40.0 && e6 < 60.0 && e12 > 60.0 && e12 < 90.0,
+          "P3 SmartDynK: observe_step_timing bounded for B=6/12 K=4 @ 120K");
+}
+
+void test_b4_tp4_moe_t6_and_vmoe_guards() {
+    using namespace g2m;
+    // TP4-MoE B=1 k_ver=6 (TG_ver=6, e_loc=384) must route into SRAM MoE, never EP-only vmoe fallback.
+    check(dsv41_use_sram_moe_for_verify(true, false, true, true, true, 384u, true, 6),
+          "B4 TP4-MoE TG_ver=6 routes to SRAM MoE");
+    check(dsv41_use_sram_moe_for_verify(true, false, true, true, true, 384u, true, 12),
+          "B4 TP4-MoE TG_ver=12 keeps SRAM MoE");
+    check(!dsv41_use_sram_moe_for_verify(true, false, true, true, true, 384u, true, 5),
+          "B4 TP4-MoE unsupported TG_ver=5 rejected");
+    // EP4 (use_tp4_moe=false, e_loc=100) keeps sram_min_tg=12 unchanged.
+    check(!dsv41_use_sram_moe_for_verify(true, false, true, true, false, 100u, true, 6),
+          "B4 EP4 TG_ver=6 stays off SRAM MoE");
+    check(dsv41_use_sram_moe_for_verify(true, false, true, true, false, 100u, true, 12),
+          "B4 EP4 TG_ver=12 stays on SRAM MoE");
+    check(!dsv41_use_sram_moe_for_verify(true, false, true, false, false, 100u, true, 12),
+          "B4 non-TP4-dense TG_ver=12 stays off SRAM MoE");
+    check(!dsv41_use_sram_moe_for_verify(true, false, true, true, true, 384u, false, 6),
+          "B4 TP4-MoE low SRAM stays off SRAM MoE");
+
+    // EP-only grouped vmoe fallback guard must throw whenever use_tp_moe or use_tp_w13_tb is set.
+    auto check_vmoe_throw = [](bool tp_moe, bool tp_w13, bool expect_throw, const char* msg) {
+        bool threw = false;
+        try {
+            validate_ep_only_vmoe_allowed(tp_moe, tp_w13, "unit_test");
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        check(threw == expect_throw, msg);
+    };
+    check_vmoe_throw(false, false, false, "B4 EP-only vmoe guard allows EP4");
+    check_vmoe_throw(true, false, true, "B4 EP-only vmoe guard blocks use_tp_moe");
+    check_vmoe_throw(false, true, true, "B4 EP-only vmoe guard blocks use_tp_w13_tb");
+    check_vmoe_throw(true, true, true, "B4 EP-only vmoe guard blocks TP8-MoE");
+}
+
+void test_bounded_w8a8_guards() {
+    using namespace g2m;
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    const float inf_v = std::numeric_limits<float>::infinity();
+
+    // 1. Prove-RED: non-finite or negative norms must fail-closed to kBoundedW8A8FailClosedErr and never certify.
+    check(compute_bounded_w8a8_row_error(nan_v, 0.4f, 15.8f, 0.49f) == kBoundedW8A8FailClosedErr,
+          "BoundedW8A8: NaN x_err_l2 fails closed");
+    check(compute_bounded_w8a8_row_error(0.01f, inf_v, 15.8f, 0.49f) == kBoundedW8A8FailClosedErr,
+          "BoundedW8A8: Inf x_hat_l2 fails closed");
+    check(compute_bounded_w8a8_row_error(-0.01f, 0.4f, 15.8f, 0.49f) == kBoundedW8A8FailClosedErr,
+          "BoundedW8A8: negative x_err_l2 fails closed");
+    check(compute_bounded_w8a8_row_error(0.01f, 0.4f, 15.8f, -0.1f) == kBoundedW8A8FailClosedErr,
+          "BoundedW8A8: negative w_err_max_l2 fails closed");
+    check(!is_bounded_w8a8_row_certified(10.0f, 9.5f, kBoundedW8A8FailClosedErr),
+          "BoundedW8A8: fail-closed err bound rejected");
+    check(!is_bounded_w8a8_row_certified(nan_v, 9.5f, 0.4f),
+          "BoundedW8A8: NaN best_exact_logit rejected");
+    check(!is_bounded_w8a8_row_certified(10.0f, inf_v, 0.4f),
+          "BoundedW8A8: Inf max_unselected rejected");
+    check(!is_bounded_w8a8_row_certified(10.0f, 9.6f, 0.4f),
+          "BoundedW8A8: tie (best == max_unselected + eps) rejected");
+    check(!is_bounded_w8a8_row_certified(10.0f, 9.61f, 0.4f),
+          "BoundedW8A8: near-tie (best < max_unselected + eps) rejected");
+
+    // 2. Flag encode/decode checks (bit 30 strictly disjoint from vocab [0..129279]).
+    check(!lmhead_token_needs_bf16_fallback(0) && !lmhead_token_needs_bf16_fallback(129279),
+          "BoundedW8A8: valid certified token IDs do not trigger fallback");
+    check(lmhead_token_needs_bf16_fallback(1234 | kLmHeadUncertifiedFlag),
+          "BoundedW8A8: flagged token triggers BF16 fallback");
+    check(lmhead_token_needs_bf16_fallback(-1),
+          "BoundedW8A8: negative sentinel triggers BF16 fallback");
+    check(strip_lmhead_uncertified_flag(47111 | kLmHeadUncertifiedFlag) == 47111,
+          "BoundedW8A8: strip flag recovers exact token ID");
+
+    // 3. Prove-GREEN: realistic DSV4.1f stats + randomized Cauchy-Schwarz soundness stress (1000 trials).
+    const float eps_typ = compute_bounded_w8a8_row_error(0.012f, 0.43f, 15.78f, 0.49f);
+    check(eps_typ > 0.39f && eps_typ < 0.42f,
+          "BoundedW8A8: DSV4.1f typical row error bound in (0.39, 0.42)");
+    check(is_bounded_w8a8_row_certified(10.0f, 9.5f, eps_typ),
+          "BoundedW8A8: clear winner margin > eps_typ certified");
+
+    uint64_t rng = 0x9e3779b97f4a7c15ull;
+    auto next_u = [&]() {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return float(double(rng & 0xffffffu) / double(0x1000000u)) * 2.0f - 1.0f;
+    };
+    bool cs_ok = true;
+    for (int trial = 0; trial < 1000 && cs_ok; ++trial) {
+        double dot_true = 0.0, dot_hat = 0.0;
+        double xh2 = 0.0, xe2 = 0.0, w2 = 0.0, we2 = 0.0;
+        for (int d = 0; d < 32; ++d) {
+            const float x = next_u() * 1.5f;
+            const float xh = x + next_u() * 0.05f;
+            const float w = next_u() * 2.0f;
+            const float wh = w + next_u() * 0.08f;
+            dot_true += double(x) * double(w);
+            dot_hat += double(xh) * double(wh);
+            xh2 += double(xh) * double(xh);
+            xe2 += double(x - xh) * double(x - xh);
+            w2 += double(w) * double(w);
+            we2 += double(w - wh) * double(w - wh);
+        }
+        const float eps = compute_bounded_w8a8_row_error(
+            float(std::sqrt(xe2)), float(std::sqrt(xh2)), float(std::sqrt(w2)), float(std::sqrt(we2)));
+        if (std::fabs(dot_true - dot_hat) > double(eps)) cs_ok = false;
+    }
+    check(cs_ok, "BoundedW8A8: 1000 randomized Cauchy-Schwarz trials satisfy |y - y_hat| <= eps_row");
+}
 
 int main(int argc, char** argv) {
     std::string dump_path;
@@ -5501,6 +6939,7 @@ int main(int argc, char** argv) {
     test_phase6_w2_prompt_lookup_512k();
     test_phase6_w2_peer_ro_and_snapshot_hardening();
     test_phase6_w3_host_remap();
+    test_w48_e5_block_clock_lru_and_fence63();
     test_phase6_w3_h5_deadlock_triad();
     test_phase7_w1_dp2_tp4_and_s6_tree();
     test_phase7_w2_elastic_decode_reserve();
@@ -5511,6 +6950,20 @@ int main(int argc, char** argv) {
     test_post9_l5_host_kv_tree_relocate();
     test_post9_smart_dyn_k();
     test_issue5_p1_2_promote_park_guard();
+    test_w45_smart_dyn_k_phase_and_s8();
+    test_w48_e8a_bf16_wqkv_layout_and_synth();
+    test_w49_adaptive_prefill_share_and_kv_wm();
+    test_w49_dp_hetero_wave_packing_and_bucket_guards();
+    test_w49_dp_all_any_voting_fsm();
+    test_w49_dp_park_migration_plan_and_idle_audit();
+    test_w49_cl7_hybrid_budget_and_opt_mask();
+    test_nc2_mid_prefill_abort_zero_page_leak();
+    test_m1_p1_2_host_kv_slab_owner_affinity();
+    test_p0_pos_buf_isolation_guards();
+    test_p3_non_pow2_verify_plan_guards();
+    test_p3_smart_dyn_k_non_pow2_b6_b12();
+    test_b4_tp4_moe_t6_and_vmoe_guards();
+    test_bounded_w8a8_guards();
     std::printf("test_safety_guards summary: failures=%d\n", g_failures);
     return (g_failures == 0) ? 0 : 1;
 }

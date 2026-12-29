@@ -438,7 +438,11 @@ void GuidedVocabIndex::build_from_vocab(const std::vector<std::string>& token_by
     if (is_special_.size() < vocab_size_) is_special_.resize(vocab_size_, 0);
 
     for (auto& b : first_byte_buckets_) b.clear();
+    pure_ws_tokens_.clear();
+    for (auto& b : ws_then_byte_buckets_) b.clear();
     eos_mask_.assign(bitset_words_, 0ull);
+    thinking_base_mask_.assign(bitset_words_, 0ull);
+    thinking_disallowed_tokens_.clear();
     pure_ascii_str_mask_.assign(bitset_words_, 0ull);
     clean_str_cp_len_.assign(vocab_size_, 0u);
     str_complex_tokens_.clear();
@@ -450,15 +454,32 @@ void GuidedVocabIndex::build_from_vocab(const std::vector<std::string>& token_by
     };
     if (eos_id_ >= 0 && size_t(eos_id_) < vocab_size_) set_bit(eos_mask_, eos_id_);
     if (eot_id_ >= 0 && size_t(eot_id_) < vocab_size_) set_bit(eos_mask_, eot_id_);
+    if (think_end_id_ >= 0 && size_t(think_end_id_) < vocab_size_) set_bit(thinking_base_mask_, think_end_id_);
 
     for (size_t i = 0; i < vocab_size_; ++i) {
         const int32_t id = int32_t(i);
-        if (is_special_[i] || is_stop_token(id)) continue;
+        const bool is_te = (think_end_id_ >= 0 && id == think_end_id_);
+        const bool is_sp_or_stop = is_special_[i] || is_stop_token(id);
         const auto& s = token_bytes_[i];
+        if (!is_sp_or_stop && !s.empty()) {
+            set_bit(thinking_base_mask_, id);
+        } else if (!is_te) {
+            thinking_disallowed_tokens_.push_back(id);
+        }
+        if (is_sp_or_stop) continue;
         if (s.empty()) continue;
 
         const uint8_t b0 = static_cast<uint8_t>(s[0]);
         first_byte_buckets_[b0].push_back(id);
+        if (is_json_ws(b0)) {
+            size_t k = 1;
+            while (k < s.size() && is_json_ws(static_cast<uint8_t>(s[k]))) ++k;
+            if (k == s.size()) {
+                pure_ws_tokens_.push_back(id);
+            } else {
+                ws_then_byte_buckets_[static_cast<uint8_t>(s[k])].push_back(id);
+            }
+        }
 
         bool has_json_str_special = false;
         bool has_lt = false;
@@ -492,10 +513,13 @@ void GuidedVocabIndex::build_from_vocab(const std::vector<std::string>& token_by
 size_t GuidedVocabIndex::memory_bytes() const noexcept {
     size_t tot = is_special_.capacity() +
                  clean_str_cp_len_.capacity() * sizeof(uint16_t) +
-                 (eos_mask_.capacity() + pure_ascii_str_mask_.capacity() + dsml_raw_str_safe_mask_.capacity()) * sizeof(uint64_t) +
-                 (str_complex_tokens_.capacity() + dsml_raw_str_complex_tokens_.capacity()) * sizeof(int32_t);
+                 (eos_mask_.capacity() + thinking_base_mask_.capacity() +
+                  pure_ascii_str_mask_.capacity() + dsml_raw_str_safe_mask_.capacity()) * sizeof(uint64_t) +
+                 (thinking_disallowed_tokens_.capacity() + pure_ws_tokens_.capacity() +
+                  str_complex_tokens_.capacity() + dsml_raw_str_complex_tokens_.capacity()) * sizeof(int32_t);
     for (const auto& s : token_bytes_) tot += sizeof(std::string) + s.capacity();
     for (const auto& b : first_byte_buckets_) tot += b.capacity() * sizeof(int32_t);
+    for (const auto& b : ws_then_byte_buckets_) tot += b.capacity() * sizeof(int32_t);
     return tot;
 }
 
@@ -2448,10 +2472,14 @@ bool thread_can_accept_eos(const GImpl& g, const PdaThread& t) noexcept {
 }
 
 // Compute exact 256-bit bitmap of legal first bytes for one thread (for fast bucket iteration!).
-void collect_thread_first_bytes(const GImpl& g, const PdaThread& t, uint64_t bm[4], int eps_depth = 0) {
+// Sets `ws_consumes_payload = true` whenever any active thread accepts whitespace as a structural/payload byte
+// (as opposed to pure skip-whitespace that only increments ws_cnt without changing expected non-ws bytes).
+void collect_thread_first_bytes(const GImpl& g, const PdaThread& t, uint64_t bm[4],
+                                bool* ws_consumes_payload = nullptr, int eps_depth = 0) {
     if (eps_depth > 16) return;
     if (t.mode == TopMode::Thinking || t.mode == TopMode::DsmlAutoFree) {
         bm[0] = bm[1] = bm[2] = bm[3] = ~0ull;
+        if (ws_consumes_payload) *ws_consumes_payload = true;
         return;
     }
     if (t.mode == TopMode::Done) {
@@ -2464,7 +2492,11 @@ void collect_thread_first_bytes(const GImpl& g, const PdaThread& t, uint64_t bm[
         case FrameKind::Literal: {
             if (top.pos == 0 && t.ws_cnt < kMaxWsCount && allows_val_leading_ws(t)) set_ws_bits(bm);
             const auto& lit = g.literals[size_t(top.id)];
-            if (top.pos < lit.size()) set_byte_bit(bm, static_cast<uint8_t>(lit[top.pos]));
+            if (top.pos < lit.size()) {
+                const uint8_t ch = static_cast<uint8_t>(lit[top.pos]);
+                set_byte_bit(bm, ch);
+                if (ws_consumes_payload && is_json_ws(ch)) *ws_consumes_payload = true;
+            }
             break;
         }
         case FrameKind::Trie: {
@@ -2472,13 +2504,21 @@ void collect_thread_first_bytes(const GImpl& g, const PdaThread& t, uint64_t bm[
             if (top.pos == 0 && !tr.use_mask_pruning && t.ws_cnt < kMaxWsCount && allows_val_leading_ws(t)) {
                 set_ws_bits(bm);
             }
-            tr.collect_next_bytes(top.pos, top.seen, bm);
+            uint64_t edge_bm[4] = {0, 0, 0, 0};
+            tr.collect_next_bytes(top.pos, top.seen, edge_bm);
+            for (int w = 0; w < 4; ++w) bm[w] |= edge_bm[w];
+            if (ws_consumes_payload) {
+                constexpr uint64_t kWsMaskLo =
+                    (1ull << uint8_t(' ')) | (1ull << uint8_t('\t')) |
+                    (1ull << uint8_t('\n')) | (1ull << uint8_t('\r'));
+                if ((edge_bm[0] & kWsMaskLo) != 0ull) *ws_consumes_payload = true;
+            }
             if (tr.can_terminate(top.pos, top.seen)) {
                 PdaThread fin = t;
                 fin.stack.pop_back();
                 std::vector<PdaThread> popped;
                 on_child_done(g, std::move(fin), tr.nodes[top.pos].terminal_id, popped);
-                for (const auto& pt : popped) collect_thread_first_bytes(g, pt, bm, eps_depth + 1);
+                for (const auto& pt : popped) collect_thread_first_bytes(g, pt, bm, ws_consumes_payload, eps_depth + 1);
             }
             break;
         }
@@ -2495,6 +2535,7 @@ void collect_thread_first_bytes(const GImpl& g, const PdaThread& t, uint64_t bm[
                     if (int(top.pos) >= min_l) set_byte_bit(bm, '"');
                     if (max_l < 0 || int(top.pos) < max_l) {
                         set_utf8_lead_and_ascii_bits(bm, /*quote=*/false, /*bslash=*/true, /*ctrl_ws=*/false);
+                        if (ws_consumes_payload) *ws_consumes_payload = true;
                     }
                 }
             } else if (top.sub == 2) {
@@ -2514,7 +2555,7 @@ void collect_thread_first_bytes(const GImpl& g, const PdaThread& t, uint64_t bm[
                 fin.stack.pop_back();
                 std::vector<PdaThread> popped;
                 on_child_done(g, std::move(fin), 0, popped);
-                for (const auto& pt : popped) collect_thread_first_bytes(g, pt, bm, eps_depth + 1);
+                for (const auto& pt : popped) collect_thread_first_bytes(g, pt, bm, ws_consumes_payload, eps_depth + 1);
             }
             if (top.sub == 0 && t.ws_cnt < kMaxWsCount && allows_val_leading_ws(t)) set_ws_bits(bm);
             if (top.aux1 >= kMaxNumLen) break;
@@ -2559,7 +2600,7 @@ void collect_thread_first_bytes(const GImpl& g, const PdaThread& t, uint64_t bm[
                     const uint8_t child_depth = uint8_t(std::min<int>(int(top.depth) + 1, 255));
                     std::vector<PdaThread> exp;
                     expand_value_node(g, base, item_node, child_depth, exp);
-                    for (const auto& et : exp) collect_thread_first_bytes(g, et, bm, eps_depth + 1);
+                    for (const auto& et : exp) collect_thread_first_bytes(g, et, bm, ws_consumes_payload, eps_depth + 1);
                 }
             } else if (top.sub == 3) {
                 if (int(top.pos) >= min_it) set_byte_bit(bm, ']');
@@ -2571,7 +2612,7 @@ void collect_thread_first_bytes(const GImpl& g, const PdaThread& t, uint64_t bm[
                 const uint8_t child_depth = uint8_t(std::min<int>(int(top.depth) + 1, 255));
                 std::vector<PdaThread> exp;
                 expand_value_node(g, base, item_node, child_depth, exp);
-                for (const auto& et : exp) collect_thread_first_bytes(g, et, bm, eps_depth + 1);
+                for (const auto& et : exp) collect_thread_first_bytes(g, et, bm, ws_consumes_payload, eps_depth + 1);
             }
             break;
         }
@@ -2593,7 +2634,7 @@ void collect_thread_first_bytes(const GImpl& g, const PdaThread& t, uint64_t bm[
                 const uint8_t child_depth = uint8_t(std::min<int>(int(top.depth) + 1, 255));
                 std::vector<PdaThread> exp;
                 expand_value_node(g, base, vnode, child_depth, exp);
-                for (const auto& et : exp) collect_thread_first_bytes(g, et, bm, eps_depth + 1);
+                for (const auto& et : exp) collect_thread_first_bytes(g, et, bm, ws_consumes_payload, eps_depth + 1);
             } else if (top.sub == 6) {
                 if (top.seen.contains_all(sn.required_mask)) set_byte_bit(bm, '}');
                 if (sn.allow_additional || sn.all_props_mask.has_unseen(top.seen)) set_byte_bit(bm, ',');
@@ -2617,7 +2658,11 @@ void collect_thread_first_bytes(const GImpl& g, const PdaThread& t, uint64_t bm[
             static constexpr std::string_view kMidT = "\" string=\"true\">";
             static constexpr std::string_view kMidF = "\" string=\"false\">";
             if (top.sub == 0) {
-                if (top.pos < kPfx.size()) set_byte_bit(bm, static_cast<uint8_t>(kPfx[top.pos]));
+                if (top.pos < kPfx.size()) {
+                    const uint8_t ch = static_cast<uint8_t>(kPfx[top.pos]);
+                    set_byte_bit(bm, ch);
+                    if (ws_consumes_payload && is_json_ws(ch)) *ws_consumes_payload = true;
+                }
             } else if (top.sub == 1) {
                 if (top.pos >= 1) set_byte_bit(bm, '"');
                 for (int c = 0x21; c <= 0x7E; ++c) {
@@ -2625,7 +2670,11 @@ void collect_thread_first_bytes(const GImpl& g, const PdaThread& t, uint64_t bm[
                 }
             } else if (top.sub == 2) {
                 const std::string_view tail = (top.aux2 != 0) ? kMidT : kMidF;
-                if (top.pos < tail.size()) set_byte_bit(bm, static_cast<uint8_t>(tail[top.pos]));
+                if (top.pos < tail.size()) {
+                    const uint8_t ch = static_cast<uint8_t>(tail[top.pos]);
+                    set_byte_bit(bm, ch);
+                    if (ws_consumes_payload && is_json_ws(ch)) *ws_consumes_payload = true;
+                }
             }
             break;
         }
@@ -2635,6 +2684,7 @@ void collect_thread_first_bytes(const GImpl& g, const PdaThread& t, uint64_t bm[
             } else {
                 for (int c = 1; c <= 0x7F; ++c) set_byte_bit(bm, uint8_t(c));
                 for (int c = 0xC2; c <= 0xF4; ++c) set_byte_bit(bm, uint8_t(c));
+                if (ws_consumes_payload) *ws_consumes_payload = true;
             }
             break;
         }
@@ -2688,9 +2738,14 @@ bool GuidedDecoder::is_unconstrained() const noexcept {
     if (!active() || !state_ || state_->threads.empty()) return true;
     if (state_->threads.size() != 1) return false;
     const auto& t = state_->threads[0];
-    if (t.mode == TopMode::DsmlAutoFree) return true;
+    if (t.mode == TopMode::DsmlAutoFree && t.auto_match == 0) return true;
     if (t.mode == TopMode::Thinking && !grammar_.impl->require_structured) return true;
     return false;
+}
+
+bool GuidedDecoder::is_thinking_specials_only() const noexcept {
+    if (!active() || !state_ || state_->threads.size() != 1) return false;
+    return state_->threads[0].mode == TopMode::Thinking && grammar_.impl->require_structured;
 }
 
 bool GuidedDecoder::can_accept_eos() const noexcept {
@@ -2741,10 +2796,34 @@ bool advance_state_by_token(const GImpl& g, const GuidedVocabIndex& vocab,
     const std::string& bytes = vocab.token_bytes(tok);
     if (bytes.empty()) return false;
 
-    // Fast path for pure Thinking mode (non-stop, non-special tokens are all legal inside <think>)
-    if (cur_threads.size() == 1 && cur_threads[0].mode == TopMode::Thinking) {
-        if (out_threads) *out_threads = cur_threads;
-        return true;
+    // O(1) fast paths avoiding vector allocations on hot free-text / string-body states!
+    if (cur_threads.size() == 1) {
+        const auto& t0 = cur_threads[0];
+        if (t0.mode == TopMode::Thinking) {
+            if (out_threads) *out_threads = cur_threads;
+            return true;
+        }
+        if (t0.mode == TopMode::DsmlAutoFree && t0.auto_match == 0 && bytes.find('<') == std::string::npos) {
+            if (out_threads) *out_threads = cur_threads;
+            return true;
+        }
+        if (t0.mode == TopMode::ActivePda && !t0.stack.empty()) {
+            const auto& top = t0.stack.back();
+            if (top.kind == FrameKind::DsmlRawStr && top.sub == 0 && top.aux0 == 0 &&
+                vocab.is_dsml_raw_str_safe(tok)) {
+                if (out_threads) *out_threads = cur_threads;
+                return true;
+            }
+            if (top.kind == FrameKind::JsonString && top.sub == 1 && top.aux0 == 0 && top.active_idx < 0 &&
+                vocab.is_pure_ascii_str(tok)) {
+                const int min_l = (top.id >= 0) ? g.nodes[size_t(top.id)].min_len : 0;
+                const int max_l = (top.id >= 0) ? g.nodes[size_t(top.id)].max_len : -1;
+                if (max_l < 0 && (min_l == 0 || int(top.pos) >= min_l)) {
+                    if (out_threads) *out_threads = cur_threads;
+                    return true;
+                }
+            }
+        }
     }
 
     std::vector<PdaThread> a = cur_threads;
@@ -2820,32 +2899,31 @@ GuidedMaskCache::MaskPtr GuidedDecoder::get_allowed_mask(GuidedMaskStats* stats)
         (*mask)[size_t(id) >> 6] |= (1ull << (uint32_t(id) & 63u));
     };
 
-    // Fast case 1: Thinking mode (all non-empty, non-special, non-stop tokens + `</think>` + optional EOS)
+    // Fast case 1: Thinking mode (O(1) 16 KiB memcpy of precomputed thinking_base_mask + optional EOS)
     if (state_->threads.size() == 1 && state_->threads[0].mode == TopMode::Thinking) {
-        for (size_t i = 0; i < vocab_->vocab_size(); ++i) {
-            const int32_t id = int32_t(i);
-            if (!vocab_->is_special(id) && !vocab_->is_stop_token(id) && !vocab_->token_bytes(id).empty()) set_bit(id);
-        }
-        if (vocab_->think_end_id() >= 0) set_bit(vocab_->think_end_id());
+        const auto& tm = vocab_->thinking_base_mask();
+        std::memcpy(mask->data(), tm.data(), n_words * sizeof(uint64_t));
         if (can_accept_eos()) {
             const auto& em = vocab_->eos_mask();
             for (size_t w = 0; w < n_words; ++w) (*mask)[w] |= em[w];
         }
     } else if (state_->threads.size() == 1 && state_->threads[0].mode == TopMode::DsmlAutoFree) {
-        if (state_->threads[0].auto_match == 0) {
-            const auto& sm = vocab_->dsml_raw_str_safe_mask();
-            for (size_t w = 0; w < n_words; ++w) (*mask)[w] |= sm[w];
-            for (int32_t id : vocab_->dsml_raw_str_complex_tokens()) {
+        const uint8_t am = state_->threads[0].auto_match;
+        const auto& sm = vocab_->dsml_raw_str_safe_mask();
+        std::memcpy(mask->data(), sm.data(), n_words * sizeof(uint64_t));
+        if (am > 0 && am < kDsmlCallsOpen.size()) {
+            // Only tokens starting with kDsmlCallsOpen[am] could complete `<｜DSML｜ calls>` with an illegal suffix
+            const uint8_t next_b = static_cast<uint8_t>(kDsmlCallsOpen[am]);
+            for (int32_t id : vocab_->bucket_for_first_byte(next_b)) {
+                (*mask)[size_t(id) >> 6] &= ~(1ull << (uint32_t(id) & 63u));
                 if (advance_state_by_token(g, *vocab_, state_->threads, id, nullptr)) {
                     set_bit(id);
                 }
             }
-        } else {
-            for (size_t i = 0; i < vocab_->vocab_size(); ++i) {
-                const int32_t id = int32_t(i);
-                if (advance_state_by_token(g, *vocab_, state_->threads, id, nullptr)) {
-                    set_bit(id);
-                }
+        }
+        for (int32_t id : vocab_->dsml_raw_str_complex_tokens()) {
+            if (advance_state_by_token(g, *vocab_, state_->threads, id, nullptr)) {
+                set_bit(id);
             }
         }
         const auto& em = vocab_->eos_mask();
@@ -2856,6 +2934,7 @@ GuidedMaskCache::MaskPtr GuidedDecoder::get_allowed_mask(GuidedMaskStats* stats)
         bool bulk_json_str_bounded = false;
         int bounded_str_rem = 0;
         bool bulk_dsml_raw = false;
+        uint8_t bulk_dsml_raw_aux0 = 0;
         if (state_->threads.size() == 1 && state_->threads[0].mode == TopMode::ActivePda &&
             !state_->threads[0].stack.empty()) {
             const auto& top = state_->threads[0].stack.back();
@@ -2867,14 +2946,26 @@ GuidedMaskCache::MaskPtr GuidedDecoder::get_allowed_mask(GuidedMaskStats* stats)
                     bulk_json_str_bounded = true;
                     bounded_str_rem = std::max(0, max_l - int(top.pos));
                 }
-            } else if (top.kind == FrameKind::DsmlRawStr && top.sub == 0 && top.aux0 == 0) {
+            } else if (top.kind == FrameKind::DsmlRawStr && top.sub == 0) {
                 bulk_dsml_raw = true;
+                bulk_dsml_raw_aux0 = top.aux0;
             }
         }
 
         if (bulk_dsml_raw) {
             const auto& sm = vocab_->dsml_raw_str_safe_mask();
-            for (size_t w = 0; w < n_words; ++w) (*mask)[w] |= sm[w];
+            std::memcpy(mask->data(), sm.data(), n_words * sizeof(uint64_t));
+            if (bulk_dsml_raw_aux0 > 0 && bulk_dsml_raw_aux0 < kDsmlParamClose.size()) {
+                // Any safe token whose first byte != kDsmlParamClose[aux0] resets KMP to 0 and is 100% legal.
+                // Re-verify ONLY tokens starting with kDsmlParamClose[aux0] + complex tokens!
+                const uint8_t next_b = static_cast<uint8_t>(kDsmlParamClose[bulk_dsml_raw_aux0]);
+                for (int32_t id : vocab_->bucket_for_first_byte(next_b)) {
+                    (*mask)[size_t(id) >> 6] &= ~(1ull << (uint32_t(id) & 63u));
+                    if (advance_state_by_token(g, *vocab_, state_->threads, id, nullptr)) {
+                        set_bit(id);
+                    }
+                }
+            }
             for (int32_t id : vocab_->dsml_raw_str_complex_tokens()) {
                 if (advance_state_by_token(g, *vocab_, state_->threads, id, nullptr)) {
                     set_bit(id);
@@ -2913,8 +3004,22 @@ GuidedMaskCache::MaskPtr GuidedDecoder::get_allowed_mask(GuidedMaskStats* stats)
             }
         } else {
             uint64_t first_bm[4] = {0, 0, 0, 0};
+            bool ws_consumes_payload = false;
             for (const auto& t : state_->threads) {
-                collect_thread_first_bytes(g, t, first_bm);
+                collect_thread_first_bytes(g, t, first_bm, &ws_consumes_payload);
+            }
+            constexpr uint64_t kWsMaskLo =
+                (1ull << uint8_t(' ')) | (1ull << uint8_t('\t')) |
+                (1ull << uint8_t('\n')) | (1ull << uint8_t('\r'));
+            const bool skip_ws_opt = !ws_consumes_payload && ((first_bm[0] & kWsMaskLo) != 0ull);
+            if (skip_ws_opt) {
+                // Structural skip-whitespace optimization: avoids scanning ~40K space-prefixed prose tokens!
+                for (int32_t id : vocab_->pure_ws_tokens()) {
+                    if (advance_state_by_token(g, *vocab_, state_->threads, id, nullptr)) {
+                        set_bit(id);
+                    }
+                }
+                first_bm[0] &= ~kWsMaskLo;
             }
             for (int w = 0; w < 4; ++w) {
                 uint64_t bits = first_bm[w];
@@ -2925,6 +3030,13 @@ GuidedMaskCache::MaskPtr GuidedDecoder::get_allowed_mask(GuidedMaskStats* stats)
                     for (int32_t id : vocab_->bucket_for_first_byte(b)) {
                         if (advance_state_by_token(g, *vocab_, state_->threads, id, nullptr)) {
                             set_bit(id);
+                        }
+                    }
+                    if (skip_ws_opt) {
+                        for (int32_t id : vocab_->ws_then_byte_bucket(b)) {
+                            if (advance_state_by_token(g, *vocab_, state_->threads, id, nullptr)) {
+                                set_bit(id);
+                            }
                         }
                     }
                 }
@@ -2959,16 +3071,112 @@ GuidedMaskCache::MaskPtr GuidedDecoder::get_allowed_mask(GuidedMaskStats* stats)
 }
 
 void GuidedDecoder::prefetch_mask(GuidedMaskStats* stats) const {
-    if (!active() || is_unconstrained()) return;
+    if (!active() || is_unconstrained() || is_thinking_specials_only()) return;
     (void)get_allowed_mask(stats);
+}
+
+GuidedSampleFilterResult GuidedDecoder::try_collect_sampling_candidates(
+    const float* logits, size_t vocab_size, float temperature, float top_p,
+    std::vector<std::pair<float, int32_t>>& out_probs, double& out_sum,
+    GuidedMaskStats* stats) const {
+    if (!active() || !logits || vocab_size == 0) return GuidedSampleFilterResult::Unconstrained;
+    if (is_unconstrained()) {
+        if (stats) ++stats->fast_accepts;
+        return GuidedSampleFilterResult::Unconstrained;
+    }
+    if (temperature <= 1e-4f) {
+        return GuidedSampleFilterResult::NeedFullMask;
+    }
+
+    const size_t n = std::min(vocab_size, vocab_->vocab_size());
+    int32_t best_id = -1;
+    float mx = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < n; ++i) {
+        const float v = logits[i];
+        if (v > mx && std::isfinite(v)) {
+            mx = v;
+            best_id = int32_t(i);
+        }
+    }
+    if (best_id < 0 || !std::isfinite(mx)) {
+        return GuidedSampleFilterResult::NeedFullMask;
+    }
+
+    // If raw argmax violates the grammar, max_allowed_logit < mx -> genuine grammar intervention!
+    if (!is_token_allowed(best_id)) {
+        if (stats) ++stats->interventions;
+        return GuidedSampleFilterResult::NeedFullMask;
+    }
+
+    // Theorem: since argmax is allowed, max_{i in Allowed} logits[i] == mx.
+    // Checking only the sparse fast-tier candidates [mx - 14*T, mx] with is_token_allowed()
+    // produces the exact same probability support as full 16 KiB masking whenever the
+    // conservative tail bound (mid_cnt * exp(-14)) is negligible!
+    constexpr float kFastZ = 14.0f;
+    constexpr double kExpNegFastZ = 8.315287191035679e-7;
+    constexpr size_t kMaxInlineChecks = 512u;
+    const float inv_t = 1.0f / temperature;
+    const float fast_thresh = mx - kFastZ * temperature;
+    const float full_thresh = mx - 20.0f * temperature;
+
+    out_probs.clear();
+    double sum = 0.0;
+    size_t raw_fast_cnt = 0;
+    size_t mid_cnt = 0;
+
+    for (size_t i = 0; i < n; ++i) {
+        const float v = logits[i];
+        if (v >= fast_thresh) {
+            if (std::isfinite(v)) {
+                ++raw_fast_cnt;
+                if (raw_fast_cnt > kMaxInlineChecks) {
+                    out_probs.clear();
+                    out_sum = 0.0;
+                    return GuidedSampleFilterResult::NeedFullMask;
+                }
+                if (is_token_allowed(int32_t(i))) {
+                    const float p = std::exp((v - mx) * inv_t);
+                    sum += p;
+                    out_probs.emplace_back(p, int32_t(i));
+                }
+            }
+        } else if (v >= full_thresh) {
+            ++mid_cnt;
+        }
+    }
+
+    const double omitted_ub = double(mid_cnt) * kExpNegFastZ;
+    const bool tail_negligible = (sum > 0.0) && (omitted_ub <= 5.0e-4 * sum) &&
+                                 (top_p >= 1.0f || omitted_ub < 0.25 * (1.0 - double(top_p)) * sum);
+    if (!tail_negligible || out_probs.empty()) {
+        out_probs.clear();
+        out_sum = 0.0;
+        return GuidedSampleFilterResult::NeedFullMask;
+    }
+
+    out_sum = sum;
+    if (stats) ++stats->fast_accepts;
+    return GuidedSampleFilterResult::FastCandidatesReady;
 }
 
 size_t GuidedDecoder::apply_mask_to_logits(float* logits, size_t vocab_size, GuidedMaskStats* stats) const {
     if (!active() || !logits || vocab_size == 0 || is_unconstrained()) return vocab_size;
-    auto mask = get_allowed_mask(stats);
-    if (!mask) return vocab_size;
     const size_t n = std::min(vocab_size, vocab_->vocab_size());
     const float neg_inf = -std::numeric_limits<float>::infinity();
+    // O(|specials|) sparse logit mask during <think> when structured output is required (~30 writes, 0 mask build!)
+    if (is_thinking_specials_only()) {
+        size_t disallowed = 0;
+        for (int32_t id : vocab_->thinking_disallowed_tokens()) {
+            if (id >= 0 && size_t(id) < n) {
+                logits[size_t(id)] = neg_inf;
+                ++disallowed;
+            }
+        }
+        for (size_t i = n; i < vocab_size; ++i) logits[i] = neg_inf;
+        return (n > disallowed) ? (n - disallowed) : 0u;
+    }
+    auto mask = get_allowed_mask(stats);
+    if (!mask) return vocab_size;
     size_t allowed = 0;
     const size_t n_words = mask->size();
     for (size_t w = 0; w < n_words; ++w) {

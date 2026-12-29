@@ -59,7 +59,7 @@ def calc_scratch(max_seq, max_slots, cap_verify_t=None, stream_dp_idx=False,
                  tp4_fsdp_sp4=True, sram_moe_max_mcap=256, e_loc=100,
                  use_pf_idx_fp8=False, use_pf_union_attn=False, paged_idx=False):
     # Exact constants from src/dsv41_internal.hpp & src/dsv41_engine.cpp::init_scratch()
-    # Verified 0-byte exact against .104 real hardware [dsv41][AUDIT] init_scratch logs:
+    # Verified 0-byte exact against 8x HL-225 real hardware [dsv41][AUDIT] init_scratch logs:
     #   64K  slots=5  -> 1,675,876,352 B (1598.24 MiB)
     #   128K slots=16 -> 1,681,115,392 B (1603.24 MiB)
     #   32K  slots=17 -> 1,682,016,000 B (1604.10 MiB)
@@ -177,7 +177,7 @@ def calc_scratch(max_seq, max_slots, cap_verify_t=None, stream_dp_idx=False,
         alloc(32768*kQLora*2); alloc(8*4096*kOLora*2); alloc(8192*kDim*2)
     return al(off), (u_end_a - u_base), (u_b - u_base)
 
-# Constants (synced with W0.4 .104 real hardware audit: e_loc=100 EPLB+4, sys_overhead_actual=481.84 MiB)
+# Constants (synced with 8x HL-225 real hardware audit: e_loc=100 EPLB+4, sys_overhead_actual=481.84 MiB)
 PHYS = 43*256*1024 + 6*4096          # 11,296,768 B = 10.7734 MiB/slot
 PAGE_ROWS = 8192
 PAGE_B = PAGE_ROWS * 68              # 557,056 B = 544 KiB unified frame (data 512 KiB + sc 32 KiB)
@@ -476,7 +476,7 @@ if __name__ == '__main__':
           f'128K S=16(slots=17) W0(sm=0)={b128_w0/GiB:.4f} GiB / W1.4(sm=1)={b128_w1/GiB:.4f} GiB (meas 0.8637)')
     print(f'FIXED_NONKV(hbmL=7, slots=16 anchor) = {FIXED_NONKV/GiB:.4f} GiB | '
           f'Exact 1x hbmL delta (e_loc={E_LOC_DEFAULT}) = {DELTA_HBML/MiB:.2f} MiB ({DELTA_HBML/GiB:.4f} GiB)')
-    # 0-byte verification against .104 real hardware [dsv41][AUDIT] init_scratch logs
+    # 0-byte verification against 8x HL-225 real hardware [dsv41][AUDIT] init_scratch logs
     for label, seq, sl, exp_b in [
         ('64K  slots=5 ',  65536,  5, 1675876352),
         ('128K slots=16', 131072, 16, 1681115392),
@@ -551,7 +551,7 @@ if __name__ == '__main__':
         assert rel_err <= 0.5, f'W3 HBM free mismatch on {label}: pred={pred_free_gib:.4f}, meas={meas_free_gib:.4f}'
         assert meas_free_gib >= 1.50, f'D2 hard floor violated on {label}: {meas_free_gib:.4f} < 1.50 GiB'
 
-    # Phase 4A W5a Constant-T FB96 (C17-C32) unified 544 KiB elastic page pool ledger (calibrated on .104)
+    # Constant-T FB96 (C17-C32) unified 544 KiB elastic page pool ledger (calibrated on 8x HL-225)
     print('\n=== Phase 4A W5a Constant-T FB96 HBM Ledger (paged_idx=1, hbmL=6, capT=96) ===')
     for label, seq, sl, exp_scr, meas_frames, meas_free_gib in [
         ('1M   C16 server (W5a N=17, paged=1, hbmL=6, capT=96)', 1048576, 17, 1681803520, 2913, 1.5313),
@@ -571,8 +571,8 @@ if __name__ == '__main__':
             assert rel_err < 0.01, f'W5a HBM free mismatch on {label}: pred={pred_free_gib:.4f}, meas={meas_free_gib:.4f}'
         else:
             print(f'W5a {label}: scr={scr_b/MiB:.2f}M capT={cap_t} fix={fix_b/MiB:.2f}M pool={pool_b/MiB:.2f}M '
-                  f'frames={frames} pred_free={pred_free_gib:.4f} GiB (pending .104 calibration)')
-    # Phase 4A W5b Constant-T FB128 (C33-C64) unified 544 KiB elastic page pool ledger (D5-A 2x hbmL=5, cap=3855, sdp=0, calibrated on .104)
+                  f'frames={frames} pred_free={pred_free_gib:.4f} GiB (pending 8x HL-225 calibration)')
+    # Constant-T FB128 (C33-C64) unified 544 KiB elastic page pool ledger (2x hbmL=5, cap=3855, sdp=0, calibrated on 8x HL-225)
     print('\n=== Phase 4A W5b Constant-T FB128 HBM Ledger (paged_idx=1, hbmL=5, capT=128, sdp=0, cap=3855) ===')
     for label, seq, sl, exp_scr, meas_frames, meas_free_gib in [
         ('1M   C40 server (W5b N=41, paged=1, hbmL=5, capT=128)', 1048576, 41, 1731521280, 3855, 2.1832),
@@ -594,7 +594,7 @@ if __name__ == '__main__':
             assert rel_err < 0.01, f'W5b HBM free mismatch on {label}: pred={pred_free_gib:.4f}, meas={meas_free_gib:.4f}'
         else:
             print(f'W5b {label}: scr={scr_b/MiB:.2f}M ({scr_b} B) capT={cap_t} fix={fix_b/MiB:.2f}M pool={pool_b/MiB:.2f}M '
-                  f'frames={frames} pred_free={pred_free_gib:.4f} GiB (pending .104 calibration)')
+                  f'frames={frames} pred_free={pred_free_gib:.4f} GiB (pending 8x HL-225 calibration)')
     base_s, ba0, bb0 = calc_scratch(131072, 16, None, False)
     print(f'Scratch baseline 128K S=16(slots=16): {base_s/MiB:.2f} MiB (BrA={ba0/MiB:.2f}, BrB={bb0/MiB:.2f})')
     for L in (131072, 524288, 1048576):
@@ -614,7 +614,7 @@ if __name__ == '__main__':
             pf_cap = '1M' if pg >= 1688 else ('512K' if pg >= 851 else 'NO')
             print(f'{name:28s} | C{C:2d} T{capT:3d} sdp={int(sdp)} | dscr={dscr/MiB:+6.1f}M | fixKV={fix/MiB:6.1f}M | pool={pool_b/MiB:6.1f}M ({pg:4d}pg, ~{tok_m:4.1f}M tok, fullPF:{pf_cap})')
 
-    # Phase 5 Wave 1.2: AdaptiveHbmBudgetSolver exact 17-config matrix & .104 real-silicon reconciliation
+    # AdaptiveHbmBudgetSolver exact 17-config matrix & 8x HL-225 real-silicon reconciliation
     print('\n=== Phase 5 Wave 1.2 AdaptiveHbmBudgetSolver Matrix (h_floor_rec=4, h_floor_hard=3, R_dec_cap=65536) ===')
     expected_w12 = [
         # (max_seq, C, exp_offload, exp_paged, exp_rdec, exp_hbml)
@@ -647,7 +647,7 @@ if __name__ == '__main__':
         )
         assert d['free'] >= 1536 * MiB, f'W1.2 D2 free floor violated on {seq//1024}K C{C}: {d["free"]/GiB:.4f} GiB'
 
-    # Real .104 silicon reconciliation for W1.2 (0-frame / <0.05% free diff across all 9 measured configs)
+    # Real 8x HL-225 silicon reconciliation for AdaptiveHbmBudgetSolver (0-frame / <0.05% free diff across all 9 measured configs)
     for label, seq, sl, eo, ep, er, eh, meas_frames, meas_free_gib in [
         ('64K  C64 auto   (W1.2 off=0,         hbmL=4)',  65536, 65, -1, -1,     0, -1,    0, 1.7817),
         ('128K C16 auto   (W1.2 off=0,         hbmL=5)', 131072, 17, -1, -1,     0, -1,    0, 2.7235),

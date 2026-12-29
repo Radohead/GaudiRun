@@ -22,12 +22,20 @@ void main(tensor dots_f32, tensor iw, tensor pos_buf, tensor cand_cnt, tensor sc
     const int tile_n = get_dim_size(dots_f32, 0);
     const int nv = tile_n >> 6;
     const int T_full = get_dim_size(iw, 1);
-    const int wrap_64k = (get_dim_size(scores, 0) == 65536);
+    const int scores_dim0 = get_dim_size(scores, 0);
 
     const int is_pf = is_prefill & 0xff;
     const int t_off = is_prefill >> 8;
     const int pr_mode = is_pruned & 0xff;
     const int pr_allow_unpruned = (is_pruned & 0x100) != 0;
+    const int stream_wrap = (pr_mode == 0) && ((is_pruned & 0x800) != 0);
+    const int wrap_64k = stream_wrap || (scores_dim0 == 65536);
+    const int emit_bmax128 = (pr_mode == 0) && ((is_pruned & 0x200) != 0) && !wrap_64k && (scores_dim0 > 8256);
+    // Keep pair_128 locked to build-time red_grid = 64*K (G2-BUG-58) even when stream_wrap=1 (0x400|0x800)!
+    const int pair_128 = (pr_mode == 0) && ((is_pruned & 0x600) != 0) && (scores_dim0 != 65536) && (scores_dim0 > 8256);
+    const int bmax128_off_raw = (((unsigned int)is_pruned) >> 16) << 6;
+    const int bmax128_off = (bmax128_off_raw > 0) ? bmax128_off_raw : (scores_dim0 - 8256);
+    const int eff_nv = pair_128 ? (nv >> 1) : nv;
     const int multi = (!is_pf) && (get_dim_size(pos_buf, 0) > 1);
     int5 pc = {0, 0, 0, 0, 0};
     const int pos0_raw = s_i32_ld_g((__global__ int*)gen_addr(pc, pos_buf));
@@ -65,8 +73,8 @@ void main(tensor dots_f32, tensor iw, tensor pos_buf, tensor cand_cnt, tensor sc
     int cached_gt_fold = 0;
     int cached_tb0 = -1, cached_tb1 = -1, cached_tb2 = -1;
 
-    int wt = start[0] / nv;
-    int v = start[0] - wt * nv;
+    int wt = start[0] / eff_nv;
+    int v = start[0] - wt * eff_nv;
     for (int idx = start[0]; idx < end[0]; ++idx) {
         const int t = (pr_mode == 2) ? (t_off + t_base + (wt >> 1)) : (t_off + t_base + wt);
         const int eff_k_base = (pr_mode == 2) ? (k_base + ((wt & 1) << 13)) : k_base;
@@ -186,63 +194,78 @@ void main(tensor dots_f32, tensor iw, tensor pos_buf, tensor cand_cnt, tensor sc
         }
 
         const int N_eff = cached_N_eff;
-        const int j0 = eff_k_base + (v << 6);
-        if (j0 < N_eff) {
-            const int dv = v << 6;
-            float64 acc0 = (float64)0.0f;
-            float64 acc1 = (float64)0.0f;
-            float64 acc2 = (float64)0.0f;
-            float64 acc3 = (float64)0.0f;
+        const int n_pair = pair_128 ? 2 : 1;
+        const int v_base = pair_128 ? (v << 1) : v;
+        float64 sb_mx = (float64)(-1.0e30f);
+        for (int ph = 0; ph < n_pair; ++ph) {
+            const int vv = v_base + ph;
+            const int j0 = eff_k_base + (vv << 6);
+            if (j0 < N_eff) {
+                const int dv = vv << 6;
+                float64 acc0 = (float64)0.0f;
+                float64 acc1 = (float64)0.0f;
+                float64 acc2 = (float64)0.0f;
+                float64 acc3 = (float64)0.0f;
 #pragma loop_unroll(1)
-            for (int h = 0; h < 32; h += 4) {
-                int5 dc0 = {dv, h + 0, wt, 0, 0};
-                int5 dc1 = {dv, h + 1, wt, 0, 0};
-                int5 dc2 = {dv, h + 2, wt, 0, 0};
-                int5 dc3 = {dv, h + 3, wt, 0, 0};
-                const float64 d0 = v_f32_ld_tnsr_b(dc0, dots_f32, SW_L0CS);
-                const float64 d1 = v_f32_ld_tnsr_b(dc1, dots_f32, SW_L0CS);
-                const float64 d2 = v_f32_ld_tnsr_b(dc2, dots_f32, SW_L0CS);
-                const float64 d3 = v_f32_ld_tnsr_b(dc3, dots_f32, SW_L0CS);
-                acc0 = v_f32_mac_b(v_f32_max_b(d0, 0.0f), iw_loc[h + 0], acc0);
-                acc1 = v_f32_mac_b(v_f32_max_b(d1, 0.0f), iw_loc[h + 1], acc1);
-                acc2 = v_f32_mac_b(v_f32_max_b(d2, 0.0f), iw_loc[h + 2], acc2);
-                acc3 = v_f32_mac_b(v_f32_max_b(d3, 0.0f), iw_loc[h + 3], acc3);
-            }
-            float64 acc = (acc0 + acc1) + (acc2 + acc3);
-            const int64 j_v = lane_id + j0;
-            acc = v_f32_sel_less_i32_b(j_v, N_eff, acc, (float64)(-1.0e30f));
-            if (cached_gt_act) {
-                const int gt_base = (ratio == 2) ? (cached_gt_p0 >> 1) : cached_gt_p0;
-                const int gt_n = (ratio == 2) ? cached_gt_nr2 : cached_gt_N;
-                if (pr_mode == 0) {
-                    acc = g2m_mask_gen_tree_scores(acc, j_v, gt_base, gt_n, cached_gt_vis);
-                } else if (!cached_gt_fold) {
-                    const int tail_start = (cached_nb >= 3) ? ((cached_nb - 3) << 3) : 0;
-                    if (j0 + 64 > tail_start) {
-                        const int tbs[3] = {cached_tb0, cached_tb1, cached_tb2};
-                        for (int tk = 0; tk < 3; ++tk) {
-                            const int bi = cached_nb - 3 + tk;
-                            const int bid = tbs[tk];
-                            if (bi < 0 || bid < 0) continue;
-                            const int p0 = bi << 3;
-                            const int64 phys_j = (bid << 3) + (j_v - p0);
-                            const bool64 in_blk = v_i32_cmp_geq_b(j_v, p0) & v_i32_cmp_less_b(j_v, p0 + 8);
-                            const float64 masked_blk = g2m_mask_gen_tree_scores(acc, phys_j, gt_base, gt_n, cached_gt_vis);
-                            acc = v_f32_mov_vb(masked_blk, 0, acc, in_blk, 0);
+                for (int h = 0; h < 32; h += 4) {
+                    int5 dc0 = {dv, h + 0, wt, 0, 0};
+                    int5 dc1 = {dv, h + 1, wt, 0, 0};
+                    int5 dc2 = {dv, h + 2, wt, 0, 0};
+                    int5 dc3 = {dv, h + 3, wt, 0, 0};
+                    const float64 d0 = v_f32_ld_tnsr_b(dc0, dots_f32, SW_L0CS);
+                    const float64 d1 = v_f32_ld_tnsr_b(dc1, dots_f32, SW_L0CS);
+                    const float64 d2 = v_f32_ld_tnsr_b(dc2, dots_f32, SW_L0CS);
+                    const float64 d3 = v_f32_ld_tnsr_b(dc3, dots_f32, SW_L0CS);
+                    acc0 = v_f32_mac_b(v_f32_max_b(d0, 0.0f), iw_loc[h + 0], acc0);
+                    acc1 = v_f32_mac_b(v_f32_max_b(d1, 0.0f), iw_loc[h + 1], acc1);
+                    acc2 = v_f32_mac_b(v_f32_max_b(d2, 0.0f), iw_loc[h + 2], acc2);
+                    acc3 = v_f32_mac_b(v_f32_max_b(d3, 0.0f), iw_loc[h + 3], acc3);
+                }
+                float64 acc = (acc0 + acc1) + (acc2 + acc3);
+                const int64 j_v = lane_id + j0;
+                acc = v_f32_sel_less_i32_b(j_v, N_eff, acc, (float64)(-1.0e30f));
+                if (cached_gt_act) {
+                    const int gt_base = (ratio == 2) ? (cached_gt_p0 >> 1) : cached_gt_p0;
+                    const int gt_n = (ratio == 2) ? cached_gt_nr2 : cached_gt_N;
+                    if (pr_mode == 0) {
+                        acc = g2m_mask_gen_tree_scores(acc, j_v, gt_base, gt_n, cached_gt_vis);
+                    } else if (!cached_gt_fold) {
+                        const int tail_start = (cached_nb >= 3) ? ((cached_nb - 3) << 3) : 0;
+                        if (j0 + 64 > tail_start) {
+                            const int tbs[3] = {cached_tb0, cached_tb1, cached_tb2};
+                            for (int tk = 0; tk < 3; ++tk) {
+                                const int bi = cached_nb - 3 + tk;
+                                const int bid = tbs[tk];
+                                if (bi < 0 || bid < 0) continue;
+                                const int p0 = bi << 3;
+                                const int64 phys_j = (bid << 3) + (j_v - p0);
+                                const bool64 in_blk = v_i32_cmp_geq_b(j_v, p0) & v_i32_cmp_less_b(j_v, p0 + 8);
+                                const float64 masked_blk = g2m_mask_gen_tree_scores(acc, phys_j, gt_base, gt_n, cached_gt_vis);
+                                acc = v_f32_mov_vb(masked_blk, 0, acc, in_blk, 0);
+                            }
                         }
                     }
+                } else if (cached_skip_hi > cached_skip_lo) {
+                    const bool64 sk = v_i32_cmp_geq_b(j_v, cached_skip_lo) & v_i32_cmp_less_b(j_v, cached_skip_hi);
+                    acc = v_f32_mov_vb((float64)(-1.0e30f), 0, acc, sk, 0);
                 }
-            } else if (cached_skip_hi > cached_skip_lo) {
-                const bool64 sk = v_i32_cmp_geq_b(j_v, cached_skip_lo) & v_i32_cmp_less_b(j_v, cached_skip_hi);
-                acc = v_f32_mov_vb((float64)(-1.0e30f), 0, acc, sk, 0);
-            }
+                if (emit_bmax128) sb_mx = v_f32_max_b(sb_mx, acc);
 
-            const int j_loc = wrap_64k ? (j0 & 65535) : j0;
-            int5 sc = {j_loc, t, 0, 0, 0};
-            v_f32_st_tnsr(sc, scores, acc);
+                const int j_loc = wrap_64k ? (j0 & 65535) : j0;
+                int5 sc = {j_loc, t, 0, 0, 0};
+                v_f32_st_tnsr(sc, scores, acc);
+            }
+        }
+        if (emit_bmax128) {
+            const int j_pair = eff_k_base + (v_base << 6);
+            if (j_pair < N_eff) {
+                const float64 mx128 = g2m_max64(sb_mx);
+                int5 bc = {bmax128_off + (j_pair >> 7), t, 0, 0, 0};
+                v_f32_st_tnsr_partial(bc, scores, mx128, 0, 0);
+            }
         }
 
-        if (++v == nv) {
+        if (++v == eff_nv) {
             v = 0;
             ++wt;
         }

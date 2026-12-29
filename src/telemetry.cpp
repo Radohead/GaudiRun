@@ -33,6 +33,42 @@ bool read_sysfs_u64(const std::string& path, uint64_t& out) noexcept {
     return true;
 }
 
+bool read_sysfs_i32(const std::string& path, int& out) noexcept {
+    uint64_t v = 0;
+    if (!read_sysfs_u64(path, v) || v > 1024ull) return false;
+    out = int(v);
+    return true;
+}
+
+std::string resolve_device_bdf(const std::string& dev_link_path) noexcept {
+    char buf[512];
+    const ssize_t n = ::readlink(dev_link_path.c_str(), buf, sizeof(buf) - 1);
+    if (n <= 0) return {};
+    buf[n] = '\0';
+    const char* slash = std::strrchr(buf, '/');
+    const char* base = slash ? (slash + 1) : buf;
+    return base[0] ? std::string(base) : std::string{};
+}
+
+// Resolves a Gaudi2 hbl_* InfiniBand device's physical module_id from sysfs.
+// Checks `<dev>/device/module_id` first, then falls back to `<dev>/device/accel/accel*/device/module_id`.
+bool read_hbl_module_id(const std::string& dev_dir, int& out_mod) noexcept {
+    if (read_sysfs_i32(dev_dir + "/device/module_id", out_mod)) return true;
+    const std::string accel_root = dev_dir + "/device/accel";
+    DIR* ad = ::opendir(accel_root.c_str());
+    if (!ad) return false;
+    bool found = false;
+    while (const dirent* ent = ::readdir(ad)) {
+        if (std::strncmp(ent->d_name, "accel", 5) != 0) continue;
+        if (read_sysfs_i32(accel_root + "/" + ent->d_name + "/device/module_id", out_mod)) {
+            found = true;
+            break;
+        }
+    }
+    ::closedir(ad);
+    return found;
+}
+
 double percentile_sorted(const std::vector<double>& sorted, double p) noexcept {
     if (sorted.empty()) return 0.0;
     if (sorted.size() == 1) return sorted[0];
@@ -105,9 +141,15 @@ ItlQuantilesSnapshot RollingItlTracker::snapshot() const {
 
 // ---- RoceHealthMonitor ----
 
-RoceHealthMonitor::RoceHealthMonitor(std::string sysfs_root, int64_t min_refresh_ms)
+RoceHealthMonitor::RoceHealthMonitor(std::string sysfs_root, int64_t min_refresh_ms,
+                                     std::vector<int> scoped_modules)
     : sysfs_root_(std::move(sysfs_root)),
-      min_refresh_ms_(std::max<int64_t>(kMinRefreshIntervalMs, min_refresh_ms)) {
+      min_refresh_ms_(std::max<int64_t>(kMinRefreshIntervalMs, min_refresh_ms)),
+      scoped_modules_(std::move(scoped_modules)) {
+    std::sort(scoped_modules_.begin(), scoped_modules_.end());
+    scoped_modules_.erase(std::unique(scoped_modules_.begin(), scoped_modules_.end()),
+                          scoped_modules_.end());
+    cached_.scoped_modules = scoped_modules_;
     refresh_now();
 }
 
@@ -115,7 +157,8 @@ RoceHealthMonitor::~RoceHealthMonitor() {
     stop_background();
 }
 
-RoceHealthMonitor::RawCounters RoceHealthMonitor::scan_sysfs(const std::string& root_path) noexcept {
+RoceHealthMonitor::RawCounters RoceHealthMonitor::scan_sysfs(
+    const std::string& root_path, const std::vector<int>& scoped_modules) noexcept {
     RawCounters out;
     if (root_path.empty()) return out;
     DIR* root_dir = ::opendir(root_path.c_str());
@@ -123,11 +166,25 @@ RoceHealthMonitor::RawCounters RoceHealthMonitor::scan_sysfs(const std::string& 
 
     while (const dirent* dev_ent = ::readdir(root_dir)) {
         if (std::strncmp(dev_ent->d_name, "hbl_", 4) != 0) continue;
-        const std::string ports_dir_path = root_path + "/" + dev_ent->d_name + "/ports";
+        const std::string dev_dir = root_path + "/" + dev_ent->d_name;
+        int mod_id = -1;
+        const bool has_mod = read_hbl_module_id(dev_dir, mod_id);
+        if (!scoped_modules.empty()) {
+            // Fail-closed on unmapped devices when partition scoping is requested so a
+            // healthy partition never silently inherits another partition's bad port.
+            if (!has_mod) {
+                ++out.unmapped_skipped;
+                continue;
+            }
+            if (!std::binary_search(scoped_modules.begin(), scoped_modules.end(), mod_id)) {
+                continue;
+            }
+        }
+        const std::string ports_dir_path = dev_dir + "/ports";
         DIR* ports_dir = ::opendir(ports_dir_path.c_str());
         if (!ports_dir) continue;
 
-        bool dev_had_port = false;
+        uint32_t dev_ports = 0;
         while (const dirent* port_ent = ::readdir(ports_dir)) {
             if (port_ent->d_name[0] == '.') continue;
             const std::string hc_dir = ports_dir_path + "/" + port_ent->d_name + "/hw_counters";
@@ -137,16 +194,43 @@ RoceHealthMonitor::RawCounters RoceHealthMonitor::scan_sysfs(const std::string& 
             const bool has_tog = read_sysfs_u64(hc_dir + "/pcs_link_toggles", tog);
             if (!has_unc && !has_cor && !has_tog) continue;
 
-            dev_had_port = true;
+            ++dev_ports;
             ++out.ports;
             if (has_unc) out.uncorrectable += unc;
             if (has_cor) out.corrected += cor;
             if (has_tog) out.link_toggles += tog;
+            try {
+                PortCounters pc;
+                pc.device = dev_ent->d_name;
+                pc.port = port_ent->d_name;
+                pc.id = pc.device + ":p" + pc.port;
+                pc.module_id = has_mod ? mod_id : -1;
+                pc.uncorrectable = has_unc ? unc : 0;
+                pc.corrected = has_cor ? cor : 0;
+                pc.link_toggles = has_tog ? tog : 0;
+                out.port_list.push_back(std::move(pc));
+            } catch (...) {
+            }
         }
         ::closedir(ports_dir);
-        if (dev_had_port) ++out.devices;
+        if (dev_ports > 0u) {
+            ++out.devices;
+            try {
+                RoceDeviceInfo info;
+                info.name = dev_ent->d_name;
+                info.bdf = resolve_device_bdf(dev_dir + "/device");
+                info.module_id = has_mod ? mod_id : -1;
+                info.ports_scanned = dev_ports;
+                out.device_list.push_back(std::move(info));
+            } catch (...) {
+            }
+        }
     }
     ::closedir(root_dir);
+    std::sort(out.device_list.begin(), out.device_list.end(),
+              [](const RoceDeviceInfo& a, const RoceDeviceInfo& b) { return a.name < b.name; });
+    std::sort(out.port_list.begin(), out.port_list.end(),
+              [](const PortCounters& a, const PortCounters& b) { return a.id < b.id; });
     out.available = (out.ports > 0);
     return out;
 }
@@ -155,9 +239,16 @@ void RoceHealthMonitor::apply_scan_locked(const RawCounters& raw, uint64_t unix_
     cached_.available = raw.available;
     cached_.devices_scanned = raw.devices;
     cached_.ports_scanned = raw.ports;
+    cached_.unmapped_devices_skipped = raw.unmapped_skipped;
+    try {
+        cached_.scoped_modules = scoped_modules_;
+        cached_.devices = raw.device_list;
+    } catch (...) {
+    }
     cached_.last_refresh_unix_ms = unix_ms;
     if (!raw.available) {
         cached_.degraded = false;
+        try { cached_.port_deltas.clear(); } catch (...) {}
         cached_.current_uncorrectable = 0;
         cached_.uncorrectable_delta = 0;
         cached_.current_corrected = 0;
@@ -171,6 +262,39 @@ void RoceHealthMonitor::apply_scan_locked(const RawCounters& raw, uint64_t unix_
         cached_.baseline_uncorrectable = raw.uncorrectable;
         cached_.baseline_corrected = raw.corrected;
         cached_.baseline_link_toggles = raw.link_toggles;
+        try { baseline_ports_ = raw.port_list; } catch (...) {}
+    }
+    try {
+        constexpr size_t kMaxPortDeltas = 32u;
+        std::vector<RocePortDelta> deltas;
+        for (const auto& cur : raw.port_list) {
+            const auto it = std::lower_bound(
+                baseline_ports_.begin(), baseline_ports_.end(), cur.id,
+                [](const PortCounters& bp, const std::string& id) { return bp.id < id; });
+            const bool found = (it != baseline_ports_.end() && it->id == cur.id);
+            const uint64_t unc_d = found ? monotonic_delta(cur.uncorrectable, it->uncorrectable) : cur.uncorrectable;
+            const uint64_t cor_d = found ? monotonic_delta(cur.corrected, it->corrected) : cur.corrected;
+            const uint64_t tog_d = found ? monotonic_delta(cur.link_toggles, it->link_toggles) : cur.link_toggles;
+            if (unc_d > 0 || tog_d > 0) {
+                RocePortDelta pd;
+                pd.id = cur.id;
+                pd.device = cur.device;
+                pd.module_id = cur.module_id;
+                pd.port = cur.port;
+                pd.uncorrectable_delta = unc_d;
+                pd.corrected_delta = cor_d;
+                pd.link_toggles_delta = tog_d;
+                deltas.push_back(std::move(pd));
+            }
+        }
+        std::sort(deltas.begin(), deltas.end(), [](const RocePortDelta& a, const RocePortDelta& b) {
+            if (a.uncorrectable_delta != b.uncorrectable_delta) return a.uncorrectable_delta > b.uncorrectable_delta;
+            if (a.link_toggles_delta != b.link_toggles_delta) return a.link_toggles_delta > b.link_toggles_delta;
+            return a.id < b.id;
+        });
+        if (deltas.size() > kMaxPortDeltas) deltas.resize(kMaxPortDeltas);
+        cached_.port_deltas = std::move(deltas);
+    } catch (...) {
     }
     cached_.current_uncorrectable = raw.uncorrectable;
     cached_.current_corrected = raw.corrected;
@@ -183,7 +307,7 @@ void RoceHealthMonitor::apply_scan_locked(const RawCounters& raw, uint64_t unix_
 
 RoceHealthSnapshot RoceHealthMonitor::refresh_now() {
     std::lock_guard<std::mutex> scan_lk(scan_mu_);
-    const RawCounters raw = scan_sysfs(sysfs_root_);
+    const RawCounters raw = scan_sysfs(sysfs_root_, scoped_modules_);
     const uint64_t ts = now_unix_ms();
     const auto now_tp = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> st_lk(state_mu_);
@@ -210,7 +334,7 @@ RoceHealthSnapshot RoceHealthMonitor::snapshot() const {
 
     std::unique_lock<std::mutex> scan_lk(scan_mu_, std::try_to_lock);
     if (!scan_lk.owns_lock()) return snap;  // non-blocking when another caller is already scanning
-    const RawCounters raw = scan_sysfs(sysfs_root_);
+    const RawCounters raw = scan_sysfs(sysfs_root_, scoped_modules_);
     const uint64_t ts = now_unix_ms();
     std::lock_guard<std::mutex> st_lk(state_mu_);
     apply_scan_locked(raw, ts);

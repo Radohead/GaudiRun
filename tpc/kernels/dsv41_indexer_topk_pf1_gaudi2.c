@@ -130,6 +130,7 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
     const int rev_mode = ((cand_mode & 0x800) != 0);
     const int rev_first = ((cand_mode & 0x1000) != 0);
     const int vpu_radix = ((cand_mode & 0x2000) != 0);
+    const int zero_surv_en = ((cand_mode & 0x8000) == 0);
     const int is_first_seg = stream_mode && (rev_mode ? rev_first : (((cand_mode >> 16) & 0xff) == 0));
     const int seg_idx = stream_mode ? ((cand_mode >> 16) & 0xff) : 0;
     const int k_seg = seg_idx << 16;
@@ -141,17 +142,15 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
 
         int5 mc = {32, t, 0, 0, 0};
         const int mode = s_i32_ld_g((__global__ int*)gen_addr(mc, meta_buf));
-        if (mode == 4) {
-            if (stream_mode) {
-                if (is_first_seg) {
-                    for (int j_base = 0; j_base < topk; j_base += 64) {
-                        int5 oc = {j_base, t, 0, 0, 0};
-                        v_f32_st_tnsr(oc, stream_topk_val, (float64)(-1.0e30f));
-                        v_i32_st_tnsr(oc, c_idxs, (int64)(-1));
-                    }
-                    int5 trc = {21, t, 0, 0, 0};
-                    v_f32_st_tnsr_partial(trc, cand_cnt, (float64)(-1.0e30f), 0, 0);
+        if (mode == 4 || mode == 7) {
+            if (mode == 4 && stream_mode && is_first_seg) {
+                for (int j_base = 0; j_base < topk; j_base += 64) {
+                    int5 oc = {j_base, t, 0, 0, 0};
+                    v_f32_st_tnsr(oc, stream_topk_val, (float64)(-1.0e30f));
+                    v_i32_st_tnsr(oc, c_idxs, (int64)(-1));
                 }
+                int5 trc = {21, t, 0, 0, 0};
+                v_f32_st_tnsr_partial(trc, cand_cnt, (float64)(-1.0e30f), 0, 0);
             }
             int5 nswc = {23, t, 0, 0, 0};
             v_i32_st_tnsr_partial(nswc, cand_cnt, (int64)0, 0, 0);
@@ -356,6 +355,13 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
             }
             int5 cc0 = {0, t, 0, 0, 0};
             v_i32_st_tnsr_partial(cc0, cand_cnt, (int64)out_b, 0, 0);
+        }
+
+        // Lossless Zero-Survivor early exit with L20 cand_blocks already updated above (mode == 8).
+        if (mode == 8) {
+            int5 nswc = {23, t, 0, 0, 0};
+            v_i32_st_tnsr_partial(nswc, cand_cnt, (int64)0, 0, 0);
+            continue;
         }
 
         // 2. Top-512 Direct Emit (!stream_mode OR is_first_seg)
@@ -1010,9 +1016,10 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                     }
                 }
                 uint64 thr_b = (uint64)0u;
+                const int bit_end = (bp > 0) ? -1 : 0;
 #pragma loop_unroll(1)
-                for (int bit = 7; bit >= 0; --bit) {
-                    const uint64 trial = thr_b | (uint64)(1u << bit);
+                for (int bit = 7; bit >= bit_end; --bit) {
+                    const uint64 trial = (bit >= 0) ? (thr_b | (uint64)(1u << bit)) : ((thr_b + 1u) & 255u);
                     const ushort128 t16 = convert_uint128_to_ushort128((uint128){trial, trial}, SW_LINEAR);
                     const uchar256  t8  = convert_ushort256_to_uchar256((ushort256){t16, t16}, SW_LINEAR);
                     uchar256 c0 = v_u8_add_vb((uchar256)0, (unsigned char)1, 0, (uchar256)0, v_u8_cmp_geq_b(ru_b_vlm[0], t8), 0);
@@ -1028,53 +1035,48 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                     const ushort128_pair_t w1 = v_convert_u8_to_u16_all_b(c1);
                     const short128 sum16 = *((const short128*)&w0.v1) + *((const short128*)&w0.v2) +
                                            *((const short128*)&w1.v1) + *((const short128*)&w1.v2);
-                    const int64 cnt_i = g2m_sum128_i16(sum16) + gt_used;
-                    thr_b = v_u32_mov_vb(trial, 0, thr_b, v_i32_cmp_geq_b(cnt_i, topk), 0);
-                }
-                if (bp > 0) {
-                    const ushort128 b16 = convert_uint128_to_ushort128((uint128){thr_b, thr_b}, SW_LINEAR);
-                    const uchar256  b8  = convert_ushort256_to_uchar256((ushort256){b16, b16}, SW_LINEAR);
-                    uchar256 g0 = v_u8_add_vb((uchar256)0, (unsigned char)1, 0, (uchar256)0, v_u8_cmp_grt_b(ru_b_vlm[0], b8), 0);
-                    uchar256 g1 = v_u8_add_vb((uchar256)0, (unsigned char)1, 0, (uchar256)0, v_u8_cmp_grt_b(ru_b_vlm[1], b8), 0);
-                    int ti = 0;
-#pragma loop_unroll(1)
-                    for (; ti + 2 <= w_idx; ti += 2) {
-                        g0 = v_u8_add_vb(g0, (unsigned char)1, 0, g0, v_u8_cmp_grt_b(b_vlm[ti + 0], b8), 0);
-                        g1 = v_u8_add_vb(g1, (unsigned char)1, 0, g1, v_u8_cmp_grt_b(b_vlm[ti + 1], b8), 0);
+                    const int64 sum_cur = g2m_sum128_i16(sum16);
+                    if (bit >= 0) {
+                        thr_b = v_u32_mov_vb(trial, 0, thr_b, v_i32_cmp_geq_b(sum_cur + gt_used, topk), 0);
+                    } else {
+                        gt_used = gt_used + v_i32_sel_less_i32_b((int64)thr_b, 255, sum_cur, (int64)0);
                     }
-                    if (ti < w_idx) g0 = v_u8_add_vb(g0, (unsigned char)1, 0, g0, v_u8_cmp_grt_b(b_vlm[ti], b8), 0);
-                    const ushort128_pair_t gw0 = v_convert_u8_to_u16_all_b(g0);
-                    const ushort128_pair_t gw1 = v_convert_u8_to_u16_all_b(g1);
-                    const short128 gsum16 = *((const short128*)&gw0.v1) + *((const short128*)&gw0.v2) +
-                                            *((const short128*)&gw1.v1) + *((const short128*)&gw1.v2);
-                    gt_used = gt_used + g2m_sum128_i16(gsum16);
                 }
                 thr_u = thr_u | (thr_b << sh);
             }
         }
 
-        // SINGLE deduplicated R_gt[0..15] / R_eq[16..31] pack into mvec_u!
+        // SINGLE deduplicated R_gt[0..15]/R_eq[16..31] (+ small-S S_gt[32..47]/S_eq[48..63] when emit_kind==0) pack!
         uint64 mvec_u = (uint64)0u;
         int64 gt_acc = (int64)0;
+        int64 r_keep_acc = (int64)0;
+        const int n_rs = (emit_kind == 0) ? 2 : 1;
 #pragma loop_unroll(1)
-        for (int v = 0; v < 8; ++v) {
-            const uint64 kv = vlm_ru[v];
-            const bool64 live = v_u32_cmp_grt_b(kv, (uint64)0u);
-            const bool64 gp = live & v_u32_cmp_grt_b(kv, thr_u);
-            const bool64 ep = live & v_u32_cmp_eq_b(kv, thr_u);
-            gt_acc = v_i32_add_vb(gt_acc, 1, 0, gt_acc, gp, 0);
-            const uint64 bg = v_u32_mov_vb(bit32_u, 0, (uint64)0u, gp, 0);
-            const uint64 be = v_u32_mov_vb(bit32_u, 0, (uint64)0u, ep, 0);
-            const int64 mg = g2m_or32_pair_i32(*((const int64*)&bg));
-            const int64 me = g2m_or32_pair_i32(*((const int64*)&be));
-            const uint64 wg0 = as_uint64(v_i32_mov_dual_group_all_b(mg, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0));
-            const uint64 wg1 = as_uint64(v_i32_mov_dual_group_all_b(mg, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0));
-            const uint64 we0 = as_uint64(v_i32_mov_dual_group_all_b(me, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0));
-            const uint64 we1 = as_uint64(v_i32_mov_dual_group_all_b(me, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0));
-            mvec_u = v_u32_sel_eq_i32_b(lane_id, (v << 1) + 0,      wg0, mvec_u);
-            mvec_u = v_u32_sel_eq_i32_b(lane_id, (v << 1) + 1,      wg1, mvec_u);
-            mvec_u = v_u32_sel_eq_i32_b(lane_id, 16 + (v << 1) + 0, we0, mvec_u);
-            mvec_u = v_u32_sel_eq_i32_b(lane_id, 16 + (v << 1) + 1, we1, mvec_u);
+        for (int rs = 0; rs < n_rs; ++rs) {
+            const int nv_rs = (rs == 0) ? 8 : n_sv_small;
+            const int g_base = (rs == 0) ? 0 : 32;
+            const int e_base = (rs == 0) ? 16 : 48;
+#pragma loop_unroll(1)
+            for (int v = 0; v < nv_rs; ++v) {
+                const uint64 kv = (rs == 0) ? vlm_ru[v] : u32_vlm[v];
+                const bool64 live = v_u32_cmp_grt_b(kv, (uint64)0u);
+                const bool64 gp = live & v_u32_cmp_grt_b(kv, thr_u);
+                const bool64 ep = live & v_u32_cmp_eq_b(kv, thr_u);
+                gt_acc = v_i32_add_vb(gt_acc, 1, 0, gt_acc, gp, 0);
+                if (rs == 0) r_keep_acc = v_i32_add_vb(r_keep_acc, 1, 0, r_keep_acc, gp | ep, 0);
+                const uint64 bg = v_u32_mov_vb(bit32_u, 0, (uint64)0u, gp, 0);
+                const uint64 be = v_u32_mov_vb(bit32_u, 0, (uint64)0u, ep, 0);
+                const int64 mg = g2m_or32_pair_i32(*((const int64*)&bg));
+                const int64 me = g2m_or32_pair_i32(*((const int64*)&be));
+                const uint64 wg0 = as_uint64(v_i32_mov_dual_group_all_b(mg, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0));
+                const uint64 wg1 = as_uint64(v_i32_mov_dual_group_all_b(mg, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0));
+                const uint64 we0 = as_uint64(v_i32_mov_dual_group_all_b(me, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0));
+                const uint64 we1 = as_uint64(v_i32_mov_dual_group_all_b(me, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0));
+                mvec_u = v_u32_sel_eq_i32_b(lane_id, g_base + (v << 1) + 0, wg0, mvec_u);
+                mvec_u = v_u32_sel_eq_i32_b(lane_id, g_base + (v << 1) + 1, wg1, mvec_u);
+                mvec_u = v_u32_sel_eq_i32_b(lane_id, e_base + (v << 1) + 0, we0, mvec_u);
+                mvec_u = v_u32_sel_eq_i32_b(lane_id, e_base + (v << 1) + 1, we1, mvec_u);
+            }
         }
 
         // Pack S bitmaps into mvec_u[32..63] (+ bm_buf) according to emit_kind!
@@ -1236,40 +1238,33 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
             }
             n_sw_out = -2;
         } else {
-            // small S (<=512): S_gt[32..47], S_eq[48..63] in mvec_u!
-#pragma loop_unroll(1)
-            for (int v = 0; v < n_sv_small; ++v) {
-                const uint64 kv = u32_vlm[v];
-                const bool64 live = v_u32_cmp_grt_b(kv, (uint64)0u);
-                const bool64 gp = live & v_u32_cmp_grt_b(kv, thr_u);
-                const bool64 ep = live & v_u32_cmp_eq_b(kv, thr_u);
-                gt_acc = v_i32_add_vb(gt_acc, 1, 0, gt_acc, gp, 0);
-                const uint64 bg = v_u32_mov_vb(bit32_u, 0, (uint64)0u, gp, 0);
-                const uint64 be = v_u32_mov_vb(bit32_u, 0, (uint64)0u, ep, 0);
-                const int64 mg = g2m_or32_pair_i32(*((const int64*)&bg));
-                const int64 me = g2m_or32_pair_i32(*((const int64*)&be));
-                const uint64 wg0 = as_uint64(v_i32_mov_dual_group_all_b(mg, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0));
-                const uint64 wg1 = as_uint64(v_i32_mov_dual_group_all_b(mg, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0));
-                const uint64 we0 = as_uint64(v_i32_mov_dual_group_all_b(me, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0));
-                const uint64 we1 = as_uint64(v_i32_mov_dual_group_all_b(me, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0));
-                mvec_u = v_u32_sel_eq_i32_b(lane_id, 32 + (v << 1) + 0, wg0, mvec_u);
-                mvec_u = v_u32_sel_eq_i32_b(lane_id, 32 + (v << 1) + 1, wg1, mvec_u);
-                mvec_u = v_u32_sel_eq_i32_b(lane_id, 48 + (v << 1) + 0, we0, mvec_u);
-                mvec_u = v_u32_sel_eq_i32_b(lane_id, 48 + (v << 1) + 1, we1, mvec_u);
-            }
+            // small S (<=512) already packed into mvec_u[32..63] during the unified R+S pass above!
             n_sw_out = n_sv_small << 1;
         }
 
-        // SINGLE deduplicated meta_buf + cand_cnt[21..23] handoff to pf2!
+        // SINGLE deduplicated meta_buf + cand_cnt[21..23] handoff to pf2, with universal lossless Zero-Survivor gate!
         int5 m0c = {0, t, 0, 0, 0};
         v_i32_st_tnsr(m0c, meta_buf, *((const int64*)&mvec_u));
 
         const int64 gt_tot_v = g2m_sum64_i32(gt_acc);
+        int64 n_sw_v = (int64)n_sw_out;
+        if (zero_surv_en) {
+            const int64 s_dups = v_i32_mov_dual_group_all_b(*((const int64*)&mvec_u), 0xffffffff, 2, 2, 3, 3, MkWrA(3, 3, 3, 3), 0);
+            const int64 s_or = g2m_or32_pair_i32(s_dups);
+            const int64 s_gt_or = v_i32_mov_dual_group_all_b(s_or, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+            const int64 s_eq_or = v_i32_mov_dual_group_all_b(s_or, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0);
+            const int64 no_gt = v_i32_sel_eq_i32_b(s_gt_or, (int64)0, (int64)1, (int64)0);
+            const int64 no_eq = v_i32_sel_eq_i32_b(s_eq_or, (int64)0, (int64)1, (int64)0);
+            const int64 r_full = v_i32_sel_geq_i32_b(g2m_sum64_i32(r_keep_acc), (int64)topk, (int64)1, (int64)0);
+            const int64 gt_full = v_i32_sel_geq_i32_b(gt_tot_v, (int64)topk, (int64)1, (int64)0);
+            const int64 ok_cond = rev_mode ? ((no_eq & r_full) | gt_full) : r_full;
+            n_sw_v = v_i32_sel_neq_i32_b(no_gt & ok_cond, (int64)0, (int64)0, n_sw_v);
+        }
         const float64 thr_f = ord_u32_to_f32_v(thr_u);
         int64 tc = (int64)0;
         tc = v_i32_sel_eq_i32_b(lane_id, 0, as_int64(thr_f), tc);
         tc = v_i32_sel_eq_i32_b(lane_id, 1, gt_tot_v, tc);
-        tc = v_i32_sel_eq_i32_b(lane_id, 2, (int64)n_sw_out, tc);
+        tc = v_i32_sel_eq_i32_b(lane_id, 2, n_sw_v, tc);
         int5 trc = {21, t, 0, 0, 0};
         v_i32_st_tnsr_partial(trc, cand_cnt, tc, 2, 0);
     }

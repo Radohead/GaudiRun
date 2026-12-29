@@ -71,8 +71,22 @@ PREFLIGHT_ENV_OUT = "/tmp/g2m_pareto_preflight_env.json"
 
 NUMA_WRAP: tuple[str, ...] = ("numactl", "--physcpubind=0-31", "--localalloc")
 
-CODE_POOL_SOFT_MIB = 65.0
-CODE_POOL_HARD_MIB = 75.0
+def _load_topology_caps(repo_root: pathlib.Path) -> dict[str, Any]:
+    caps_path = repo_root / "docs" / "perf_atlas" / "topology_caps.json"
+    if caps_path.is_file():
+        try:
+            data = json.loads(caps_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("topologies"), dict):
+                return data["topologies"]
+        except Exception:
+            pass
+    return {}
+
+
+_TOPOLOGY_CAPS = _load_topology_caps(pathlib.Path(__file__).resolve().parent.parent)
+_TRACK_C_CAPS = _TOPOLOGY_CAPS.get("track_c_4c", {})
+CODE_POOL_SOFT_MIB = float(_TRACK_C_CAPS.get("code_pool_soft_mib", 65.0))
+CODE_POOL_HARD_MIB = float(_TRACK_C_CAPS.get("code_pool_hard_mib", 75.0))
 M5_RULER_DECODE_TF_DLP_MAX = 0.025
 M5_RULER_DECODE_TF_OFF_PCT_MAX = 2.5
 M5_RULER_LONG_TF_DLP_MAX = 0.045
@@ -87,6 +101,7 @@ SERVER_STARTUP_TIMEOUT_DSV41_S = 900.0
 L0_TEST_BINARIES: tuple[str, ...] = (
     "test_sram_layout",
     "test_safety_guards",
+    "test_prompt_lookup",
     "test_guided_decoding",
     "test_runtime_serving_isolation",
     "test_mistral5_prefix_cache",
@@ -108,7 +123,8 @@ REQUIRED_TOOLS: tuple[str, ...] = (
     "tools/preflight_env_check.py",
     "tools/check_direct_kernels.sh",
     "tools/check_tpc_abi.py",
-    "tools/check_phase4a_static_guards.py",
+    "tools/check_static_guards.py",
+    "tools/check_sram_code_pool_guard.py",
     "tools/check_layer_isolation.py",
     "tools/check_oss_hygiene.py",
     "tools/eval_mistral5_ppl_logprob.py",
@@ -818,15 +834,24 @@ def _empty_trace_metrics() -> dict[str, Any]:
         "ops_union_ms": {f: 0.0 for f in OP_FAMILIES},
         "ops_sum_ms": {f: 0.0 for f in OP_FAMILIES},
         "ops_cnt": {f: 0 for f in OP_FAMILIES},
+        "has_core_metrics": False,
+        "tpc_avg_cores": None,
+        "mme_avg_cores": None,
+        "ops_alone_ms": {f: 0.0 for f in OP_FAMILIES},
+        "ops_avg_cores": {f: None for f in OP_FAMILIES},
+        "gap_stats": {"count": 0, "mean_us": 0.0, "max_us": 0.0, "p95_us": 0.0},
     }
 
 
 def parse_tick_csv_text(text: str) -> dict[str, Any]:
     reader = csv.DictReader(text.splitlines())
+    fieldnames = [(h or "").strip() for h in (reader.fieldnames or [])]
+    has_core_columns = "sum_core_us" in fieldnames or "avg_cores" in fieldnames
     events: list[dict[str, Any]] = []
-    for row in reader:
-        if row is None:
+    for raw_row in reader:
+        if raw_row is None:
             continue
+        row = {k.strip(): v for k, v in raw_row.items() if k is not None}
 
         def inum(key: str, default: int = 0) -> int:
             try:
@@ -839,6 +864,17 @@ def parse_tick_csv_text(text: str) -> dict[str, Any]:
                 return float(row.get(key) or default)
             except (TypeError, ValueError):
                 return default
+
+        def fnum_opt(key: str) -> float | None:
+            raw = row.get(key)
+            cell = "" if raw is None else str(raw).strip()
+            if not cell:
+                return None
+            try:
+                value = float(cell)
+            except (TypeError, ValueError):
+                return None
+            return value if math.isfinite(value) else None
 
         events.append(
             {
@@ -853,6 +889,9 @@ def parse_tick_csv_text(text: str) -> dict[str, Any]:
                 "has_end": inum("has_end") != 0,
                 "t_start_min": inum("t_start_min") & 0xFFFFFFFF,
                 "t_end_max": inum("t_end_max") & 0xFFFFFFFF,
+                "dur_us": fnum("dur_us"),
+                "sum_core_us": fnum_opt("sum_core_us"),
+                "avg_cores": fnum_opt("avg_cores"),
             }
         )
 
@@ -879,6 +918,7 @@ def parse_tick_csv_text(text: str) -> dict[str, Any]:
 
     fam_cache: dict[tuple[str, str], frozenset[str]] = {}
     ivs_by_fam: dict[str, list[tuple[float, float]]] = {f: [] for f in OP_FAMILIES}
+    events_by_fam: dict[str, list[dict[str, Any]]] = {f: [] for f in OP_FAMILIES}
     ops_sum_us: dict[str, float] = {f: 0.0 for f in OP_FAMILIES}
     ops_cnt: dict[str, int] = {f: 0 for f in OP_FAMILIES}
     all_ivs: list[tuple[float, float]] = []
@@ -893,6 +933,14 @@ def parse_tick_csv_text(text: str) -> dict[str, Any]:
         e["_s"] = s
         e["_e"] = t
         dur = max(0.0, t - s)
+        core_us = e["sum_core_us"]
+        if core_us is None:
+            avg_cores = e["avg_cores"]
+            if avg_cores is not None:
+                row_dur = e["dur_us"] if e["dur_us"] > 0.0 else dur
+                if row_dur > 0.0:
+                    core_us = avg_cores * row_dur
+        e["_core_us"] = core_us
         if t > max_end_us:
             max_end_us = t
         all_ivs.append((s, t))
@@ -906,8 +954,10 @@ def parse_tick_csv_text(text: str) -> dict[str, Any]:
         if fams is None:
             fams = _family_flags(e["op_name"], e["plan_tag"])
             fam_cache[cache_key] = fams
+        e["_fams"] = fams
         for f in fams:
             ivs_by_fam[f].append((s, t))
+            events_by_fam[f].append(e)
             ops_sum_us[f] += dur
             ops_cnt[f] += 1
 
@@ -939,6 +989,100 @@ def parse_tick_csv_text(text: str) -> dict[str, Any]:
             elif t > cur_end:
                 cur_end = t
 
+    # --- alone time per op family (yage activity.py semantics) ---
+    def _has_valid_core(ev: dict[str, Any]) -> bool:
+        return (
+            bool(ev["has_end"])
+            and ev["_e"] > ev["_s"]
+            and ev["_core_us"] is not None
+            and ev["_core_us"] > 0.0
+        )
+
+    active_union_us = _union_us(list(all_ivs))
+    mme_union_us = _union_us(mme_ivs)
+    tpc_union_us = _union_us(tpc_ivs)
+    ops_alone_ms: dict[str, float] = {}
+    for f in OP_FAMILIES:
+        fam_evs = [e for e in events_by_fam[f] if e["_e"] > e["_s"]]
+        if not fam_evs:
+            ops_alone_ms[f] = 0.0
+            continue
+        fam_ivs = [(e["_s"], e["_e"]) for e in fam_evs]
+        fam_has_mme = any(e["is_mme"] for e in fam_evs)
+        fam_has_tpc = any(not e["is_mme"] for e in fam_evs)
+        if fam_has_tpc and not fam_has_mme:
+            alone_us = max(0.0, _union_us(fam_ivs + mme_ivs) - mme_union_us)
+        elif fam_has_mme and not fam_has_tpc:
+            alone_us = max(0.0, _union_us(fam_ivs + tpc_ivs) - tpc_union_us)
+        else:
+            other_ivs = [(e["_s"], e["_e"]) for e in events if f not in e["_fams"]]
+            alone_us = max(0.0, active_union_us - _union_us(other_ivs))
+        ops_alone_ms[f] = round(alone_us / 1000.0, 3)
+
+    # --- core accounting (sum_core_us / avg_cores; None when columns absent) ---
+    tpc_avg_cores: float | None = None
+    mme_avg_cores: float | None = None
+    ops_avg_cores: dict[str, float | None] = {f: None for f in OP_FAMILIES}
+    if has_core_columns:
+        tpc_core_sum = 0.0
+        tpc_core_ivs: list[tuple[float, float]] = []
+        mme_core_sum = 0.0
+        mme_core_ivs: list[tuple[float, float]] = []
+        for e in events:
+            if not _has_valid_core(e):
+                continue
+            core_us = float(e["_core_us"])
+            if e["is_mme"]:
+                mme_core_sum += core_us
+                mme_core_ivs.append((e["_s"], e["_e"]))
+            else:
+                tpc_core_sum += core_us
+                tpc_core_ivs.append((e["_s"], e["_e"]))
+        tpc_core_union = _union_us(tpc_core_ivs)
+        if tpc_core_union > 0.0:
+            tpc_avg_cores = round(tpc_core_sum / tpc_core_union, 3)
+        mme_core_union = _union_us(mme_core_ivs)
+        if mme_core_union > 0.0:
+            mme_avg_cores = round(mme_core_sum / mme_core_union, 3)
+        for f in OP_FAMILIES:
+            # Mixed-engine families account every valid row: TPC rows are preferred,
+            # and MME rows of the same family still contribute when both engines feed it.
+            pool = [e for e in events_by_fam[f] if _has_valid_core(e)]
+            if not pool:
+                continue
+            c_sum = sum(float(e["_core_us"]) for e in pool)
+            c_union = _union_us([(e["_s"], e["_e"]) for e in pool])
+            if c_union > 0.0:
+                ops_avg_cores[f] = round(c_sum / c_union, 3)
+
+    # --- gap distribution over merged busy intervals (nearest-rank p95) ---
+    busy_ivs = sorted((s, t) for (s, t) in all_ivs if t > s)
+    gap_list: list[float] = []
+    if busy_ivs:
+        cur_end = busy_ivs[0][1]
+        for s, t in busy_ivs[1:]:
+            if s > cur_end:
+                gap_list.append(s - cur_end)
+                cur_end = t
+            elif t > cur_end:
+                cur_end = t
+    gap_count = len(gap_list)
+    if gap_count:
+        sorted_gaps = sorted(gap_list)
+        gap_mean_us = round(sum(gap_list) / gap_count, 3)
+        gap_max_us = round(sorted_gaps[-1], 3)
+        gap_p95_us = round(sorted_gaps[min(gap_count - 1, math.ceil(0.95 * gap_count) - 1)], 3)
+    else:
+        gap_mean_us = 0.0
+        gap_max_us = 0.0
+        gap_p95_us = 0.0
+    gap_stats = {
+        "count": gap_count,
+        "mean_us": gap_mean_us,
+        "max_us": gap_max_us,
+        "p95_us": gap_p95_us,
+    }
+
     return {
         "events": len(events),
         "host_ms": round(host_ms, 3),
@@ -954,6 +1098,12 @@ def parse_tick_csv_text(text: str) -> dict[str, Any]:
         "ops_union_ms": {f: round(_union_us(ivs_by_fam[f]) / 1000.0, 3) for f in OP_FAMILIES},
         "ops_sum_ms": {f: round(ops_sum_us[f] / 1000.0, 3) for f in OP_FAMILIES},
         "ops_cnt": {f: int(ops_cnt[f]) for f in OP_FAMILIES},
+        "has_core_metrics": bool(has_core_columns),
+        "tpc_avg_cores": tpc_avg_cores,
+        "mme_avg_cores": mme_avg_cores,
+        "ops_alone_ms": ops_alone_ms,
+        "ops_avg_cores": ops_avg_cores,
+        "gap_stats": gap_stats,
     }
 
 
@@ -1494,7 +1644,7 @@ def cmd_l0(args: argparse.Namespace) -> int:
         [bash_exe or "bash", "tools/check_direct_kernels.sh", str(build_dir / "tpc")]
     )
     tpc_abi_cmd = silicon_prefix([py_exe(), "tools/check_tpc_abi.py"])
-    static_guard_cmd = silicon_prefix([py_exe(), "tools/check_phase4a_static_guards.py"])
+    static_guard_cmd = silicon_prefix([py_exe(), "tools/check_static_guards.py"])
     layer_iso_cmd = silicon_prefix(
         [py_exe(), "tools/check_layer_isolation.py", "--build-dir", str(build_dir)]
     )
@@ -1691,18 +1841,18 @@ def cmd_l0(args: argparse.Namespace) -> int:
         static_guard_cmd,
         env=env,
         cwd=REPO_ROOT,
-        log_path=work_dir / "check_phase4a_static_guards.log",
+        log_path=work_dir / "check_static_guards.log",
         echo=False,
     )
     status = "pass" if sres["rc"] == 0 else "fail"
-    report["checks"]["check_phase4a_static_guards"] = {
+    report["checks"]["check_static_guards"] = {
         "status": status,
         "rc": sres["rc"],
         "seconds": sres["seconds"],
-        "log": str(work_dir / "check_phase4a_static_guards.log"),
+        "log": str(work_dir / "check_static_guards.log"),
         "error": sres.get("error"),
     }
-    print(f"[l0] (e) check_phase4a_static_guards {status.upper()} rc={sres['rc']}", flush=True)
+    print(f"[l0] (e) check_static_guards {status.upper()} rc={sres['rc']}", flush=True)
 
     # (f) Archive-level layer isolation.
     print(f"[l0] (f) $ {format_cmd(layer_iso_cmd)}", flush=True)
@@ -4039,7 +4189,7 @@ def dry_run_all(args: argparse.Namespace) -> int:
         f"  (c) $ {format_cmd(silicon_prefix([shutil.which('bash') or 'bash', 'tools/check_direct_kernels.sh', str(build_dir / 'tpc')]))}"
     )
     print(f"  (d) $ {format_cmd(silicon_prefix([py_exe(), 'tools/check_tpc_abi.py']))}")
-    print(f"  (e) $ {format_cmd(silicon_prefix([py_exe(), 'tools/check_phase4a_static_guards.py']))}")
+    print(f"  (e) $ {format_cmd(silicon_prefix([py_exe(), 'tools/check_static_guards.py']))}")
     print(
         f"  (f) $ {format_cmd(silicon_prefix([py_exe(), 'tools/check_layer_isolation.py', '--build-dir', str(build_dir)]))}"
     )

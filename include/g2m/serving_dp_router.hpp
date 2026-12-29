@@ -5,6 +5,8 @@
 #include "g2m/guided_decoding.hpp"
 #include "g2m/serving_engine.hpp"
 #include "g2m/serving_frontend.hpp"
+#include "g2m/serving_slowpath_alerts.hpp"
+#include "g2m/telemetry.hpp"
 #include "g2m/vision_encoder.hpp"
 
 #include <atomic>
@@ -32,6 +34,9 @@ struct alignas(64) DpReplicaStats {
     std::atomic<uint32_t> error{0};
     std::atomic<int32_t> active_reqs{0};
     std::atomic<int32_t> pending_reqs{0};
+    std::atomic<int32_t> prefilling_reqs{0};
+    std::atomic<uint64_t> active_prefill_tokens_done{0};
+    std::atomic<uint64_t> active_prefill_tokens_total{0};
     std::atomic<uint64_t> total_reqs{0};
     std::atomic<uint64_t> gen_tokens{0};
     std::atomic<uint64_t> decode_steps{0};
@@ -63,6 +68,14 @@ struct alignas(64) DpReplicaStats {
     std::atomic<uint64_t> vis_hpu_encodes{0};
     std::atomic<uint64_t> vis_cache_hits{0};
     std::atomic<uint64_t> vis_cache_misses{0};
+    std::atomic<uint64_t> guided_steps_total{0};
+    std::atomic<uint64_t> guided_fast_accepts_total{0};
+    std::atomic<uint64_t> slot_release_errors{0};
+    std::atomic<uint32_t> slowpath_degraded{0};
+    std::atomic<uint32_t> slowpath_alert_mask{0};
+    std::atomic<uint32_t> roce_degraded{0};
+    std::atomic<uint64_t> roce_uncorrectable_delta{0};
+    std::atomic<uint64_t> roce_link_toggles_delta{0};
 };
 
 struct DpSharedBoard {
@@ -83,8 +96,8 @@ struct DpSubmitHdr {
     uint32_t flags = 0;  // bit0=ignore_eos, bit1=enable_thinking, bit2=parse_tools, bit3=parallel_tools, bit4=want_logprobs, bit5=guided_need_tok0
     float temperature = 0.0f;
     float top_p = 1.0f;
-    int32_t top_k = 0;
     float min_p = 0.0f;
+    int32_t top_k = 0;
     float repetition_penalty = 1.0f;
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;
@@ -106,10 +119,15 @@ struct DpTokenHdr {
     uint32_t n_plp = 0;
     uint8_t cache_source = 0;
     uint8_t prefill_stage_used = 0;
-    uint16_t pad_timing = 0;
+    uint16_t error_http_status = 0;  // >= 400: propagate hard error (e.g. 503 KV exhausted) to router
+    uint64_t queue_wait_us = 0;
     uint64_t restore_us = 0;
     uint64_t stage_upload_us = 0;
     uint64_t tail_prefill_us = 0;
+    uint64_t post_restore_gap_us = 0;
+    uint64_t dec_steps_seen = 0;
+    uint64_t dec_act_sum = 0;
+    uint64_t pf_stolen_us = 0;
 };
 
 bool dp_sock_write_all(int fd, const void* data, size_t bytes) noexcept;
@@ -128,6 +146,7 @@ void run_dp_replica_bridge(ServingEngine& engine,
 struct DpRouterConfig {
     FrontendConfig frontend{};
     std::string arch_name = "generic";
+    std::string comm_backend = "single";
     DpTopologyPlan topo{};
     int slots_per_replica = 8;
     int kv_cap = 2048;
@@ -137,6 +156,10 @@ struct DpRouterConfig {
     uint64_t vision_hidden_dim = 3072u;
     bool use_hpu_vision_rpc = false;
     std::string vision_primary_endpoint;
+    std::string roce_sysfs_dir;  // empty = disabled
+    std::vector<int> roce_modules;
+    uint64_t code_pool_soft_bytes = 0;
+    uint64_t code_pool_hard_bytes = 0;
 };
 
 // Model-agnostic multi-replica DP router with least-in-flight + 256-tok prefix-affinity routing,
@@ -164,8 +187,8 @@ public:
     bool is_prompt_logprobs_over_cap(size_t n_tokens) const override {
         return n_tokens > cfg_.prompt_logprobs_cap;
     }
-    bool validate_guided_spec(const std::string& wire_spec, std::string& err_msg) override;
-    bool submit_request(std::shared_ptr<FrontendRequest> req, std::string& err_msg, int& http_status) override;
+    [[nodiscard]] bool validate_guided_spec(const std::string& wire_spec, std::string& err_msg) override;
+    [[nodiscard]] bool submit_request(std::shared_ptr<FrontendRequest> req, std::string& err_msg, int& http_status) override;
     ModelsMetadata models_metadata() const override;
     void populate_health(ojson& j) const override;
     void append_prometheus_metrics(std::string& out) const override;
@@ -182,6 +205,9 @@ private:
 
     struct AggStats {
         uint64_t pending_reqs = 0;
+        uint64_t prefilling_reqs = 0;
+        uint64_t active_prefill_tokens_done = 0;
+        uint64_t active_prefill_tokens_total = 0;
         uint64_t gen_tokens = 0;
         uint64_t decode_steps = 0;
         bool spec_enabled = false;
@@ -212,9 +238,20 @@ private:
         uint64_t vis_hpu_encodes = 0;
         uint64_t vis_cache_hits = 0;
         uint64_t vis_cache_misses = 0;
+        uint64_t guided_steps_total = 0;
+        uint64_t guided_fast_accepts_total = 0;
+        uint64_t slot_release_errors = 0;
+        bool slowpath_degraded = false;
+        uint32_t slowpath_alert_mask = 0;
+        bool roce_degraded = false;
+        uint64_t roce_uncorrectable_delta = 0;
+        uint64_t roce_link_toggles_delta = 0;
     };
 
     AggStats aggregate() const noexcept;
+    RoceHealthSnapshot effective_roce_snapshot(const AggStats& a) const;
+    SlowPathAlertEval evaluate_router_slowpath(const AggStats& a,
+                                               const RoceHealthSnapshot& roce) const;
     bool rpc_hpu_vision(const std::vector<VisionImageReqSpec>& specs,
                         std::vector<VisionEncodedSpan>& out_spans,
                         std::string& err, int& out_http_status,
@@ -249,6 +286,8 @@ private:
 
     std::vector<std::thread> reader_threads_;
     std::thread cancel_thread_;
+    std::unique_ptr<RoceHealthMonitor> roce_monitor_;
+    CodePoolHysteresis code_pool_hyst_{};
 };
 
 }  // namespace g2m

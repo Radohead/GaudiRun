@@ -1,6 +1,6 @@
 // DSV4.1f Ultra-Fast 24-TPC Compact-KV Packer for Direct SRAM MME Attention!
-// Boost Wave 5E: 100% 128-wide BF16 Bit-Exact MXFP4 Unpack (0 F32 ops, 0 SW_LINEAR, 0 compiler VLM spills!)
-//   - 4-chunk lockstep zip hides 100% of Gaudi2's 4-cycle shuffle latency stalls.
+// Boost Wave 5E + Wave 4B: 100% 128-wide BF16 Bit-Exact MXFP4 Unpack (0 F32 ops, 0 compiler VLM spills, <56 KiB I-Cache!)
+//   - Unified sh_zip serves BOTH 32-scale broadcast and 4-chunk lockstep zip (eliminates sh_sc/ms_odd & halves scale decode ops).
 //   - 4-row upfront HBM gather with L0-cached cmp_kv & cmp_sc (preserves 8-key cmp_sc cachelines + cross-token reuse).
 //   - Supports mode == -2 ultra-fast 24-TPC vector i32 copy (c_idxs -> s_ci in SRAM) so pack_kv_f4 & softmax_split read c_idxs from SRAM!
 //
@@ -17,18 +17,14 @@
 #include "g2m_math_gaudi2.h"
 #include "dsv41_compact_kv_unpack_gaudi2.h"
 
-// 100% bit-exact 128-wide BF16 MXFP4 unpack + 4-chunk lockstep zip + SRAM store (0 F32 ops, 0 spills!).
+// 100% bit-exact 128-wide BF16 MXFP4 unpack + unified sh_zip scale broadcast & 4-chunk lockstep zip + SRAM store (0 F32 ops, 0 spills!).
 #define UNPACK_F4_BF16_STORE(PK, SC, J_OUT, G_OUT) do { \
-    const ushort128_pair_t su_ = v_convert_u8_to_u16_all_b((SC)); \
-    const ushort128 n1_ = (su_.v1 << 4) + (ushort128)0x3f00; \
-    const ushort128 n2_ = (su_.v2 << 4) + (ushort128)0x3f00; \
-    const bfloat128 sb1_ = v_convert_i16_to_bf16_b((short128)(su_.v1 & (ushort128)7), 0) * (bf16)0.125f; \
-    const bfloat128 sb2_ = v_convert_i16_to_bf16_b((short128)(su_.v2 & (ushort128)7), 0) * (bf16)0.125f; \
-    const ushort128 b1_ = v_u16_sel_less_u16_b(su_.v1, (unsigned short)8, *((const ushort128*)&sb1_), n1_); \
-    const ushort128 b2_ = v_u16_sel_less_u16_b(su_.v2, (unsigned short)8, *((const ushort128*)&sb2_), n2_); \
-    const bfloat128 d1_ = v_bf16_mov_dual_group_all_b(*((const bfloat128*)&b1_), 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0); \
-    const bfloat128 d2_ = v_bf16_mov_dual_group_all_b(*((const bfloat128*)&b2_), 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0); \
-    const bfloat128 sc_bf_ = v_bf16_shuffle_vb(d2_, sh_sc, 0, v_bf16_shuffle_b(d1_, sh_sc, 0, d1_), ms_odd, 0); \
+    const ushort128 su_ = convert_uchar256_to_ushort256((SC), SW_LINEAR).v1; \
+    const ushort128 n_ = (su_ << 4) + (ushort128)0x3f00; \
+    const bfloat128 sb_ = v_convert_i16_to_bf16_b((short128)(su_ & (ushort128)7), 0) * (bf16)0.125f; \
+    const ushort128 b_ = v_u16_sel_less_u16_b(su_, (unsigned short)8, *((const ushort128*)&sb_), n_); \
+    const bfloat128 d_ = v_bf16_mov_dual_group_all_b(*((const bfloat128*)&b_), 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0); \
+    const bfloat128 sc_bf_ = v_bf16_shuffle_b(d_, sh_zip, 0, d_); \
     const uchar256 pkv_ = (PK); \
     uchar256 lo_u8_, hi_u8_; \
     G2M_MXFP4_UNPACK_ASH(pkv_, lo_u8_, hi_u8_); \
@@ -61,38 +57,25 @@
     v_bf16_st_tnsr(oc_, kv_out, v3_); \
 } while (0)
 
-// 2-row lockstep 128-wide BF16 MXFP4 unpack + zip + SRAM store (hides 4-cycle VPU stalls in scale/unpack/mul, 100% bit-exact!).
+// 2-row lockstep 128-wide BF16 MXFP4 unpack + unified sh_zip scale broadcast & 4-chunk lockstep zip + SRAM store (0 F32 ops, 0 spills!).
 #define UNPACK_F4_BF16_STORE_PAIR(PKA, SCA, JA, GA, PKB, SCB, JB, GB) do { \
-    const ushort128_pair_t sua_ = v_convert_u8_to_u16_all_b((SCA)); \
-    const ushort128_pair_t sub_ = v_convert_u8_to_u16_all_b((SCB)); \
-    const ushort128 n1a_ = (sua_.v1 << 4) + (ushort128)0x3f00; \
-    const ushort128 n2a_ = (sua_.v2 << 4) + (ushort128)0x3f00; \
-    const ushort128 n1b_ = (sub_.v1 << 4) + (ushort128)0x3f00; \
-    const ushort128 n2b_ = (sub_.v2 << 4) + (ushort128)0x3f00; \
-    const bfloat128 sb1a_ = v_convert_i16_to_bf16_b((short128)(sua_.v1 & (ushort128)7), 0) * (bf16)0.125f; \
-    const bfloat128 sb2a_ = v_convert_i16_to_bf16_b((short128)(sua_.v2 & (ushort128)7), 0) * (bf16)0.125f; \
-    const bfloat128 sb1b_ = v_convert_i16_to_bf16_b((short128)(sub_.v1 & (ushort128)7), 0) * (bf16)0.125f; \
-    const bfloat128 sb2b_ = v_convert_i16_to_bf16_b((short128)(sub_.v2 & (ushort128)7), 0) * (bf16)0.125f; \
-    const ushort128 b1a_ = v_u16_sel_less_u16_b(sua_.v1, (unsigned short)8, *((const ushort128*)&sb1a_), n1a_); \
-    const ushort128 b2a_ = v_u16_sel_less_u16_b(sua_.v2, (unsigned short)8, *((const ushort128*)&sb2a_), n2a_); \
-    const ushort128 b1b_ = v_u16_sel_less_u16_b(sub_.v1, (unsigned short)8, *((const ushort128*)&sb1b_), n1b_); \
-    const ushort128 b2b_ = v_u16_sel_less_u16_b(sub_.v2, (unsigned short)8, *((const ushort128*)&sb2b_), n2b_); \
-    const bfloat128 d1a_ = v_bf16_mov_dual_group_all_b(*((const bfloat128*)&b1a_), 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0); \
-    const bfloat128 d2a_ = v_bf16_mov_dual_group_all_b(*((const bfloat128*)&b2a_), 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0); \
-    const bfloat128 d1b_ = v_bf16_mov_dual_group_all_b(*((const bfloat128*)&b1b_), 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0); \
-    const bfloat128 d2b_ = v_bf16_mov_dual_group_all_b(*((const bfloat128*)&b2b_), 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0); \
-    const bfloat128 s1a_ = v_bf16_shuffle_b(d1a_, sh_sc, 0, d1a_); \
-    const bfloat128 s1b_ = v_bf16_shuffle_b(d1b_, sh_sc, 0, d1b_); \
-    const bfloat128 sca_bf_ = v_bf16_shuffle_vb(d2a_, sh_sc, 0, s1a_, ms_odd, 0); \
-    const bfloat128 scb_bf_ = v_bf16_shuffle_vb(d2b_, sh_sc, 0, s1b_, ms_odd, 0); \
-    uchar256 loa_, hia_, lob_, hib_; \
-    G2M_MXFP4_UNPACK_ASH((PKA), loa_, hia_); \
-    G2M_MXFP4_UNPACK_ASH((PKB), lob_, hib_); \
-    const bfloat128_pair_t lpa_ = v_convert_f8_to_bf16_all_b(*((const minifloat256*)&loa_)); \
-    const bfloat128_pair_t hpa_ = v_convert_f8_to_bf16_all_b(*((const minifloat256*)&hia_)); \
-    const bfloat128_pair_t lpb_ = v_convert_f8_to_bf16_all_b(*((const minifloat256*)&lob_)); \
-    const bfloat128_pair_t hpb_ = v_convert_f8_to_bf16_all_b(*((const minifloat256*)&hib_)); \
+    const ushort128 sua_ = convert_uchar256_to_ushort256((SCA), SW_LINEAR).v1; \
+    const ushort128 sub_ = convert_uchar256_to_ushort256((SCB), SW_LINEAR).v1; \
+    const ushort128 na_ = (sua_ << 4) + (ushort128)0x3f00; \
+    const ushort128 nb_ = (sub_ << 4) + (ushort128)0x3f00; \
+    const bfloat128 sba_ = v_convert_i16_to_bf16_b((short128)(sua_ & (ushort128)7), 0) * (bf16)0.125f; \
+    const bfloat128 sbb_ = v_convert_i16_to_bf16_b((short128)(sub_ & (ushort128)7), 0) * (bf16)0.125f; \
+    const ushort128 ba_ = v_u16_sel_less_u16_b(sua_, (unsigned short)8, *((const ushort128*)&sba_), na_); \
+    const ushort128 bb_ = v_u16_sel_less_u16_b(sub_, (unsigned short)8, *((const ushort128*)&sbb_), nb_); \
+    const bfloat128 da_ = v_bf16_mov_dual_group_all_b(*((const bfloat128*)&ba_), 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0); \
+    const bfloat128 db_ = v_bf16_mov_dual_group_all_b(*((const bfloat128*)&bb_), 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0); \
+    const bfloat128 sca_bf_ = v_bf16_shuffle_b(da_, sh_zip, 0, da_); \
+    const bfloat128 scb_bf_ = v_bf16_shuffle_b(db_, sh_zip, 0, db_); \
     { \
+        uchar256 loa_, hia_; \
+        G2M_MXFP4_UNPACK_ASH((PKA), loa_, hia_); \
+        const bfloat128_pair_t lpa_ = v_convert_f8_to_bf16_all_b(*((const minifloat256*)&loa_)); \
+        const bfloat128_pair_t hpa_ = v_convert_f8_to_bf16_all_b(*((const minifloat256*)&hia_)); \
         const bfloat128 a0_ = lpa_.v1 * sca_bf_; \
         const bfloat128 a1_ = hpa_.v1 * sca_bf_; \
         const bfloat128 a2_ = lpa_.v2 * sca_bf_; \
@@ -120,6 +103,10 @@
         v_bf16_st_tnsr(oc_, kv_out, v3_); \
     } \
     { \
+        uchar256 lob_, hib_; \
+        G2M_MXFP4_UNPACK_ASH((PKB), lob_, hib_); \
+        const bfloat128_pair_t lpb_ = v_convert_f8_to_bf16_all_b(*((const minifloat256*)&lob_)); \
+        const bfloat128_pair_t hpb_ = v_convert_f8_to_bf16_all_b(*((const minifloat256*)&hib_)); \
         const bfloat128 b0_ = lpb_.v1 * scb_bf_; \
         const bfloat128 b1_ = hpb_.v1 * scb_bf_; \
         const bfloat128 b2_ = lpb_.v2 * scb_bf_; \
@@ -149,11 +136,12 @@
 } while (0)
 
 #define STORE_ZERO_ROW(J_OUT, G_OUT) do { \
+    const bfloat128 zv_ = (bfloat128)0; \
     int5 ocz_ = {0, (J_OUT), (G_OUT), 0, 0}; \
-    v_bf16_st_tnsr(ocz_, kv_out, zero); ocz_[0] = 128; \
-    v_bf16_st_tnsr(ocz_, kv_out, zero); ocz_[0] = 256; \
-    v_bf16_st_tnsr(ocz_, kv_out, zero); ocz_[0] = 384; \
-    v_bf16_st_tnsr(ocz_, kv_out, zero); \
+    v_bf16_st_tnsr(ocz_, kv_out, zv_); ocz_[0] = 128; \
+    v_bf16_st_tnsr(ocz_, kv_out, zv_); ocz_[0] = 256; \
+    v_bf16_st_tnsr(ocz_, kv_out, zv_); ocz_[0] = 384; \
+    v_bf16_st_tnsr(ocz_, kv_out, zv_); \
 } while (0)
 
 void main(tensor win_kv, tensor cmp_kv, tensor cmp_sc, tensor c_idxs, tensor pos_buf, tensor kv_out,
@@ -193,45 +181,51 @@ void main(tensor win_kv, tensor cmp_kv, tensor cmp_sc, tensor c_idxs, tensor pos
     const int win_cap = get_dim_size(win_kv, 1);
     const int mask = win_cap - 1;
     const int is_pow2 = (win_cap > 0) && ((win_cap & mask) == 0);
-    const bfloat128 zero = (bfloat128)0;
 
-    // Precompute 128-wide BF16 shuffle masks & lane predicates ONCE outside loop!
+    // Precompute unified 128-wide BF16 shuffle mask & lane predicates ONCE outside loop!
+    // sh_zip maps DG0[0..31] -> [x[0]x4 .. x[31]x4], serving BOTH 32-scale broadcast and 4-chunk zip.
     const ushort128 l16 = (ushort128)read_lane_id_2b_b();
     const ushort128 s_idx = l16 >> 2;
     const ushort128 sh_zip_lo = (s_idx & (ushort128)15) | ((s_idx & (ushort128)16) << 1);
     const ushort128 sh_zip_u16 = (sh_zip_lo | (sh_zip_lo << 8)) | (ushort128)0x8080;
     const uchar256 sh_zip = *((const uchar256*)&sh_zip_u16);
 
-    const ushort128 sh_sc_lo = s_idx >> 1;
-    const ushort128 sh_sc_u16 = (sh_sc_lo | (sh_sc_lo << 8)) | (ushort128)0x8080;
-    const uchar256 sh_sc = *((const uchar256*)&sh_sc_u16);
-
     const ushort128 rem = l16 & (ushort128)3;
     const bool128 m1 = v_u16_cmp_eq_b(rem, (unsigned short)1);
     const bool128 m2 = v_u16_cmp_eq_b(rem, (unsigned short)2);
     const bool128 m3 = v_u16_cmp_eq_b(rem, (unsigned short)3);
-    const bool128 ms_odd = v_u16_cmp_eq_b(s_idx & (ushort128)1, (unsigned short)1);
 
-    // Ultra-fast 4-row upfront sparse-only path (N_kv == 512, 0 SW div, 128-wide BF16 unpack, 0 spills!)
+    // Ultra-fast 4-row upfront sparse-only path (N_kv == 512, 0 SW div, 128-wide BF16 unpack, I-Cache slimmed!)
     if (mode >= 4 && has_cmp == 3 && N_kv == 512) {
         const int t_off = mode - 4;
         int pp = start[0];
         const int pp_end = end[0];
+        const int pp4_end = pp_end - 3;
+        while (pp < pp_end) {
+            int cs_v[4], j_v[4], g_v[4];
+            int r_cnt = 0;
 #pragma loop_unroll(1)
-        for (; pp + 4 <= pp_end; pp += 4) {
-            const int g0 = pp >> 9,       j0 = pp & 511;
-            const int g1 = (pp + 1) >> 9, j1 = (pp + 1) & 511;
-            const int g2 = (pp + 2) >> 9, j2 = (pp + 2) & 511;
-            const int g3 = (pp + 3) >> 9, j3 = (pp + 3) & 511;
-            int5 ic0 = {j0, t_off + g0, 0, 0, 0};
-            int5 ic1 = {j1, t_off + g1, 0, 0, 0};
-            int5 ic2 = {j2, t_off + g2, 0, 0, 0};
-            int5 ic3 = {j3, t_off + g3, 0, 0, 0};
-            const int cs0 = s_i32_ld_g((__global__ int*)gen_addr(ic0, c_idxs));
-            const int cs1 = s_i32_ld_g((__global__ int*)gen_addr(ic1, c_idxs));
-            const int cs2 = s_i32_ld_g((__global__ int*)gen_addr(ic2, c_idxs));
-            const int cs3 = s_i32_ld_g((__global__ int*)gen_addr(ic3, c_idxs));
-            if ((cs0 | cs1 | cs2 | cs3) >= 0) {
+            for (; pp < pp4_end; pp += 4) {
+                const int g0 = pp >> 9,       j0 = pp & 511;
+                const int g1 = (pp + 1) >> 9, j1 = (pp + 1) & 511;
+                const int g2 = (pp + 2) >> 9, j2 = (pp + 2) & 511;
+                const int g3 = (pp + 3) >> 9, j3 = (pp + 3) & 511;
+                int5 ic0 = {j0, t_off + g0, 0, 0, 0};
+                int5 ic1 = {j1, t_off + g1, 0, 0, 0};
+                int5 ic2 = {j2, t_off + g2, 0, 0, 0};
+                int5 ic3 = {j3, t_off + g3, 0, 0, 0};
+                const int cs0 = s_i32_ld_g((__global__ int*)gen_addr(ic0, c_idxs));
+                const int cs1 = s_i32_ld_g((__global__ int*)gen_addr(ic1, c_idxs));
+                const int cs2 = s_i32_ld_g((__global__ int*)gen_addr(ic2, c_idxs));
+                const int cs3 = s_i32_ld_g((__global__ int*)gen_addr(ic3, c_idxs));
+                if ((cs0 | cs1 | cs2 | cs3) < 0) {
+                    cs_v[0] = cs0; cs_v[1] = cs1; cs_v[2] = cs2; cs_v[3] = cs3;
+                    j_v[0] = j0;   j_v[1] = j1;   j_v[2] = j2;   j_v[3] = j3;
+                    g_v[0] = g0;   g_v[1] = g1;   g_v[2] = g2;   g_v[3] = g3;
+                    r_cnt = 4;
+                    pp += 4;
+                    break;
+                }
                 int5 dc0 = {0, cs0, sf_sb, 0, 0}, dc1 = {0, cs1, sf_sb, 0, 0};
                 int5 dc2 = {0, cs2, sf_sb, 0, 0}, dc3 = {0, cs3, sf_sb, 0, 0};
                 const uchar256 pk0 = v_u8_ld_tnsr_b(dc0, cmp_kv), sc0 = v_u8_ld_tnsr_b(dc0, cmp_sc);
@@ -240,34 +234,28 @@ void main(tensor win_kv, tensor cmp_kv, tensor cmp_sc, tensor c_idxs, tensor pos
                 const uchar256 pk3 = v_u8_ld_tnsr_b(dc3, cmp_kv), sc3 = v_u8_ld_tnsr_b(dc3, cmp_sc);
                 UNPACK_F4_BF16_STORE_PAIR(pk0, sc0, j0, g0, pk1, sc1, j1, g1);
                 UNPACK_F4_BF16_STORE_PAIR(pk2, sc2, j2, g2, pk3, sc3, j3, g3);
-            } else {
-                if (cs0 >= 0) {
-                    int5 dc = {0, cs0, sf_sb, 0, 0};
-                    UNPACK_F4_BF16_STORE(v_u8_ld_tnsr_b(dc, cmp_kv), v_u8_ld_tnsr_b(dc, cmp_sc), j0, g0);
-                } else { STORE_ZERO_ROW(j0, g0); }
-                if (cs1 >= 0) {
-                    int5 dc = {0, cs1, sf_sb, 0, 0};
-                    UNPACK_F4_BF16_STORE(v_u8_ld_tnsr_b(dc, cmp_kv), v_u8_ld_tnsr_b(dc, cmp_sc), j1, g1);
-                } else { STORE_ZERO_ROW(j1, g1); }
-                if (cs2 >= 0) {
-                    int5 dc = {0, cs2, sf_sb, 0, 0};
-                    UNPACK_F4_BF16_STORE(v_u8_ld_tnsr_b(dc, cmp_kv), v_u8_ld_tnsr_b(dc, cmp_sc), j2, g2);
-                } else { STORE_ZERO_ROW(j2, g2); }
-                if (cs3 >= 0) {
-                    int5 dc = {0, cs3, sf_sb, 0, 0};
-                    UNPACK_F4_BF16_STORE(v_u8_ld_tnsr_b(dc, cmp_kv), v_u8_ld_tnsr_b(dc, cmp_sc), j3, g3);
-                } else { STORE_ZERO_ROW(j3, g3); }
             }
-        }
-        for (; pp < pp_end; ++pp) {
-            const int g = pp >> 9, j = pp & 511;
-            int5 ic = {j, t_off + g, 0, 0, 0};
-            const int cs = s_i32_ld_g((__global__ int*)gen_addr(ic, c_idxs));
-            if (cs >= 0) {
-                int5 dc = {0, cs, sf_sb, 0, 0};
-                UNPACK_F4_BF16_STORE(v_u8_ld_tnsr_b(dc, cmp_kv), v_u8_ld_tnsr_b(dc, cmp_sc), j, g);
-            } else {
-                STORE_ZERO_ROW(j, g);
+            if (r_cnt == 0 && pp < pp_end) {
+                r_cnt = pp_end - pp;
+#pragma clang loop unroll(disable)
+                for (int r = 0; r < r_cnt; ++r) {
+                    const int p = pp + r;
+                    const int gr = p >> 9, jr = p & 511;
+                    g_v[r] = gr; j_v[r] = jr;
+                    int5 ic = {jr, t_off + gr, 0, 0, 0};
+                    cs_v[r] = s_i32_ld_g((__global__ int*)gen_addr(ic, c_idxs));
+                }
+                pp = pp_end;
+            }
+#pragma clang loop unroll(disable)
+            for (int r = 0; r < r_cnt; ++r) {
+                const int cs = cs_v[r];
+                if (cs >= 0) {
+                    int5 dc = {0, cs, sf_sb, 0, 0};
+                    UNPACK_F4_BF16_STORE(v_u8_ld_tnsr_b(dc, cmp_kv), v_u8_ld_tnsr_b(dc, cmp_sc), j_v[r], g_v[r]);
+                } else {
+                    STORE_ZERO_ROW(j_v[r], g_v[r]);
+                }
             }
         }
         return;
@@ -360,17 +348,28 @@ void main(tensor win_kv, tensor cmp_kv, tensor cmp_sc, tensor c_idxs, tensor pos
             // Part B: Compressed KV [128..n_row-1]
             if (j < j_end) {
                 if (has_cmp && !win_only) {
+                    const int j4_end = j_end - 3;
+                    while (j < j_end) {
+                        int cs_v[4];
+                        int j_base = j;
+                        int r_cnt = 0;
 #pragma loop_unroll(1)
-                    for (; j + 4 <= j_end; j += 4) {
-                        int5 ic0 = {j - 128, g, 0, 0, 0};
-                        int5 ic1 = {j - 127, g, 0, 0, 0};
-                        int5 ic2 = {j - 126, g, 0, 0, 0};
-                        int5 ic3 = {j - 125, g, 0, 0, 0};
-                        const int cs0 = s_i32_ld_g((__global__ int*)gen_addr(ic0, c_idxs));
-                        const int cs1 = s_i32_ld_g((__global__ int*)gen_addr(ic1, c_idxs));
-                        const int cs2 = s_i32_ld_g((__global__ int*)gen_addr(ic2, c_idxs));
-                        const int cs3 = s_i32_ld_g((__global__ int*)gen_addr(ic3, c_idxs));
-                        if ((cs0 | cs1 | cs2 | cs3) >= 0) {
+                        for (; j < j4_end; j += 4) {
+                            int5 ic0 = {j - 128, g, 0, 0, 0};
+                            int5 ic1 = {j - 127, g, 0, 0, 0};
+                            int5 ic2 = {j - 126, g, 0, 0, 0};
+                            int5 ic3 = {j - 125, g, 0, 0, 0};
+                            const int cs0 = s_i32_ld_g((__global__ int*)gen_addr(ic0, c_idxs));
+                            const int cs1 = s_i32_ld_g((__global__ int*)gen_addr(ic1, c_idxs));
+                            const int cs2 = s_i32_ld_g((__global__ int*)gen_addr(ic2, c_idxs));
+                            const int cs3 = s_i32_ld_g((__global__ int*)gen_addr(ic3, c_idxs));
+                            if ((cs0 | cs1 | cs2 | cs3) < 0) {
+                                cs_v[0] = cs0; cs_v[1] = cs1; cs_v[2] = cs2; cs_v[3] = cs3;
+                                j_base = j;
+                                r_cnt = 4;
+                                j += 4;
+                                break;
+                            }
                             int5 dc0 = {0, cs0, b, 0, 0}, dc1 = {0, cs1, b, 0, 0};
                             int5 dc2 = {0, cs2, b, 0, 0}, dc3 = {0, cs3, b, 0, 0};
                             const uchar256 pk0 = v_u8_ld_tnsr_b(dc0, cmp_kv), sc0 = v_u8_ld_tnsr_b(dc0, cmp_sc);
@@ -379,33 +378,26 @@ void main(tensor win_kv, tensor cmp_kv, tensor cmp_sc, tensor c_idxs, tensor pos
                             const uchar256 pk3 = v_u8_ld_tnsr_b(dc3, cmp_kv), sc3 = v_u8_ld_tnsr_b(dc3, cmp_sc);
                             UNPACK_F4_BF16_STORE_PAIR(pk0, sc0, j + 0, g, pk1, sc1, j + 1, g);
                             UNPACK_F4_BF16_STORE_PAIR(pk2, sc2, j + 2, g, pk3, sc3, j + 3, g);
-                        } else {
-                            if (cs0 >= 0) {
-                                int5 dc = {0, cs0, b, 0, 0};
-                                UNPACK_F4_BF16_STORE(v_u8_ld_tnsr_b(dc, cmp_kv), v_u8_ld_tnsr_b(dc, cmp_sc), j + 0, g);
-                            } else { STORE_ZERO_ROW(j + 0, g); }
-                            if (cs1 >= 0) {
-                                int5 dc = {0, cs1, b, 0, 0};
-                                UNPACK_F4_BF16_STORE(v_u8_ld_tnsr_b(dc, cmp_kv), v_u8_ld_tnsr_b(dc, cmp_sc), j + 1, g);
-                            } else { STORE_ZERO_ROW(j + 1, g); }
-                            if (cs2 >= 0) {
-                                int5 dc = {0, cs2, b, 0, 0};
-                                UNPACK_F4_BF16_STORE(v_u8_ld_tnsr_b(dc, cmp_kv), v_u8_ld_tnsr_b(dc, cmp_sc), j + 2, g);
-                            } else { STORE_ZERO_ROW(j + 2, g); }
-                            if (cs3 >= 0) {
-                                int5 dc = {0, cs3, b, 0, 0};
-                                UNPACK_F4_BF16_STORE(v_u8_ld_tnsr_b(dc, cmp_kv), v_u8_ld_tnsr_b(dc, cmp_sc), j + 3, g);
-                            } else { STORE_ZERO_ROW(j + 3, g); }
                         }
-                    }
-                    for (; j < j_end; ++j) {
-                        int5 ic = {j - 128, g, 0, 0, 0};
-                        const int cs = s_i32_ld_g((__global__ int*)gen_addr(ic, c_idxs));
-                        if (cs >= 0) {
-                            int5 dc = {0, cs, b, 0, 0};
-                            UNPACK_F4_BF16_STORE(v_u8_ld_tnsr_b(dc, cmp_kv), v_u8_ld_tnsr_b(dc, cmp_sc), j, g);
-                        } else {
-                            STORE_ZERO_ROW(j, g);
+                        if (r_cnt == 0 && j < j_end) {
+                            j_base = j;
+                            r_cnt = j_end - j;
+#pragma clang loop unroll(disable)
+                            for (int r = 0; r < r_cnt; ++r) {
+                                int5 ic = {j_base + r - 128, g, 0, 0, 0};
+                                cs_v[r] = s_i32_ld_g((__global__ int*)gen_addr(ic, c_idxs));
+                            }
+                            j = j_end;
+                        }
+#pragma clang loop unroll(disable)
+                        for (int r = 0; r < r_cnt; ++r) {
+                            const int cs = cs_v[r];
+                            if (cs >= 0) {
+                                int5 dc = {0, cs, b, 0, 0};
+                                UNPACK_F4_BF16_STORE(v_u8_ld_tnsr_b(dc, cmp_kv), v_u8_ld_tnsr_b(dc, cmp_sc), j_base + r, g);
+                            } else {
+                                STORE_ZERO_ROW(j_base + r, g);
+                            }
                         }
                     }
                 } else {

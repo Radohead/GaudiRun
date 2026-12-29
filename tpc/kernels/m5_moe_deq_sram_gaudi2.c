@@ -4,13 +4,15 @@
 // linear [n0..n0+127] (.v1) and [n0+128..n0+255] (.v2) with ZERO shuffle and ZERO transpose -> MME tb=false!
 // 4-row lookahead + cross-block prefetch over 24 TPCs (supports wave_cnt up to 12 for TP1/TP2/TP4).
 // Tensors (dim 0 fastest):
-//   w        u8   [N, K/2, 512]
-//   bs       u8   [N, K/32, 512]
-//   exp_ids  i32  [512]
-//   sram_out bf16 [N, K, W_cap]
+//   w         u8   [N, K/2, L*E]   (28 trunk MoE layers packed contiguously; MTP.L0 kept separate)
+//   bs        u8   [N, K/32, L*E]
+//   exp_ids   i32  [528]
+//   sram_out  bf16 [N, K, W_cap]
+//   cur_layer i32  [1]             (4 B HBM scalar selecting trunk MoE layer in [0..L-1])
 // Scalar params:
 //   SRF 0: int wave_base
 //   SRF 1: int wave_cnt
+//   SRF 2: int experts_per_layer   (512 -> cur_e = layer * 512 + e <= 14,335)
 // Index space: [24] (1D across 24 TPCs).
 #include "m5_math_gaudi2.h"
 
@@ -35,7 +37,8 @@
         o0[1] = (K0) + 3; o1[1] = (K0) + 3; v_bf16_st_tnsr(o0, sram_out, ph1_.v1 * s0); v_bf16_st_tnsr(o1, sram_out, ph1_.v2 * s1); \
     } while (0)
 
-void main(tensor w, tensor bs, tensor exp_ids, tensor sram_out, int wave_base, int wave_cnt)
+void main(tensor w, tensor bs, tensor exp_ids, tensor sram_out, tensor cur_layer,
+          int wave_base, int wave_cnt, int experts_per_layer)
 {
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
@@ -45,6 +48,10 @@ void main(tensor w, tensor bs, tensor exp_ids, tensor sram_out, int wave_base, i
     const int B = (wave_cnt > 12) ? 12 : wave_cnt;
     if (B <= 0 || NG_KB <= 0) return;
 
+    const int5 lc = {0, 0, 0, 0, 0};
+    const int layer = s_i32_ld_g((__global__ int*)gen_addr(lc, cur_layer));
+    const int layer_e_off = layer * experts_per_layer;
+
     int e_arr[12];
     int b_arr[12];
     int valid_B = 0;
@@ -52,7 +59,7 @@ void main(tensor w, tensor bs, tensor exp_ids, tensor sram_out, int wave_base, i
         int5 ec = {wave_base + b, 0, 0, 0, 0};
         const int e = s_i32_ld_g((__global__ int*)gen_addr(ec, exp_ids));
         if (e >= 0) {
-            e_arr[valid_B] = e;
+            e_arr[valid_B] = layer_e_off + e;
             b_arr[valid_B] = b;
             ++valid_B;
         }

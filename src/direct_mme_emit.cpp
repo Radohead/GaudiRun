@@ -453,6 +453,11 @@ void DirectPlan::set_tpc_lean(bool enable) {
     if (p.prepared) throw std::logic_error("direct_mme: set_tpc_lean after prepare()");
     p.tpc_lean = enable;
 }
+void DirectPlan::use_comm_tpc_lane() {
+    auto& p = *impl_;
+    if (p.prepared) throw std::logic_error("direct_mme: use_comm_tpc_lane after prepare()");
+    p.recipe_base_idx = 5u;
+}
 void DirectPlan::set_mme_merge(bool enable) {
     auto& p = *impl_;
     if (p.prepared) throw std::logic_error("direct_mme: set_mme_merge after prepare()");
@@ -499,6 +504,7 @@ void DirectPlan::rebind_tick_slots(const std::string& new_plan_tag) {
     for (size_t si = 0; si < p.stages.size(); ++si) {
         auto& st = p.stages[si];
         if (st.tick_slot < 0 || st.tick_locs.empty()) continue;
+        if (st.opt_id >= 0 && !((p.opt_mask >> uint32_t(st.opt_id)) & 1ull)) continue;
         DirectRuntime::Impl::TickSlotMeta m = tp->static_meta[size_t(st.tick_slot)];
         m.plan_tag = new_plan_tag;
         m.is_dyn = true;
@@ -527,6 +533,7 @@ void DirectPlan::rebind_tick_slots(const std::string& new_plan_tag) {
     if (did_rebind) {
         p.tick_prof = tp;
         auto* raw_p = &p;
+        std::lock_guard<std::mutex> lk(tp->mu);
         tp->rebound_restorers[raw_p] = [raw_p]() { raw_p->restore_static_tick_slots(); };
     }
 }
@@ -589,7 +596,9 @@ void DirectPlan::add_mme(const MmeTemplate& tmpl, uint64_t a, uint64_t b, uint64
         p.stages[size_t(p.mme_merge_stage)].group == SCAL_MME_COMPUTE_GROUP &&
         p.stages[size_t(p.mme_merge_stage)].dyn_set == nullptr &&
         !p.stages[size_t(p.mme_merge_stage)].cur.empty() &&
-        p.stages[size_t(p.mme_merge_stage)].engine_mask == tmpl.engine_mask &&
+        (p.stages[size_t(p.mme_merge_stage)].engine_mask == tmpl.engine_mask ||
+         (wait_sob < 0 &&
+          ((p.stages[size_t(p.mme_merge_stage)].engine_mask & tmpl.engine_mask) == tmpl.engine_mask))) &&
         is_merge_causal_safe(p, p.mme_merge_stage, SCAL_MME_COMPUTE_GROUP, wait_sob, st_fence);
     if (can_mme_merge) {
         p.mme_stage_break = false;
@@ -736,7 +745,7 @@ void DirectPlan::add_mme(const MmeTemplate& tmpl, uint64_t a, uint64_t b, uint64
                               p.stages.back().group == SCAL_MME_COMPUTE_GROUP &&
                               p.stages.back().dyn_set == nullptr &&
                               !p.stages.back().cur.empty() &&
-                              p.stages.back().engine_mask == tmpl.engine_mask &&
+                              ((p.stages.back().engine_mask & tmpl.engine_mask) == tmpl.engine_mask) &&
                               p.stages.back().opt_id == p.next_opt_id &&
                               (p.next_opt_id < 0 || p.stages.back().sig_sob_rel == sig_sob));
     p.mme_stage_break = false;
@@ -1004,10 +1013,12 @@ void DirectPlan::add_tpc_grid(uint64_t isa, std::span<const DirectTpcTensor> ten
     const uint32_t active_tpcs = std::min(std::min(tpcs, 24u - tpc_start), total_work);
     const uint32_t tpc_end = tpc_start + active_tpcs;
     const uint32_t done_sob = p.rt.impl().chain_enabled ? p.rt.impl().chain_sob : p.rt.host_sob();
-    const uint32_t sob_idx = (sig_sob == -2)
-                                 ? p.rt.impl().gather_sob
-                                 : (sig_sob < 0 ? done_sob : (p.rt.sob_base() + p.sob_off + uint32_t(sig_sob)));
-    if (sig_sob == -1) p.host_credits += active_tpcs;
+    const uint32_t sob_idx = (sig_sob == -3)
+                                 ? p.rt.impl().comm_tpc_sob
+                                 : ((sig_sob == -2)
+                                        ? p.rt.impl().gather_sob
+                                        : (sig_sob < 0 ? done_sob : (p.rt.sob_base() + p.sob_off + uint32_t(sig_sob))));
+    if (sig_sob == -1 || sig_sob == -3) p.host_credits += active_tpcs;
     else if (sig_sob >= 0) p.max_sob_used = std::max(p.max_sob_used, uint32_t(sig_sob) + 1);
     if (wait_sob >= 0) p.max_sob_used = std::max(p.max_sob_used, uint32_t(wait_sob) + 1);
 
@@ -1024,6 +1035,7 @@ void DirectPlan::add_tpc_grid(uint64_t isa, std::span<const DirectTpcTensor> ten
     st.sig_credits = active_tpcs;
     st.sig_events.push_back({sig_sob, active_tpcs});
     st.engine_mask = active_tpcs;
+    st.tpc_core_mask = ((active_tpcs >= 32u) ? ~0u : ((1u << active_tpcs) - 1u)) << tpc_start;
     if (wait_sob >= 0) {
         st.mon_first = p.alloc_tpc_mon(st_fence);
     }
@@ -1349,6 +1361,7 @@ g2m::SyncAuditReport DirectPlan::audit_sync_manager(uint64_t opt_mask) const {
         d.stage_idx = uint32_t(i);
         d.is_mme = (st.group == SCAL_MME_COMPUTE_GROUP);
         d.engine_mask = st.engine_mask;
+        d.tpc_core_mask = st.tpc_core_mask;
         d.wait_sob = st.wait_sob;
         d.wait_target = st.wait_target;
         d.is_dyn_wait = (st.dyn_wait_slot >= 0) || (st.dyn_set != nullptr);
@@ -1359,7 +1372,15 @@ g2m::SyncAuditReport DirectPlan::audit_sync_manager(uint64_t opt_mask) const {
         d.sigs = st.sig_events;
         descs.push_back(std::move(d));
     }
-    return g2m::audit_sync_stages(descs, lim);
+    auto rep = g2m::audit_sync_stages(descs, lim);
+    if (s.hcl_bridge_enabled) {
+        const auto bridge_rep = g2m::audit_hcl_bridge_config(s.make_hcl_bridge_audit_config());
+        if (!bridge_rep.ok) {
+            rep.ok = false;
+            rep.errors.insert(rep.errors.end(), bridge_rep.errors.begin(), bridge_rep.errors.end());
+        }
+    }
+    return rep;
 }
 
 void DirectPlan::prepare() {
@@ -1494,8 +1515,8 @@ void DirectPlan::prepare() {
                                  " req_meta=" + std::to_string(num_ecbs * 512) +
                                  " req_code=" + std::to_string(total_code) +
                                  " used_code_MiB=" + std::to_string(s.pool_use->code.load(std::memory_order_relaxed) >> 20) +
-                                 " used_meta_MiB=" + std::to_string(s.pool_use->meta >> 20) +
-                                 " plans=" + std::to_string(s.pool_use->plans) + ")");
+                                 " used_meta_MiB=" + std::to_string(s.pool_use->meta.load(std::memory_order_relaxed) >> 20) +
+                                 " plans=" + std::to_string(s.pool_use->plans.load(std::memory_order_relaxed)) + ")");
     p.code_bytes = total_code;
     p.meta_bytes = num_ecbs * 512ull;
     p.pool_use = s.pool_use;
@@ -1504,8 +1525,8 @@ void DirectPlan::prepare() {
         p.code_pool_alloc->on_alloc(total_code, /*is_plan=*/true);
     }
     s.pool_use->code.fetch_add(total_code, std::memory_order_relaxed);
-    s.pool_use->meta += p.meta_bytes;
-    ++s.pool_use->plans;
+    s.pool_use->meta.fetch_add(p.meta_bytes, std::memory_order_relaxed);
+    s.pool_use->plans.fetch_add(1u, std::memory_order_relaxed);
 
     scal_buffer_info_t mi{}, ci{};
     if (scal_buffer_get_info(p.plan_meta, &mi) || scal_buffer_get_info(p.plan_code, &ci) ||
@@ -1523,7 +1544,7 @@ void DirectPlan::prepare() {
                 ecb.meta_core_addr = mi.core_address + ecb_idx * 512ull;
                 ecb.code_dev_addr = ci.device_address + code_off;
                 DirectRuntime::Impl::fill_ecb_meta(static_cast<char*>(mi.host_address) + ecb_idx * 512ull,
-                                                   st.chunks[k], ecb.engine_offsets);
+                                                   st.chunks[k], ecb.engine_offsets, p.recipe_base_idx);
                 std::memcpy(all_code.data() + code_off, ecb.shadow.data(), ecb.shadow.size());
                 code_off += ecb.shadow.size();
                 ++ecb_idx;

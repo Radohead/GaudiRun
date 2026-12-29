@@ -12,10 +12,14 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
+#include <string_view>
 #include <utility>
 
 namespace g2m {
@@ -103,33 +107,96 @@ uint64_t intersect_sum(const std::vector<Interval>& a, const std::vector<Interva
     return total;
 }
 
+inline void skip_ascii_ws(std::string_view& sv) noexcept {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                           sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+}
+
+inline bool parse_u64(std::string_view& sv, uint64_t& out, int base = 10) noexcept {
+    skip_ascii_ws(sv);
+    if (sv.empty()) return false;
+    uint64_t v = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v, base);
+    if (ec != std::errc{} || ptr == sv.data()) return false;
+    sv.remove_prefix(static_cast<size_t>(ptr - sv.data()));
+    out = v;
+    return true;
+}
+
+inline bool parse_u64_prefix(const char* s, uint64_t& out, int base = 10) noexcept {
+    if (s == nullptr) return false;
+    std::string_view sv(s);
+    uint64_t v = 0;
+    if (!parse_u64(sv, v, base)) return false;
+    if (!sv.empty() && sv.front() != ' ' && sv.front() != '\t' &&
+        sv.front() != '\r' && sv.front() != '\n') {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+inline bool parse_u64_exact(const char* s, uint64_t& out, int base = 10) noexcept {
+    if (s == nullptr) return false;
+    std::string_view sv(s);
+    uint64_t v = 0;
+    if (!parse_u64(sv, v, base)) return false;
+    skip_ascii_ws(sv);
+    if (!sv.empty()) return false;
+    out = v;
+    return true;
+}
+
 // Parses "<start>-<end> <perms> <offset> <maj>:<min> <inode> [pathname]".
 // `start`/`end` are virtual addresses; `file_off` is the file offset of `start`.
 bool parse_map_line(const char* line, uint64_t& start, uint64_t& end, char* perms, size_t perms_sz,
                     uint64_t& file_off, unsigned int& maj, unsigned int& min,
                     unsigned long long& ino) {
-    unsigned long long s = 0;
-    unsigned long long e = 0;
-    unsigned long long off = 0;
-    char p[16] = {0};
-    unsigned int mj = 0;
-    unsigned int mn = 0;
-    unsigned long long in = 0;
-    const int n = std::sscanf(line, "%llx-%llx %15s %llx %x:%x %llu", &s, &e, p, &off, &mj, &mn, &in);
-    if (n < 7) return false;
-    const size_t plen = std::strlen(p);
-    if (plen != 4) return false;
-    for (size_t i = 0; i < 4; ++i) {
-        const char c = p[i];
+    if (line == nullptr || perms == nullptr || perms_sz < 5u) return false;
+    std::string_view sv(line);
+    uint64_t s = 0, e = 0, off = 0, mj = 0, mn = 0, in = 0;
+    if (!parse_u64(sv, s, 16)) return false;
+    if (sv.empty() || sv.front() != '-') return false;
+    sv.remove_prefix(1);
+    if (sv.empty() || sv.front() == ' ' || sv.front() == '\t') return false;
+    if (!parse_u64(sv, e, 16)) return false;
+    if (sv.empty() || (sv.front() != ' ' && sv.front() != '\t')) return false;
+    skip_ascii_ws(sv);
+    if (sv.size() < 5u) return false;
+    for (size_t i = 0; i < 4u; ++i) {
+        const char c = sv[i];
         if (c != 'r' && c != 'w' && c != 'x' && c != 's' && c != 'p' && c != '-') return false;
     }
-    start = uint64_t(s);
-    end = uint64_t(e);
-    file_off = uint64_t(off);
-    std::snprintf(perms, perms_sz, "%s", p);
-    maj = mj;
-    min = mn;
-    ino = in;
+    if (sv[4u] != ' ' && sv[4u] != '\t') return false;
+    const std::string_view p = sv.substr(0u, 4u);
+    sv.remove_prefix(4u);
+    if (!parse_u64(sv, off, 16)) return false;
+    if (sv.empty() || (sv.front() != ' ' && sv.front() != '\t')) return false;
+    if (!parse_u64(sv, mj, 16)) return false;
+    if (sv.empty() || sv.front() != ':') return false;
+    sv.remove_prefix(1);
+    if (sv.empty() || sv.front() == ' ' || sv.front() == '\t') return false;
+    if (!parse_u64(sv, mn, 16)) return false;
+    if (sv.empty() || (sv.front() != ' ' && sv.front() != '\t')) return false;
+    if (!parse_u64(sv, in, 10)) return false;
+    if (!sv.empty() && sv.front() != ' ' && sv.front() != '\t' &&
+        sv.front() != '\r' && sv.front() != '\n') {
+        return false;
+    }
+    if (mj > std::numeric_limits<unsigned int>::max() ||
+        mn > std::numeric_limits<unsigned int>::max()) {
+        return false;
+    }
+    start = s;
+    end = e;
+    file_off = off;
+    std::memcpy(perms, p.data(), 4u);
+    perms[4u] = '\0';
+    maj = static_cast<unsigned int>(mj);
+    min = static_cast<unsigned int>(mn);
+    ino = static_cast<unsigned long long>(in);
     return true;
 }
 
@@ -198,6 +265,11 @@ void scan_pid_smaps(long pid, const std::map<FileKey, std::vector<Interval>>& wa
             unsigned long long ino = 0;
             if (parse_map_line(line, s, e, perms, sizeof(perms), foff, mj, mn, ino)) {
                 flush();
+                if (e < s || (e - s) > UINT64_MAX - foff) {
+                    in_block = false;
+                    block_match = false;
+                    continue;
+                }
                 in_block = true;
                 // Convert the virtual address range into a file offset range.
                 block_start = foff;
@@ -215,15 +287,15 @@ void scan_pid_smaps(long pid, const std::map<FileKey, std::vector<Interval>>& wa
         }
         if (!in_block || !block_match) continue;
         if (std::strncmp(line, "Size:", 5) == 0) {
-            unsigned long long v = 0;
-            if (std::sscanf(line + 5, "%llu", &v) == 1) {
-                size_kb = v;
+            uint64_t v = 0;
+            if (parse_u64_prefix(line + 5, v, 10)) {
+                size_kb = static_cast<unsigned long long>(v);
                 have_size = true;
             }
         } else if (std::strncmp(line, "Rss:", 4) == 0) {
-            unsigned long long v = 0;
-            if (std::sscanf(line + 4, "%llu", &v) == 1) {
-                rss_kb = v;
+            uint64_t v = 0;
+            if (parse_u64_prefix(line + 4, v, 10)) {
+                rss_kb = static_cast<unsigned long long>(v);
                 have_rss = true;
             }
         } else if (std::strncmp(line, "VmFlags:", 8) == 0) {
@@ -313,9 +385,9 @@ uint64_t HostTableResidency::query_available_ram_bytes_from_paths(
             char line[256];
             while (std::fgets(line, sizeof(line), f) != nullptr) {
                 if (std::strncmp(line, "MemAvailable:", 13) == 0) {
-                    unsigned long long kb = 0;
-                    if (std::sscanf(line + 13, "%llu", &kb) == 1) {
-                        mem_avail = uint64_t(kb) * 1024ull;
+                    uint64_t kb = 0;
+                    if (parse_u64_prefix(line + 13, kb, 10)) {
+                        mem_avail = (kb > UINT64_MAX / 1024ull) ? UINT64_MAX : (kb * 1024ull);
                     }
                     break;
                 }
@@ -331,21 +403,22 @@ uint64_t HostTableResidency::query_available_ram_bytes_from_paths(
         if (f != nullptr) {
             char buf[64] = {0};
             if (std::fgets(buf, sizeof(buf), f) != nullptr && std::strncmp(buf, "max", 3) != 0) {
-                unsigned long long lim = 0;
-                if (std::sscanf(buf, "%llu", &lim) == 1 && lim > 0) {
+                uint64_t lim = 0;
+                if (parse_u64_exact(buf, lim, 10) && lim > 0) {
                     has_cg_limit = true;
-                    unsigned long long cur = 0;
+                    uint64_t cur = 0;
+                    bool cur_ok = (cg_cur_path == nullptr);
                     if (cg_cur_path != nullptr) {
                         FILE* g = std::fopen(cg_cur_path, "r");
                         if (g != nullptr) {
                             char b2[64] = {0};
                             if (std::fgets(b2, sizeof(b2), g) != nullptr) {
-                                (void)std::sscanf(b2, "%llu", &cur);
+                                cur_ok = parse_u64_exact(b2, cur, 10);
                             }
                             std::fclose(g);
                         }
                     }
-                    cg_avail = (lim > cur) ? uint64_t(lim - cur) : 0ull;
+                    cg_avail = cur_ok ? ((lim > cur) ? (lim - cur) : 0ull) : 0ull;
                 }
             }
             std::fclose(f);

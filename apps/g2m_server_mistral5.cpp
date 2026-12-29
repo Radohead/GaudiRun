@@ -4,6 +4,7 @@
 #include "g2m/mistral_chat_codec.hpp"
 #include "g2m/serving_dp_router.hpp"
 #include "g2m/serving_engine.hpp"
+#include "g2m/serving_frontend.hpp"
 #include "g2m/serving_supervisor.hpp"
 #include "g2m/shm_coord.hpp"
 #include "g2m/vision_encoder.hpp"
@@ -15,7 +16,6 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
-#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
@@ -68,10 +68,13 @@ void m5_apply_env_defaults(ServerArgs& args) {
     }
 }
 
-CommOptions m5_comm_opts(const ServerArgs& args) {
-    return make_comm_options(
-        (args.comm_backend == "native") ? CommBackendKind::Native : CommBackendKind::Hcl,
-        args.modules);
+CommOptions m5_comm_opts(const ServerArgs& args, int tp_size) {
+    // Gate #1 single SSOT: explicit native always wins, `hcl` is an unconditional rollback escape
+    // hatch, and `auto` resolves to native for Mistral 5 TP4 only (DP4/DP2/TP2 stay on HCL).
+    const bool use_native = resolve_comm_backend_is_native(
+        args.comm_backend, int(args.modules.size()), CommAutoModel::Mistral5, tp_size);
+    return make_comm_options(use_native ? CommBackendKind::Native : CommBackendKind::Hcl,
+                             args.modules, resolve_native_transport_kind(args.comm_backend));
 }
 
 DpTopologyPlan m5_select_topology(const ServerArgs& args, int W) {
@@ -125,13 +128,22 @@ ServingEngineConfig make_m5_engine_cfg(const ServerArgs& args, const DpTopologyP
     sc.kv_cap = kv_cap;
     sc.prompt_logprobs_cap = 8192u;
     sc.idle_slice_toks = 2048u;
-    sc.active_slice_toks = 128u;
+    // M5-S1.2: honor `--chunk-active-slice-toks` (0 -> calibrated default 512) + 256-tok alignment quantum.
+    sc.active_slice_toks = (args.chunk_active_slice_toks > 0)
+                               ? size_t(args.chunk_active_slice_toks)
+                               : 512u;
+    sc.prefill_align_quantum = 256u;
     sc.prefill_share_pct = std::clamp(server_env_int("G2M_PREFILL_SHARE_PCT", 50), 0, 95);
     sc.short_batch_max_prompt = 64u;
     sc.short_batch_max_slots = 8u;
     sc.max_rpc_tokens_cap = size_t(kv_cap);
     sc.enable_prefix_cache_save = true;
     sc.flight_recorder_path = args.flight_recorder_path;
+    // M5-S0.1: pass the RoCE sysfs root through and arm CL-5 Mistral 5 code pool watermarks (65/75 MiB).
+    sc.roce_sysfs_dir = args.roce_sysfs_dir;
+    sc.roce_modules = args.modules;
+    sc.code_pool_soft_bytes = 65ull << 20;
+    sc.code_pool_hard_bytes = 75ull << 20;
     sc.frontend.served_name = (args.served_name == "DeepSeek-V4.1-Flash")
                                   ? std::string("NemoChonk-Nano-95B-A7B-Preview")
                                   : args.served_name;
@@ -144,12 +156,10 @@ ServingEngineConfig make_m5_engine_cfg(const ServerArgs& args, const DpTopologyP
     sc.frontend.max_queue = args.max_queue;
     sc.frontend.default_max_tokens = std::min(args.default_max_tokens, kv_cap);
     sc.frontend.keepalive_sec = args.keepalive_sec;
-    const double raw_def_temp = server_env_double("G2M_DEFAULT_TEMPERATURE", 1.0);
-    sc.frontend.default_temperature = (std::isfinite(raw_def_temp) && raw_def_temp >= 0.0) ? float(raw_def_temp) : 1.0f;
-    const double raw_def_top_p = server_env_double("G2M_DEFAULT_TOP_P", 1.0);
-    sc.frontend.default_top_p = std::isfinite(raw_def_top_p) ? std::clamp(float(raw_def_top_p), 1e-4f, 1.0f) : 1.0f;
     sc.frontend.max_decompress_mb = args.max_decompress_mb;
     sc.frontend.guided_decoding_enabled = guided_on;
+    sc.frontend.server_role = args.server_role;
+    sc.frontend.listen_port = args.port;
     return sc;
 }
 
@@ -203,9 +213,7 @@ int serve_http_until_signal(ServingBackend& backend, const ServerArgs& args, con
         svr.listen_after_bind();
         http_done.store(true, std::memory_order_release);
     });
-    std::printf("[g2m_server][mistral5] READY %s on http://%s:%d (default_temp=%.2f, default_top_p=%.2f)\n",
-                label.c_str(), args.host.c_str(), args.port,
-                double(backend.config().default_temperature), double(backend.config().default_top_p));
+    std::printf("[g2m_server][mistral5] READY %s on http://%s:%d\n", label.c_str(), args.host.c_str(), args.port);
     std::fflush(stdout);
     while (!http_done.load(std::memory_order_acquire) &&
            !g_m5_sig_stop.load(std::memory_order_acquire) &&
@@ -255,7 +263,8 @@ int run_m5_http_rank(ServerArgs& args, const DpTopologyPlan& topo, int world_siz
     }
     auto codec = make_mistral5_chat_codec();
     Mistral5Engine eng(g2w, args.mme_desc_dir, mod, uint32_t(max_slots), uint32_t(kv_cap),
-                       args.tpc_obj_dir, 0, world_size, coord, m5_comm_opts(args));
+                       args.tpc_obj_dir, 0, world_size, coord, m5_comm_opts(args, world_size),
+                       uint32_t(args.m5_draft_vocab_limit));
     auto pfx = m5_make_prefix_cache(args, g2w, eng, 0, -1);
     std::unique_ptr<ServingEngine> srv;
     auto vp = init_m5_vision(args, g2w, eng, 0, [&]() { if (srv) srv->wake_scheduler(); });
@@ -387,7 +396,8 @@ int run_m5_dp_replica(const ServerArgs& base, const DpTopologyPlan& topo, int g,
         const int kv_cap = std::max(ra.max_seq_len, 2048);
         auto codec = make_mistral5_chat_codec();
         Mistral5Engine eng(g2w, ra.mme_desc_dir, ra.modules[0], uint32_t(max_slots), uint32_t(kv_cap),
-                           ra.tpc_obj_dir, 0, tp, r0_c.get(), m5_comm_opts(ra));
+                           ra.tpc_obj_dir, 0, tp, r0_c.get(), m5_comm_opts(ra, tp),
+                           uint32_t(ra.m5_draft_vocab_limit));
         auto pfx = m5_make_prefix_cache(ra, g2w, eng, 0, g);
         std::unique_ptr<ServingEngine> srv;
         auto vp = init_m5_vision(ra, g2w, eng, 0, [&]() { if (srv) srv->wake_scheduler(); });
@@ -546,10 +556,18 @@ int run_m5_dp_server(ServerArgs& args, const DpTopologyPlan& topo) {
     }
 
     DpRouterConfig rc;
-    rc.arch_name = "mistral5"; rc.topo = topo; rc.slots_per_replica = std::clamp(args.max_slots, 1, 8);
+    rc.arch_name = "mistral5";
+    rc.comm_backend = (topo.tp_size <= 1)
+                          ? "single"
+                          : ((m5_comm_opts(args, topo.tp_size).backend == CommBackendKind::Native) ? "native" : "hcl");
+    rc.topo = topo; rc.slots_per_replica = std::clamp(args.max_slots, 1, 8);
     rc.kv_cap = std::max(args.max_seq_len, 2048); rc.use_hpu_vision_rpc = use_hpu_vis;
     rc.vision_primary_endpoint = args.vision_endpoint; rc.vision_fallback_endpoint = args.vision_fallback_endpoint;
     rc.vision_timeout_ms = args.vision_timeout_ms; rc.vision_hidden_dim = 3072u;
+    rc.roce_sysfs_dir = args.roce_sysfs_dir;
+    rc.roce_modules = args.modules;
+    rc.code_pool_soft_bytes = 65ull << 20;
+    rc.code_pool_hard_bytes = 75ull << 20;
     auto ec = make_m5_engine_cfg(args, topo, D * rc.slots_per_replica, rc.kv_cap, gv != nullptr);
     if (ec.frontend.ckpt_dir.empty()) ec.frontend.ckpt_dir = g2w;
     rc.frontend = ec.frontend;

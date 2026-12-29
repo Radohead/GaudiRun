@@ -1,6 +1,7 @@
 // g2m_server_cli.cpp: Model-agnostic CLI argument parser, env helpers, and JSON utilities
 // compiled into libg2m_server_frontend.a (ZERO model-specific dependencies).
 #include "g2m/serving_frontend.hpp"
+#include "g2m/mme_selector_guards.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -32,12 +33,7 @@ std::string server_env_str(const char* name, const char* def) {
 
 double server_env_double(const char* name, double def) {
     const char* s = std::getenv(name);
-    if (!s || !*s) return def;
-    char* end = nullptr;
-    const double v = std::strtod(s, &end);
-    if (end == s || !std::isfinite(v)) return def;
-    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') ++end;
-    return (*end == '\0') ? v : def;
+    return (s && *s) ? std::atof(s) : def;
 }
 
 void append_json_escaped_ascii(std::string& dst, std::string_view s) {
@@ -196,9 +192,39 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
                 "  --mme-desc, --mme-desc-dir DIR Captured MME descriptor directory (default: ./mme_descs)\n"
                 "  --scal-cfg FILE                SCAL config JSON (auto-discovers tools/scal-g2m.json)\n"
                 "  --tpc-dir DIR                  Compiled TPC .o directory (auto-discovers ../tpc, ./tpc, build/tpc)\n"
-                "  --hcl-fp32                     FP32 MoE collectives for strict cross-rank parity\n"
-                "  --comm-backend hcl|native      Collective transport backend (default: hcl)\n"
+                "  --sram-code-pool-kb N          SRAM TPC code pool in KiB [0..2560] (default: 0)\n"
+                "  --hcl-fp32                     Legacy alias for --comm-rs-fp32 1 (FP32 MoE collectives)\n"
+                "  --comm-rs-fp32 0|1             Orthogonal FP32 MoE RS/AR collectives (default: 1 on 8-card EP8, 0 on <=4-card)\n"
+                "  --pf-tbo 0|1                   8-card Fence 59 2x1024 half-layer Prefill TBO (default: 0; Fail-Closed on 4c/TP4)\n"
+                "  --comm-backend auto|native|native-arc|native-host|hcl  Collective transport backend (default: auto [dsv41: native for 4c & 8c; mistral5: native for TP4, hcl otherwise])\n"
+                "  --tp-size N                    Dense TP degree override: 0(auto), 1, 2, 4 (default: 0)\n"
                 "  --ep8-dyn-replicas N           Dynamic EP replica count: -1(auto), 0, 4, 8\n"
+                "  --eplb-trickle 0|1             Background micro-drip EPLB P2P expert migration with A+S staging (default: 0)\n"
+                "  --pf-hilo-mask MASK            Prefill selective HiLo bitmask [0..63] (default: 15)\n"
+                "  --pf-w2-1pass 0|1              Prefill MoE W2 single-pass FP8 (default: 0)\n"
+                "  --route3b 0|1                  Indexer F32 block-max128 + L20 threshold pruning (default: 0)\n"
+                "  --route3b-l20-only 0|1         Restrict indexer block-max128 tail writes to L20 (default: 1)\n"
+                "  --route1c 0|1                  Persistent FP8_143+F32 k_scale (132 B/row) indexer (default: 0)\n"
+                "  --pf-idx-fp8 0|1               FP8_152 dual-scale prefill indexer (default: 0)\n"
+                "  --pf-att-sp-dedup 0|1          4-card sequence-parallel attention zero-drain subplan dedup (default: 1)\n"
+                "  --dsv41-mme-merge 0|1          Safe static DSV4.1 DirectPlan MME merge (default: 1)\n"
+                "  --dyn-ovf-batch 0|1            W2HiLo cap256 + batched overflow + LPT A/B scheduling (default: 1)\n"
+                "  --mme-splitk 0|1               Deterministic 2-slot FP32 fused Split-K (default: 0)\n"
+                "  --moe-w2-wht64 0|1             WHT-64 1-Pass FP8_143 MoE W2 rotation (default: 0)\n"
+                "  --moe-w2-wht32 0|1             WHT-32 (rot=2) 1-Pass FP8_143 MoE W2 for TP8 F_loc=288 (default: 0)\n"
+                "  --moe-w2-wht64-scope hbm|all40 WHT layer scope: HBM layers only or all 40L (alias: --moe-w2-wht-scope, default: hbm)\n"
+                "  --moe-w2-wht64-hilo-keep SPEC  Layers kept on W2HiLo (CSV/ranges/hex, alias: --moe-w2-wht-hilo-keep, default: empty)\n"
+                "  --pf-idx-zero-survivor 0|1     1M Indexer zero-survivor early exit (default: 1)\n"
+                "  --dense-hilo-layers SPEC       Symmetric 40L Dense HiLo precision overrides (default: empty)\n"
+                "  --sq-calib PATH                Offline SmoothQuant static-fold calibration JSON (default: empty)\n"
+                "  --epilogue-f8-fuse 0|1         Fused pre-norm 1-Pass FP8 epilogue (default: 0)\n"
+                "  --rdec-surplus 0|1             Long-context (120K+) decode-row ladder & surplus HBM auto-sizing (default: 1)\n"
+                "  --c1-attn-short-4k 0|1         Fused linear short-context single-stream attention (default: 1)\n"
+                "  --engram-l1-prelaunch 0|1      Draft-to-Verify host lookup L1 pre-launch (default: 1)\n"
+                "  --draft-tp-moe 0|1             3-layer speculative draft TP-MME MoE (default: 0)\n"
+                "  --dp-length-aware 0|1          Length-aware DP rank placement (default: 0)\n"
+                "  --lmhead-bounded-cert 0|1      Enable Cauchy-Schwarz BoundedW8A8 lm_head BF16 cert fallback (default: 0)\n"
+                "  --moe-fp8-143 auto|0|1         MoE FP8_143 + W2 HiLo precision override (default: auto)\n"
                 "\n"
                 "Host table cache (auxiliary lookup tables, model-specific, optional):\n"
                 "  --engram-pack PATH             Optional compact single-file lookup table\n"
@@ -225,6 +251,10 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
                 "  --keepalive-sec N              SSE keepalive comment interval in seconds (default: 10)\n"
                 "  --coalesce-ms N                Scheduler batch coalescing window in ms (default: 2)\n"
                 "  --chunk-active-slice-toks N    Active prefill chunk slice cap (0 = auto)\n"
+                "  --prefill-bypass-max-delta N   Max uncached tokens for active_prefill HoL bypass (0=off, default: 512)\n"
+                "  --prefill-aging-sec N          SRPT anti-starvation aging threshold in seconds (default: 15)\n"
+                "  --prefill-bypass-quota N       Max short HoL bypasses per active_prefill slice (default: 4)\n"
+                "  --hybrid-batch auto|0|1        Fused decode+prefill hybrid step (default: auto [8c DP8 interactive: 1, throughput/4c: 0])\n"
                 "  --max-decompress-mb N          HTTP payload / gzip / zstd decompression cap [1..512] (default: 64)\n"
                 "\n"
                 "Speculative decoding & guided output:\n"
@@ -237,6 +267,7 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
                 "  --fb128-mode auto|f2           Folded high-concurrency bucket mode (default: auto)\n"
                 "  --prompt-lookup 0|1            Suffix-matching Prompt Lookup (default: 1)\n"
                 "  --guided-decoding 0|1          Guided JSON/Schema/Tool FSM (default: 1)\n"
+                "  --m5-draft-vocab-limit N       MTP draft FP8 lm_head vocab prefix limit (0=full, default: 0)\n"
                 "\n"
                 "KV cache & prefix reuse:\n"
                 "  --kv-paged 0|1                 Paged KV + host-RAM offload toggle (default: auto)\n"
@@ -251,10 +282,16 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
                 "  --prefix-disk-async 0|1        Async NVMe L2 writes (default: 1)\n"
                 "  --prefix-disk-io-threads N     NVMe L2 IO thread count [1..16] (default: 4)\n"
                 "  --prefix-disk-fp-salt STR      Model-fingerprint salt for prefix disk cache\n"
+                "  --prefix-async-snapshot 0|1    Offload prefix snapshot checksum/NVMe finalization off decode loop (default: 1)\n"
+                "  --prefix-think-snapshot MODE   Mid-decode </think> snapshot policy: auto|always|off (default: auto)\n"
+                "  --prefix-post-decode-snapshot 0|1  Capture post-decode prefix snapshots on stream completion (default: 1)\n"
                 "\n"
                 "Multimodal sidecar:\n"
                 "  --vision-endpoint URL          Vision endpoint: unix:///..., http://host:port, or hpu[:///path]\n"
                 "  --vision-fallback-endpoint URL Automatic fallback vision sidecar endpoint\n"
+                "  --vision-hpu-mode MODE         HPU vision memory mode: auto|resident|stream (default: auto)\n"
+                "  --vision-meta-cache-mb N       Issue #9 vision metadata cache MiB (default: 16; 0=off)\n"
+                "  --video-decoder MODE           Video decode backend: auto|libav|pyav (default: auto)\n"
                 "  --bias-vl FILE                 Optional vision routing bias file\n"
                 "  --vision-timeout-ms N          Vision sidecar request timeout in ms (default: 180000)\n"
                 "\n"
@@ -267,6 +304,7 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
                 "  --cb-snapshot FILE             Circuit breaker snapshot dump path\n"
                 "  --shutdown-timeout-sec N       Graceful device teardown timeout [1..120] (default: 30)\n"
                 "  --roce-sysfs-dir DIR           InfiniBand/RoCE sysfs root (default: /sys/class/infiniband)\n"
+                "  --server-role ROLE             Server telemetry role: prod|bench|staging (default: prod)\n"
                 "  -h, --help                     Show this help message and exit\n",
                 argv[0], kFrontendMaxSlotsPerRank, kFrontendDefaultSlotsPerRank);
             exit_code = 0;
@@ -547,6 +585,8 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
             bool b = false;
             if (!parse_bool01_flag("--kv-paged", b)) return false;
             args.kv_paged = b ? 1 : 0;
+        } else if (a == "--kv-pool-max-frames") {
+            if (!parse_int_flag("--kv-pool-max-frames", args.kv_pool_max_frames, 0, 3855)) return false;
         } else if (a == "--c1-tree-mode") {
             const char* raw = require_val("--c1-tree-mode", "auto|n6|n8|n12|fixed6|fixed8|fixed12");
             if (!raw) return false;
@@ -581,13 +621,18 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
             args.prefix_peer_auto = false;
         } else if (a == "--hcl-fp32") {
             args.hcl_fp32 = true;
+        } else if (a == "--comm-rs-fp32") {
+            if (!parse_int_flag("--comm-rs-fp32", args.comm_rs_fp32, 0, 1)) return false;
+        } else if (a == "--pf-tbo") {
+            if (!parse_int_flag("--pf-tbo", args.pf_tbo, 0, 1)) return false;
         } else if (a == "--comm-backend") {
-            const char* raw = require_val("--comm-backend", "hcl|native");
+            const char* raw = require_val("--comm-backend", "auto|native|native-arc|native-host|hcl");
             if (!raw) return false;
             std::string v = raw;
             for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (v != "hcl" && v != "native") {
-                std::fprintf(stderr, "FATAL: invalid --comm-backend '%s' (expected hcl|native)\n", v.c_str());
+            if (v != "auto" && v != "hcl" && v != "native" &&
+                v != "native-arc" && v != "native-host") {
+                std::fprintf(stderr, "FATAL: invalid --comm-backend '%s' (expected auto|native|native-arc|native-host|hcl)\n", v.c_str());
                 exit_code = 2;
                 return false;
             }
@@ -600,6 +645,30 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
             const char* raw = require_val("--vision-fallback-endpoint", "an endpoint URL");
             if (!raw) return false;
             args.vision_fallback_endpoint = raw;
+        } else if (a == "--vision-hpu-mode") {
+            const char* raw = require_val("--vision-hpu-mode", "auto|resident|stream");
+            if (!raw) return false;
+            std::string v = raw;
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v != "auto" && v != "resident" && v != "stream") {
+                std::fprintf(stderr, "FATAL: invalid --vision-hpu-mode '%s' (expected auto|resident|stream)\n", v.c_str());
+                exit_code = 2;
+                return false;
+            }
+            args.vision_hpu_mode = v;
+        } else if (a == "--vision-meta-cache-mb") {
+            if (!parse_int_flag("--vision-meta-cache-mb", args.vision_meta_cache_mb, 0, 1024)) return false;
+        } else if (a == "--video-decoder") {
+            const char* raw = require_val("--video-decoder", "auto|libav|pyav");
+            if (!raw) return false;
+            std::string v = raw;
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v != "auto" && v != "libav" && v != "pyav") {
+                std::fprintf(stderr, "FATAL: invalid --video-decoder '%s' (expected auto|libav|pyav)\n", v.c_str());
+                exit_code = 2;
+                return false;
+            }
+            args.video_decoder = v;
         } else if (a == "--bias-vl") {
             const char* raw = require_val("--bias-vl", "a file path");
             if (!raw) return false;
@@ -610,8 +679,125 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
             if (!parse_int_flag("--max-decompress-mb", args.max_decompress_mb, 1, 512)) return false;
         } else if (a == "--chunk-active-slice-toks") {
             if (!parse_int_flag("--chunk-active-slice-toks", args.chunk_active_slice_toks, 0, 1048576)) return false;
+        } else if (a == "--prefill-bypass-max-delta") {
+            if (!parse_int_flag("--prefill-bypass-max-delta", args.prefill_bypass_max_delta, 0, 4096)) return false;
+        } else if (a == "--prefill-aging-sec") {
+            if (!parse_int_flag("--prefill-aging-sec", args.prefill_aging_sec, 0, 3600)) return false;
+        } else if (a == "--prefill-bypass-quota") {
+            if (!parse_int_flag("--prefill-bypass-quota", args.prefill_bypass_quota, 0, 64)) return false;
+        } else if (a == "--hybrid-batch") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "FATAL: missing value for --hybrid-batch (expected auto|0|1)\n");
+                exit_code = 2;
+                return false;
+            }
+            std::string v = argv[++i];
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v == "auto" || v == "-1") {
+                args.hybrid_batch = -1;
+            } else if (v == "1" || v == "true" || v == "on") {
+                args.hybrid_batch = 1;
+            } else if (v == "0" || v == "false" || v == "off") {
+                args.hybrid_batch = 0;
+            } else {
+                std::fprintf(stderr, "FATAL: invalid --hybrid-batch '%s' (expected auto|-1|0|1|true|false|on|off)\n",
+                             argv[i]);
+                exit_code = 2;
+                return false;
+            }
         } else if (a == "--ep8-dyn-replicas") {
             if (!parse_int_flag("--ep8-dyn-replicas", args.ep8_dyn_replicas, -1, 16)) return false;
+        } else if (a == "--eplb-trickle") {
+            if (!parse_bool01_flag("--eplb-trickle", args.eplb_trickle)) return false;
+        } else if (a == "--tp-size") {
+            int tp = 0;
+            if (!parse_int_flag("--tp-size", tp, 0, 4)) return false;
+            if (tp != 0 && tp != 1 && tp != 2 && tp != 4) {
+                std::fprintf(stderr, "FATAL: invalid --tp-size %d (expected 0, 1, 2, or 4)\n", tp);
+                exit_code = 2;
+                return false;
+            }
+            args.tp_size = tp;
+        } else if (a == "--pf-hilo-mask") {
+            if (!parse_int_flag("--pf-hilo-mask", args.pf_hilo_mask, 0, 63)) return false;
+            args.pf_hilo_mask_set = true;
+        } else if (a == "--pf-w2-1pass") {
+            if (!parse_bool01_flag("--pf-w2-1pass", args.pf_w2_1pass)) return false;
+        } else if (a == "--pf-attn-fp8") {
+            if (!parse_int_flag("--pf-attn-fp8", args.pf_attn_fp8, 0, 2)) return false;
+        } else if (a == "--route3b") {
+            if (!parse_bool01_flag("--route3b", args.route3b)) return false;
+        } else if (a == "--route3b-l20-only") {
+            if (!parse_bool01_flag("--route3b-l20-only", args.route3b_l20_only)) return false;
+        } else if (a == "--route1c") {
+            if (!parse_bool01_flag("--route1c", args.route1c)) return false;
+        } else if (a == "--pf-idx-fp8") {
+            if (!parse_bool01_flag("--pf-idx-fp8", args.pf_idx_fp8)) return false;
+        } else if (a == "--pf-att-sp-dedup") {
+            if (!parse_bool01_flag("--pf-att-sp-dedup", args.pf_att_sp_dedup)) return false;
+        } else if (a == "--dsv41-mme-merge") {
+            if (!parse_bool01_flag("--dsv41-mme-merge", args.dsv41_mme_merge)) return false;
+        } else if (a == "--dyn-ovf-batch") {
+            if (!parse_bool01_flag("--dyn-ovf-batch", args.dyn_ovf_batch)) return false;
+        } else if (a == "--mme-splitk") {
+            if (!parse_bool01_flag("--mme-splitk", args.mme_splitk)) return false;
+        } else if (a == "--moe-w2-wht64") {
+            if (!parse_bool01_flag("--moe-w2-wht64", args.moe_w2_wht64)) return false;
+            args.moe_w2_wht64_set = true;
+        } else if (a == "--moe-w2-wht32") {
+            if (!parse_bool01_flag("--moe-w2-wht32", args.moe_w2_wht32)) return false;
+        } else if (a == "--moe-w2-wht64-scope" || a == "--moe-w2-wht-scope") {
+            const char* raw = require_val(a.c_str(), "hbm|all40");
+            if (!raw) return false;
+            try {
+                (void)parse_wht64_scope(raw);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "FATAL: invalid %s '%s': %s\n", a.c_str(), raw, e.what());
+                exit_code = 2;
+                return false;
+            }
+            args.moe_w2_wht64_scope = raw;
+            args.moe_w2_wht64_scope_set = true;
+        } else if (a == "--moe-w2-wht64-hilo-keep" || a == "--moe-w2-wht-hilo-keep") {
+            const char* raw = require_val(a.c_str(), "csv|hex");
+            if (!raw) return false;
+            args.moe_w2_wht64_hilo_keep = raw;
+            args.moe_w2_wht64_hilo_keep_set = true;
+        } else if (a == "--pf-idx-zero-survivor") {
+            if (!parse_bool01_flag("--pf-idx-zero-survivor", args.pf_idx_zero_survivor)) return false;
+        } else if (a == "--dense-hilo-layers") {
+            const char* raw = require_val("--dense-hilo-layers", "spec");
+            if (!raw) return false;
+            args.dense_hilo_layers = raw;
+        } else if (a == "--sq-calib") {
+            const char* raw = require_val("--sq-calib", "path");
+            if (!raw) return false;
+            args.sq_calib_path = raw;
+        } else if (a == "--epilogue-f8-fuse") {
+            if (!parse_bool01_flag("--epilogue-f8-fuse", args.epilogue_f8_fuse)) return false;
+        } else if (a == "--rdec-surplus") {
+            if (!parse_bool01_flag("--rdec-surplus", args.rdec_surplus)) return false;
+        } else if (a == "--c1-attn-short-4k") {
+            if (!parse_bool01_flag("--c1-attn-short-4k", args.c1_attn_short_4k)) return false;
+        } else if (a == "--engram-l1-prelaunch") {
+            if (!parse_bool01_flag("--engram-l1-prelaunch", args.engram_l1_prelaunch)) return false;
+        } else if (a == "--draft-tp-moe") {
+            if (!parse_bool01_flag("--draft-tp-moe", args.draft_tp_moe)) return false;
+        } else if (a == "--dp-length-aware") {
+            if (!parse_bool01_flag("--dp-length-aware", args.dp_length_aware)) return false;
+        } else if (a == "--moe-fp8-143") {
+            const char* raw = require_val("--moe-fp8-143", "auto|0|1");
+            if (!raw) return false;
+            std::string v = raw;
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v == "auto" || v == "-1") args.moe_fp8_143 = -1;
+            else if (v == "1" || v == "true" || v == "on") args.moe_fp8_143 = 1;
+            else if (v == "0" || v == "false" || v == "off") args.moe_fp8_143 = 0;
+            else {
+                std::fprintf(stderr, "FATAL: invalid --moe-fp8-143 '%s' (expected auto|0|1)\n", raw);
+                exit_code = 2;
+                return false;
+            }
         } else if (a == "--prefix-cache-mb") {
             if (!parse_i64_flag("--prefix-cache-mb", args.prefix_cache_mb, 0, 16LL * 1024LL * 1024LL)) return false;
         } else if (a == "--prefix-disk-dir") {
@@ -628,12 +814,29 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
             const char* raw = require_val("--prefix-disk-fp-salt", "a salt string");
             if (!raw) return false;
             args.prefix_disk_fp_salt = raw;
+        } else if (a == "--prefix-async-snapshot") {
+            if (!parse_bool01_flag("--prefix-async-snapshot", args.prefix_async_snapshot)) return false;
+        } else if (a == "--prefix-think-snapshot") {
+            const char* raw = require_val("--prefix-think-snapshot", "auto|always|off");
+            if (!raw) return false;
+            std::string v = raw;
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v != "auto" && v != "always" && v != "off") {
+                std::fprintf(stderr, "FATAL: invalid --prefix-think-snapshot '%s' (expected auto|always|off)\n", raw);
+                exit_code = 2;
+                return false;
+            }
+            args.prefix_think_snapshot = v;
+        } else if (a == "--prefix-post-decode-snapshot") {
+            if (!parse_bool01_flag("--prefix-post-decode-snapshot", args.prefix_post_decode_snapshot)) return false;
         } else if (a == "--prompt-lookup") {
             bool b = false;
             if (!parse_bool01_flag("--prompt-lookup", b)) return false;
             args.prompt_lookup = b ? 1 : 0;
         } else if (a == "--guided-decoding") {
             if (!parse_bool01_flag("--guided-decoding", args.guided_decoding)) return false;
+        } else if (a == "--m5-draft-vocab-limit") {
+            if (!parse_int_flag("--m5-draft-vocab-limit", args.m5_draft_vocab_limit, 0, 262144)) return false;
         } else if (a == "--smart-dyn-k") {
             const char* raw = require_val("--smart-dyn-k", "auto|off|fixed1|fixed2|fixed3|fixed4|fixed6");
             if (!raw) return false;
@@ -644,8 +847,46 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
             const char* raw = require_val("--roce-sysfs-dir", "a directory");
             if (!raw) return false;
             args.roce_sysfs_dir = raw;
+        } else if (a == "--sram-code-pool-kb") {
+            if (!parse_int_flag("--sram-code-pool-kb", args.sram_code_pool_kb, 0, 2560)) return false;
+        } else if (a == "--lmhead-bounded-cert") {
+            if (!parse_bool01_flag("--lmhead-bounded-cert", args.lmhead_bounded_cert)) return false;
+        } else if (a == "--server-role") {
+            const char* raw = require_val("--server-role", "prod|bench|staging");
+            if (!raw) return false;
+            std::string v = raw;
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (!is_valid_server_role(v)) {
+                std::fprintf(stderr, "FATAL: invalid --server-role '%s' (expected prod|bench|staging)\n", raw);
+                exit_code = 2;
+                return false;
+            }
+            args.server_role = v;
         } else {
             std::fprintf(stderr, "FATAL: unknown option '%s' (run with --help for usage)\n", a.c_str());
+            exit_code = 2;
+            return false;
+        }
+    }
+
+    const WhtCliSelection wht_sel = resolve_moe_w2_wht_cli(args.moe_w2_wht64, args.moe_w2_wht32);
+    if (!wht_sel.valid) {
+        std::fprintf(stderr, "FATAL: invalid WHT CLI flags: %s\n", wht_sel.reason);
+        exit_code = 2;
+        return false;
+    }
+    const WhtCliSelection wht_fp8 = validate_wht_cli_fp8_143_compat(wht_sel.rot, args.moe_fp8_143);
+    if (!wht_fp8.valid) {
+        std::fprintf(stderr, "FATAL: invalid WHT/--moe-fp8-143 combination: %s\n", wht_fp8.reason);
+        exit_code = 2;
+        return false;
+    }
+    if (!args.moe_w2_wht64_hilo_keep.empty()) {
+        try {
+            (void)parse_layer_mask40(args.moe_w2_wht64_hilo_keep);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "FATAL: invalid --moe-w2-wht64-hilo-keep '%s': %s\n",
+                         args.moe_w2_wht64_hilo_keep.c_str(), e.what());
             exit_code = 2;
             return false;
         }

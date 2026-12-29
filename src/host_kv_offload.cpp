@@ -24,6 +24,9 @@ constexpr size_t kIdxTopK = 512;
 constexpr size_t kStageCapBytes = 16ull << 20;    // 16 MiB pinned zero-copy PDMA staging buffer (W1.2 / ICD-1)
 constexpr size_t kCidxHalfBytes = 4ull << 20;     // 4 MiB logical + 4 MiB remapped c_idxs (covers T <= 2048)
 constexpr size_t kCidxStageCapBytes = 2u * kCidxHalfBytes;
+// Phase 4A W4.8 (E5-P0): zero-delta dual-buffer slicing of the EXISTING stage buffers (+0 B HBM / +0 B pinned).
+constexpr size_t kStageSlotBytes = 8ull << 20;      // stage_raw_ = 2 x 8 MiB fence63 slots (offsets 0 / 8 MiB)
+constexpr size_t kCidxRemapSlotBytes = 2ull << 20;  // cidx remap half = 2 x 2 MiB slots (4 MiB / 6 MiB)
 
 inline uint64_t hk_now_us() {
     using namespace std::chrono;
@@ -73,6 +76,8 @@ uint64_t HostKvOffloadStore::map_pcie_tracked(DirectRuntime& rt, void* ptr, size
 }
 
 void HostKvOffloadStore::release_stage_buffers() {
+    if (rt_) drain_pending_fence63(*rt_);
+    fence63_state_.reset();
     if (rt_) {
         if (stage_dev_va_ != 0ull) {
             rt_->unmap_host_pcie(stage_dev_va_);
@@ -141,6 +146,7 @@ void HostKvOffloadStore::init(const Device& dev, DirectRuntime& rt, const Compre
     max_slots_ = kv.max_slots;
     stats_ = {};
     stats_v2_ = {};
+    fence63_state_.reset();
     if (!enabled_) return;
 
     slot_to_hid_.resize(size_t(max_slots_));
@@ -154,7 +160,7 @@ void HostKvOffloadStore::init(const Device& dev, DirectRuntime& rt, const Compre
         for (int b = 0; b < max_slots_; ++b) {
             auto& tbl = table(s, b);
             tbl.region = KvHbmRegion::Decode;
-            tbl.configure_meta(lcap, hcap, blk_rows, {}, &slab_arena_);
+            tbl.configure_meta(lcap, hcap, blk_rows, {}, &slab_arena_, /*slot_affinity=*/b);
         }
     }
 
@@ -207,6 +213,8 @@ void HostKvOffloadStore::reset_slot_to_decode_empty(int slot, CompressedKvCache*
 
 void HostKvOffloadStore::reset(CompressedKvCache* kv) {
     if (!enabled_) return;
+    if (rt_) drain_pending_fence63(*rt_);
+    fence63_state_.reset();
     stage_owner_slot_ = -1;
     solo_owner_slot_ = -1;
     if (kv) {
@@ -309,6 +317,7 @@ void HostKvOffloadStore::upload_linear_rows(DirectRuntime& rt, const Stream& st,
     auto& tbl = table(src, slot);
     const int n = std::min(count, tbl.hbm_cap);
     if (n <= 0) return;
+    drain_pending_fence63(rt);
     const uint64_t cmp_a = kv.region_cmp_addr(tbl.region, src, slot);
     const uint64_t cmp_sa = kv.region_cmp_sc_addr(tbl.region, src, slot);
 
@@ -644,6 +653,7 @@ uint32_t HostKvOffloadStore::submit_ingest_solo_async_all4(DirectRuntime& rt, co
 void HostKvOffloadStore::ingest_contiguous(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                            int src, int slot, int logical_start, int count) {
     if (!enabled_ || count <= 0 || src < 0 || src >= 4 || slot < 0 || slot >= max_slots_) return;
+    drain_pending_fence63(rt);
     const uint64_t t_ing0 = hk_now_us();
     auto& tbl = table(src, slot);
     if (logical_start < 0 || logical_start + count > tbl.logical_cap)
@@ -758,6 +768,7 @@ void HostKvOffloadStore::ingest_positions(DirectRuntime& rt, const CompressedKvC
 void HostKvOffloadStore::ingest_logical_rows(DirectRuntime& rt, const CompressedKvCache& kv,
                                              int src, int slot, const int* lrows, int n_rows) {
     if (!enabled_ || !lrows || n_rows <= 0 || src < 0 || src >= 4 || slot < 0 || slot >= max_slots_) return;
+    drain_pending_fence63(rt);
     const uint64_t t_ing0 = hk_now_us();
     auto& tbl = table(src, slot);
     const int hcap = tbl.hbm_cap;
@@ -807,6 +818,7 @@ void HostKvOffloadStore::ingest_logical_rows(DirectRuntime& rt, const Compressed
             tbl.logical_to_hbm[size_t(lrow)] = prow;
             if (!tbl.wrapped && lrow == tbl.linear_filled) ++tbl.linear_filled;
             tbl.valid_len = std::max(tbl.valid_len, lrow + 1);
+            tbl.note_direct_prow_write(prow);
         }
         if (n_x > 0) {
             rt.pdma_d2h_devva_scatter_sync(std::span<const DirectRuntime::PdmaDevVaXfer>(d2hs, size_t(n_x)));
@@ -852,6 +864,7 @@ void HostKvOffloadStore::ingest_logical_rows(DirectRuntime& rt, const Compressed
             tbl.logical_to_hbm[size_t(lrow)] = prow;
             if (!tbl.wrapped && lrow == tbl.linear_filled) ++tbl.linear_filled;
             tbl.valid_len = std::max(tbl.valid_len, lrow + 1);
+            tbl.note_direct_prow_write(prow);
         }
         if (n_x > 0) {
             rt.pdma_d2h_scatter_sync(std::span<const DirectRuntime::PdmaD2H>(d2hs, size_t(n_x)));
@@ -867,6 +880,188 @@ void HostKvOffloadStore::ingest_logical_rows(DirectRuntime& rt, const Compressed
         }
     }
     stats_v2_.ingest_d2h_us += (hk_now_us() - t_ing0);
+}
+
+// Phase 4A W4.8 (E5-P0): batched async zero-copy D2H ingest of newly committed positions across all active
+// slots of one KV source (16x fewer D2H round trips). Coalesces contiguous (lrow, prow) runs per slot into
+// 1-2 PDMA spans and submits ONE async D2H batch; rare CoW/unmapped runs fall back to one batched sync D2H.
+uint32_t HostKvOffloadStore::ingest_positions_batch_async(DirectRuntime& rt, const CompressedKvCache& kv,
+                                                          int src, int slot_base, const uint8_t* active_mask,
+                                                          const int32_t* pos_flat, int B_local, int k_ver, int ratio) {
+    if (!enabled_ || src < 0 || src >= 4 || !pos_flat || B_local <= 0 || k_ver <= 0) return 0u;
+    const uint64_t t_ing0 = hk_now_us();
+    auto map_fn = [this, &rt](void* ptr, size_t bytes) -> uint64_t {
+        return map_pcie_tracked(rt, ptr, bytes);
+    };
+    struct FbRow {
+        int slot;
+        int lrow;
+        int prow;
+    };
+    std::vector<DirectRuntime::PdmaDevVaXfer> d2h_xfers;
+    std::vector<FbRow> fb_rows;
+    std::vector<int> rows;
+    rows.reserve(16);
+    size_t n_rows_total = 0;
+    for (int b = 0; b < B_local; ++b) {
+        if (active_mask && !active_mask[b]) continue;
+        const int slot = slot_base + b;
+        if (slot < 0 || slot >= max_slots_) continue;
+        auto& tbl = table(src, slot);
+        const int hcap = tbl.hbm_cap;
+        if (hcap <= 0) continue;
+        rows.clear();
+        const int32_t* const pb = pos_flat + size_t(b) * size_t(k_ver);
+        for (int k = 0; k < k_ver; ++k) {
+            const int p = pb[k];
+            if (p < 0) continue;
+            int lrow;
+            if (ratio == 2) {
+                if ((p & 1) == 0) continue;
+                lrow = p >> 1;
+            } else {
+                lrow = p;
+            }
+            if (lrow < 0 || lrow >= tbl.logical_cap) continue;
+            rows.push_back(lrow);
+        }
+        if (rows.empty()) continue;
+        std::sort(rows.begin(), rows.end());
+        rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+
+        // Update HBM residency metadata + block-LRU direct-write tracking (identical to ingest_logical_rows).
+        for (const int lrow : rows) {
+            const int prow = lrow % hcap;
+            const int old_l = tbl.hbm_to_logical[size_t(prow)];
+            if (old_l >= 0 && old_l != lrow && tbl.logical_to_hbm[size_t(old_l)] == prow) {
+                tbl.logical_to_hbm[size_t(old_l)] = -1;
+            }
+            const int old_p = tbl.logical_to_hbm[size_t(lrow)];
+            if (old_p >= 0 && old_p != prow && tbl.hbm_to_logical[size_t(old_p)] == lrow) {
+                tbl.hbm_to_logical[size_t(old_p)] = -1;
+            }
+            if (lrow >= hcap || prow != lrow || (old_l >= 0 && old_l != lrow)) {
+                tbl.wrapped = true;
+                tbl.linear_filled = 0;
+            }
+            tbl.hbm_to_logical[size_t(prow)] = lrow;
+            tbl.logical_to_hbm[size_t(lrow)] = prow;
+            if (!tbl.wrapped && lrow == tbl.linear_filled) ++tbl.linear_filled;
+            tbl.valid_len = std::max(tbl.valid_len, lrow + 1);
+            tbl.note_direct_prow_write(prow);
+        }
+
+        const uint64_t cmp_a = kv.region_cmp_addr(tbl.region, src, slot);
+        const uint64_t cmp_sa = kv.region_cmp_sc_addr(tbl.region, src, slot);
+        size_t i = 0;
+        while (i < rows.size()) {
+            const int run_lrow = rows[i];
+            int prow_prev = run_lrow % hcap;
+            size_t j = i + 1;
+            while (j < rows.size() && rows[j] == rows[j - 1] + 1 && (rows[j] % hcap) == prow_prev + 1) {
+                prow_prev = rows[j] % hcap;
+                ++j;
+            }
+            const int run_len = int(j - i);
+            const int prow0 = prow_prev - (run_len - 1);
+            if (run_lrow < tbl.storage.shared_rows) {
+                host_private_bytes_ += tbl.storage.ensure_writable_range(run_lrow, run_len);
+            }
+            int n_spans = 0;
+            uint64_t dst_d[4]{};
+            uint64_t dst_s[4]{};
+            int span_rows[4]{};
+            size_t added = 0;
+            const bool async_ok = tbl.storage.prepare_async_d2h_spans(run_lrow, run_len, map_fn, &added,
+                                                                      n_spans, dst_d, dst_s, span_rows);
+            host_private_bytes_ += added;
+            if (async_ok) {
+                int prow_off = prow0;
+                for (int k = 0; k < n_spans; ++k) {
+                    const int rr = span_rows[k];
+                    d2h_xfers.push_back({cmp_a + uint64_t(prow_off) * kCmpDataBytes, dst_d[k],
+                                         uint32_t(size_t(rr) * kCmpDataBytes)});
+                    d2h_xfers.push_back({cmp_sa + uint64_t(prow_off) * kCmpScBytes, dst_s[k],
+                                         uint32_t(size_t(rr) * kCmpScBytes)});
+                    prow_off += rr;
+                }
+            } else {
+                for (size_t q = i; q < j; ++q) {
+                    fb_rows.push_back({slot, rows[q], rows[q] % hcap});
+                }
+            }
+            i = j;
+        }
+        n_rows_total += rows.size();
+    }
+
+    if (!fb_rows.empty()) {
+        // Rare fallback (unmapped chunk / CoW span): ONE batched synchronous staging D2H after draining fence63.
+        ++stats_v2_.async_ingest_fallbacks;
+        drain_pending_fence63(rt);
+        const int max_stage_rows = int(kStageCapBytes / (kCmpDataBytes + kCmpScBytes));
+        std::vector<uint8_t> tmp_host;
+        std::vector<DirectRuntime::PdmaD2H> sync_host_xfers;
+        for (size_t pos = 0; pos < fb_rows.size(); pos += size_t(max_stage_rows)) {
+            const size_t n = std::min(fb_rows.size() - pos, size_t(max_stage_rows));
+            if (stage_dev_va_ != 0ull) {
+                std::vector<DirectRuntime::PdmaDevVaXfer> sync_xfers;
+                sync_xfers.reserve(n * 2u);
+                for (size_t q = 0; q < n; ++q) {
+                    const FbRow& r = fb_rows[pos + q];
+                    const auto& tbl = table(src, r.slot);
+                    const uint64_t cmp_a = kv.region_cmp_addr(tbl.region, src, r.slot);
+                    const uint64_t cmp_sa = kv.region_cmp_sc_addr(tbl.region, src, r.slot);
+                    const size_t off = q * (kCmpDataBytes + kCmpScBytes);
+                    sync_xfers.push_back({cmp_a + uint64_t(r.prow) * kCmpDataBytes, stage_dev_va_ + off,
+                                          uint32_t(kCmpDataBytes)});
+                    sync_xfers.push_back({cmp_sa + uint64_t(r.prow) * kCmpScBytes,
+                                          stage_dev_va_ + off + kCmpDataBytes, uint32_t(kCmpScBytes)});
+                }
+                rt.pdma_d2h_devva_scatter_sync(
+                    std::span<const DirectRuntime::PdmaDevVaXfer>(sync_xfers.data(), sync_xfers.size()));
+                for (size_t q = 0; q < n; ++q) {
+                    const FbRow& r = fb_rows[pos + q];
+                    const size_t off = q * (kCmpDataBytes + kCmpScBytes);
+                    host_private_bytes_ += table(src, r.slot).storage.write_contiguous(
+                        r.lrow, 1, stage_raw_ + off, stage_raw_ + off + kCmpDataBytes);
+                }
+            } else {
+                tmp_host.resize(n * (kCmpDataBytes + kCmpScBytes));
+                sync_host_xfers.clear();
+                sync_host_xfers.reserve(n * 2u);
+                for (size_t q = 0; q < n; ++q) {
+                    const FbRow& r = fb_rows[pos + q];
+                    const auto& tbl = table(src, r.slot);
+                    const uint64_t cmp_a = kv.region_cmp_addr(tbl.region, src, r.slot);
+                    const uint64_t cmp_sa = kv.region_cmp_sc_addr(tbl.region, src, r.slot);
+                    const size_t off = q * (kCmpDataBytes + kCmpScBytes);
+                    sync_host_xfers.push_back({cmp_a + uint64_t(r.prow) * kCmpDataBytes, tmp_host.data() + off,
+                                               uint32_t(kCmpDataBytes)});
+                    sync_host_xfers.push_back({cmp_sa + uint64_t(r.prow) * kCmpScBytes,
+                                               tmp_host.data() + off + kCmpDataBytes, uint32_t(kCmpScBytes)});
+                }
+                rt.pdma_d2h_scatter_sync(
+                    std::span<const DirectRuntime::PdmaD2H>(sync_host_xfers.data(), sync_host_xfers.size()));
+                for (size_t q = 0; q < n; ++q) {
+                    const FbRow& r = fb_rows[pos + q];
+                    const size_t off = q * (kCmpDataBytes + kCmpScBytes);
+                    host_private_bytes_ += table(src, r.slot).storage.write_contiguous(
+                        r.lrow, 1, tmp_host.data() + off, tmp_host.data() + off + kCmpDataBytes);
+                }
+            }
+        }
+    }
+
+    uint32_t credits = 0u;
+    if (!d2h_xfers.empty()) {
+        credits = rt.submit_pdma_d2h_devva_scatter(
+            std::span<const DirectRuntime::PdmaDevVaXfer>(d2h_xfers.data(), d2h_xfers.size()));
+    }
+    stats_.d2h_bytes += uint64_t(n_rows_total) * (kCmpDataBytes + kCmpScBytes);
+    stats_.ingest_rows += uint64_t(n_rows_total);
+    stats_v2_.ingest_d2h_us += (hk_now_us() - t_ing0);
+    return credits;
 }
 
 void HostKvOffloadStore::relocate_committed_rows(int src, int slot,
@@ -914,7 +1109,8 @@ void HostKvOffloadStore::ensure_linear_prefix(DirectRuntime& rt, const Stream& s
 
 bool HostKvOffloadStore::remap_range_impl(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                           int src, const int* tok_slots, int tok_start, int tok_count,
-                                          uint64_t c_idxs_dev_addr, bool throw_on_overflow, int layer_id) {
+                                          uint64_t c_idxs_dev_addr, bool throw_on_overflow, int layer_id,
+                                          bool use_fence63) {
     if (!enabled_ || tok_count <= 0 || src < 0 || src >= 4) return true;
     const uint64_t t_lk0 = hk_now_us();
     const int lg = hk_layer_group(layer_id, src);
@@ -926,10 +1122,27 @@ bool HostKvOffloadStore::remap_range_impl(DirectRuntime& rt, const Stream& st, c
     }
     const int32_t* src_logical = last_cidx_logical_ptr_ + size_t(tok_start) * kIdxTopK;
 
+    // Phase 4A W4.8 (E5-P0): dual-buffer fence63 zero-sync H2D path. Reuses the existing 16 MiB stage_raw_
+    // as 2 x 8 MiB slots and the existing 4 MiB remap half of cidx_stage_raw_ as 2 x 2 MiB slots (+0 B RAM).
+    const bool fence63_ok = use_fence63 && rt.chain_enabled() &&
+                            (stage_dev_va_ != 0ull) && (cidx_stage_dev_va_ != 0ull) &&
+                            (sub_bytes <= kCidxRemapSlotBytes);
+    bool fence63_path = fence63_ok;
+    uint8_t f63_buf = 0;
+    size_t cidx_remap_off = kCidxHalfBytes;
+    if (fence63_path) {
+        bool need_drain = false;
+        f63_buf = fence63_state_.acquire_slot(need_drain);
+        if (need_drain) rt.drain_fence63_sync();
+        cidx_remap_off = kCidxHalfBytes + size_t(f63_buf) * kCidxRemapSlotBytes;
+    } else {
+        // Existing sync callers (prefill / decode fallback): drain any pending fence63 before reusing staging.
+        drain_pending_fence63(rt);
+    }
     const bool use_zc_cidx = (cidx_stage_dev_va_ != 0ull) && (sub_bytes <= kCidxHalfBytes);
     int32_t* remap_dst = nullptr;
-    if (use_zc_cidx) {
-        remap_dst = reinterpret_cast<int32_t*>(cidx_stage_raw_ + kCidxHalfBytes);
+    if (use_zc_cidx || fence63_path) {
+        remap_dst = reinterpret_cast<int32_t*>(cidx_stage_raw_ + cidx_remap_off);
     } else {
         cidx_host_.resize(sub_elems);
         remap_dst = cidx_host_.data();
@@ -968,10 +1181,21 @@ bool HostKvOffloadStore::remap_range_impl(DirectRuntime& rt, const Stream& st, c
     }
     stats_v2_.cpu_lookup_evict_us += (hk_now_us() - t_lk0);
 
+    const uint64_t dst_dev = c_idxs_dev_addr + uint64_t(tok_start) * kIdxTopK * sizeof(int32_t);
+    bool fence63_submitted = false;
     if (!misses.empty()) {
-        const bool use_zc_pdma = (stage_dev_va_ != 0ull);
-        auto* stage_ptr = use_zc_pdma ? stage_raw_ : stage_buf_->as<uint8_t>();
         const size_t total_miss_bytes = misses.size() * (kCmpDataBytes + kCmpScBytes);
+        if (fence63_path && total_miss_bytes > kStageSlotBytes) {
+            // Rare > 8 MiB miss burst: drain any in-flight fence63 slot and use the full-16 MiB synchronous path.
+            drain_pending_fence63(rt);
+            fence63_path = false;
+        }
+        const bool use_zc_pdma = (stage_dev_va_ != 0ull);
+        uint8_t* const stage_ptr = fence63_path ? (stage_raw_ + size_t(f63_buf) * kStageSlotBytes)
+                                                : (use_zc_pdma ? stage_raw_ : stage_buf_->as<uint8_t>());
+        const uint64_t stage_dev_va = fence63_path ? (stage_dev_va_ + uint64_t(f63_buf) * kStageSlotBytes)
+                                                   : stage_dev_va_;
+        const size_t stage_cap_eff = fence63_path ? kStageSlotBytes : kStageCapBytes;
         const bool use_legacy_pdma = !use_zc_pdma && (total_miss_bytes <= 192u * 1024u) && (misses.size() <= 32u);
 
         auto& zc_xfers = scratch_zc_xfers_;
@@ -1060,8 +1284,8 @@ bool HostKvOffloadStore::remap_range_impl(DirectRuntime& rt, const Stream& st, c
                 const uint64_t dev_d = kv.region_cmp_addr(r_tbl.region, src, r.sl) + uint64_t(r.p0) * kCmpDataBytes;
                 const uint64_t dev_s = kv.region_cmp_sc_addr(r_tbl.region, src, r.sl) + uint64_t(r.p0) * kCmpScBytes;
                 if (use_zc_pdma) {
-                    zc_xfers.push_back({stage_dev_va_ + r.d_off, dev_d, uint32_t(d_bytes)});
-                    zc_xfers.push_back({stage_dev_va_ + r.s_off, dev_s, uint32_t(s_bytes)});
+                    zc_xfers.push_back({stage_dev_va + r.d_off, dev_d, uint32_t(d_bytes)});
+                    zc_xfers.push_back({stage_dev_va + r.s_off, dev_s, uint32_t(s_bytes)});
                 } else if (use_legacy_pdma) {
                     pdma_xfers.push_back({stage_ptr + r.d_off, dev_d, uint32_t(d_bytes)});
                     pdma_xfers.push_back({stage_ptr + r.s_off, dev_s, uint32_t(s_bytes)});
@@ -1075,8 +1299,10 @@ bool HostKvOffloadStore::remap_range_impl(DirectRuntime& rt, const Stream& st, c
                 batch_h2d_kv_bytes += d_bytes + s_bytes;
             }
             if (use_zc_pdma) {
-                rt.pdma_h2d_devva_scatter_sync(zc_xfers);
-                zc_xfers.clear();
+                if (!fence63_path) {
+                    rt.pdma_h2d_devva_scatter_sync(zc_xfers);
+                    zc_xfers.clear();
+                }
             } else if (use_legacy_pdma) {
                 rt.pdma_h2d_scatter_sync(pdma_xfers);
                 pdma_xfers.clear();
@@ -1092,7 +1318,7 @@ bool HostKvOffloadStore::remap_range_impl(DirectRuntime& rt, const Stream& st, c
             st_off = 0;
         };
 
-        const size_t max_run_rows = kStageCapBytes / (kCmpDataBytes + kCmpScBytes);
+        const size_t max_run_rows = stage_cap_eff / (kCmpDataBytes + kCmpScBytes);
         size_t i = 0;
         while (i < misses.size()) {
             const int sl = misses[i].slot;
@@ -1105,7 +1331,7 @@ bool HostKvOffloadStore::remap_range_impl(DirectRuntime& rt, const Stream& st, c
             const size_t run_n = j - i;
             const size_t d_bytes = run_n * kCmpDataBytes;
             const size_t s_bytes = run_n * kCmpScBytes;
-            if (st_off + d_bytes + s_bytes > kStageCapBytes) {
+            if (st_off + d_bytes + s_bytes > stage_cap_eff) {
                 flush_batch();
             }
             batch_runs.push_back({sl, p0, i, run_n, st_off, st_off + d_bytes});
@@ -1114,15 +1340,29 @@ bool HostKvOffloadStore::remap_range_impl(DirectRuntime& rt, const Stream& st, c
         }
         flush_batch();
     }
+    if (fence63_path) {
+        // ONE fence63 batch: all miss rows (stage slot) + the remapped c_idxs slice (cidx slot).
+        const uint64_t t_f63 = hk_now_us();
+        auto& zc_xfers = scratch_zc_xfers_;
+        if (misses.empty()) zc_xfers.clear();
+        zc_xfers.push_back({cidx_stage_dev_va_ + cidx_remap_off, dst_dev, sub_bytes});
+        rt.submit_pdma_h2d_devva_scatter_fence63(
+            std::span<const DirectRuntime::PdmaDevVaXfer>(zc_xfers.data(), zc_xfers.size()));
+        zc_xfers.clear();
+        fence63_state_.commit_slot(f63_buf);
+        fence63_submitted = true;
+        stats_v2_.pdma_h2d_kv_us += (hk_now_us() - t_f63);
+    }
 
     // remap_dst was already populated in-cache during host_kv_remap_batch -> direct PDMA H2D!
     const uint64_t t_rm0 = hk_now_us();
-    const uint64_t dst_dev = c_idxs_dev_addr + uint64_t(tok_start) * kIdxTopK * sizeof(int32_t);
-    if (use_zc_cidx) {
-        DirectRuntime::PdmaDevVaXfer xfer = {cidx_stage_dev_va_ + kCidxHalfBytes, dst_dev, sub_bytes};
-        rt.pdma_h2d_devva_scatter_sync(std::span<const DirectRuntime::PdmaDevVaXfer>(&xfer, 1));
-    } else {
-        rt.pdma_h2d_sync(cidx_host_.data(), dst_dev, sub_bytes);
+    if (!fence63_submitted) {
+        if (use_zc_cidx) {
+            DirectRuntime::PdmaDevVaXfer xfer = {cidx_stage_dev_va_ + cidx_remap_off, dst_dev, sub_bytes};
+            rt.pdma_h2d_devva_scatter_sync(std::span<const DirectRuntime::PdmaDevVaXfer>(&xfer, 1));
+        } else {
+            rt.pdma_h2d_sync(cidx_host_.data(), dst_dev, sub_bytes);
+        }
     }
     stats_.h2d_bytes += sub_bytes;
     stats_v2_.h2d_cidx_remap_us += (hk_now_us() - t_rm0);
@@ -1187,6 +1427,59 @@ void HostKvOffloadStore::sync_and_remap_c_idxs(DirectRuntime& rt, const Stream& 
                                                int src, const int* tok_slots, int T, uint64_t c_idxs_dev_addr,
                                                int layer_id) {
     if (!try_sync_and_remap_c_idxs(rt, st, kv, src, tok_slots, T, c_idxs_dev_addr, layer_id)) {
+        throw std::runtime_error("host_kv_offload: HBM hot-row cache capacity exhausted by single batch");
+    }
+}
+
+// Phase 4A W4.8 (E5-P0): ONE combined wait drains BOTH the batch ingest D2H credits and the c_idxs D2H credits
+// (both signal host_sob in strict FIFO order), then the miss H2D + c_idxs remap H2D go out as ONE fence63 batch.
+void HostKvOffloadStore::sync_and_remap_c_idxs_fence63(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
+                                                       int src, const int* tok_slots, int T, uint64_t c_idxs_dev_addr,
+                                                       int layer_id, uint32_t prior_ingest_d2h_credits) {
+    if (!enabled_ || T <= 0 || src < 0 || src >= 4) {
+        if (prior_ingest_d2h_credits > 0u) rt.wait_host_credits(prior_ingest_d2h_credits);
+        last_cidx_logical_ptr_ = nullptr;
+        last_cidx_logical_elems_ = 0;
+        return;
+    }
+    bool all_identity = true;
+    for (int t = 0; t < T; ++t) {
+        const int sl = tok_slots ? tok_slots[t] : 0;
+        if (sl < 0 || sl >= max_slots_) continue;
+        if (!identity_resident(src, sl)) {
+            all_identity = false;
+            break;
+        }
+    }
+    if (all_identity) {
+        if (prior_ingest_d2h_credits > 0u) rt.wait_host_credits(prior_ingest_d2h_credits);
+        last_cidx_logical_ptr_ = nullptr;
+        last_cidx_logical_elems_ = 0;
+        return;
+    }
+    const uint64_t t_d2h0 = hk_now_us();
+    const size_t total_elems = size_t(T) * kIdxTopK;
+    const uint32_t cidx_bytes = uint32_t(total_elems * sizeof(int32_t));
+    if (cidx_stage_dev_va_ != 0ull && cidx_bytes <= kCidxHalfBytes) {
+        DirectRuntime::PdmaDevVaXfer xfer = {c_idxs_dev_addr, cidx_stage_dev_va_, cidx_bytes};
+        const uint32_t cidx_c = rt.submit_pdma_d2h_devva_scatter(
+            std::span<const DirectRuntime::PdmaDevVaXfer>(&xfer, 1));
+        const uint64_t wait_c = uint64_t(prior_ingest_d2h_credits) + uint64_t(cidx_c);
+        if (wait_c > 0u) rt.wait_host_credits(wait_c);
+        last_cidx_logical_ptr_ = reinterpret_cast<const int32_t*>(cidx_stage_raw_);
+        last_cidx_logical_elems_ = total_elems;
+    } else {
+        if (prior_ingest_d2h_credits > 0u) rt.wait_host_credits(prior_ingest_d2h_credits);
+        cidx_logical_.resize(total_elems);
+        rt.pdma_d2h_sync(c_idxs_dev_addr, cidx_logical_.data(), cidx_bytes);
+        last_cidx_logical_ptr_ = cidx_logical_.data();
+        last_cidx_logical_elems_ = total_elems;
+    }
+    stats_v2_.d2h_cidx_us += (hk_now_us() - t_d2h0);
+    stats_.d2h_bytes += cidx_bytes;
+    ++stats_.remap_calls;
+    if (!remap_range_impl(rt, st, kv, src, tok_slots, 0, T, c_idxs_dev_addr, /*throw_on_overflow=*/false, layer_id,
+                          /*use_fence63=*/true)) {
         throw std::runtime_error("host_kv_offload: HBM hot-row cache capacity exhausted by single batch");
     }
 }

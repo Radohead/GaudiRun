@@ -202,7 +202,7 @@ def run_swiss_cheese_case(base_url: str, model: str, prompt_ids: list[int],
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Identical-Prompt T=0 Batch-Invariance & Tail/Hole Gate")
-    ap.add_argument("--url", default="http://127.0.0.1:8081")
+    ap.add_argument("--url", default="http://127.0.0.1:18081")
     ap.add_argument("--concurrencies", default="3,4,7,8,15,16")
     ap.add_argument("--max-tokens-c4", type=int, default=160)
     ap.add_argument("--max-tokens-c16", type=int, default=96)

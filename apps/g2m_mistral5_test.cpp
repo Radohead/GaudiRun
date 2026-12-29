@@ -3,6 +3,7 @@
 #include "g2m/graph.hpp"
 #include "g2m/mistral5_engine.hpp"
 #include "g2m/mistral5_vision.hpp"
+#include "g2m/serving_frontend.hpp"
 #include "g2m/tokenizer.hpp"
 
 #include <algorithm>
@@ -89,8 +90,10 @@ void write_tick_csv(const std::string& path, int rank, double mhz, double host_m
     }
     std::ofstream f(path);
     if (!f) throw std::runtime_error("m5_prof: failed to open tick CSV for write: " + path);
+    // NC-1: trailing sum_core_us/avg_cores columns keep the schema backwards-compatible.
     f << "rank,mhz,host_ms,slot,plan_tag,op_name,is_mme,is_dyn,has_end,stage,engines,"
-         "t_start_min,t_start_max,t_end_min,t_end_max,dur_us,skew_us,rel_start_us,rel_end_us\n";
+         "t_start_min,t_start_max,t_end_min,t_end_max,dur_us,skew_us,rel_start_us,rel_end_us,"
+         "sum_core_us,avg_cores\n";
     uint32_t t0_ref = 0u;
     bool have_ref = false;
     for (const auto& e : evs) {
@@ -106,13 +109,19 @@ void write_tick_csv(const std::string& path, int rank, double mhz, double host_m
         const double skew_us = e.has_end ? (double(int32_t(e.t_end_max - e.t_end_min)) / mhz) : 0.0;
         const double rs_us = double(int32_t(e.t_start_min - t0_ref)) / mhz;
         const double re_us = e.has_end ? (double(int32_t(e.t_end_max - t0_ref)) / mhz) : rs_us;
+        // NC-1: per-core tick occupancy (sum over valid cores / clock) and mean cores busy.
+        const double sum_core_us = (e.has_end && e.valid_core_count > 0u)
+            ? (double(e.sum_core_ticks) / mhz) : 0.0;
+        const double avg_cores = (e.has_end && e.valid_core_count > 0u && dur_us > 0.0)
+            ? (sum_core_us / dur_us) : 0.0;
         f << rank << ',' << std::fixed << std::setprecision(5) << mhz << ','
           << std::setprecision(4) << host_ms << ','
           << e.slot_index << ',' << e.plan_tag << ',' << e.op_name << ','
           << (e.is_mme ? 1 : 0) << ',' << (e.is_dyn ? 1 : 0) << ',' << (e.has_end ? 1 : 0) << ','
           << e.stage_idx << ',' << e.active_engines << ','
           << e.t_start_min << ',' << e.t_start_max << ',' << e.t_end_min << ',' << e.t_end_max << ','
-          << std::setprecision(3) << dur_us << ',' << skew_us << ',' << rs_us << ',' << re_us << '\n';
+          << std::setprecision(3) << dur_us << ',' << skew_us << ',' << rs_us << ',' << re_us
+          << ',' << std::setprecision(3) << sum_core_us << ',' << avg_cores << '\n';
     }
     if (!f.good()) throw std::runtime_error("m5_prof: failed while writing tick CSV: " + path);
 }
@@ -144,15 +153,8 @@ void print_m5_gantt(const std::string& label, double mhz, double host_ms, uint32
         const double t = double(int32_t(e.t_end_max - t0)) / m;
         return (t < s) ? s : t;
     };
-    auto union_us = [&](auto pred) -> double {
-        std::vector<std::pair<double, double>> ivs;
-        ivs.reserve(ve.size());
-        for (const DirectTickEvent* e : ve) {
-            if (!pred(*e)) continue;
-            const double s = rel_s(*e);
-            const double t = rel_e(*e);
-            if (t > s) ivs.emplace_back(s, t);
-        }
+    // Merge [start, end] intervals (us) in place and return the covered duration.
+    auto union_ivs_us = [](std::vector<std::pair<double, double>>& ivs) -> double {
         if (ivs.empty()) return 0.0;
         std::sort(ivs.begin(), ivs.end());
         double tot = 0.0, cs = ivs[0].first, ce = ivs[0].second;
@@ -168,6 +170,40 @@ void print_m5_gantt(const std::string& label, double mhz, double host_ms, uint32
         tot += (ce - cs);
         return tot;
     };
+    // Collect the non-degenerate [rel_start, rel_end] intervals of events matching pred.
+    auto collect_ivs = [&](auto pred) {
+        std::vector<std::pair<double, double>> ivs;
+        ivs.reserve(ve.size());
+        for (const DirectTickEvent* e : ve) {
+            if (!pred(*e)) continue;
+            const double s = rel_s(*e);
+            const double t = rel_e(*e);
+            if (t > s) ivs.emplace_back(s, t);
+        }
+        return ivs;
+    };
+    auto union_us = [&](auto pred) -> double {
+        auto ivs = collect_ivs(pred);
+        return union_ivs_us(ivs);
+    };
+    // NC-1: core occupancy = sum(core ticks)/MHz over the union of the very same events.
+    auto avg_cores_over = [&](auto pred) -> double {
+        std::vector<std::pair<double, double>> ivs;
+        ivs.reserve(ve.size());
+        double core_us = 0.0;
+        for (const DirectTickEvent* e : ve) {
+            if (!pred(*e)) continue;
+            if (!e->has_end || e->valid_core_count == 0u) continue;
+            const double s = rel_s(*e);
+            const double t = rel_e(*e);
+            if (!(t > s)) continue;
+            ivs.emplace_back(s, t);
+            core_us += double(e->sum_core_ticks) / m;
+        }
+        const double u = union_ivs_us(ivs);
+        if (!(u > 0.0)) return -1.0;
+        return core_us / u;
+    };
 
     double max_end_us = 0.0;
     for (const DirectTickEvent* e : ve) {
@@ -181,6 +217,9 @@ void print_m5_gantt(const std::string& label, double mhz, double host_ms, uint32
     const double tpc_ms = union_us([](const DirectTickEvent& e) { return !e.is_mme; }) / 1000.0;
     const double overlap_ms = (mme_ms + tpc_ms) - active_ms;
     const double idle_ms = span_ms - active_ms;
+    // NC-1: overall core occupancy for the TPC and MME halves of the timeline (-1 = n/a).
+    const double tpc_avg_cores = avg_cores_over([](const DirectTickEvent& e) { return !e.is_mme; });
+    const double mme_avg_cores = avg_cores_over([](const DirectTickEvent& e) { return e.is_mme; });
 
     // Gap walk: sort by rel_start_us, merge overlapping intervals, attribute gaps to comm vs other.
     struct Iv { double s; double e; const DirectTickEvent* ev; };
@@ -210,13 +249,50 @@ void print_m5_gantt(const std::string& label, double mhz, double host_ms, uint32
     const double other_gap_ms = other_gap_us / 1000.0;
     const double us_per_comm = comm_n ? (comm_gap_us / double(comm_n)) : 0.0;
 
+    // NC-1: merged non-degenerate busy-interval gap distribution (matches harness, atlas & dsv41).
+    std::vector<double> gaps_us;
+    auto busy_ivs = collect_ivs([](const DirectTickEvent&) { return true; });
+    if (busy_ivs.size() >= 2u) {
+        std::sort(busy_ivs.begin(), busy_ivs.end());
+        double busy_end = busy_ivs[0].second;
+        gaps_us.reserve(busy_ivs.size() - 1u);
+        for (size_t i = 1; i < busy_ivs.size(); ++i) {
+            if (busy_ivs[i].first > busy_end) {
+                gaps_us.push_back(busy_ivs[i].first - busy_end);
+                busy_end = busy_ivs[i].second;
+            } else if (busy_ivs[i].second > busy_end) {
+                busy_end = busy_ivs[i].second;
+            }
+        }
+    }
+    const size_t gap_count = gaps_us.size();
+    double gap_mean_us = 0.0, gap_max_us = 0.0, gap_p95_us = 0.0;
+    if (gap_count > 0u) {
+        double gap_sum_us = 0.0;
+        for (double g : gaps_us) gap_sum_us += g;
+        gap_mean_us = gap_sum_us / double(gap_count);
+        std::sort(gaps_us.begin(), gaps_us.end());
+        gap_max_us = gaps_us.back();
+        const size_t p95_idx = std::min(gap_count - 1u,
+                                        static_cast<size_t>(std::ceil(0.95 * double(gap_count))) - 1u);
+        gap_p95_us = gaps_us[p95_idx];
+    }
+
     const double pct_active = (span_ms > 0.0) ? (100.0 * active_ms / span_ms) : 0.0;
     const double pct_idle = (span_ms > 0.0) ? (100.0 * idle_ms / span_ms) : 0.0;
-    std::printf("  span=%.3fms host=%.3fms host_outside=%.3fms | active=%.3fms (%.1f%%) idle=%.3fms (%.1f%%) | MME=%.3fms TPC=%.3fms overlap=%.3fms\n",
+    auto fmt_avg = [](double v) {
+        std::ostringstream os;
+        if (v >= 0.0) os << std::fixed << std::setprecision(2) << v;
+        else os << '-';
+        return os.str();
+    };
+    std::printf("  span=%.3fms host=%.3fms host_outside=%.3fms | active=%.3fms (%.1f%%) idle=%.3fms (%.1f%%) | MME=%.3fms TPC=%.3fms overlap=%.3fms TPC_avg_c=%s MME_avg_c=%s\n",
                 span_ms, host_ms, host_outside_ms, active_ms, pct_active, idle_ms, pct_idle,
-                mme_ms, tpc_ms, overlap_ms);
+                mme_ms, tpc_ms, overlap_ms, fmt_avg(tpc_avg_cores).c_str(), fmt_avg(mme_avg_cores).c_str());
     std::printf("  gaps: comm_gap=%.3fms (n=%u, %.1f us/comm) other_gap=%.3fms\n",
                 comm_gap_ms, comm_n, us_per_comm, other_gap_ms);
+    std::printf("  gap_dist: count=%zu mean=%.1fus max=%.1fus p95=%.1fus\n",
+                gap_count, gap_mean_us, gap_max_us, gap_p95_us);
 
     // Per-subsystem interval unions (ms and % of span).
     auto is_embed = [](const DirectTickEvent& e) { return m5_tag_or_op_has(e, "embed"); };
@@ -259,7 +335,7 @@ void print_m5_gantt(const std::string& label, double mhz, double host_ms, uint32
                                  "moe_deq_sram", "moe_sram_w1", "moe_sram_w2"});
     };
     auto is_moe_glue = [](const DirectTickEvent& e) {
-        if (m5_op_has_any(e, {"route512", "moe_plan", "moe_combine_norm", "moe_pack_ar", "moe_unpack_norm",
+        if (m5_op_has_any(e, {"route512", "f32_to_bf16", "moe_plan", "moe_combine_norm", "moe_pack_ar", "moe_unpack_norm",
                               "moe_pf_gather", "moe_pf_scatter", "bf16_add"})) return true;
         return m5_str_has(e.op_name, "clamped_relu2") && m5_str_has(e.plan_tag, "_moe");
     };
@@ -269,9 +345,57 @@ void print_m5_gantt(const std::string& label, double mhz, double host_ms, uint32
     };
     auto is_mtp_prep = [](const DirectTickEvent& e) { return m5_op_has_any(e, {"mtp_prep", "rmsnorm"}); };
 
+    // NC-1: subsystem time spent without its non-co-executing peer set (yage activity.py parity).
+    auto alone_us = [&](auto pred) -> double {
+        std::vector<std::pair<double, double>> g;
+        g.reserve(ve.size());
+        bool has_mme = false, has_tpc = false;
+        for (const DirectTickEvent* e : ve) {
+            if (!pred(*e) || !e->has_end) continue;
+            const double s = rel_s(*e);
+            const double t = rel_e(*e);
+            if (!(t > s)) continue;
+            g.emplace_back(s, t);
+            if (e->is_mme) has_mme = true;
+            else has_tpc = true;
+        }
+        if (g.empty()) return 0.0;
+        std::vector<std::pair<double, double>> other;
+        if (has_tpc && !has_mme) {
+            other = collect_ivs([](const DirectTickEvent& e) { return e.is_mme; });
+        } else if (has_mme && !has_tpc) {
+            other = collect_ivs([](const DirectTickEvent& e) { return !e.is_mme; });
+        } else {
+            other = collect_ivs([&](const DirectTickEvent& e) { return !pred(e); });
+        }
+        const double other_us = union_ivs_us(other);
+        std::vector<std::pair<double, double>> both = other;
+        both.insert(both.end(), g.begin(), g.end());
+        return std::max(0.0, union_ivs_us(both) - other_us);
+    };
+    // NC-1: subsystem core occupancy; prefers TPC events, falls back to MME events.
+    auto avg_cores = [&](auto pred) -> double {
+        const double tpc_ac = avg_cores_over([&](const DirectTickEvent& e) {
+            return !e.is_mme && pred(e);
+        });
+        if (tpc_ac >= 0.0) return tpc_ac;
+        return avg_cores_over([&](const DirectTickEvent& e) {
+            return e.is_mme && pred(e);
+        });
+    };
     auto pct = [&](double ms) { return (span_ms > 0.0) ? (100.0 * ms / span_ms) : 0.0; };
-    auto line = [&](const char* name, double ms, const std::string& extra) {
-        std::printf("    %-12s %8.3fms (%5.1f%%)%s\n", name, ms, pct(ms), extra.c_str());
+    auto fmt_ac5 = [](double v) {
+        std::ostringstream os;
+        if (v >= 0.0) os << std::fixed << std::setprecision(2) << std::setw(5) << v;
+        else os << "  -  ";
+        return os.str();
+    };
+    auto line = [&](const char* name, double ms, double alone_ms, double ac, const std::string& extra) {
+        std::printf("    %-12s %8.3fms (%5.1f%%) alone=%7.3fms avg_c=%s%s\n",
+                    name, ms, pct(ms), alone_ms, fmt_ac5(ac).c_str(), extra.c_str());
+    };
+    auto sub_line = [&](const char* name, auto pred, const std::string& extra) {
+        line(name, union_us(pred) / 1000.0, alone_us(pred) / 1000.0, avg_cores(pred), extra);
     };
     auto fmt_sub4 = [](const char* a, double av, const char* b, double bv, const char* c, double cv,
                        const char* d, double dv) {
@@ -291,27 +415,27 @@ void print_m5_gantt(const std::string& label, double mhz, double host_ms, uint32
     };
 
     std::printf("  subsystems (union ms / %%span):\n");
-    line("embed", union_us(is_embed) / 1000.0, "");
-    line("gdp_mme", union_us(is_gdp_mme) / 1000.0, "");
-    line("gdp_tpc", union_us(is_gdp_tpc) / 1000.0,
-         fmt_sub4("gdp_conv", union_us(is_gdp_conv) / 1000.0,
-                  "gdp_recur", union_us(is_gdp_recur) / 1000.0,
-                  "gdp_onorm", union_us(is_gdp_onorm) / 1000.0,
-                  "wide_rw", union_us(is_wide_rw) / 1000.0));
-    line("mqa_mme", union_us(is_mqa_mme) / 1000.0, "");
-    line("mqa_tpc", union_us(is_mqa_tpc) / 1000.0,
-         fmt_sub5("idx_score", union_us(is_idx_score) / 1000.0,
-                  "idx_topk", union_us(is_idx_topk) / 1000.0,
-                  "mqa_gather", union_us(is_mqa_gather) / 1000.0,
-                  "mqa_softmax", union_us(is_mqa_softmax) / 1000.0,
-                  "mqa_commit_ln", union_us(is_mqa_commit_ln) / 1000.0));
-    line("dense_ffn", union_us(is_dense_ffn) / 1000.0, "");
-    line("moe_mme", union_us(is_moe_mme) / 1000.0, "");
-    line("moe_mxfp4", union_us(is_moe_mxfp4) / 1000.0, "");
-    line("moe_glue", union_us(is_moe_glue) / 1000.0, "");
-    line("tp_ag_red", union_us(is_tp_ag_red) / 1000.0, "");
-    line("lmhead", union_us(is_lmhead) / 1000.0, "");
-    line("mtp_prep", union_us(is_mtp_prep) / 1000.0, "");
+    sub_line("embed", is_embed, "");
+    sub_line("gdp_mme", is_gdp_mme, "");
+    sub_line("gdp_tpc", is_gdp_tpc,
+             fmt_sub4("gdp_conv", union_us(is_gdp_conv) / 1000.0,
+                      "gdp_recur", union_us(is_gdp_recur) / 1000.0,
+                      "gdp_onorm", union_us(is_gdp_onorm) / 1000.0,
+                      "wide_rw", union_us(is_wide_rw) / 1000.0));
+    sub_line("mqa_mme", is_mqa_mme, "");
+    sub_line("mqa_tpc", is_mqa_tpc,
+             fmt_sub5("idx_score", union_us(is_idx_score) / 1000.0,
+                      "idx_topk", union_us(is_idx_topk) / 1000.0,
+                      "mqa_gather", union_us(is_mqa_gather) / 1000.0,
+                      "mqa_softmax", union_us(is_mqa_softmax) / 1000.0,
+                      "mqa_commit_ln", union_us(is_mqa_commit_ln) / 1000.0));
+    sub_line("dense_ffn", is_dense_ffn, "");
+    sub_line("moe_mme", is_moe_mme, "");
+    sub_line("moe_mxfp4", is_moe_mxfp4, "");
+    sub_line("moe_glue", is_moe_glue, "");
+    sub_line("tp_ag_red", is_tp_ag_red, "");
+    sub_line("lmhead", is_lmhead, "");
+    sub_line("mtp_prep", is_mtp_prep, "");
 }
 
 }  // namespace
@@ -328,11 +452,12 @@ int main(int argc, char** argv) {
     std::string prompt = "The capital of France is";
     std::string bench_batch = "1,2,4,8";
     std::string modules_csv;
-    std::string comm_backend = "hcl";
+    std::string comm_backend = "hcl";  // --comm-backend auto|hcl|native|native-arc|native-host (default hcl; native opt-in)
     int module_id = 0;
     int gen_tokens = 0;
     int bench_steps = 32;
     uint32_t kv_cap = 32768;
+    uint32_t draft_vocab_limit = 0;
     bool use_mtp = false;
     bool test_mtp_batch = false;
     bool profile_m5 = false;
@@ -361,6 +486,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-batch" && i + 1 < argc) bench_batch = argv[++i];
         else if (a == "--steps" && i + 1 < argc) bench_steps = std::atoi(argv[++i]);
         else if (a == "--kv-cap" && i + 1 < argc) kv_cap = uint32_t(std::strtoul(argv[++i], nullptr, 10));
+        else if (a == "--m5-draft-vocab-limit" && i + 1 < argc) draft_vocab_limit = uint32_t(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--mtp") use_mtp = true;
         else if (a == "--test-mtp-batch") test_mtp_batch = true;
         else if (a == "--profile-m5") profile_m5 = true;
@@ -374,19 +500,19 @@ int main(int argc, char** argv) {
         else if (a == "--profile-pos" && i + 1 < argc) profile_pos = uint32_t(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--comm-backend") {
             if (i + 1 >= argc) {
-                std::fprintf(stderr, "FATAL: --comm-backend requires hcl or native\n");
+                std::fprintf(stderr, "FATAL: --comm-backend requires auto|hcl|native|native-arc|native-host\n");
                 return 2;
             }
             std::string v = argv[++i];
             for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (v != "hcl" && v != "native") {
-                std::fprintf(stderr, "FATAL: invalid --comm-backend '%s' (expected hcl|native)\n", v.c_str());
+            if (v != "auto" && v != "hcl" && v != "native" && v != "native-arc" && v != "native-host") {
+                std::fprintf(stderr, "FATAL: invalid --comm-backend '%s' (expected auto|hcl|native|native-arc|native-host)\n", v.c_str());
                 return 2;
             }
             comm_backend = v;
         }
         else {
-            std::fprintf(stderr, "Usage: %s --g2w PATH --tekken PATH [--mme-desc DIR (legacy, ignored)] [--module 0 | --modules 0,1,2,3] [--dump-dir DIR] [--gen N] [--bench-batch 1,2,4,8] [--steps N] [--mtp] [--test-mtp-batch] [--profile-m5] [--profile-dsa-only] [--test-topk] [--test-p54] [--test-p02] [--profile-out PREFIX] [--profile-pos N] [--comm-backend hcl|native]\n", argv[0]);
+            std::fprintf(stderr, "Usage: %s --g2w PATH --tekken PATH [--mme-desc DIR (legacy, ignored)] [--module 0 | --modules 0,1,2,3] [--dump-dir DIR] [--gen N] [--bench-batch 1,2,4,8] [--steps N] [--mtp] [--test-mtp-batch] [--profile-m5] [--profile-dsa-only] [--test-topk] [--test-p54] [--test-p02] [--profile-out PREFIX] [--profile-pos N] [--comm-backend auto|hcl|native|native-arc|native-host]\n", argv[0]);
             return 2;
         }
     }
@@ -416,9 +542,12 @@ int main(int argc, char** argv) {
         }
 
         const CommOptions copts = make_comm_options(
-            (comm_backend == "native") ? CommBackendKind::Native : CommBackendKind::Hcl,
-            modules);
-        Mistral5Engine eng(g2w_path, mme_dir, mod_id, /*max_slots=*/8, kv_cap, tpc_dir, rank, world_size, coord, copts);
+            resolve_comm_backend_is_native(comm_backend, world_size, CommAutoModel::Mistral5, world_size)
+                ? CommBackendKind::Native
+                : CommBackendKind::Hcl,
+            modules, resolve_native_transport_kind(comm_backend));
+        Mistral5Engine eng(g2w_path, mme_dir, mod_id, /*max_slots=*/8, kv_cap, tpc_dir, rank, world_size, coord, copts,
+                           draft_vocab_limit);
 
         if (!test_vision_bundle.empty()) {
             if (!is_r0) return 0;
@@ -774,18 +903,43 @@ int main(int argc, char** argv) {
                     dump_and_print("dsa_pf" + std::to_string(pf_T) + "_pos" + std::to_string(profile_pos),
                                    lbl, evs, chunk_ms, pf_drop);
 
-                    // Clean unprofiled wall time (zero rebind_tick_slots PDMA overhead).
+                    // Clean unprofiled wall time (zero rebind_tick_slots PDMA overhead) + per-rank sram_moe host split.
                     if (uint64_t(eng.slot_position(0u)) + uint64_t(pf_T) + 256ull <= uint64_t(eng.kv_cap())) {
                         const uint32_t unprof_pos0 = eng.slot_position(0u);
                         if (coord) coord->barrier();
+                        eng.set_sram_moe_host_stats_enabled(true);
+                        eng.reset_sram_moe_host_stats();
                         const auto tu0 = std::chrono::steady_clock::now();
                         eng.prefill_slot(0u, chunk, &p0);
                         const auto tu1 = std::chrono::steady_clock::now();
+                        const auto hs = eng.sram_moe_host_stats();
+                        eng.set_sram_moe_host_stats_enabled(false);
                         if (coord) coord->barrier();
                         const double unprof_ms = std::chrono::duration<double, std::milli>(tu1 - tu0).count();
                         if (is_r0) {
                             std::printf("[M5_DSA_PF%u_pos%u_UNPROFILED] chunk_T=%u pos0=%u unprof_ms=%.3f\n",
                                         pf_T, profile_pos, pf_T, unprof_pos0, unprof_ms);
+                        }
+                        if (hs.commit_calls > 0) {
+                            const double dc = double(std::max<uint64_t>(1u, hs.d2h_calls));
+                            const double pc = double(std::max<uint64_t>(1u, hs.prep_calls));
+                            const double cc = double(std::max<uint64_t>(1u, hs.commit_calls));
+                            std::printf("[M5_SRAM_HOST_STATS r=%d label=PF%u_pos%u] cpu=%d wall_ms=%.3f "
+                                        "d2h_n=%llu d2h_us=%.1f/L(%.1fKB) "
+                                        "prep_n=%llu(ovl=%llu) prep_us=%.1f/L(dyn=%.1f/L) "
+                                        "commit_n=%llu commit_us=%.1f/L(memcpy=%.1f/L submit_wait=%.1f/L) "
+                                        "bytes/L(host=%.1fKB devva=%.1fKB dirty=%.1fKB xfers_max=%llu) "
+                                        "max(n_act=%u m_pad=%u waves=%u)\n",
+                                        rank, pf_T, unprof_pos0, hs.last_cpu, unprof_ms,
+                                        (unsigned long long)hs.d2h_calls, hs.d2h_us / dc, hs.d2h_bytes / dc / 1024.0,
+                                        (unsigned long long)hs.prep_calls, (unsigned long long)hs.prep_overlapped_calls,
+                                        hs.prep_us / pc, hs.prep_dyn_us / pc,
+                                        (unsigned long long)hs.commit_calls, hs.commit_us / cc,
+                                        hs.pdma_memcpy_us / cc, hs.pdma_submit_wait_us / cc,
+                                        hs.pdma_host_bytes / cc / 1024.0, hs.pdma_devva_bytes / cc / 1024.0,
+                                        hs.pdma_dirty_bytes / cc / 1024.0, (unsigned long long)hs.pdma_max_xfers,
+                                        hs.max_n_act, hs.max_m_pad, hs.max_waves);
+                            std::fflush(stdout);
                         }
                     }
                 }

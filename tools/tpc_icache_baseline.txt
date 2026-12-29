@@ -1,0 +1,15 @@
+# Ratchet ceiling for pre-existing DSV4.1 ELF32 kernels with .text > 65536 B (64 KiB Gaudi2 TPC I-Cache).
+# Every unlisted/new kernel MUST stay <= 65536 B; M5 hot decode kernels MUST stay <= 32768 B.
+# Strictly non-increasing: shrink or remove entries when kernels are refactored; NEVER bump ceilings.
+dsv41_csa2_attn_h4_swa_gaudi2 69504
+dsv41_indexer_score_f4_gaudi2 74720
+dsv41_indexer_topk_gaudi2 245568
+dsv41_indexer_topk_p1_gaudi2 245216
+dsv41_indexer_topk_pf0_gaudi2 82656
+dsv41_indexer_topk_pf1_gaudi2 113760
+dsv41_indexer_topk_pf2_gaudi2 170816
+dsv41_mme_attn_pack_kv_f4_gaudi2 68896
+dsv41_mme_attn_softmax_gaudi2 86240
+dsv41_moe_reduce_flat_f8_gaudi2 70432
+dsv41_tree_build_batch_gaudi2 84224
+dsv41_tree_build_gaudi2 81536

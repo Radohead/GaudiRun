@@ -1,5 +1,11 @@
 // g2m_server_routes.cpp: HTTP/OpenAI API routes (/v1/chat/completions, /v1/completions, /v1/models, /tokenize)
 // and L6 7x24 telemetry endpoints (/health, /metrics, /g2m/flight-recorder).
+#include "g2m/canon_prefix_hash.hpp"
+#if !defined(G2M_CPU_ONLY)
+#include "g2m/git_commit.hpp"
+#endif
+#include "g2m/prompt_lookup.hpp"
+#include "g2m/serving_engine.hpp"
 #include "g2m/serving_frontend.hpp"
 #include "g2m/tool_call_format.hpp"
 #include "httplib/httplib.h"
@@ -15,6 +21,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+#if defined(__unix__)
+#include <unistd.h>
+#endif
 
 namespace g2m {
 
@@ -26,6 +35,22 @@ void send_err(httplib::Response& res, int code, const std::string& msg,
     ojson err = {{"error", {{"message", msg}, {"type", err_type}}}};
     res.set_content(err.dump(), "application/json");
 }
+
+// Per-thread pre-routing inflight queue slot reservation released via RAII in handle_gen
+// and backed up by post_routing_handler if httplib skips handle_gen (e.g. body read error / 413).
+thread_local FrontendCounters* tls_pre_enqueue_counters = nullptr;
+
+inline void release_tls_pre_enqueue_slot() noexcept {
+    if (tls_pre_enqueue_counters != nullptr) {
+        tls_pre_enqueue_counters->pre_enqueue_inflight.fetch_sub(1, std::memory_order_acq_rel);
+        tls_pre_enqueue_counters = nullptr;
+    }
+}
+
+struct ScopedPreEnqueueGuard {
+    void release() noexcept { release_tls_pre_enqueue_slot(); }
+    ~ScopedPreEnqueueGuard() noexcept { release_tls_pre_enqueue_slot(); }
+};
 
 bool parse_thinking_and_effort(const ojson& body, bool& enable_thinking, int& reasoning_effort,
                                std::string& err_msg) {
@@ -133,8 +158,10 @@ size_t find_earliest_stop(const std::string& s, const std::vector<std::string>& 
 void record_request_done(ServingBackend& backend, uint64_t rid, bool is_stream, size_t prompt_n, int cached_n,
                          int gen_n, int reason_n, bool has_ft, double ttft_s, double dec_tok_s, double wall_s,
                          const std::string& fr, bool aborted, uint8_t cache_src, bool stage_used,
-                         uint64_t restore_us, uint64_t stage_upload_us, uint64_t tail_prefill_us,
-                         const SamplingParams& sp) {
+                         uint64_t queue_wait_us, uint64_t restore_us, uint64_t stage_upload_us,
+                         uint64_t tail_prefill_us, uint64_t post_restore_gap_us,
+                         double avg_act_dec, uint64_t pf_stolen_us,
+                         int assigned_dp_rank = -1, uint8_t used_dp_wave = 0) {
     auto& c = backend.counters();
     c.wall_us_sum.fetch_add(uint64_t(std::max(0.0, wall_s) * 1e6), std::memory_order_relaxed);
     c.wall_count.fetch_add(1, std::memory_order_relaxed);
@@ -148,26 +175,29 @@ void record_request_done(ServingBackend& backend, uint64_t rid, bool is_stream, 
     else c.req_done_stop.fetch_add(1, std::memory_order_relaxed);
 
     if (backend.config().log_requests) {
-        if (sp.min_p > 0.0f) {
-            std::printf("[req #%llu stream=%d] prompt=%zu(cached=%d) gen=%d(reason=%d) ttft=%.2fs dec=%.1f tok/s wall=%.2fs fr=%s active=%d src=%s stage=%d rst=%.1fms up=%.1fms pf=%.1fms temp=%.2f top_p=%.2f min_p=%.2f\n",
+        if (assigned_dp_rank >= 0) {
+            std::printf("[req #%llu stream=%d] prompt=%zu(cached=%d) gen=%d(reason=%d) ttft=%.2fs dec=%.1f tok/s wall=%.2fs fr=%s active=%d src=%s stage=%d qwait=%.1fms rst=%.1fms up=%.1fms gap=%.1fms pf=%.1fms avg_act=%.2f pf_stolen=%.1fms dp_rank=%d dp_wave=%u\n",
                         (unsigned long long)rid, is_stream ? 1 : 0, prompt_n, cached_n, gen_n, reason_n,
                         has_ft ? ttft_s : -1.0, dec_tok_s, wall_s,
                         aborted ? "abort" : fr.c_str(),
                         c.active_gauge.load(std::memory_order_relaxed),
                         prompt_cache_source_str(cache_src), stage_used ? 1 : 0,
-                        double(restore_us) / 1000.0, double(stage_upload_us) / 1000.0,
+                        double(queue_wait_us) / 1000.0, double(restore_us) / 1000.0,
+                        double(stage_upload_us) / 1000.0, double(post_restore_gap_us) / 1000.0,
                         double(tail_prefill_us) / 1000.0,
-                        double(sp.temperature), double(sp.top_p), double(sp.min_p));
+                        avg_act_dec, double(pf_stolen_us) / 1000.0,
+                        assigned_dp_rank, unsigned(used_dp_wave));
         } else {
-            std::printf("[req #%llu stream=%d] prompt=%zu(cached=%d) gen=%d(reason=%d) ttft=%.2fs dec=%.1f tok/s wall=%.2fs fr=%s active=%d src=%s stage=%d rst=%.1fms up=%.1fms pf=%.1fms temp=%.2f top_p=%.2f\n",
+            std::printf("[req #%llu stream=%d] prompt=%zu(cached=%d) gen=%d(reason=%d) ttft=%.2fs dec=%.1f tok/s wall=%.2fs fr=%s active=%d src=%s stage=%d qwait=%.1fms rst=%.1fms up=%.1fms gap=%.1fms pf=%.1fms avg_act=%.2f pf_stolen=%.1fms\n",
                         (unsigned long long)rid, is_stream ? 1 : 0, prompt_n, cached_n, gen_n, reason_n,
                         has_ft ? ttft_s : -1.0, dec_tok_s, wall_s,
                         aborted ? "abort" : fr.c_str(),
                         c.active_gauge.load(std::memory_order_relaxed),
                         prompt_cache_source_str(cache_src), stage_used ? 1 : 0,
-                        double(restore_us) / 1000.0, double(stage_upload_us) / 1000.0,
+                        double(queue_wait_us) / 1000.0, double(restore_us) / 1000.0,
+                        double(stage_upload_us) / 1000.0, double(post_restore_gap_us) / 1000.0,
                         double(tail_prefill_us) / 1000.0,
-                        double(sp.temperature), double(sp.top_p));
+                        avg_act_dec, double(pf_stolen_us) / 1000.0);
         }
         std::fflush(stdout);
     }
@@ -240,6 +270,7 @@ void handle_tokenize(ServingBackend& backend, const httplib::Request& req, httpl
 }
 
 void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::Response& res, bool is_chat) {
+    ScopedPreEnqueueGuard pre_enqueue_guard;
     const auto& cfg = backend.config();
     const auto& tok = backend.tokenizer();
     const auto& codec = backend.chat_codec();
@@ -315,52 +346,25 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
         SamplingParams sp{};
         sp.temperature = default_temperature;
         sp.top_p = default_top_p;
-        auto parse_opt_number = [&](const char* key, float& out_val) -> bool {
-            if (!body.contains(key) || body[key].is_null()) return true;
-            if (!body[key].is_number()) {
-                send_err(res, 400, std::string(key) + " must be a number");
-                return false;
-            }
-            try {
-                out_val = body[key].get<float>();
-            } catch (const std::exception& e) {
-                send_err(res, 400, std::string("invalid ") + key + ": " + e.what());
-                return false;
-            }
-            return true;
-        };
-        if (!parse_opt_number("temperature", sp.temperature)) return;
-        if (!parse_opt_number("top_p", sp.top_p)) return;
-        if (!parse_opt_number("min_p", sp.min_p)) return;
-        if (body.contains("top_k") && !body["top_k"].is_null()) {
-            if (!body["top_k"].is_number_integer()) {
-                send_err(res, 400, "top_k must be an integer");
-                return;
-            }
-            try {
-                const int64_t tk = body["top_k"].get<int64_t>();
-                if (tk < 0 || tk > 2147483647LL) {
-                    send_err(res, 400, "top_k must be >= 0");
-                    return;
-                }
-                sp.top_k = int32_t(tk);
-            } catch (const std::exception& e) {
-                send_err(res, 400, std::string("invalid top_k: ") + e.what());
-                return;
-            }
+        try {
+            if (body.contains("temperature") && !body["temperature"].is_null())
+                sp.temperature = body["temperature"].get<float>();
+            if (body.contains("top_p") && !body["top_p"].is_null())
+                sp.top_p = body["top_p"].get<float>();
+            if (body.contains("min_p") && !body["min_p"].is_null())
+                sp.min_p = body["min_p"].get<float>();
+            if (body.contains("top_k") && !body["top_k"].is_null())
+                sp.top_k = body["top_k"].get<int32_t>();
+            if (body.contains("repetition_penalty") && !body["repetition_penalty"].is_null())
+                sp.repetition_penalty = body["repetition_penalty"].get<float>();
+            if (body.contains("presence_penalty") && !body["presence_penalty"].is_null())
+                sp.presence_penalty = body["presence_penalty"].get<float>();
+            if (body.contains("frequency_penalty") && !body["frequency_penalty"].is_null())
+                sp.frequency_penalty = body["frequency_penalty"].get<float>();
+        } catch (const std::exception& e) {
+            send_err(res, 400, std::string("invalid sampling parameter type: ") + e.what());
+            return;
         }
-        if (body.contains("repeat_penalty") && !body["repeat_penalty"].is_null()) {
-            float rp_alias = 1.0f;
-            if (!parse_opt_number("repeat_penalty", rp_alias)) return;
-            if (!std::isfinite(rp_alias) || rp_alias <= 0.0f) {
-                send_err(res, 400, "repeat_penalty must be > 0");
-                return;
-            }
-            sp.repetition_penalty = rp_alias;
-        }
-        if (!parse_opt_number("repetition_penalty", sp.repetition_penalty)) return;
-        if (!parse_opt_number("presence_penalty", sp.presence_penalty)) return;
-        if (!parse_opt_number("frequency_penalty", sp.frequency_penalty)) return;
 
         if (!std::isfinite(sp.temperature) || sp.temperature < 0.0f) {
             send_err(res, 400, "temperature must be finite and >= 0");
@@ -580,23 +584,34 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
         std::vector<VlPrefixSpan> req_vl_prefix_spans;
         std::vector<ParkedVlSpan> req_vl_parked_spans;
         std::vector<RpcVlSpan> req_vl_rpc_spans;
+        std::vector<FrontendRequest::DeferredVlItem> req_vl_deferred_items;
+        size_t req_vl_deferred_raw_bytes = 0;
         std::vector<std::pair<std::string, std::string>> req_vl_shm_leases;
-        // RAII guard ensures zero /dev/shm leak if validation, tokenization, or enqueue rejects the request!
+        // RAII guard ensures zero /dev/shm & deferred-raw budget leak if validation or enqueue rejects!
         struct ScopedReqShmRelease {
             VisionSidecarClient* cli = nullptr;
             std::vector<std::pair<std::string, std::string>>* leases = nullptr;
+            size_t* deferred_bytes = nullptr;
             bool armed = true;
             ~ScopedReqShmRelease() {
-                if (armed && cli && leases && !leases->empty()) {
-                    std::unordered_map<std::string, std::vector<std::string>> by_ep;
-                    for (const auto& kv : *leases) by_ep[kv.first].push_back(kv.second);
-                    for (const auto& kv : by_ep) cli->release_spans(kv.first, kv.second);
-                    leases->clear();
+                if (armed && cli) {
+                    if (deferred_bytes && *deferred_bytes > 0) {
+                        cli->deferred_raw_budget().release(*deferred_bytes);
+                        *deferred_bytes = 0;
+                    }
+                    if (leases && !leases->empty()) {
+                        std::unordered_map<std::string, std::vector<std::string>> by_ep;
+                        for (const auto& kv : *leases) by_ep[kv.first].push_back(kv.second);
+                        for (const auto& kv : by_ep) cli->release_spans(kv.first, kv.second);
+                        leases->clear();
+                    }
                 }
             }
-        } req_shm_guard{vision_client.get(), &req_vl_shm_leases, true};
+        } req_shm_guard{vision_client.get(), &req_vl_shm_leases, &req_vl_deferred_raw_bytes, true};
 
         bool parse_tools = false;
+        std::vector<size_t> canon_seg_start_tokens;
+        std::vector<size_t> canon_seg_end_tokens;
         if (is_chat) {
             if (!body.contains("messages") || !body["messages"].is_array() || body["messages"].empty()) {
                 send_err(res, 400, "missing or empty messages array");
@@ -628,32 +643,95 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                 send_err(res, 400, vl_enc.error);
                 return;
             }
+            std::vector<size_t> part_tok_starts(vl_enc.text_parts.size(), 0u);
+            std::vector<size_t> part_tok_lens(vl_enc.text_parts.size(), 0u);
             if (vl_enc.media_items.empty()) {
-                prompt_text = vl_enc.text_parts.empty() ? std::string{} : std::move(vl_enc.text_parts[0]);
-                prompt_ids = tok.encode(prompt_text, true);
+                const std::string& p0 = vl_enc.text_parts.empty() ? prompt_text : vl_enc.text_parts[0];
+                prompt_ids = tok.encode(p0, true);
+                if (!vl_enc.text_parts.empty()) {
+                    part_tok_starts[0] = 0u;
+                    part_tok_lens[0] = prompt_ids.size();
+                }
             } else {
                 if (!vision_client || !vision_client->enabled()) {
                     send_err(res, 400, "Multimodal image_url/video_url requires starting g2m_server with --vision-endpoint");
                     return;
                 }
-                // Batch all standalone image_url/image blocks in one concurrent sidecar call (dual-8375C parallel pool!)
+                // Issue #9 two-stage VisionMetaCache lookup: cache hits defer raw encoding until ClusterScheduler
+                // resolves exact (eff_hit_pos, replay_min_pos), keeping Turn 2+ encodes strictly == 0!
+                auto meta_cache = vision_client->meta_cache();
                 std::vector<size_t> img_media_idxs;
                 std::vector<VisionImageReqSpec> img_specs;
+                std::vector<std::array<uint8_t, 32>> miss_raw_shas;
+                std::vector<bool> miss_has_sha;
+                std::vector<int> deferred_slot_of(vl_enc.media_items.size(), -1);
                 for (size_t mi = 0; mi < vl_enc.media_items.size(); ++mi) {
-                    if (vl_enc.media_items[mi].kind == FrontendVlMediaItem::Kind::Image) {
+                    if (vl_enc.media_items[mi].kind != FrontendVlMediaItem::Kind::Image) continue;
+                    const auto& item = vl_enc.media_items[mi];
+                    const int max_tok = clamp_vision_max_tokens(item.max_n_token);
+                    bool handled_deferred = false;
+                    std::array<uint8_t, 32> raw_sha{};
+                    bool has_sha = false;
+                    if (meta_cache && !is_http_vision_url(item.url)) {
+                        std::vector<uint8_t> raw_bytes;
+                        std::string derr;
+                        int dcode = 400;
+                        if (decode_image_data_uri(item.url, raw_bytes, derr, dcode)) {
+                            vision_sha256(raw_bytes.data(), raw_bytes.size(), raw_sha.data());
+                            has_sha = true;
+                            const auto mkey = meta_cache->make_key(raw_sha.data(), max_tok, 0u);
+                            VisionMetaEntry ment;
+                            if (meta_cache->lookup(mkey, ment) &&
+                                vision_client->deferred_raw_budget().try_acquire(raw_bytes.size())) {
+                                FrontendRequest::DeferredVlItem di;
+                                di.media_kind = 0u;
+                                di.n_tokens = ment.n_tokens;
+                                di.max_n_token = max_tok;
+                                di.raw_sha256 = raw_sha;
+                                di.span_sha256 = ment.span_sha256;
+                                di.raw_bytes = std::move(raw_bytes);
+                                di.materialized = false;
+                                req_vl_deferred_raw_bytes += di.raw_bytes.size();
+                                deferred_slot_of[mi] = int(req_vl_deferred_items.size());
+                                req_vl_deferred_items.push_back(std::move(di));
+                                handled_deferred = true;
+                            }
+                        }
+                    }
+                    if (!handled_deferred) {
                         img_media_idxs.push_back(mi);
-                        img_specs.push_back(VisionImageReqSpec{vl_enc.media_items[mi].url, vl_enc.media_items[mi].max_n_token});
+                        img_specs.push_back(VisionImageReqSpec{item.url, max_tok});
+                        miss_raw_shas.push_back(raw_sha);
+                        miss_has_sha.push_back(has_sha);
                     }
                 }
+                // P1-6 fast-fail: reject >64 total image spans BEFORE burning HPU vision encodes.
+                if (req_vl_deferred_items.size() + img_specs.size() > size_t(kFrontendMaxRpcVlSpans)) {
+                    send_err(res, 400, "Too many visual spans in one request (max " + std::to_string(kFrontendMaxRpcVlSpans) + ")");
+                    return;
+                }
                 std::vector<VisionEncodedSpan> img_spans;
+                std::string img_used_ep;
                 if (!img_specs.empty()) {
-                    std::string verr, used_ep;
+                    std::string verr;
                     int vcode = 500;
-                    if (!vision_client->encode_images(img_specs, img_spans, verr, vcode, used_ep)) {
+                    if (!vision_client->encode_images(img_specs, img_spans, verr, vcode, img_used_ep)) {
                         send_err(res, (vcode >= 400 && vcode < 600) ? vcode : 502, "vision encode failed: " + verr);
                         return;
                     }
-                    for (const auto& sp : img_spans) req_vl_shm_leases.emplace_back(used_ep, sp.shm_path);
+                    for (size_t k = 0; k < img_spans.size(); ++k) {
+                        const auto& sp = img_spans[k];
+                        req_vl_shm_leases.emplace_back(img_used_ep, sp.shm_path);
+                        if (meta_cache && miss_has_sha[k]) {
+                            const int max_tok = clamp_vision_max_tokens(img_specs[k].max_n_token);
+                            const auto mkey = meta_cache->make_key(miss_raw_shas[k].data(), max_tok, 0u);
+                            VisionMetaEntry ment;
+                            ment.n_tokens = sp.n_tokens;
+                            std::memcpy(ment.span_sha256.data(), sp.sha256, 32u);
+                            ment.epoch_gen = mkey.epoch_gen;
+                            meta_cache->insert(mkey, ment);
+                        }
+                    }
                 }
 
                 // Map media_idx -> index inside img_spans
@@ -662,6 +740,7 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
 
                 // Encode any video_url items
                 std::vector<VisionEncodedVideo> vid_results(vl_enc.media_items.size());
+                std::vector<std::string> vid_used_eps(vl_enc.media_items.size());
                 for (size_t mi = 0; mi < vl_enc.media_items.size(); ++mi) {
                     if (vl_enc.media_items[mi].kind != FrontendVlMediaItem::Kind::Video) continue;
                     std::string verr, used_ep;
@@ -675,12 +754,21 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                         send_err(res, (vcode >= 400 && vcode < 600) ? vcode : 502, "video encode failed: " + verr);
                         return;
                     }
+                    vid_used_eps[mi] = used_ep;
                     for (const auto& vf : vid_results[mi].frames) req_vl_shm_leases.emplace_back(used_ep, vf.span.shm_path);
                 }
 
+                const bool any_deferred = !req_vl_deferred_items.empty();
+                // P1-6: unified 64-span cap across eager + deferred items at HTTP entry.
+                if (req_vl_rpc_spans.size() + req_vl_deferred_items.size() > size_t(kFrontendMaxRpcVlSpans)) {
+                    send_err(res, 400, "Too many visual spans in one request (max " + std::to_string(kFrontendMaxRpcVlSpans) + ")");
+                    return;
+                }
                 // Expand interleaved text parts + 129264 image/video frame spans in exact chronological order
-                auto append_span = [&](const VisionEncodedSpan& sp) -> bool {
-                    if (int(req_vl_rpc_spans.size()) >= kFrontendMaxRpcVlSpans) return false;
+                auto append_span = [&](const VisionEncodedSpan& sp, const std::string& ep_used) -> bool {
+                    if (req_vl_rpc_spans.size() + req_vl_deferred_items.size() >= size_t(kFrontendMaxRpcVlSpans)) {
+                        return false;
+                    }
                     const int32_t sp_pos = int32_t(prompt_ids.size());
                     prompt_ids.insert(prompt_ids.end(), size_t(sp.n_tokens), codec.image_token_id());
 
@@ -696,27 +784,58 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                     std::memcpy(pks.sha256, sp.sha256, 32u);
                     req_vl_parked_spans.push_back(pks);
 
-                    RpcVlSpan rs{};
-                    rs.start_pos = sp_pos;
-                    rs.n_tokens = sp.n_tokens;
-                    rs.n_bytes = sp.n_bytes;
-                    std::memcpy(rs.sha256, sp.sha256, 32u);
-                    std::snprintf(rs.shm_path, sizeof(rs.shm_path), "%s", sp.shm_path.c_str());
-                    req_vl_rpc_spans.push_back(rs);
+                    if (any_deferred) {
+                        FrontendRequest::DeferredVlItem di;
+                        di.start_pos = sp_pos;
+                        di.n_tokens = sp.n_tokens;
+                        std::memcpy(di.span_sha256.data(), sp.sha256, 32u);
+                        di.materialized = true;
+                        di.used_endpoint = ep_used;
+                        di.shm_path = sp.shm_path;
+                        req_vl_deferred_items.push_back(std::move(di));
+                    } else {
+                        RpcVlSpan rs{};
+                        rs.start_pos = sp_pos;
+                        rs.n_tokens = sp.n_tokens;
+                        rs.n_bytes = sp.n_bytes;
+                        std::memcpy(rs.sha256, sp.sha256, 32u);
+                        std::snprintf(rs.shm_path, sizeof(rs.shm_path), "%s", sp.shm_path.c_str());
+                        req_vl_rpc_spans.push_back(rs);
+                    }
                     return true;
                 };
 
                 for (size_t pi = 0; pi < vl_enc.text_parts.size(); ++pi) {
+                    part_tok_starts[pi] = prompt_ids.size();
                     if (!vl_enc.text_parts[pi].empty()) {
                         auto seg_ids = tok.encode(vl_enc.text_parts[pi], true);
+                        part_tok_lens[pi] = seg_ids.size();
                         prompt_ids.insert(prompt_ids.end(), seg_ids.begin(), seg_ids.end());
                     }
                     if (pi < vl_enc.media_items.size()) {
                         if (vl_enc.media_items[pi].kind == FrontendVlMediaItem::Kind::Image) {
-                            const int idx = img_slot_of[pi];
-                            if (idx < 0 || !append_span(img_spans[size_t(idx)])) {
-                                send_err(res, 400, "Too many visual spans in one request (max " + std::to_string(kFrontendMaxRpcVlSpans) + ")");
-                                return;
+                            const int didx = deferred_slot_of[pi];
+                            if (didx >= 0) {
+                                auto& di = req_vl_deferred_items[size_t(didx)];
+                                const int32_t sp_pos = int32_t(prompt_ids.size());
+                                di.start_pos = sp_pos;
+                                prompt_ids.insert(prompt_ids.end(), size_t(di.n_tokens), codec.image_token_id());
+                                VlPrefixSpan ps{};
+                                ps.start_pos = sp_pos;
+                                ps.n_tokens = di.n_tokens;
+                                ps.sha256 = di.span_sha256;
+                                req_vl_prefix_spans.push_back(ps);
+                                ParkedVlSpan pks{};
+                                pks.start_pos = sp_pos;
+                                pks.n_tokens = di.n_tokens;
+                                std::memcpy(pks.sha256, di.span_sha256.data(), 32u);
+                                req_vl_parked_spans.push_back(pks);
+                            } else {
+                                const int idx = img_slot_of[pi];
+                                if (idx < 0 || !append_span(img_spans[size_t(idx)], img_used_ep)) {
+                                    send_err(res, 400, "Too many visual spans in one request (max " + std::to_string(kFrontendMaxRpcVlSpans) + ")");
+                                    return;
+                                }
                             }
                         } else {
                             const auto& vid = vid_results[pi];
@@ -725,11 +844,166 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                                 const std::string hdr = (fi > 0 ? "\n" : "") + vf.label + "\n";
                                 auto h_ids = tok.encode(hdr, false);
                                 prompt_ids.insert(prompt_ids.end(), h_ids.begin(), h_ids.end());
-                                if (!append_span(vf.span)) {
+                                if (!append_span(vf.span, vid_used_eps[pi])) {
                                     send_err(res, 400, "Too many visual spans in one request (max " + std::to_string(kFrontendMaxRpcVlSpans) + ")");
                                     return;
                                 }
                             }
+                        }
+                    }
+                }
+                if (any_deferred) {
+                    std::sort(req_vl_deferred_items.begin(), req_vl_deferred_items.end(),
+                              [](const FrontendRequest::DeferredVlItem& a, const FrontendRequest::DeferredVlItem& b) {
+                                  return a.start_pos < b.start_pos;
+                              });
+                }
+            }
+
+            // P1-14: Compute exact per-message [seg_start_tokens, seg_end_tokens] in prompt_ids
+            // so CanonPrefixHash v2 binds every canonical block to its true physical KV block
+            // (eliminating ghost hits / premature evictions under large `tools` or multimodal spans).
+            size_t n_msgs = 0u;
+            const ojson* first_obj_msg = nullptr;
+            for (const auto& raw_m : body["messages"]) {
+                if (raw_m.is_object()) {
+                    if (!first_obj_msg) first_obj_msg = &raw_m;
+                    ++n_msgs;
+                }
+            }
+            if (n_msgs > 0u && !prompt_ids.empty()) {
+                if (vl_enc.msg_start_anchors.size() == n_msgs &&
+                    vl_enc.msg_end_anchors.size() == n_msgs &&
+                    !vl_enc.text_parts.empty()) {
+                    const size_t n_parts = vl_enc.text_parts.size();
+                    std::vector<std::vector<size_t>> part_offs(n_parts);
+                    for (size_t mi = 0; mi < n_msgs; ++mi) {
+                        const auto& sa = vl_enc.msg_start_anchors[mi];
+                        const auto& ea = vl_enc.msg_end_anchors[mi];
+                        if (sa.part_idx < n_parts) {
+                            part_offs[sa.part_idx].push_back(
+                                std::min(sa.byte_off, vl_enc.text_parts[sa.part_idx].size()));
+                        }
+                        if (ea.part_idx < n_parts) {
+                            part_offs[ea.part_idx].push_back(
+                                std::min(ea.byte_off, vl_enc.text_parts[ea.part_idx].size()));
+                        }
+                    }
+                    std::vector<std::vector<std::pair<size_t, size_t>>> part_maps(n_parts);
+                    for (size_t pi = 0; pi < n_parts; ++pi) {
+                        auto& offs = part_offs[pi];
+                        if (offs.empty()) continue;
+                        const size_t plen = vl_enc.text_parts[pi].size();
+                        offs.push_back(0u);
+                        offs.push_back(plen);
+                        std::sort(offs.begin(), offs.end());
+                        offs.erase(std::unique(offs.begin(), offs.end()), offs.end());
+                        std::vector<size_t> cum(offs.size(), 0u);
+                        if (part_tok_lens[pi] > 0u && plen > 0u) {
+                            for (size_t k = 1u; k < offs.size(); ++k) {
+                                const size_t slen = offs[k] - offs[k - 1u];
+                                const size_t stoks =
+                                    (slen == 0u)
+                                        ? 0u
+                                        : tok.encode(vl_enc.text_parts[pi].substr(offs[k - 1u], slen),
+                                                     /*parse_special=*/true)
+                                              .size();
+                                cum[k] = cum[k - 1u] + stoks;
+                            }
+                        }
+                        const size_t total_slice_toks = cum.back();
+                        auto& pm = part_maps[pi];
+                        pm.reserve(offs.size());
+                        for (size_t k = 0u; k < offs.size(); ++k) {
+                            size_t rel_tok = 0u;
+                            if (total_slice_toks > 0u) {
+                                __extension__ using u128_t = unsigned __int128;
+                                rel_tok = size_t((u128_t(cum[k]) * part_tok_lens[pi]) / total_slice_toks);
+                            } else if (plen > 0u) {
+                                __extension__ using u128_t = unsigned __int128;
+                                rel_tok = size_t((u128_t(offs[k]) * part_tok_lens[pi]) / plen);
+                            }
+                            pm.emplace_back(offs[k], part_tok_starts[pi] + rel_tok);
+                        }
+                    }
+                    auto lookup_tok = [&](const FrontendVlMsgAnchor& a) -> size_t {
+                        if (a.part_idx >= n_parts) return prompt_ids.size();
+                        const auto& pm = part_maps[a.part_idx];
+                        const size_t bo = std::min(a.byte_off, vl_enc.text_parts[a.part_idx].size());
+                        auto it = std::lower_bound(
+                            pm.begin(), pm.end(), bo,
+                            [](const std::pair<size_t, size_t>& p, size_t v) { return p.first < v; });
+                        if (it != pm.end()) return std::min(it->second, prompt_ids.size());
+                        return std::min(part_tok_starts[a.part_idx] + part_tok_lens[a.part_idx],
+                                        prompt_ids.size());
+                    };
+                    canon_seg_start_tokens.resize(n_msgs, 0u);
+                    canon_seg_end_tokens.resize(n_msgs, 0u);
+                    size_t prev_end = 0u;
+                    for (size_t mi = 0; mi < n_msgs; ++mi) {
+                        size_t s_tok = lookup_tok(vl_enc.msg_start_anchors[mi]);
+                        size_t e_tok = lookup_tok(vl_enc.msg_end_anchors[mi]);
+                        if (e_tok < prev_end) e_tok = prev_end;
+                        if (s_tok > e_tok) s_tok = e_tok;
+                        canon_seg_start_tokens[mi] = s_tok;
+                        canon_seg_end_tokens[mi] = e_tok;
+                        prev_end = e_tok;
+                    }
+                } else {
+                    // Universal fallback for codecs that do not populate msg_{start,end}_anchors:
+                    // measure tools/response_format preamble tokens + per-message text/VL token spans.
+                    size_t preamble_toks = 0u;
+                    if (top_tools != nullptr || top_rf != nullptr) {
+                        try {
+                            auto empty_enc = codec.format_chat_vl(
+                                ojson::array(), top_tools, top_rf, tok, enable_thinking,
+                                reasoning_effort, tool_choice_mode, forced_tool_name, parallel_tools);
+                            if (empty_enc.error.empty() && !empty_enc.text_parts.empty() &&
+                                !empty_enc.text_parts[0].empty()) {
+                                preamble_toks =
+                                    std::min(tok.encode(empty_enc.text_parts[0], true).size(),
+                                             prompt_ids.size());
+                            }
+                        } catch (...) {
+                            preamble_toks = 0u;
+                        }
+                    }
+                    const auto segs = canon_v2_detail::extract_segments_v2(body);
+                    if (segs.size() == n_msgs) {
+                        const bool first_is_sys =
+                            first_obj_msg != nullptr &&
+                            first_obj_msg->contains("role") &&
+                            (*first_obj_msg)["role"].is_string() &&
+                            ((*first_obj_msg)["role"].get<std::string>() == "system" ||
+                             (*first_obj_msg)["role"].get<std::string>() == "developer");
+                        std::vector<size_t> msg_toks(n_msgs, 0u);
+                        size_t vl_cursor = 0u;
+                        size_t sum_msg_toks = 0u;
+                        for (size_t mi = 0; mi < n_msgs; ++mi) {
+                            size_t t = segs[mi].text.empty() ? 0u : tok.encode(segs[mi].text, false).size();
+                            for (size_t si = 0; si < segs[mi].salts.size() && vl_cursor < req_vl_prefix_spans.size(); ++si) {
+                                t += size_t(std::max<int32_t>(0, req_vl_prefix_spans[vl_cursor++].n_tokens));
+                            }
+                            msg_toks[mi] = std::max<size_t>(1u, t);
+                            sum_msg_toks += msg_toks[mi];
+                        }
+                        const size_t body_budget =
+                            (prompt_ids.size() > preamble_toks) ? (prompt_ids.size() - preamble_toks) : 0u;
+                        canon_seg_start_tokens.resize(n_msgs, 0u);
+                        canon_seg_end_tokens.resize(n_msgs, 0u);
+                        size_t cur = first_is_sys ? 0u : preamble_toks;
+                        size_t acc = 0u;
+                        for (size_t mi = 0; mi < n_msgs; ++mi) {
+                            canon_seg_start_tokens[mi] = cur;
+                            acc += msg_toks[mi];
+                            __extension__ using u128_t = unsigned __int128;
+                            const size_t scaled =
+                                (sum_msg_toks > 0u)
+                                    ? size_t((u128_t(acc) * body_budget) / sum_msg_toks)
+                                    : body_budget;
+                            const size_t end_tok = std::min(preamble_toks + scaled, prompt_ids.size());
+                            canon_seg_end_tokens[mi] = std::max(cur, end_tok);
+                            cur = canon_seg_end_tokens[mi];
                         }
                     }
                 }
@@ -792,18 +1066,45 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
 
         const int64_t created = std::time(nullptr);
 
+        const std::string auth_hdr = req.has_header("Authorization") ? req.get_header_value("Authorization") : std::string();
+        const std::string tenant_hdr = req.has_header("X-G2M-Tenant") ? req.get_header_value("X-G2M-Tenant") : std::string();
+        const std::string req_user = (body.contains("user") && body["user"].is_string())
+                                         ? body["user"].get<std::string>()
+                                         : std::string();
+
+        std::shared_ptr<const std::vector<CanonKeyEntry>> req_canon_bindings;
+        if (is_chat || (body.contains("prompt") && body["prompt"].is_string())) {
+            const std::vector<size_t>* end_ptr =
+                canon_seg_end_tokens.empty() ? nullptr : &canon_seg_end_tokens;
+            const std::vector<size_t>* start_ptr =
+                (end_ptr != nullptr && canon_seg_start_tokens.size() == canon_seg_end_tokens.size())
+                    ? &canon_seg_start_tokens
+                    : nullptr;
+            auto cvec = compute_canon_prefix_bindings_v2(
+                body, prompt_ids.size(), uint32_t(PrefixKvLayout::kBlockTokens),
+                end_ptr, /*first_seg_start_tok=*/0u, kMaxCanonBindingsPerReq, start_ptr);
+            if (!cvec.empty()) {
+                req_canon_bindings = std::make_shared<std::vector<CanonKeyEntry>>(std::move(cvec));
+            }
+        }
         auto st = backend.create_request();
+        st->tenant_key = compute_super_lookup_tenant_key(auth_hdr, tenant_hdr, req_user);
         st->prompt_ids = std::move(prompt_ids);
+        st->canon_prefix_bindings = std::move(req_canon_bindings);
         st->guided_wire_spec = std::move(req_guided_wire);
         st->guided_need_tok0 = req_guided_need_tok0;
         st->vl_prefix_spans = std::move(req_vl_prefix_spans);
         st->vl_parked_spans = std::move(req_vl_parked_spans);
         st->vl_rpc_spans = std::move(req_vl_rpc_spans);
-        if (!req_vl_shm_leases.empty()) {
+        st->vl_deferred_items = std::move(req_vl_deferred_items);
+        st->vl_deferred_raw_bytes = req_vl_deferred_raw_bytes;
+        if (!req_vl_shm_leases.empty() || !st->vl_deferred_items.empty()) {
             st->vl_client = vision_client;
             st->vl_shm_leases = std::move(req_vl_shm_leases);
+            req_vl_deferred_raw_bytes = 0;
             req_shm_guard.armed = false;  // Ownership transferred to RequestState RAII!
         }
+        st->orig_prompt_tokens = int32_t(st->prompt_ids.size());
         st->max_tokens = max_tokens;
         st->sp = sp;
         st->ignore_eos = ignore_eos;
@@ -822,18 +1123,29 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                             : uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
         std::string sub_err;
         int sub_status = 200;
-        if (!backend.submit_request(st, sub_err, sub_status)) {
-            if (sub_status == 429) req_rejected_429.fetch_add(1, std::memory_order_relaxed);
-            send_err(res, sub_status, sub_err,
-                     sub_status == 429 ? "rate_limit_error" : "server_shutting_down");
+        const bool submitted = backend.submit_request(st, sub_err, sub_status);
+        pre_enqueue_guard.release();
+        if (!submitted) {
+            const char* err_type = "server_shutting_down";
+            if (sub_status == 429) {
+                req_rejected_429.fetch_add(1, std::memory_order_relaxed);
+                res.set_header("Retry-After", "1");
+                err_type = "rate_limit_error";
+            } else if (sub_status == 503) {
+                res.set_header("Retry-After", "2");
+                err_type = backend.is_draining() ? "server_shutting_down" : "service_unavailable";
+            }
+            send_err(res, sub_status, sub_err, err_type);
             return;
         }
         const uint64_t rid = st->id;
         const std::string cid = (is_chat ? "chatcmpl-g2m-" : "cmpl-g2m-") + std::to_string(rid);
 
         auto make_usage_json = [](int prompt_toks, int comp_toks, int cached_toks, int reasoning_toks,
-                                  uint8_t cache_src, bool stage_used, uint64_t restore_us,
-                                  uint64_t stage_upload_us, uint64_t tail_prefill_us) -> ojson {
+                                  uint8_t cache_src, bool stage_used, uint64_t ttft_us, uint64_t queue_wait_us,
+                                  uint64_t restore_us, uint64_t stage_upload_us,
+                                  uint64_t tail_prefill_us, uint64_t post_restore_gap_us,
+                                  double avg_act_dec, uint64_t pf_stolen_us) -> ojson {
             const int clamped_cached = std::clamp(cached_toks, 0, std::max(0, prompt_toks));
             const int clamped_reason = std::clamp(reasoning_toks, 0, std::max(0, comp_toks));
             return ojson{
@@ -847,9 +1159,14 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                 {"prompt_cache_timing", {
                     {"cache_source", prompt_cache_source_str(cache_src)},
                     {"prefill_stage_used", stage_used},
+                    {"ttft_ms", std::round(double(ttft_us) / 100.0) / 10.0},
+                    {"queue_wait_ms", std::round(double(queue_wait_us) / 100.0) / 10.0},
                     {"restore_ms", std::round(double(restore_us) / 100.0) / 10.0},
                     {"stage_upload_ms", std::round(double(stage_upload_us) / 100.0) / 10.0},
                     {"tail_prefill_ms", std::round(double(tail_prefill_us) / 100.0) / 10.0},
+                    {"post_restore_gap_ms", std::round(double(post_restore_gap_us) / 100.0) / 10.0},
+                    {"avg_act_dec", std::round(avg_act_dec * 100.0) / 100.0},
+                    {"pf_stolen_ms", std::round(double(pf_stolen_us) / 100.0) / 10.0},
                 }},
             };
         };
@@ -951,16 +1268,51 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                 const double ttft_s = has_ft ? std::chrono::duration<double>(st->t_first_tok - st->t_enqueued).count() : -1.0;
                 const double dec_s = has_ft ? std::chrono::duration<double>(t_end - st->t_first_tok).count() : 0.0;
                 const double dec_tok_s = (has_ft && dec_s > 0.0 && gen_count > 1) ? double(gen_count - 1) / dec_s : 0.0;
-                record_request_done(backend, rid, /*is_stream=*/false, st->prompt_ids.size(),
+                record_request_done(backend, rid, /*is_stream=*/false, size_t(st->orig_prompt_tokens),
                                     st->cached_prompt_tokens.load(std::memory_order_relaxed),
                                     gen_count, reasoning_toks, has_ft, ttft_s, dec_tok_s, wall_s,
                                     finish_reason, /*aborted=*/true,
                                     st->cache_source.load(std::memory_order_relaxed),
                                     st->prefill_stage_used.load(std::memory_order_relaxed),
+                                    st->queue_wait_us.load(std::memory_order_relaxed),
                                     st->restore_us.load(std::memory_order_relaxed),
                                     st->stage_upload_us.load(std::memory_order_relaxed),
                                     st->tail_prefill_us.load(std::memory_order_relaxed),
-                                    st->sp);
+                                    st->post_restore_gap_us.load(std::memory_order_relaxed),
+                                    st->avg_active_decode_slots(),
+                                    st->pf_stolen_us.load(std::memory_order_relaxed),
+                                    st->assigned_dp_rank.load(std::memory_order_relaxed),
+                                    st->used_dp_wave.load(std::memory_order_relaxed));
+                return;
+            }
+            const int err_http = st->error_http_status.load(std::memory_order_acquire);
+            if (err_http >= 400 && gen_count == 0) {
+                std::string err_msg;
+                {
+                    std::lock_guard<std::mutex> lk(st->mu);
+                    err_msg = st->error_message;
+                }
+                if (err_msg.empty()) err_msg = "request failed";
+                if (err_http == 503) res.set_header("Retry-After", "2");
+                const auto t_end = std::chrono::steady_clock::now();
+                const double wall_s = std::chrono::duration<double>(t_end - st->t_enqueued).count();
+                record_request_done(backend, rid, /*is_stream=*/false, size_t(st->orig_prompt_tokens),
+                                    st->cached_prompt_tokens.load(std::memory_order_relaxed),
+                                    gen_count, reasoning_toks, /*has_ft=*/false, -1.0, 0.0, wall_s,
+                                    finish_reason, /*aborted=*/true,
+                                    st->cache_source.load(std::memory_order_relaxed),
+                                    st->prefill_stage_used.load(std::memory_order_relaxed),
+                                    st->queue_wait_us.load(std::memory_order_relaxed),
+                                    st->restore_us.load(std::memory_order_relaxed),
+                                    st->stage_upload_us.load(std::memory_order_relaxed),
+                                    st->tail_prefill_us.load(std::memory_order_relaxed),
+                                    st->post_restore_gap_us.load(std::memory_order_relaxed),
+                                    st->avg_active_decode_slots(),
+                                    st->pf_stolen_us.load(std::memory_order_relaxed),
+                                    st->assigned_dp_rank.load(std::memory_order_relaxed),
+                                    st->used_dp_wave.load(std::memory_order_relaxed));
+                send_err(res, err_http, err_msg,
+                         err_http == 503 ? "service_unavailable" : "server_error");
                 return;
             }
             if (!hit_stop) {
@@ -1020,16 +1372,21 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                 const double ttft_s = has_ft ? std::chrono::duration<double>(st->t_first_tok - st->t_enqueued).count() : -1.0;
                 const double dec_s = has_ft ? std::chrono::duration<double>(t_end - st->t_first_tok).count() : 0.0;
                 const double dec_tok_s = (has_ft && dec_s > 0.0 && gen_count > 1) ? double(gen_count - 1) / dec_s : 0.0;
-                record_request_done(backend, rid, /*is_stream=*/false, st->prompt_ids.size(),
+                record_request_done(backend, rid, /*is_stream=*/false, size_t(st->orig_prompt_tokens),
                                     st->cached_prompt_tokens.load(std::memory_order_relaxed),
                                     gen_count, reasoning_toks, has_ft, ttft_s, dec_tok_s, wall_s,
                                     finish_reason, /*aborted=*/false,
                                     st->cache_source.load(std::memory_order_relaxed),
                                     st->prefill_stage_used.load(std::memory_order_relaxed),
+                                    st->queue_wait_us.load(std::memory_order_relaxed),
                                     st->restore_us.load(std::memory_order_relaxed),
                                     st->stage_upload_us.load(std::memory_order_relaxed),
                                     st->tail_prefill_us.load(std::memory_order_relaxed),
-                                    st->sp);
+                                    st->post_restore_gap_us.load(std::memory_order_relaxed),
+                                    st->avg_active_decode_slots(),
+                                    st->pf_stolen_us.load(std::memory_order_relaxed),
+                                    st->assigned_dp_rank.load(std::memory_order_relaxed),
+                                    st->used_dp_wave.load(std::memory_order_relaxed));
             }
             if (st->req_logprobs > 0) {
                 ojson tok_strs = ojson::array();
@@ -1067,14 +1424,19 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                 choice0["prompt_logprobs"] = std::move(plp);
             }
             out["choices"] = ojson::array({std::move(choice0)});
-            out["usage"] = make_usage_json(int(st->prompt_ids.size()), gen_count,
+            out["usage"] = make_usage_json(st->orig_prompt_tokens, gen_count,
                                            st->cached_prompt_tokens.load(std::memory_order_relaxed),
                                            reasoning_toks,
                                            st->cache_source.load(std::memory_order_relaxed),
                                            st->prefill_stage_used.load(std::memory_order_relaxed),
+                                           st->ttft_us.load(std::memory_order_relaxed),
+                                           st->queue_wait_us.load(std::memory_order_relaxed),
                                            st->restore_us.load(std::memory_order_relaxed),
                                            st->stage_upload_us.load(std::memory_order_relaxed),
-                                           st->tail_prefill_us.load(std::memory_order_relaxed));
+                                           st->tail_prefill_us.load(std::memory_order_relaxed),
+                                           st->post_restore_gap_us.load(std::memory_order_relaxed),
+                                           st->avg_active_decode_slots(),
+                                           st->pf_stolen_us.load(std::memory_order_relaxed));
             res.set_content(
                 out.dump(-1, ' ', /*ensure_ascii=*/false, nlohmann::json::error_handler_t::replace),
                 "application/json");
@@ -1083,6 +1445,8 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
 
         // Streaming SSE response (ASCII-safe JSON prevents U+2028/U+2029 line splitting!)
         // IMPORTANT: Explicit capture list ONLY (never `[&]`!) because this provider runs after handle_gen() returns.
+        res.set_header("Cache-Control", "no-cache");
+        res.set_header("X-Accel-Buffering", "no");
         res.set_chunked_content_provider(
             "text/event-stream",
             [&backend, st, model_name, cid, created, is_chat, rid, make_usage_json](size_t, httplib::DataSink& sink) {
@@ -1386,7 +1750,11 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                     }
                     if (sse_batch_flush) try_flush_pending();
                     if (st->ignore_eos && !emitted_batch && !local_toks.empty() && alive && !hit_stop && !done) {
-                        if (!emit_delta("", false, nullptr, /*force_content_key=*/true)) alive = false;
+                        if (!emit_delta("", false, nullptr, /*force_content_key=*/true)) {
+                            alive = false;
+                            st->stop_keep_cache.store(true, std::memory_order_relaxed);
+                            st->cancelled.store(true, std::memory_order_release);
+                        }
                     }
                     if (alive && !hit_stop && !done && !check_keepalive_and_peer()) {
                         alive = false;
@@ -1394,6 +1762,31 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                         st->cancelled.store(true, std::memory_order_release);
                     }
                     if (!alive || hit_stop || done) break;
+                }
+                if (alive) {
+                    const int err_http = st->error_http_status.load(std::memory_order_acquire);
+                    if (err_http >= 400) {
+                        std::string err_msg;
+                        {
+                            std::lock_guard<std::mutex> lk(st->mu);
+                            err_msg = st->error_message;
+                        }
+                        if (err_msg.empty()) err_msg = "request failed";
+                        ojson ej;
+                        ej["error"] = {
+                            {"message", err_msg},
+                            {"type", err_http == 503 ? "service_unavailable" : "server_error"},
+                            {"code", err_http},
+                        };
+                        const std::string eframe =
+                            "data: " + ej.dump(-1, ' ', /*ensure_ascii=*/true) + "\n\n";
+                        if (write_sse(eframe.data(), eframe.size())) {
+                            const char* done_str = "data: [DONE]\n\n";
+                            (void)write_sse(done_str, std::strlen(done_str));
+                        }
+                        // Suppress the normal finish/usage/[DONE] tail so the error chunk is terminal.
+                        alive = false;
+                    }
                 }
                 if (alive) {
                     if (!hit_stop) {
@@ -1426,14 +1819,19 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                             uch["created"] = created;
                             uch["model"] = model_name;
                             uch["choices"] = ojson::array();
-                            uch["usage"] = make_usage_json(int(st->prompt_ids.size()), gen_count,
+                            uch["usage"] = make_usage_json(st->orig_prompt_tokens, gen_count,
                                                            st->cached_prompt_tokens.load(std::memory_order_relaxed),
                                                            reasoning_toks,
                                                            st->cache_source.load(std::memory_order_relaxed),
                                                            st->prefill_stage_used.load(std::memory_order_relaxed),
+                                                           st->ttft_us.load(std::memory_order_relaxed),
+                                                           st->queue_wait_us.load(std::memory_order_relaxed),
                                                            st->restore_us.load(std::memory_order_relaxed),
                                                            st->stage_upload_us.load(std::memory_order_relaxed),
-                                                           st->tail_prefill_us.load(std::memory_order_relaxed));
+                                                           st->tail_prefill_us.load(std::memory_order_relaxed),
+                                                           st->post_restore_gap_us.load(std::memory_order_relaxed),
+                                                           st->avg_active_decode_slots(),
+                                                           st->pf_stolen_us.load(std::memory_order_relaxed));
                             const std::string uframe = "data: " + uch.dump(-1, ' ', /*ensure_ascii=*/true) + "\n\n";
                             if (!write_sse(uframe.data(), uframe.size())) alive = false;
                         }
@@ -1450,19 +1848,41 @@ void handle_gen(ServingBackend& backend, const httplib::Request& req, httplib::R
                     const double ttft_s = has_ft ? std::chrono::duration<double>(st->t_first_tok - st->t_enqueued).count() : -1.0;
                     const double dec_s = has_ft ? std::chrono::duration<double>(t_end - st->t_first_tok).count() : 0.0;
                     const double dec_tok_s = (has_ft && dec_s > 0.0 && gen_count > 1) ? double(gen_count - 1) / dec_s : 0.0;
-                    record_request_done(backend, rid, /*is_stream=*/true, st->prompt_ids.size(),
+                    record_request_done(backend, rid, /*is_stream=*/true, size_t(st->orig_prompt_tokens),
                                         st->cached_prompt_tokens.load(std::memory_order_relaxed),
                                         gen_count, reasoning_toks, has_ft, ttft_s, dec_tok_s, wall_s,
                                         finish_reason, /*aborted=*/!alive,
                                         st->cache_source.load(std::memory_order_relaxed),
                                         st->prefill_stage_used.load(std::memory_order_relaxed),
+                                        st->queue_wait_us.load(std::memory_order_relaxed),
                                         st->restore_us.load(std::memory_order_relaxed),
                                         st->stage_upload_us.load(std::memory_order_relaxed),
                                         st->tail_prefill_us.load(std::memory_order_relaxed),
-                                        st->sp);
+                                        st->post_restore_gap_us.load(std::memory_order_relaxed),
+                                        st->avg_active_decode_slots(),
+                                        st->pf_stolen_us.load(std::memory_order_relaxed),
+                                        st->assigned_dp_rank.load(std::memory_order_relaxed),
+                                        st->used_dp_wave.load(std::memory_order_relaxed));
+                }
+                if (!alive) {
+                    st->stop_keep_cache.store(true, std::memory_order_relaxed);
+                    st->cancelled.store(true, std::memory_order_release);
                 }
                 sink.done();
                 return true;
+            },
+            // P1-8: resource_releaser guarantees backend cancellation even if header write fails
+            // before httplib ever invokes the content provider lambda.
+            [st](bool success) {
+                bool already_finished = false;
+                {
+                    std::lock_guard<std::mutex> lk(st->mu);
+                    already_finished = st->finished;
+                }
+                if (!success || !already_finished) {
+                    st->stop_keep_cache.store(true, std::memory_order_relaxed);
+                    st->cancelled.store(true, std::memory_order_release);
+                }
             });
 }
 
@@ -1477,13 +1897,41 @@ void register_frontend_routes(httplib::Server& svr, ServingBackend& backend) {
     svr.set_default_headers({
         {"Access-Control-Allow-Origin", "*"},
         {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"},
-        {"Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-Requested-With"},
+        {"Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-Requested-With, X-G2M-Tenant, X-Request-Id, If-None-Match"},
+        {"Access-Control-Expose-Headers", "X-Request-Id, Retry-After, ETag"},
     });
     svr.Options(R"(/.*)", [](const httplib::Request&, httplib::Response& res) {
         res.status = 204;
     });
-    svr.set_pre_routing_handler([&backend](const httplib::Request& req, httplib::Response& res) {
-        if (req.method == "OPTIONS" || req.path == "/health" || req.path == "/metrics") {
+
+    const auto started_tp = std::chrono::steady_clock::now();
+    const int64_t started_epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::string server_role = cfg.server_role.empty() ? std::string("prod") : cfg.server_role;
+#if defined(__unix__)
+    const long pid_val = static_cast<long>(::getpid());
+#else
+    const long pid_val = 0L;
+#endif
+    const std::string server_instance_id =
+        server_role + "-" + std::to_string(cfg.listen_port) + "-" + std::to_string(pid_val) + "-" +
+        std::to_string(static_cast<long long>(started_epoch_ms));
+    const auto req_id_seq = std::make_shared<std::atomic<uint64_t>>(0);
+
+    svr.set_pre_routing_handler([&backend, pid_val, req_id_seq](const httplib::Request& req, httplib::Response& res) {
+        release_tls_pre_enqueue_slot();
+        std::string rid;
+        if (req.has_header("X-Request-Id")) {
+            rid = sanitize_request_id(req.get_header_value("X-Request-Id"));
+        }
+        if (rid.empty()) {
+            const uint64_t seq = req_id_seq->fetch_add(1, std::memory_order_relaxed) + 1;
+            rid = "req-" + std::to_string(pid_val) + "-" + std::to_string(seq);
+        }
+        res.set_header("X-Request-Id", rid);
+
+        if (req.method == "OPTIONS" || req.path == "/health" || req.path == "/ready" ||
+            req.path == "/metrics" || req.path == "/v1/radix_digest") {
             return httplib::Server::HandlerResponse::Unhandled;
         }
         if (backend.is_draining()) {
@@ -1495,19 +1943,100 @@ void register_frontend_routes(httplib::Server& svr, ServingBackend& backend) {
         const auto& api_key = backend.config().api_key;
         if (!api_key.empty()) {
             const std::string expected = "Bearer " + api_key;
-            if (!req.has_header("Authorization") || req.get_header_value("Authorization") != expected) {
+            const std::string provided = req.has_header("Authorization")
+                                             ? req.get_header_value("Authorization")
+                                             : std::string();
+            if (!constant_time_equals(provided, expected)) {
                 res.status = 401;
                 ojson err = {{"error", {{"message", "Invalid or missing Authorization Bearer token"}, {"type", "authentication_error"}}}};
                 res.set_content(err.dump(), "application/json");
                 return httplib::Server::HandlerResponse::Handled;
             }
         }
+        const int max_q = backend.config().max_queue;
+        if (req.method == "POST" && max_q > 0 &&
+            (req.path == "/v1/chat/completions" || req.path == "/v1/completions")) {
+            auto& c = backend.counters();
+            bool reserved = false;
+            int cur_inflight = c.pre_enqueue_inflight.load(std::memory_order_acquire);
+            for (;;) {
+                const int cur_pending = c.pending_gauge.load(std::memory_order_acquire);
+                if (cur_pending + cur_inflight >= max_q) break;
+                if (c.pre_enqueue_inflight.compare_exchange_weak(
+                        cur_inflight, cur_inflight + 1,
+                        std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    reserved = true;
+                    break;
+                }
+            }
+            if (!reserved) {
+                c.req_rejected_429.fetch_add(1, std::memory_order_relaxed);
+                res.set_header("Retry-After", "1");
+                res.status = 429;
+                ojson err = {{"error", {
+                    {"message", "server queue full (" +
+                                    std::to_string(c.pending_gauge.load(std::memory_order_relaxed)) +
+                                    "/" + std::to_string(max_q) + ")"},
+                    {"type", "rate_limit_error"},
+                }}};
+                res.set_content(err.dump(), "application/json");
+                return httplib::Server::HandlerResponse::Handled;
+            }
+            tls_pre_enqueue_counters = &c;
+        }
         return httplib::Server::HandlerResponse::Unhandled;
     });
+    svr.set_post_routing_handler([](const httplib::Request&, httplib::Response&) {
+        release_tls_pre_enqueue_slot();
+    });
 
-    svr.Get("/health", [&backend](const httplib::Request&, httplib::Response& res) {
+    svr.Get("/ready", [&backend](const httplib::Request&, httplib::Response& res) {
+        const ReadinessStatus rs = evaluate_readiness(
+            backend.is_draining(),
+            backend.has_active_work(),
+            backend.counters(),
+            backend.steady_now_ns());
+        const bool stalled = (!rs.ready && std::string_view(rs.reason) == "stalled");
+        ojson j = {
+            {"ready", rs.ready},
+            {"reason", rs.reason},
+            {"step_progress_counter", rs.step_progress_counter},
+            {"stall_sec", std::round(rs.stall_sec * 1000.0) / 1000.0},
+            {"stalled", stalled},
+        };
+        res.status = rs.ready ? 200 : 503;
+        res.set_content(j.dump(), "application/json");
+    });
+
+    svr.Get("/health", [&backend, started_tp, server_role, server_instance_id](const httplib::Request&, httplib::Response& res) {
         ojson j;
         backend.populate_health(j);
+        if (!j.contains("effective_manifest") || !j["effective_manifest"].is_object()) {
+            j["effective_manifest"] = ojson::object();
+        }
+        if (!j["effective_manifest"].contains("git_commit")) {
+#if defined(G2M_CPU_ONLY)
+            j["effective_manifest"]["git_commit"] = "cpu-only";
+#else
+            j["effective_manifest"]["git_commit"] = g2m::git_commit();
+#endif
+        }
+        const ReadinessStatus rs = evaluate_readiness(
+            backend.is_draining(),
+            backend.has_active_work(),
+            backend.counters(),
+            backend.steady_now_ns());
+        const bool stalled = (!rs.ready && std::string_view(rs.reason) == "stalled");
+        j["ready"] = rs.ready;
+        j["ready_reason"] = rs.reason;
+        j["step_progress_counter"] = rs.step_progress_counter;
+        j["stall_sec"] = std::round(rs.stall_sec * 1000.0) / 1000.0;
+        j["stalled"] = stalled;
+        const double up_s = std::max(0.0, std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - started_tp).count());
+        j["server_role"] = server_role;
+        j["server_instance_id"] = server_instance_id;
+        j["uptime_sec"] = std::round(up_s * 10.0) / 10.0;
         res.set_content(j.dump(), "application/json");
     });
     svr.Get("/g2m/flight-recorder", [&backend](const httplib::Request& req, httplib::Response& res) {
@@ -1516,10 +2045,143 @@ void register_frontend_routes(httplib::Server& svr, ServingBackend& backend) {
         auto* fr = backend.flight_recorder();
         res.set_content(fr ? fr->to_json(since) : R"({"enabled":false,"frames":[]})", "application/json");
     });
-    svr.Get("/metrics", [&backend](const httplib::Request&, httplib::Response& res) {
+    svr.Get("/metrics", [&backend, started_tp, server_role, server_instance_id](const httplib::Request&, httplib::Response& res) {
         std::string m;
         backend.append_prometheus_metrics(m);
+        const double up_s = std::max(0.0, std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - started_tp).count());
+        char ubuf[64];
+        std::snprintf(ubuf, sizeof(ubuf), "%.3f", up_s);
+        m += "# TYPE g2m_server_uptime_seconds gauge\n";
+        m += "g2m_server_uptime_seconds " + std::string(ubuf) + "\n";
+        m += "# TYPE g2m_server_info gauge\n";
+        m += "g2m_server_info{role=\"" + server_role + "\",instance_id=\"" + server_instance_id + "\"} 1\n";
         res.set_content(m, "text/plain; version=0.0.4; charset=utf-8");
+    });
+    svr.Get("/v1/radix_digest", [&backend, server_instance_id](const httplib::Request& req, httplib::Response& res) {
+        std::string sanitized_tenant;
+        if (req.has_header("X-G2M-Tenant")) {
+            const std::string raw_tenant = req.get_header_value("X-G2M-Tenant");
+            if (!sanitize_radix_tenant_namespace(raw_tenant, sanitized_tenant)) {
+                send_err(res, 400, "invalid X-G2M-Tenant header");
+                return;
+            }
+        }
+        std::string req_scheme(kHashSchemeUtf8CanonV2);
+        if (req.has_param("hash_scheme")) {
+            const std::string qv = req.get_param_value("hash_scheme");
+            if (qv == kHashSchemeUtf8CanonV2 || qv == kHashSchemeTokenV1) {
+                req_scheme = qv;
+            } else {
+                send_err(res, 400, "unsupported hash_scheme parameter");
+                return;
+            }
+        }
+        const bool want_canon_v2 = (req_scheme == kHashSchemeUtf8CanonV2);
+        const auto* eng = dynamic_cast<const ServingEngine*>(&backend);
+        const PrefixRadixDir* rdir = eng ? eng->radix_dir() : nullptr;
+        if (!rdir || !rdir->enabled()) {
+            send_err(res, 404, "radix_digest not available on this backend", "not_found");
+            return;
+        }
+
+        const uint64_t fast_epoch = want_canon_v2 ? rdir->canon_digest_epoch() : rdir->digest_epoch();
+        const std::string fast_etag = "\"" + req_scheme + "-" + std::to_string(fast_epoch) + "\"";
+        res.set_header("Vary", "X-G2M-Tenant");
+        res.set_header("Cache-Control", "private, no-cache");
+        res.set_header("X-G2M-Hash-Scheme", req_scheme);
+        if (req.has_header("If-None-Match") &&
+            etag_matches_scheme_v2(req.get_header_value("If-None-Match"), req_scheme, fast_epoch)) {
+            res.set_header("ETag", fast_etag);
+            res.status = 304;
+            return;
+        }
+
+        RadixDigestSnapshot snap;
+        if (want_canon_v2) {
+            rdir->export_radix_digest_canon(sanitized_tenant, snap);
+        } else {
+            rdir->export_radix_digest(sanitized_tenant, snap);
+        }
+        // Set ETag strictly once per response (fixes duplicate ETag header regression).
+        const std::string etag = "\"" + req_scheme + "-" + std::to_string(snap.epoch) + "\"";
+        res.set_header("ETag", etag);
+
+        ojson out;
+        out["schema_version"] = kRadixDigestSchemaVersionV2;
+        out["hash_scheme"] = req_scheme;
+        if (want_canon_v2) out["canon_spec_version"] = kCanonSpecVersionV2;
+        out["block_tokens"] = snap.block_tokens;
+        out["epoch"] = snap.epoch;
+        out["instance_id"] = server_instance_id;
+
+        ojson hj;
+        backend.populate_health(hj);
+        if (hj.contains("effective_manifest") && hj["effective_manifest"].is_object()) {
+            const auto& em = hj["effective_manifest"];
+            if (em.contains("weight_fingerprint") && em["weight_fingerprint"].is_string()) {
+                const std::string wf = em["weight_fingerprint"].get<std::string>();
+                if (!wf.empty()) out["model_fingerprint"] = wf;
+            }
+        }
+        if (!out.contains("model_fingerprint")) {
+            const auto& lfp = rdir->layout().model_fingerprint;
+            if (lfp.h1 != 0ull || lfp.h2 != 0ull) {
+                out["model_fingerprint"] = lfp.hex32();
+            }
+        }
+
+        double max_kv = -1.0;
+        auto consider_kv = [&](double u) {
+            if (std::isfinite(u)) {
+                const double c = std::clamp(u, 0.0, 1.0);
+                if (c > max_kv) max_kv = c;
+            }
+        };
+        if (hj.contains("kv_pool_utilization") && hj["kv_pool_utilization"].is_number()) {
+            consider_kv(hj["kv_pool_utilization"].get<double>());
+        }
+        if (hj.contains("hbm_breakdown") && hj["hbm_breakdown"].is_object()) {
+            const auto& hb = hj["hbm_breakdown"];
+            if (hb.contains("kv_pool_utilization") && hb["kv_pool_utilization"].is_number()) {
+                consider_kv(hb["kv_pool_utilization"].get<double>());
+            }
+            if (hb.contains("ranks") && hb["ranks"].is_array()) {
+                for (const auto& rk : hb["ranks"]) {
+                    if (!rk.is_object()) continue;
+                    const bool valid = !rk.contains("valid") || !rk["valid"].is_boolean() || rk["valid"].get<bool>();
+                    if (!valid) continue;
+                    if (rk.contains("kv_pool_utilization") && rk["kv_pool_utilization"].is_number()) {
+                        consider_kv(rk["kv_pool_utilization"].get<double>());
+                    }
+                }
+            }
+        }
+        if (max_kv < 0.0 && hj.contains("kv_pool_pages_used") && hj.contains("kv_pool_pages_total") &&
+            hj["kv_pool_pages_used"].is_number_unsigned() && hj["kv_pool_pages_total"].is_number_unsigned()) {
+            const uint64_t tot = hj["kv_pool_pages_total"].get<uint64_t>();
+            if (tot > 0ull) {
+                consider_kv(double(hj["kv_pool_pages_used"].get<uint64_t>()) / double(tot));
+            }
+        }
+        if (max_kv >= 0.0) out["kv_pool_utilization"] = max_kv;
+
+        out["total_cached_blocks"] = snap.total_cached_blocks;
+        ojson hashes = ojson::array();
+        for (const auto& k : snap.prefix_hashes) {
+            hashes.push_back(k.hex32());
+        }
+        out["prefix_hashes"] = std::move(hashes);
+        if (snap.has_bloom) {
+            ojson bf;
+            bf["bits_base64"] = snap.bloom.bits_base64();
+            bf["num_bits"] = snap.bloom.num_bits;
+            bf["num_hashes"] = snap.bloom.num_hashes;
+            bf["hash_alg"] = "sha256_double_hash";
+            out["bloom_filter"] = std::move(bf);
+        }
+        res.status = 200;
+        res.set_content(out.dump(), "application/json");
     });
     svr.Get("/v1/models", [&backend](const httplib::Request&, httplib::Response& res) {
         const int64_t created_unix = int64_t(std::time(nullptr));

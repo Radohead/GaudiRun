@@ -7,7 +7,8 @@
 #include <utility>
 #include <vector>
 
-#include "g2m/runtime.hpp"
+#include "g2m/dtype.hpp"
+#include "g2m/expected.hpp"
 #include "g2m/hazard_engine.hpp"
 
 namespace g2m::ops {
@@ -182,7 +183,9 @@ struct CodegenKernelSpec {
 
 // Pure-host direct VLIW machine-code compiler for CodegenKernelSpec.
 // Emits raw 32-byte-aligned TPC .text machine code in memory with zero subprocesses.
-std::vector<uint8_t> compile_codegen_vliw(const CodegenKernelSpec& spec);
+[[nodiscard]] Expected<std::vector<uint8_t>, Error> try_compile_codegen_vliw(
+    const CodegenKernelSpec& spec);
+[[nodiscard]] std::vector<uint8_t> compile_codegen_vliw(const CodegenKernelSpec& spec);
 
 // Resolve FCD-first shapes and safe Access flags from CodegenKernelSpec metadata +
 // device addresses. Allows in-place Access::ReadWrite ONLY when a 2D output aliases

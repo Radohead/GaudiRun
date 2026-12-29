@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -224,7 +225,13 @@ void test2_keeper() {
         if (fd < 0) ::_exit(2);
         void* addr = ::mmap(nullptr, static_cast<size_t>(kFileBytes), PROT_READ, MAP_SHARED, fd, 0);
         if (addr == MAP_FAILED) ::_exit(3);
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+        // GCC/LLVM sanitizer_common's weak mlock() interceptor returns 0 without locking pages;
+        // issue the syscall directly so kernel VmFlags:lo and smaps auditing stay genuinely verified.
+        if (::syscall(SYS_mlock, addr, static_cast<size_t>(kFileBytes)) != 0) ::_exit(4);
+#else
         if (::mlock(addr, static_cast<size_t>(kFileBytes)) != 0) ::_exit(4);
+#endif
         volatile char touch = static_cast<const char*>(addr)[0];
         (void)touch;
         const char sig = 'K';

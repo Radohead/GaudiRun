@@ -100,22 +100,13 @@ void main(tensor y_w2_flat, tensor c_scale_w2, tensor exp_as_flat, tensor idx_lo
         }
 
 #define G2M_RED_STORE_256(SA0, SA1, SB0, SB1) do { \
-        if (keep_inter) { \
-            float64_pair_t out0_; out0_.v1 = (SA0); out0_.v2 = (SB0); \
-            float64_pair_t out1_; out1_.v1 = (SA1); out1_.v2 = (SB1); \
-            if (accum) { \
-                oc[0] = n0; \
-                const float64_pair_t p0_ = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(oc, y_out, SW_L0CS)); \
-                oc[0] = n0 + 128; \
-                const float64_pair_t p1_ = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(oc, y_out, SW_L0CS)); \
-                out0_.v1 += p0_.v1; out0_.v2 += p0_.v2; \
-                out1_.v1 += p1_.v1; out1_.v2 += p1_.v2; \
+        if (f32_out) { \
+            float64_pair_t out0_; out0_.v1 = (SA0); out0_.v2 = (SA1); \
+            float64_pair_t out1_; out1_.v1 = (SB0); out1_.v2 = (SB1); \
+            if (!keep_inter) { \
+                out0_ = g2m_nat_to_eo((SA0), (SA1)); \
+                out1_ = g2m_nat_to_eo((SB0), (SB1)); \
             } \
-            oc[0] = n0;       v_bf16_st_tnsr(oc, y_out, v_convert_f32_to_bf16_all_b(out0_)); \
-            oc[0] = n0 + 128; v_bf16_st_tnsr(oc, y_out, v_convert_f32_to_bf16_all_b(out1_)); \
-        } else if (f32_out) { \
-            float64_pair_t out0_ = g2m_nat_to_eo((SA0), (SA1)); \
-            float64_pair_t out1_ = g2m_nat_to_eo((SB0), (SB1)); \
             if (accum) { \
                 oc[0] = n0;       out0_.v1 += v_f32_ld_tnsr_b(oc, y_out, SW_L0CS); \
                 oc[0] = n0 + 64;  out0_.v2 += v_f32_ld_tnsr_b(oc, y_out, SW_L0CS); \
@@ -126,15 +117,23 @@ void main(tensor y_w2_flat, tensor c_scale_w2, tensor exp_as_flat, tensor idx_lo
             oc[0] = n0 + 64;  v_f32_st_tnsr(oc, y_out, out0_.v2); \
             oc[0] = n0 + 128; v_f32_st_tnsr(oc, y_out, out1_.v1); \
             oc[0] = n0 + 192; v_f32_st_tnsr(oc, y_out, out1_.v2); \
-        } else if (accum) { \
-            float64_pair_t out0_ = g2m_nat_to_eo((SA0), (SA1)); \
-            float64_pair_t out1_ = g2m_nat_to_eo((SB0), (SB1)); \
-            oc[0] = n0; \
-            const float64_pair_t p0_ = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(oc, y_out, SW_L0CS)); \
-            oc[0] = n0 + 128; \
-            const float64_pair_t p1_ = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(oc, y_out, SW_L0CS)); \
-            out0_.v1 += p0_.v1; out0_.v2 += p0_.v2; \
-            out1_.v1 += p1_.v1; out1_.v2 += p1_.v2; \
+        } else if (keep_inter || accum) { \
+            float64_pair_t out0_, out1_; \
+            if (keep_inter) { \
+                out0_.v1 = (SA0); out0_.v2 = (SB0); \
+                out1_.v1 = (SA1); out1_.v2 = (SB1); \
+            } else { \
+                out0_ = g2m_nat_to_eo((SA0), (SA1)); \
+                out1_ = g2m_nat_to_eo((SB0), (SB1)); \
+            } \
+            if (accum) { \
+                oc[0] = n0; \
+                const float64_pair_t p0_ = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(oc, y_out, SW_L0CS)); \
+                oc[0] = n0 + 128; \
+                const float64_pair_t p1_ = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(oc, y_out, SW_L0CS)); \
+                out0_.v1 += p0_.v1; out0_.v2 += p0_.v2; \
+                out1_.v1 += p1_.v1; out1_.v2 += p1_.v2; \
+            } \
             oc[0] = n0;       v_bf16_st_tnsr(oc, y_out, v_convert_f32_to_bf16_all_b(out0_)); \
             oc[0] = n0 + 128; v_bf16_st_tnsr(oc, y_out, v_convert_f32_to_bf16_all_b(out1_)); \
         } else { \
@@ -339,6 +338,171 @@ void main(tensor y_w2_flat, tensor c_scale_w2, tensor exp_as_flat, tensor idx_lo
                     oc[0] = d0; v_bf16_st_tnsr(oc, y_out, v_convert_f32_to_bf16_all_b(o));
                 }
             }
+        } else if (hilo && !keep_inter && !f32_out) {
+            // Wave W4 C3: Software-pipelined 12-load HBM MLP for natural BF16 Hi+Lo reduce (0-ULP bit-exact, 0 VLM spills!).
+            const float64 lo_s = 0.0625f;
+            int5 oc = {0, t, 0, 0, 0};
+#define C3_STORE_BF16(N0, SA0, SA1, SB0, SB1) do { \
+                if (accum) { \
+                    oc[0] = (N0);       const bfloat128 yp0_ = v_bf16_ld_tnsr_b(oc, y_out, SW_L0CS); \
+                    oc[0] = (N0) + 128; const bfloat128 yp1_ = v_bf16_ld_tnsr_b(oc, y_out, SW_L0CS); \
+                    float64_pair_t out0_ = g2m_nat_to_eo((SA0), (SA1)); \
+                    float64_pair_t out1_ = g2m_nat_to_eo((SB0), (SB1)); \
+                    const float64_pair_t p0_ = v_convert_bf16_to_f32_all_b(yp0_); \
+                    const float64_pair_t p1_ = v_convert_bf16_to_f32_all_b(yp1_); \
+                    out0_.v1 += p0_.v1; out0_.v2 += p0_.v2; \
+                    out1_.v1 += p1_.v1; out1_.v2 += p1_.v2; \
+                    oc[0] = (N0);       v_bf16_st_tnsr(oc, y_out, v_convert_f32_to_bf16_all_b(out0_)); \
+                    oc[0] = (N0) + 128; v_bf16_st_tnsr(oc, y_out, v_convert_f32_to_bf16_all_b(out1_)); \
+                } else { \
+                    oc[0] = (N0);       v_bf16_st_tnsr(oc, y_out, g2m_f32_pair_to_bf16_fast((SA0), (SA1))); \
+                    oc[0] = (N0) + 128; v_bf16_st_tnsr(oc, y_out, g2m_f32_pair_to_bf16_fast((SB0), (SB1))); \
+                } \
+            } while (0)
+
+            if (n_act == 1) {
+                const int ge0 = eb + e_act[0];
+                const float64 as0 = (float64)as_act[0];
+                int5 ych = {g_beg << 8, r_act[0] << 1, 0, 0, 0};
+                int5 ycl = {g_beg << 8, (r_act[0] << 1) + 1, 0, 0, 0};
+                int5 cc  = {g_beg << 8, ge0, 0, 0, 0};
+                bfloat128 yh0 = v_bf16_ld_tnsr_b(ych, y_w2_flat, SW_L0CS);
+                bfloat128 yl0 = v_bf16_ld_tnsr_b(ycl, y_w2_flat, SW_L0CS);
+                bfloat128 sc0 = v_bf16_ld_tnsr_b(cc,  c_scale_w2);
+                ych[0] = (g_beg << 8) + 128; ycl[0] = (g_beg << 8) + 128; cc[0] = (g_beg << 8) + 128;
+                bfloat128 yh1 = v_bf16_ld_tnsr_b(ych, y_w2_flat, SW_L0CS);
+                bfloat128 yl1 = v_bf16_ld_tnsr_b(ycl, y_w2_flat, SW_L0CS);
+                bfloat128 sc1 = v_bf16_ld_tnsr_b(cc,  c_scale_w2);
+#pragma loop_unroll(1)
+                for (int g = g_beg; g < g_end; ++g) {
+                    const int n0 = g << 8;
+                    bfloat128 nyh0 = yh0, nyl0 = yl0, nsc0 = sc0, nyh1 = yh1, nyl1 = yl1, nsc1 = sc1;
+                    if (g + 1 < g_end) {
+                        const int nn0 = (g + 1) << 8;
+                        ych[0] = nn0;       ycl[0] = nn0;       cc[0] = nn0;
+                        nyh0 = v_bf16_ld_tnsr_b(ych, y_w2_flat, SW_L0CS);
+                        nyl0 = v_bf16_ld_tnsr_b(ycl, y_w2_flat, SW_L0CS);
+                        nsc0 = v_bf16_ld_tnsr_b(cc,  c_scale_w2);
+                        ych[0] = nn0 + 128; ycl[0] = nn0 + 128; cc[0] = nn0 + 128;
+                        nyh1 = v_bf16_ld_tnsr_b(ych, y_w2_flat, SW_L0CS);
+                        nyl1 = v_bf16_ld_tnsr_b(ycl, y_w2_flat, SW_L0CS);
+                        nsc1 = v_bf16_ld_tnsr_b(cc,  c_scale_w2);
+                    }
+                    const float64_pair_t fha = v_convert_bf16_to_f32_all_b(yh0);
+                    const float64_pair_t fla = v_convert_bf16_to_f32_all_b(yl0);
+                    const float64_pair_t sa  = v_convert_bf16_to_f32_all_b(sc0);
+                    const float64 sa0 = (fha.v1 + fla.v1 * lo_s) * sa.v1 * as0;
+                    const float64 sb0 = (fha.v2 + fla.v2 * lo_s) * sa.v2 * as0;
+                    const float64_pair_t fhb = v_convert_bf16_to_f32_all_b(yh1);
+                    const float64_pair_t flb = v_convert_bf16_to_f32_all_b(yl1);
+                    const float64_pair_t sb  = v_convert_bf16_to_f32_all_b(sc1);
+                    const float64 sa1 = (fhb.v1 + flb.v1 * lo_s) * sb.v1 * as0;
+                    const float64 sb1 = (fhb.v2 + flb.v2 * lo_s) * sb.v2 * as0;
+                    C3_STORE_BF16(n0, sa0, sa1, sb0, sb1);
+                    yh0 = nyh0; yl0 = nyl0; sc0 = nsc0;
+                    yh1 = nyh1; yl1 = nyl1; sc1 = nsc1;
+                }
+            } else if (n_act == 2) {
+                const int ge0 = eb + e_act[0], ge1 = eb + e_act[1];
+                const float64 as0 = (float64)as_act[0], as1 = (float64)as_act[1];
+                int5 ych0 = {0, r_act[0] << 1, 0, 0, 0}, ycl0 = {0, (r_act[0] << 1) + 1, 0, 0, 0}, cc0 = {0, ge0, 0, 0, 0};
+                int5 ych1 = {0, r_act[1] << 1, 0, 0, 0}, ycl1 = {0, (r_act[1] << 1) + 1, 0, 0, 0}, cc1 = {0, ge1, 0, 0, 0};
+#pragma loop_unroll(1)
+                for (int g = g_beg; g < g_end; ++g) {
+                    const int n0 = g << 8;
+                    ych0[0] = n0;       ycl0[0] = n0;       cc0[0] = n0;
+                    ych1[0] = n0;       ycl1[0] = n0;       cc1[0] = n0;
+                    const bfloat128 yh0a = v_bf16_ld_tnsr_b(ych0, y_w2_flat, SW_L0CS);
+                    const bfloat128 yl0a = v_bf16_ld_tnsr_b(ycl0, y_w2_flat, SW_L0CS);
+                    const bfloat128 sc0a = v_bf16_ld_tnsr_b(cc0,  c_scale_w2);
+                    const bfloat128 yh1a = v_bf16_ld_tnsr_b(ych1, y_w2_flat, SW_L0CS);
+                    const bfloat128 yl1a = v_bf16_ld_tnsr_b(ycl1, y_w2_flat, SW_L0CS);
+                    const bfloat128 sc1a = v_bf16_ld_tnsr_b(cc1,  c_scale_w2);
+                    ych0[0] = n0 + 128; ycl0[0] = n0 + 128; cc0[0] = n0 + 128;
+                    ych1[0] = n0 + 128; ycl1[0] = n0 + 128; cc1[0] = n0 + 128;
+                    const bfloat128 yh0b = v_bf16_ld_tnsr_b(ych0, y_w2_flat, SW_L0CS);
+                    const bfloat128 yl0b = v_bf16_ld_tnsr_b(ycl0, y_w2_flat, SW_L0CS);
+                    const bfloat128 sc0b = v_bf16_ld_tnsr_b(cc0,  c_scale_w2);
+                    const bfloat128 yh1b = v_bf16_ld_tnsr_b(ych1, y_w2_flat, SW_L0CS);
+                    const bfloat128 yl1b = v_bf16_ld_tnsr_b(ycl1, y_w2_flat, SW_L0CS);
+                    const bfloat128 sc1b = v_bf16_ld_tnsr_b(cc1,  c_scale_w2);
+                    float64 sa0, sb0, sa1, sb1;
+                    {
+                        const float64_pair_t fh0 = v_convert_bf16_to_f32_all_b(yh0a);
+                        const float64_pair_t fl0 = v_convert_bf16_to_f32_all_b(yl0a);
+                        const float64_pair_t s0  = v_convert_bf16_to_f32_all_b(sc0a);
+                        const float64_pair_t fh1 = v_convert_bf16_to_f32_all_b(yh1a);
+                        const float64_pair_t fl1 = v_convert_bf16_to_f32_all_b(yl1a);
+                        const float64_pair_t s1  = v_convert_bf16_to_f32_all_b(sc1a);
+                        sa0 = (fh0.v1 + fl0.v1 * lo_s) * s0.v1 * as0 + (fh1.v1 + fl1.v1 * lo_s) * s1.v1 * as1;
+                        sb0 = (fh0.v2 + fl0.v2 * lo_s) * s0.v2 * as0 + (fh1.v2 + fl1.v2 * lo_s) * s1.v2 * as1;
+                    }
+                    {
+                        const float64_pair_t fh0 = v_convert_bf16_to_f32_all_b(yh0b);
+                        const float64_pair_t fl0 = v_convert_bf16_to_f32_all_b(yl0b);
+                        const float64_pair_t s0  = v_convert_bf16_to_f32_all_b(sc0b);
+                        const float64_pair_t fh1 = v_convert_bf16_to_f32_all_b(yh1b);
+                        const float64_pair_t fl1 = v_convert_bf16_to_f32_all_b(yl1b);
+                        const float64_pair_t s1  = v_convert_bf16_to_f32_all_b(sc1b);
+                        sa1 = (fh0.v1 + fl0.v1 * lo_s) * s0.v1 * as0 + (fh1.v1 + fl1.v1 * lo_s) * s1.v1 * as1;
+                        sb1 = (fh0.v2 + fl0.v2 * lo_s) * s0.v2 * as0 + (fh1.v2 + fl1.v2 * lo_s) * s1.v2 * as1;
+                    }
+                    C3_STORE_BF16(n0, sa0, sa1, sb0, sb1);
+                }
+            } else {
+#pragma loop_unroll(1)
+                for (int g = g_beg; g < g_end; ++g) {
+                    const int n0 = g << 8;
+                    float64 sa0 = 0.0f, sb0 = 0.0f, sa1 = 0.0f, sb1 = 0.0f;
+                    int5 ych = {n0, r_act[0] << 1, 0, 0, 0};
+                    int5 ycl = {n0, (r_act[0] << 1) + 1, 0, 0, 0};
+                    int5 cc  = {n0, eb + e_act[0], 0, 0, 0};
+                    bfloat128 yh0 = v_bf16_ld_tnsr_b(ych, y_w2_flat, SW_L0CS);
+                    bfloat128 yl0 = v_bf16_ld_tnsr_b(ycl, y_w2_flat, SW_L0CS);
+                    bfloat128 sc0 = v_bf16_ld_tnsr_b(cc,  c_scale_w2);
+                    ych[0] = n0 + 128; ycl[0] = n0 + 128; cc[0] = n0 + 128;
+                    bfloat128 yh1 = v_bf16_ld_tnsr_b(ych, y_w2_flat, SW_L0CS);
+                    bfloat128 yl1 = v_bf16_ld_tnsr_b(ycl, y_w2_flat, SW_L0CS);
+                    bfloat128 sc1 = v_bf16_ld_tnsr_b(cc,  c_scale_w2);
+#pragma loop_unroll(1)
+                    for (int a = 0; a < n_act; ++a) {
+                        const float64 asa = (float64)as_act[a];
+                        bfloat128 nyh0 = yh0, nyl0 = yl0, nsc0 = sc0, nyh1 = yh1, nyl1 = yl1, nsc1 = sc1;
+                        if (a + 1 < n_act) {
+                            const int rn = r_act[a + 1] << 1;
+                            const int en = eb + e_act[a + 1];
+                            int5 nych = {n0, rn, 0, 0, 0};
+                            int5 nycl = {n0, rn + 1, 0, 0, 0};
+                            int5 ncc  = {n0, en, 0, 0, 0};
+                            nyh0 = v_bf16_ld_tnsr_b(nych, y_w2_flat, SW_L0CS);
+                            nyl0 = v_bf16_ld_tnsr_b(nycl, y_w2_flat, SW_L0CS);
+                            nsc0 = v_bf16_ld_tnsr_b(ncc,  c_scale_w2);
+                            nych[0] = n0 + 128; nycl[0] = n0 + 128; ncc[0] = n0 + 128;
+                            nyh1 = v_bf16_ld_tnsr_b(nych, y_w2_flat, SW_L0CS);
+                            nyl1 = v_bf16_ld_tnsr_b(nycl, y_w2_flat, SW_L0CS);
+                            nsc1 = v_bf16_ld_tnsr_b(ncc,  c_scale_w2);
+                        }
+                        {
+                            const float64_pair_t fh = v_convert_bf16_to_f32_all_b(yh0);
+                            const float64_pair_t fl = v_convert_bf16_to_f32_all_b(yl0);
+                            const float64_pair_t s  = v_convert_bf16_to_f32_all_b(sc0);
+                            sa0 += (fh.v1 + fl.v1 * lo_s) * s.v1 * asa;
+                            sb0 += (fh.v2 + fl.v2 * lo_s) * s.v2 * asa;
+                        }
+                        {
+                            const float64_pair_t fh = v_convert_bf16_to_f32_all_b(yh1);
+                            const float64_pair_t fl = v_convert_bf16_to_f32_all_b(yl1);
+                            const float64_pair_t s  = v_convert_bf16_to_f32_all_b(sc1);
+                            sa1 += (fh.v1 + fl.v1 * lo_s) * s.v1 * asa;
+                            sb1 += (fh.v2 + fl.v2 * lo_s) * s.v2 * asa;
+                        }
+                        yh0 = nyh0; yl0 = nyl0; sc0 = nsc0;
+                        yh1 = nyh1; yl1 = nyl1; sc1 = nsc1;
+                    }
+                    C3_STORE_BF16(n0, sa0, sa1, sb0, sb1);
+                }
+            }
+#undef C3_STORE_BF16
         } else if (hilo) {
             const float64 lo_s = 0.0625f;
             int5 oc = {0, t, 0, 0, 0};

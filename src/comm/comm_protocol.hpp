@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -16,6 +17,51 @@
 #include <vector>
 
 namespace g2m::comm_detail {
+
+// Tail 8 SM3 LongSOs [1912..1919] of SM3 `long_sos` [1472..1920) are permanently reserved
+// across ALL native comm backends (ScaleUpArc & HostWqe) for DirectRuntime's Lane 1
+// SM2->SM3 hardware bridge (`hcl_out_long_so[1] = 1912`, Fence 59).
+inline constexpr uint32_t kDirectLane1ReservedTailLongSos = 8u;
+inline constexpr uint32_t kSm3TotalLongSos = 8192u;
+
+// Pure-host SSOT predicate for external SM3 LongSO indices (non-zero, 4-aligned,
+// 4-word 60-bit LongSO [idx..idx+3] strictly within SM3's 8192-SOB address space).
+inline constexpr bool is_valid_sm3_wait_long_so_idx(uint32_t sm3_long_so_idx) noexcept {
+  return sm3_long_so_idx != 0u && (sm3_long_so_idx % 4u) == 0u &&
+         sm3_long_so_idx <= kSm3TotalLongSos - 4u;
+}
+
+// Fail-Closed validator for external SM3 LongSO wait targets across ScaleUpArc & HostWqe.
+inline void validate_sm3_wait_long_so_idx(uint32_t sm3_long_so_idx,
+                                          const char* site = "Comm::wait_long_so") {
+  if (!is_valid_sm3_wait_long_so_idx(sm3_long_so_idx)) {
+    throw std::invalid_argument(
+        std::string(site ? site : "Comm::wait_long_so") +
+        ": SM3 Long SO index must be non-zero, 4-aligned, and <= 8188 (got " +
+        std::to_string(sm3_long_so_idx) + ")");
+  }
+}
+
+// Exception-safe RAII snapshot/rollback guard for pending SM3 wait queues.
+// Restores `vec` to its pre-call state unless `commit()` is invoked after the collective succeeds.
+template <typename VecT>
+class ScopedVectorRollback {
+ public:
+  explicit ScopedVectorRollback(VecT& vec) : vec_(vec), saved_(vec) {}
+  ScopedVectorRollback(const ScopedVectorRollback&) = delete;
+  ScopedVectorRollback& operator=(const ScopedVectorRollback&) = delete;
+  ~ScopedVectorRollback() noexcept {
+    if (!committed_) {
+      vec_ = std::move(saved_);
+    }
+  }
+  void commit() noexcept { committed_ = true; }
+
+ private:
+  VecT& vec_;
+  VecT saved_;
+  bool committed_ = false;
+};
 
 // -----------------------------------------------------------------------------
 // HLS2 8-Card Scale-Up Physical Wiring (/opt/habanalabs/qual/gaudi2/bin/hls2.json)
@@ -76,6 +122,33 @@ inline int find_hls2_scaleup_links(uint32_t local_mod, uint32_t peer_mod,
   return n;
 }
 
+// Returns 0..3 symmetrically ordered active HLS2 scale-up links after filtering out
+// any port whose health bit is 0 on EITHER local or peer end (e.g. masking
+// (mod 6, hw_port 5) <-> (mod 1, hw_port 5) degrades symmetrically to {2, 4}).
+inline int filter_healthy_hls2_links(uint32_t local_mod, uint32_t peer_mod,
+                                     uint32_t local_healthy_mask,
+                                     uint32_t peer_healthy_mask,
+                                     uint32_t local_hw_ports[3],
+                                     uint32_t peer_hw_ports[3]) noexcept {
+  local_hw_ports[0] = local_hw_ports[1] = local_hw_ports[2] = 0u;
+  peer_hw_ports[0] = peer_hw_ports[1] = peer_hw_ports[2] = 0u;
+  uint32_t all_loc[3]{}, all_rem[3]{};
+  const int total = find_hls2_scaleup_links(local_mod, peer_mod, all_loc, all_rem);
+  int out = 0;
+  for (int i = 0; i < total; ++i) {
+    const uint32_t lp = all_loc[i];
+    const uint32_t rp = all_rem[i];
+    const bool loc_ok = (lp < 24u) && ((local_healthy_mask & (1u << lp)) != 0u);
+    const bool rem_ok = (rp < 24u) && ((peer_healthy_mask & (1u << rp)) != 0u);
+    if (loc_ok && rem_ok) {
+      local_hw_ports[out] = lp;
+      peer_hw_ports[out] = rp;
+      ++out;
+    }
+  }
+  return out;
+}
+
 // Builds the kernel driver's exact dense 0-based HW port -> 1-based IB port mapping
 // (drivers/infiniband/hw/hbl/hbl_main.c: hdev->hbl_to_ib_port_map).
 // Note: when external scale-out ports {8, 22, 23} are disabled in hw_ports_mask
@@ -107,7 +180,10 @@ inline constexpr uint64_t kNic0Umr0DbBase = 0x1000007FFD400000ULL;
 inline constexpr uint64_t kWqeOpcodeLinear = 2ULL;
 inline constexpr uint64_t kWqeCompSob      = 1ULL;  // completion_type = 1 (SOB)
 inline constexpr uint32_t kRedBf16Add      = 1u | (0x6u << 1) | (0x0u << 5);  // 0x0D
-inline constexpr uint32_t kSuMaxWqeBytes   = 2u * 1024u * 1024u;  // 2 MiB max single WQE
+inline constexpr uint32_t kRedFp32Add      = 1u | (0x7u << 1) | (0x0u << 5);  // 0x0F
+static_assert(kRedFp32Add == 0x0Fu, "kRedFp32Add must equal 0x0F");
+inline constexpr uint32_t kMaxP2pRecvs     = 32u;
+inline constexpr uint32_t kSuMaxWqeBytes   = 8u * 1024u * 1024u;  // 8 MiB max single WQE
 
 struct alignas(32) Gaudi2SqWqe {
   uint64_t data[4];
@@ -142,6 +218,19 @@ inline constexpr Gaudi2SqWqe encode_sq_wqe_sob(uint32_t idx, uint64_t lva, uint6
   w.data[3] = static_cast<uint64_t>(sob_val) |
               ((rsob_addr & 0x7FFFFFFULL) << 32) |
               (kWqeCompSob << 62);
+  return w;
+}
+
+inline constexpr Gaudi2SqWqe encode_sq_wqe_no_comp(uint32_t idx, uint64_t lva, uint64_t rva,
+                                                   uint32_t bytes, uint32_t red_cfg) noexcept {
+  Gaudi2SqWqe w{};
+  w.data[0] = kWqeOpcodeLinear |
+              (static_cast<uint64_t>(idx & 0xFFu) << 8) |
+              (static_cast<uint64_t>(red_cfg & 0x1FFFu) << 16) |
+              (static_cast<uint64_t>(bytes) << 32);
+  w.data[1] = lva;
+  w.data[2] = rva;
+  w.data[3] = 0ULL;  // completion_type = 0 (no SOB), ackreq = 0
   return w;
 }
 
@@ -216,15 +305,87 @@ inline uint32_t count_striped_wqes(size_t total_bytes, int max_links,
   return total;
 }
 
-// Partition `count` BF16 elements (count >= world_size, world_size in [2, 8]) into
-// `world_size` non-empty byte slices [off[r], off[r] + len[r]).
-// Aligns the first (world_size - 1) split boundaries to 128B when total_bytes >= 128 * world_size
-// for optimal HBM/NIC burst alignment; falls back to even element splits for small messages.
-inline void split_chunks_bf16(size_t count, uint32_t world_size,
-                              size_t off[8], size_t len[8]) {
+// Number of active link stripes (0..3) for tail-WQE single-SOB completion counting.
+inline uint32_t count_striped_links(size_t total_bytes, int max_links) noexcept {
+  size_t off[3]{}, len[3]{};
+  return static_cast<uint32_t>(stripe_bytes(total_bytes, max_links, off, len));
+}
+
+// -----------------------------------------------------------------------------
+// Dual-QP Per Physical Port Striping (breaks Gaudi2 QPC_REQ_BURST_SIZE=16 TXS
+// re-arbitration bubble: raises per-link goodput from ~11.2 to ~12.15 GB/s).
+// -----------------------------------------------------------------------------
+inline constexpr size_t kDualQpMinStripeBytes = 128u * 1024u;
+inline constexpr size_t kDualQpMinStripeBytes8c = 256u * 1024u;
+
+// Per-world-size minimum per-link stripe length before splitting across 2 QPs/port.
+// On W<=4 (<=9 ports), >=128 KiB amortizes +9 extra DBs/SOBs. On W>4 (e.g. 8c=21 ports),
+// 170.6 KiB/link (8c 4M AG/RS) pays +21 extra PCIe WQE fetches/DBs/SOBs (~2.5 us) to hide
+// only 1 TXS burst (~0.87 us); raising the W>4 threshold to 256 KiB keeps 1 QP/port on
+// 8c 4M (21 DBs) while preserving Dual-QP on 8c 16M/32M AR (341 KiB) & AG/RS (682K/1.36M).
+inline constexpr size_t dual_qp_min_stripe_bytes(uint32_t world_size) noexcept {
+  return (world_size > 4u) ? kDualQpMinStripeBytes8c : kDualQpMinStripeBytes;
+}
+
+// Splits one physical link's byte stripe [stripe_off, stripe_off + stripe_len)
+// across 1 or 2 QPs on the same physical port (128B-aligned boundary).
+// `min_stripe_bytes` is intentionally required (no default) so TX and RX callers on
+// W>4 can never silently diverge to 128 KiB and deadlock on SOB counts.
+inline int split_link_dual_qp(size_t stripe_off, size_t stripe_len, bool dual_qp_enabled,
+                              size_t q_off[2], size_t q_len[2],
+                              size_t min_stripe_bytes) noexcept {
+  q_off[0] = stripe_off;
+  q_len[0] = 0u;
+  q_off[1] = stripe_off;
+  q_len[1] = 0u;
+  if (stripe_len == 0u) return 0;
+  if (!dual_qp_enabled || stripe_len < min_stripe_bytes) {
+    q_len[0] = stripe_len;
+    return 1;
+  }
+  const size_t half = (stripe_len / 2u) & ~size_t(127u);
+  if (half == 0u || half >= stripe_len) {
+    q_len[0] = stripe_len;
+    return 1;
+  }
+  q_off[0] = stripe_off;
+  q_len[0] = half;
+  q_off[1] = stripe_off + half;
+  q_len[1] = stripe_len - half;
+  return 2;
+}
+
+// Returns the exact number of tail-WQE completion SOBs across all active (link, qp)
+// streams for a transfer of `total_bytes` over `max_links` physical ports.
+// `min_stripe_bytes` is required so TX/RX SOB accounting stays symmetric across all world sizes.
+inline uint32_t count_striped_qps(size_t total_bytes, int max_links,
+                                  bool dual_qp_enabled,
+                                  size_t min_stripe_bytes) noexcept {
+  if (total_bytes == 0u) return 0u;
+  size_t off[3]{}, len[3]{};
+  const int nl = stripe_bytes(total_bytes, max_links, off, len);
+  uint32_t n = 0u;
+  for (int l = 0; l < nl; ++l) {
+    size_t qoff[2]{}, qlen[2]{};
+    n += static_cast<uint32_t>(
+        split_link_dual_qp(off[l], len[l], dual_qp_enabled, qoff, qlen, min_stripe_bytes));
+  }
+  return n;
+}
+
+// Partition `count` elements of `elem_bytes` (supports BF16=2B, FP32=4B, or any
+// divisor of 128B) across `world_size` in [2, 8] into non-empty byte slices
+// [off[r], off[r] + len[r]). Aligns the first (world_size - 1) boundaries to 128B
+// when total_bytes >= 128 * world_size; otherwise splits evenly by element count.
+inline void split_chunks_bytes(size_t count, size_t elem_bytes, uint32_t world_size,
+                               size_t off[8], size_t len[8]) {
   for (uint32_t r = 0u; r < 8u; ++r) {
     off[r] = 0u;
     len[r] = 0u;
+  }
+  if (elem_bytes == 0u || elem_bytes > 128u || (128u % elem_bytes) != 0u) {
+    throw std::invalid_argument(
+        "Comm: elem_bytes must divide 128 (got " + std::to_string(elem_bytes) + ")");
   }
   if (world_size < 2u || world_size > 8u) {
     throw std::invalid_argument(
@@ -232,13 +393,13 @@ inline void split_chunks_bf16(size_t count, uint32_t world_size,
   }
   if (count < world_size) {
     throw std::invalid_argument(
-        "Comm::all_reduce(BF16): count must be >= world_size (" +
+        "Comm::all_reduce: count must be >= world_size (" +
         std::to_string(world_size) + ", got " + std::to_string(count) + ")");
   }
-  if (count > std::numeric_limits<size_t>::max() / 2u) {
-    throw std::invalid_argument("Comm::all_reduce(BF16): count overflows byte size");
+  if (count > std::numeric_limits<size_t>::max() / elem_bytes) {
+    throw std::invalid_argument("Comm::all_reduce: count overflows byte size");
   }
-  const size_t total_bytes = count * 2u;
+  const size_t total_bytes = count * elem_bytes;
   if (total_bytes >= 128u * static_cast<size_t>(world_size)) {
     size_t chunk = (total_bytes / world_size) & ~size_t(127u);
     if (chunk == 0u) chunk = 128u;
@@ -257,10 +418,17 @@ inline void split_chunks_bf16(size_t count, uint32_t world_size,
     for (uint32_t r = 0u; r < world_size; ++r) {
       const size_t elems = q + (r < rem ? 1u : 0u);
       off[r] = cur;
-      len[r] = elems * 2u;
+      len[r] = elems * elem_bytes;
       cur += len[r];
     }
   }
+}
+
+// Partition `count` BF16 elements (count >= world_size, world_size in [2, 8]) into
+// `world_size` non-empty byte slices [off[r], off[r] + len[r]).
+inline void split_chunks_bf16(size_t count, uint32_t world_size,
+                              size_t off[8], size_t len[8]) {
+  split_chunks_bytes(count, 2u, world_size, off, len);
 }
 
 // Split `count` BF16 elements (count >= 2, even) into two non-empty halves [0, h0) and [h0, N).
@@ -301,36 +469,47 @@ inline void validate_static_collective_wqe_budget(
     const size_t chunk_len[8],
     const int peer_num_links[8],
     const uint32_t peer_wq_size[8],
-    uint32_t max_wqe_bytes = kSuMaxWqeBytes) {
+    uint32_t max_wqe_bytes = kSuMaxWqeBytes,
+    bool dual_qp_enabled = false) {
   auto ceil_div_u64 = [](uint64_t num, uint64_t den) noexcept -> uint64_t {
     return (num / den) + ((num % den) != 0ull ? 1ull : 0ull);
   };
+  const size_t min_dual_stripe = dual_qp_min_stripe_bytes(world_size);
   auto striped_wqe_count_u64 = [&](size_t bytes, int max_links) noexcept -> uint64_t {
     size_t off[3]{}, len[3]{};
     const int nl = stripe_bytes(bytes, max_links, off, len);
     uint64_t total = 0ull;
     for (int l = 0; l < nl; ++l) {
-      total += ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
+      size_t qoff[2]{}, qlen[2]{};
+      const int nq = split_link_dual_qp(off[l], len[l], dual_qp_enabled, qoff, qlen, min_dual_stripe);
+      for (int q = 0; q < nq; ++q) {
+        total += ceil_div_u64(static_cast<uint64_t>(qlen[q]), max_wqe_bytes);
+      }
     }
     return total;
   };
 
   uint64_t p1_tx = 0ull, p1_rx = 0ull;
   uint64_t p2_tx = 0ull, p2_rx = 0ull;
+  const int max_qps = dual_qp_enabled ? 2 : 1;
   for (uint32_t p = 0u; p < world_size; ++p) {
     if (p == rank) continue;
     const int nlinks = peer_num_links[p];
     const uint32_t wq_cap = peer_wq_size[p];
-    uint64_t link_wqes[3] = {1ull, 0ull, 0ull};  // Phase 0 RTR = 1 WQE on link 0
+    uint64_t qp_wqes[6] = {1ull, 0ull, 0ull, 0ull, 0ull, 0ull};  // Phase 0 RTR = 1 WQE on link 0
 
     // Phase 1 TX (send chunk_len[p] to peer p) & RX (receive chunk_len[rank] from peer p)
     {
       size_t off[3]{}, len[3]{};
       const int nl = stripe_bytes(chunk_len[p], nlinks, off, len);
       for (int l = 0; l < nl; ++l) {
-        const uint64_t nw = ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
-        link_wqes[l] += nw;
-        p1_tx += nw;
+        size_t qoff[2]{}, qlen[2]{};
+        const int nq = split_link_dual_qp(off[l], len[l], dual_qp_enabled, qoff, qlen, min_dual_stripe);
+        for (int q = 0; q < nq; ++q) {
+          const uint64_t nw = ceil_div_u64(static_cast<uint64_t>(qlen[q]), max_wqe_bytes);
+          qp_wqes[q * 3 + l] += nw;
+          p1_tx += nw;
+        }
       }
       p1_rx += striped_wqe_count_u64(chunk_len[rank], nlinks);
     }
@@ -340,19 +519,26 @@ inline void validate_static_collective_wqe_budget(
       size_t off[3]{}, len[3]{};
       const int nl = stripe_bytes(chunk_len[rank], nlinks, off, len);
       for (int l = 0; l < nl; ++l) {
-        const uint64_t nw = ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
-        link_wqes[l] += nw;
-        p2_tx += nw;
+        size_t qoff[2]{}, qlen[2]{};
+        const int nq = split_link_dual_qp(off[l], len[l], dual_qp_enabled, qoff, qlen, min_dual_stripe);
+        for (int q = 0; q < nq; ++q) {
+          const uint64_t nw = ceil_div_u64(static_cast<uint64_t>(qlen[q]), max_wqe_bytes);
+          qp_wqes[q * 3 + l] += nw;
+          p2_tx += nw;
+        }
       }
       p2_rx += striped_wqe_count_u64(chunk_len[p], nlinks);
     }
 
-    for (int l = 0; l < nlinks; ++l) {
-      if (wq_cap <= 4u || link_wqes[l] >= static_cast<uint64_t>(wq_cap - 4u)) {
-        throw std::invalid_argument(
-            std::string(op_name) + ": single collective requires more WQEs (" +
-            std::to_string(link_wqes[l]) + ") than QP depth (" +
-            std::to_string(wq_cap) + ")");
+    for (int q = 0; q < max_qps; ++q) {
+      for (int l = 0; l < nlinks; ++l) {
+        const uint64_t used = qp_wqes[q * 3 + l];
+        if (wq_cap <= 4u || used >= static_cast<uint64_t>(wq_cap - 4u)) {
+          throw std::invalid_argument(
+              std::string(op_name) + ": single collective requires more WQEs (" +
+              std::to_string(used) + ") than QP depth (" +
+              std::to_string(wq_cap) + ")");
+        }
       }
     }
   }
@@ -373,10 +559,12 @@ inline void validate_static_broadcast_wqe_budget(
     size_t bytes,
     const int peer_num_links[8],
     const uint32_t peer_wq_size[8],
-    uint32_t max_wqe_bytes = kSuMaxWqeBytes) {
+    uint32_t max_wqe_bytes = kSuMaxWqeBytes,
+    bool dual_qp_enabled = false) {
   auto ceil_div_u64 = [](uint64_t num, uint64_t den) noexcept -> uint64_t {
     return (num / den) + ((num % den) != 0ull ? 1ull : 0ull);
   };
+  const size_t min_dual_stripe = dual_qp_min_stripe_bytes(world_size);
   if (rank == root) {
     uint64_t p1_tx = 0ull;
     for (uint32_t p = 0u; p < world_size; ++p) {
@@ -386,13 +574,17 @@ inline void validate_static_broadcast_wqe_budget(
       size_t off[3]{}, len[3]{};
       const int nl = stripe_bytes(bytes, nlinks, off, len);
       for (int l = 0; l < nl; ++l) {
-        const uint64_t nw = ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
-        if (wq_cap <= 4u || nw >= static_cast<uint64_t>(wq_cap - 4u)) {
-          throw std::invalid_argument(
-              "Comm::broadcast: message requires more WQEs (" + std::to_string(nw) +
-              ") than QP depth (" + std::to_string(wq_cap) + ")");
+        size_t qoff[2]{}, qlen[2]{};
+        const int nq = split_link_dual_qp(off[l], len[l], dual_qp_enabled, qoff, qlen, min_dual_stripe);
+        for (int q = 0; q < nq; ++q) {
+          const uint64_t nw = ceil_div_u64(static_cast<uint64_t>(qlen[q]), max_wqe_bytes);
+          if (wq_cap <= 4u || nw >= static_cast<uint64_t>(wq_cap - 4u)) {
+            throw std::invalid_argument(
+                "Comm::broadcast: message requires more WQEs (" + std::to_string(nw) +
+                ") than QP depth (" + std::to_string(wq_cap) + ")");
+          }
+          p1_tx += nw;
         }
-        p1_tx += nw;
       }
     }
     if (p1_tx == 0ull || p1_tx > 0x7FFFull) {
@@ -409,7 +601,11 @@ inline void validate_static_broadcast_wqe_budget(
     const int nl = stripe_bytes(bytes, nlinks, off, len);
     uint64_t p1_rx = 0ull;
     for (int l = 0; l < nl; ++l) {
-      p1_rx += ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
+      size_t qoff[2]{}, qlen[2]{};
+      const int nq = split_link_dual_qp(off[l], len[l], dual_qp_enabled, qoff, qlen, min_dual_stripe);
+      for (int q = 0; q < nq; ++q) {
+        p1_rx += ceil_div_u64(static_cast<uint64_t>(qlen[q]), max_wqe_bytes);
+      }
     }
     if (p1_rx == 0ull || p1_rx > 0x7FFFull) {
       throw std::invalid_argument(
@@ -417,6 +613,255 @@ inline void validate_static_broadcast_wqe_budget(
     }
   }
 }
+
+// -----------------------------------------------------------------------------
+// Pure-host Doorbell Coalescing & Atomic LBW_BURST_WRITE Packing
+// -----------------------------------------------------------------------------
+struct PendingDbEntry {
+  uint64_t db_lbu = 0;
+  uint32_t sq_pi = 0;
+  uint32_t qpn = 0;
+};
+
+inline constexpr uint32_t kLbwBurstWriteOpcode = 2u;
+// 15 doorbells = 30 {addr, data} LBW writes -> 4 + 30*8 = 244 B <= 256 B CCB chunk.
+inline constexpr size_t kMaxLbwBurstDoorbells = 15u;
+inline constexpr size_t kMaxLbwBurstWrites = kMaxLbwBurstDoorbells * 2u;
+
+// Coalesces multiple WQE posts targeting the same (db_lbu, qpn) into one doorbell
+// carrying the final sq_pi while preserving first-seen deterministic order.
+inline size_t coalesce_pending_doorbells(const PendingDbEntry* in, size_t count,
+                                         PendingDbEntry* out) noexcept {
+  if (in == nullptr || out == nullptr || count == 0u) return 0u;
+  size_t n = 0u;
+  for (size_t i = 0u; i < count; ++i) {
+    bool merged = false;
+    for (size_t j = 0u; j < n; ++j) {
+      if (out[j].db_lbu == in[i].db_lbu && out[j].qpn == in[i].qpn) {
+        out[j].sq_pi = in[i].sq_pi;
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) {
+      out[n++] = in[i];
+    }
+  }
+  return n;
+}
+
+inline void coalesce_pending_doorbells(const std::vector<PendingDbEntry>& in,
+                                       std::vector<PendingDbEntry>& out) {
+  out.resize(in.size());
+  const size_t n = coalesce_pending_doorbells(in.data(), in.size(), out.data());
+  out.resize(n);
+}
+
+// Encodes 1..15 doorbell entries as one SCHED_SCALEOUT_SEND_ARC_CMD_LBW_BURST_WRITE
+// command (DW0 = 2 | ((2*count) << 5), followed by {lbu_addr, data} pairs).
+// Returns total command byte length (<= 244 B <= 256 B CCB chunk), or 0 on error.
+inline size_t encode_lbw_burst_doorbells(const PendingDbEntry* dbs, size_t count,
+                                         uint32_t* out_dw, size_t max_dw) noexcept {
+  if (dbs == nullptr || out_dw == nullptr || count == 0u ||
+      count > kMaxLbwBurstDoorbells) {
+    return 0u;
+  }
+  const uint32_t num_writes = static_cast<uint32_t>(count * 2u);
+  const size_t need_dw = 1u + static_cast<size_t>(num_writes) * 2u;
+  if (max_dw < need_dw) return 0u;
+  out_dw[0] = kLbwBurstWriteOpcode | ((num_writes & 0x1Fu) << 5);
+  size_t w = 1u;
+  for (size_t i = 0u; i < count; ++i) {
+    out_dw[w++] = static_cast<uint32_t>(dbs[i].db_lbu & 0xFFFFFFFFULL);
+    out_dw[w++] = dbs[i].sq_pi;
+    out_dw[w++] = static_cast<uint32_t>((dbs[i].db_lbu + 4u) & 0xFFFFFFFFULL);
+    out_dw[w++] = dbs[i].qpn;
+  }
+  return need_dw * sizeof(uint32_t);
+}
+
+// Static QP depth & 15-bit GP SOB capacity validator for K-slice pipelined AllReduce.
+inline void validate_sliced_allreduce_wqe_budget(
+    uint32_t rank,
+    uint32_t world_size,
+    uint32_t num_slices,
+    const size_t chunk_len[8],
+    const int peer_num_links[8],
+    const uint32_t peer_wq_size[8],
+    uint32_t max_wqe_bytes = kSuMaxWqeBytes) {
+  if (world_size < 2u || world_size > 8u || rank >= world_size) {
+    throw std::invalid_argument("Comm::all_reduce(sliced): invalid rank or world_size");
+  }
+  if (num_slices == 0u || num_slices > 8u) {
+    throw std::invalid_argument(
+        "Comm::all_reduce(sliced): num_slices must be in [1, 8] (got " +
+        std::to_string(num_slices) + ")");
+  }
+  auto ceil_div_u64 = [](uint64_t num, uint64_t den) noexcept -> uint64_t {
+    return (num / den) + ((num % den) != 0ull ? 1ull : 0ull);
+  };
+  uint64_t link_wqes[8][3]{};
+  uint64_t total_p1_tx = 0ull, total_p1_rx = 0ull;
+  uint64_t total_p2_tx = 0ull, total_p2_rx = 0ull;
+  for (uint32_t p = 0u; p < world_size; ++p) {
+    if (p != rank) link_wqes[p][0] = 1ull;  // Phase 0 RTR = 1 WQE on link 0
+  }
+  for (uint32_t s = 0u; s < num_slices; ++s) {
+    const size_t s_rank_bytes =
+        static_cast<size_t>(ceil_div_u64(static_cast<uint64_t>(chunk_len[rank]), num_slices));
+    for (uint32_t p = 0u; p < world_size; ++p) {
+      if (p == rank) continue;
+      const int nlinks = peer_num_links[p];
+      const size_t s_peer_bytes =
+          static_cast<size_t>(ceil_div_u64(static_cast<uint64_t>(chunk_len[p]), num_slices));
+      {
+        size_t off[3]{}, len[3]{};
+        const int nl = stripe_bytes(s_peer_bytes, nlinks, off, len);
+        for (int l = 0; l < nl; ++l) {
+          const uint64_t nw = ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
+          link_wqes[p][l] += nw;
+          total_p1_tx += nw;
+        }
+        total_p1_rx += count_striped_wqes(s_rank_bytes, nlinks, max_wqe_bytes);
+      }
+      {
+        size_t off[3]{}, len[3]{};
+        const int nl = stripe_bytes(s_rank_bytes, nlinks, off, len);
+        for (int l = 0; l < nl; ++l) {
+          const uint64_t nw = ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
+          link_wqes[p][l] += nw;
+          total_p2_tx += nw;
+        }
+        total_p2_rx += count_striped_wqes(s_peer_bytes, nlinks, max_wqe_bytes);
+      }
+    }
+  }
+  for (uint32_t p = 0u; p < world_size; ++p) {
+    if (p == rank) continue;
+    const uint32_t wq_cap = peer_wq_size[p];
+    for (int l = 0; l < peer_num_links[p]; ++l) {
+      if (wq_cap <= 4u || link_wqes[p][l] >= static_cast<uint64_t>(wq_cap - 4u)) {
+        throw std::invalid_argument(
+            "Comm::all_reduce(sliced): K=" + std::to_string(num_slices) +
+            " sliced collective requires more WQEs (" + std::to_string(link_wqes[p][l]) +
+            ") than QP depth (" + std::to_string(wq_cap) + ")");
+      }
+    }
+  }
+  const uint64_t exp_p1 = total_p1_rx + total_p1_tx;
+  const uint64_t exp_p2 = total_p2_rx + total_p2_tx;
+  if (exp_p1 == 0ull || exp_p1 > 0x7FFFull || exp_p2 > 0x7FFFull) {
+    throw std::invalid_argument(
+        "Comm::all_reduce(sliced): message exceeds 15-bit GP SOB WQE count");
+  }
+}
+
+// Pure-host dynamic slice-size selector for K=2 double-buffered EDMA reduction pipelining.
+// Balances pipeline overlap (RDMA slice k || EDMA slice k-1) against tail latency and SOB count.
+inline size_t choose_edma_reduce_slice_bytes(size_t max_chunk_bytes,
+                                             size_t max_stage_chunk_bytes,
+                                             size_t elem_bytes) noexcept {
+  if (max_chunk_bytes == 0u || max_stage_chunk_bytes == 0u || elem_bytes == 0u) return 0u;
+  const size_t align = std::max<size_t>(256u, elem_bytes);
+  const size_t cap = std::max<size_t>(elem_bytes, (max_stage_chunk_bytes / elem_bytes) * elem_bytes);
+  auto align_slice = [&](size_t target) noexcept -> size_t {
+    size_t s = ((target + align - 1u) / align) * align;
+    if (s > cap) s = cap;
+    s = (s / elem_bytes) * elem_bytes;
+    if (s == 0u) s = elem_bytes;
+    return s;
+  };
+  if (max_chunk_bytes <= 256u * 1024u) {
+    return std::min(max_chunk_bytes, cap);
+  }
+  if (max_chunk_bytes <= 1024u * 1024u) {
+    return align_slice((max_chunk_bytes + 1u) / 2u);  // 2 balanced slices (256 KiB .. 512 KiB)
+  }
+  if (max_chunk_bytes <= 8u * 1024u * 1024u) {
+    const size_t q = (max_chunk_bytes + 3u) / 4u;
+    return align_slice(std::min<size_t>(q, std::min<size_t>(cap, 2u * 1024u * 1024u)));
+  }
+  // > 8 MiB per rank: 2 MiB slices give 8..16 slices with continuous zero-bubble streaming & tiny tail.
+  return align_slice(std::min<size_t>(cap, 2u * 1024u * 1024u));
+}
+
+// Pure-host 8-entry LRU Epoch tracker for safe >128 KiB direct-write AllGather RTR elision.
+// Elides Phase-0 RTR ONLY when:
+//   1. Caller explicitly opted into async ping-pong RTR elision (allow_rtr_elision == true),
+//   2. The target range [recv_addr, recv_addr + total_bytes) does NOT overlap the immediately
+//      preceding collective's direct-write range (prevents same-buffer A->A WAR), AND
+//   3. The exact target range was previously established on an earlier all-to-all epoch strictly
+//      before the immediately preceding all-to-all epoch (proves every peer passed an intervening
+//      all-to-all barrier after the prior write of this buffer, e.g. A -> B -> A or 4c SP4
+//      multi-buffer rotations across x_glob, kv, woa, wob).
+class DirectAgEpochTracker {
+ public:
+  static constexpr size_t kHistoryCapacity = 8u;
+
+  struct Range {
+    uint64_t addr = 0u;
+    size_t bytes = 0u;
+    uint64_t epoch = 0u;
+  };
+
+  static bool overlaps(uint64_t a0, size_t alen, uint64_t b0, size_t blen) noexcept {
+    if (alen == 0u || blen == 0u) return false;
+    return (a0 <= b0) ? ((b0 - a0) < alen) : ((a0 - b0) < blen);
+  }
+
+  // Returns true iff Phase-0 RTR can be safely elided for [recv_addr, recv_addr + bytes)
+  // at the upcoming all-to-all epoch `cur_epoch`.
+  bool can_elide_rtr(bool allow_rtr_elision, uint64_t recv_addr, size_t bytes,
+                     uint64_t cur_epoch) const noexcept {
+    if (!allow_rtr_elision || recv_addr == 0u || bytes == 0u) return false;
+    // Must have an immediately preceding all-to-all round and must not overlap its recv range.
+    if (last_alltoall_epoch_ == 0u || cur_epoch != last_alltoall_epoch_ + 1u) return false;
+    if (overlaps(recv_addr, bytes, last_recv_.addr, last_recv_.bytes)) return false;
+    // Must match a buffer established on an earlier epoch strictly before last_alltoall_epoch_.
+    for (const auto& r : history_) {
+      if (r.addr == recv_addr && r.bytes == bytes && r.epoch > 0u &&
+          r.epoch < last_alltoall_epoch_) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void note_direct_ag(uint64_t recv_addr, size_t bytes, uint64_t epoch) noexcept {
+    last_alltoall_epoch_ = epoch;
+    last_recv_ = Range{recv_addr, bytes, epoch};
+    for (auto& r : history_) {
+      if (r.addr == recv_addr && r.bytes == bytes) {
+        r.epoch = epoch;
+        return;
+      }
+    }
+    // Replace oldest (or empty, epoch == 0) slot in 8-entry LRU history.
+    size_t victim = 0u;
+    for (size_t i = 1u; i < kHistoryCapacity; ++i) {
+      if (history_[i].epoch < history_[victim].epoch) {
+        victim = i;
+      }
+    }
+    history_[victim] = Range{recv_addr, bytes, epoch};
+  }
+
+  void note_other_alltoall(uint64_t epoch) noexcept {
+    last_alltoall_epoch_ = epoch;
+    last_recv_ = Range{};
+  }
+
+  void reset() noexcept {
+    last_alltoall_epoch_ = 0u;
+    last_recv_ = Range{};
+    for (auto& r : history_) r = Range{};
+  }
+
+ private:
+  uint64_t last_alltoall_epoch_ = 0u;
+  Range last_recv_{};
+  Range history_[kHistoryCapacity]{};
+};
 
 // -----------------------------------------------------------------------------
 // Collective Registered Buffer Table (Zero Silent Staging — Fail-Fast Lookup)
@@ -481,6 +926,25 @@ class RegisteredBufferTable {
     Hit = 1,                 // Fully covered by one registered entry -> out_peer_vas populated
     OutOfBoundsOverflow = 2, // Partially overlaps a registered entry (sub-slice OOB!)
   };
+
+  // Bounds-only check for hardware-RDV backends (e.g. ScaleUpArc) that need no remote VAs
+  // but still enforce Fail-Closed sub-slice containment and truthful va_reg_cache_hits accounting.
+  LookupStatus check_local_bounds(uint64_t local_va, size_t bytes) const noexcept {
+    if (local_va == 0u || bytes == 0u) return LookupStatus::NotRegistered;
+    if (bytes > std::numeric_limits<uint64_t>::max() - local_va) {
+      return LookupStatus::OutOfBoundsOverflow;
+    }
+    const uint64_t end = local_va + bytes;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& e : entries_) {
+      const uint64_t e_end = e.local_va + e.bytes;
+      if (local_va < e_end && e.local_va < end) {
+        return (local_va >= e.local_va && end <= e_end) ? LookupStatus::Hit
+                                                        : LookupStatus::OutOfBoundsOverflow;
+      }
+    }
+    return LookupStatus::NotRegistered;
+  }
 
   LookupStatus try_resolve_all_peer_vas(uint64_t local_va, size_t bytes,
                                         uint32_t world_size,
@@ -784,5 +1248,374 @@ inline void validate_hls2_port_allowed(uint32_t local_mod, uint32_t hw_port,
         comm_mask_detail::hex32(allowed_card_mask));
   }
 }
+
+// -----------------------------------------------------------------------------
+// Gaudi2 NIC EDMA Address-Space Invariant Guard (LIN_OPS_V3 / SIBO_OPS_V3).
+//   1. `src_addr_hi` is 24 bits ([55:32]); bits [63:56] come from `dst_addr_hi[31:24]`.
+//   2. Host PMMU mapped VAs (>= 0xFFF0000000000000ULL) are unsupported by NIC EDMA (G2-BUG-06).
+// -----------------------------------------------------------------------------
+inline constexpr uint64_t kGaudi2HostPmmuVaBase = 0xFFF0000000000000ULL;
+
+inline bool can_edma_access_va_pair(uint64_t src, uint64_t dst) noexcept {
+  if (src == 0u || dst == 0u) return false;
+  if (src >= kGaudi2HostPmmuVaBase || dst >= kGaudi2HostPmmuVaBase) return false;
+  return (src >> 56u) == (dst >> 56u);
+}
+
+inline bool can_edma_access_va_span(uint64_t src, uint64_t dst, size_t bytes) noexcept {
+  if (!can_edma_access_va_pair(src, dst)) return false;
+  if (bytes == 0u) return true;
+  const uint64_t last_off = static_cast<uint64_t>(bytes - 1u);
+  if (last_off > std::numeric_limits<uint64_t>::max() - src ||
+      last_off > std::numeric_limits<uint64_t>::max() - dst) {
+    return false;
+  }
+  const uint64_t src_end = src + last_off;
+  const uint64_t dst_end = dst + last_off;
+  if (src_end >= kGaudi2HostPmmuVaBase || dst_end >= kGaudi2HostPmmuVaBase) return false;
+  return (src_end >> 56u) == (src >> 56u) && (dst_end >> 56u) == (dst >> 56u);
+}
+
+inline bool intervals_overlap_u64(uint64_t a0, size_t a_len,
+                                  uint64_t b0, size_t b_len) noexcept {
+  if (a_len == 0u || b_len == 0u) return false;
+  const uint64_t a1 = (a_len > std::numeric_limits<uint64_t>::max() - a0)
+                          ? std::numeric_limits<uint64_t>::max()
+                          : (a0 + static_cast<uint64_t>(a_len));
+  const uint64_t b1 = (b_len > std::numeric_limits<uint64_t>::max() - b0)
+                          ? std::numeric_limits<uint64_t>::max()
+                          : (b0 + static_cast<uint64_t>(b_len));
+  return a0 < b1 && b0 < a1;
+}
+
+// -----------------------------------------------------------------------------
+// Multi-Lane Asynchronous TPC Reduction Hazard Tracker
+// Tracks in-flight async TPC reductions across BOTH `mme_attention1` (SM3 LongSO +8)
+// and `mme_attention0` (SM3 LongSO +0) lanes, across all 8 inbox slots + the K=4
+// staging buffer (`stage_entry`), preventing cross-lane clobbering and RAW/WAW/WAR races.
+// -----------------------------------------------------------------------------
+struct PendingTpcRef {
+  uint64_t sm_base = 0u;
+  uint32_t sm_idx = 0u;
+  uint32_t so_idx = 0u;
+  uint64_t target = 0u;
+
+  bool valid() const noexcept { return target > 0u && sm_base != 0u; }
+};
+
+struct PendingTpcEntry {
+  PendingTpcRef ref{};
+  uint64_t read_lo = 0u;
+  size_t read_bytes = 0u;
+  uint64_t write_lo = 0u;
+  size_t write_bytes = 0u;
+
+  bool valid() const noexcept { return ref.valid(); }
+  void clear() noexcept { *this = PendingTpcEntry{}; }
+};
+
+struct PendingTpcTracker {
+  static constexpr size_t kMaxEntries = kNumSyncSlots + 1u;  // 8 inbox slots + 1 stage entry
+  std::array<PendingTpcEntry, kNumSyncSlots> inbox_entries{};
+  PendingTpcEntry stage_entry{};
+  PendingTpcRef last_done{};
+  bool last_op_completed_on_tpc = false;
+
+  void clear_all() noexcept {
+    for (auto& e : inbox_entries) e.clear();
+    stage_entry.clear();
+    last_done = {};
+    last_op_completed_on_tpc = false;
+  }
+
+  void mark_non_tpc_op() noexcept { last_op_completed_on_tpc = false; }
+
+  void record_inbox(size_t slot, const PendingTpcRef& ref,
+                    uint64_t read_lo, size_t read_bytes,
+                    uint64_t write_lo, size_t write_bytes) noexcept {
+    if (slot < kNumSyncSlots) {
+      inbox_entries[slot] = PendingTpcEntry{ref, read_lo, read_bytes, write_lo, write_bytes};
+    }
+    last_done = ref;
+    last_op_completed_on_tpc = ref.valid();
+  }
+
+  void record_stage(const PendingTpcRef& ref,
+                    uint64_t read_lo, size_t read_bytes,
+                    uint64_t write_lo, size_t write_bytes) noexcept {
+    stage_entry = PendingTpcEntry{ref, read_lo, read_bytes, write_lo, write_bytes};
+    last_done = ref;
+    last_op_completed_on_tpc = ref.valid();
+  }
+
+  static void merge_ref(const PendingTpcRef& ref, PendingTpcRef* out, size_t& count) noexcept {
+    if (!ref.valid()) return;
+    for (size_t i = 0u; i < count; ++i) {
+      if (out[i].sm_idx == ref.sm_idx && out[i].so_idx == ref.so_idx) {
+        if (ref.target > out[i].target) out[i].target = ref.target;
+        return;
+      }
+    }
+    if (count < kMaxEntries) out[count++] = ref;
+  }
+
+  void prune_dominated(const PendingTpcRef* waited, size_t count) noexcept {
+    auto is_dom = [&](const PendingTpcRef& r) noexcept -> bool {
+      if (!r.valid()) return false;
+      for (size_t i = 0u; i < count; ++i) {
+        if (waited[i].sm_idx == r.sm_idx && waited[i].so_idx == r.so_idx &&
+            r.target <= waited[i].target) {
+          return true;
+        }
+      }
+      return false;
+    };
+    for (auto& e : inbox_entries) {
+      if (is_dom(e.ref)) e.clear();
+    }
+    if (is_dom(stage_entry.ref)) stage_entry.clear();
+    if (is_dom(last_done)) {
+      last_done = {};
+      last_op_completed_on_tpc = false;
+    }
+  }
+
+  // Collects deduplicated waits for all tracked async TPC ops that hazard with an incoming op
+  // reading [next_read_lo, +next_read_bytes) and writing [next_write_lo, +next_write_bytes),
+  // plus optional slot/stage reuse. `same_write_lane_so_idx` is the SM3 LongSO index of the
+  // TPC lane performing `next_write` (0 if written by RDMA/EDMA/PDMA/SIBO).
+  size_t collect_hazards_and_prune(uint64_t next_read_lo, size_t next_read_bytes,
+                                   uint64_t next_write_lo, size_t next_write_bytes,
+                                   uint32_t same_write_lane_so_idx,
+                                   size_t reuse_inbox_slot, bool reuse_stage,
+                                   PendingTpcRef* out) noexcept {
+    size_t n = 0u;
+    auto check_entry = [&](const PendingTpcEntry& e, bool force_reuse) noexcept {
+      if (!e.valid()) return;
+      bool hazard = force_reuse;
+      if (!hazard && intervals_overlap_u64(next_read_lo, next_read_bytes,
+                                           e.write_lo, e.write_bytes)) {
+        hazard = true;
+      }
+      const bool same_fifo_lane =
+          (same_write_lane_so_idx != 0u && same_write_lane_so_idx == e.ref.so_idx);
+      if (!hazard && !same_fifo_lane) {
+        if (intervals_overlap_u64(next_write_lo, next_write_bytes,
+                                  e.write_lo, e.write_bytes) ||
+            intervals_overlap_u64(next_write_lo, next_write_bytes,
+                                  e.read_lo, e.read_bytes)) {
+          hazard = true;
+        }
+      }
+      if (hazard) merge_ref(e.ref, out, n);
+    };
+
+    for (size_t s = 0u; s < kNumSyncSlots; ++s) {
+      check_entry(inbox_entries[s], s == reuse_inbox_slot);
+    }
+    check_entry(stage_entry, reuse_stage);
+    if (n > 0u) prune_dominated(out, n);
+    return n;
+  }
+
+  size_t collect_stage_and_prune(PendingTpcRef* out) noexcept {
+    size_t n = 0u;
+    if (stage_entry.valid()) {
+      merge_ref(stage_entry.ref, out, n);
+      prune_dominated(out, n);
+    }
+    return n;
+  }
+
+  size_t collect_all_and_clear(PendingTpcRef* out) noexcept {
+    size_t n = 0u;
+    for (const auto& e : inbox_entries) merge_ref(e.ref, out, n);
+    merge_ref(stage_entry.ref, out, n);
+    merge_ref(last_done, out, n);
+    clear_all();
+    return n;
+  }
+
+  // Read-only buffer hazard inspection for a sibling hardware lane (e.g. Lane 0 <-> Lane 1
+  // on ScaleUpArc). Checks user-buffer RAW/WAR/WAW overlap ONLY (never sibling inbox/stage
+  // slot reuse, which are physically disjoint) and NEVER mutates or prunes the sibling tracker
+  // because waiting on the caller's stream does not establish happens-before on the sibling.
+  size_t collect_buffer_hazards_readonly(uint64_t next_read_lo, size_t next_read_bytes,
+                                         uint64_t next_write_lo, size_t next_write_bytes,
+                                         uint32_t same_write_lane_so_idx,
+                                         PendingTpcRef* out, size_t count = 0u) const noexcept {
+    auto check_entry = [&](const PendingTpcEntry& e) noexcept {
+      if (!e.valid()) return;
+      bool hazard = false;
+      if (intervals_overlap_u64(next_read_lo, next_read_bytes, e.write_lo, e.write_bytes)) {
+        hazard = true;
+      }
+      const bool same_fifo_lane =
+          (same_write_lane_so_idx != 0u && same_write_lane_so_idx == e.ref.so_idx);
+      if (!hazard && !same_fifo_lane) {
+        if (intervals_overlap_u64(next_write_lo, next_write_bytes, e.write_lo, e.write_bytes) ||
+            intervals_overlap_u64(next_write_lo, next_write_bytes, e.read_lo, e.read_bytes)) {
+          hazard = true;
+        }
+      }
+      if (hazard) merge_ref(e.ref, out, count);
+    };
+
+    for (const auto& e : inbox_entries) check_entry(e);
+    check_entry(stage_entry);
+    return count;
+  }
+};
+
+// Combines own-lane TPC hazard collection (with pruning) + sibling-lane read-only user-buffer
+// RAW/WAR/WAW inspection (G2-BUG-43 cross-lane invariant). Disjoint MB0/MB1 user buffers
+// produce 0 sibling waits while aliased user buffers catch cross-lane hazards automatically.
+inline size_t collect_cross_lane_tpc_hazards(PendingTpcTracker& self,
+                                             const PendingTpcTracker* sibling,
+                                             uint64_t next_read_lo, size_t next_read_bytes,
+                                             uint64_t next_write_lo, size_t next_write_bytes,
+                                             uint32_t same_write_lane_so_idx,
+                                             size_t reuse_inbox_slot, bool reuse_stage,
+                                             PendingTpcRef* out) noexcept {
+  size_t n = self.collect_hazards_and_prune(next_read_lo, next_read_bytes, next_write_lo,
+                                            next_write_bytes, same_write_lane_so_idx,
+                                            reuse_inbox_slot, reuse_stage, out);
+  if (sibling != nullptr) {
+    n = sibling->collect_buffer_hazards_readonly(next_read_lo, next_read_bytes, next_write_lo,
+                                                 next_write_bytes, same_write_lane_so_idx,
+                                                 out, n);
+  }
+  return n;
+}
+
+// -----------------------------------------------------------------------------
+// Pure-host Sync-Manager Monitor Register Caches (Gaudi2 SM1 GP & SM3 LongSO).
+// Hardware MON_CONFIG / MON_PAY_ADDRH / MON_PAY_ADDRL / MON_PAY_DATA and upper
+// 15-bit LongMonitor ARM slices persist across triggers; caching cuts LBW writes
+// per wait from 5 -> 1..2 (GP SOB) and 11 -> 1..2 (SM3 LongSO).
+// -----------------------------------------------------------------------------
+struct GpMonWriteMask {
+  bool write_cfg = false;
+  bool write_addr = false;
+  bool write_data = false;
+};
+
+struct GpMonRegCache {
+  bool initialized = false;
+  uint64_t pay_addr = 0u;
+  uint32_t fence_id = UINT32_MAX;
+  uint32_t sob_group = UINT32_MAX;
+
+  void invalidate() noexcept {
+    initialized = false;
+    pay_addr = 0u;
+    fence_id = UINT32_MAX;
+    sob_group = UINT32_MAX;
+  }
+
+  GpMonWriteMask plan_and_update(uint64_t next_pay_addr, uint32_t next_fence_id,
+                                 uint32_t next_so_idx) noexcept {
+    const uint32_t next_group = next_so_idx >> 3;
+    GpMonWriteMask mask{};
+    if (!initialized) {
+      mask.write_cfg = true;
+      mask.write_addr = true;
+      mask.write_data = true;
+      initialized = true;
+      pay_addr = next_pay_addr;
+      fence_id = next_fence_id;
+      sob_group = next_group;
+      return mask;
+    }
+    if (pay_addr != next_pay_addr) {
+      mask.write_addr = true;
+      pay_addr = next_pay_addr;
+    }
+    if (fence_id != next_fence_id) {
+      mask.write_data = true;
+      fence_id = next_fence_id;
+    }
+    if (sob_group != next_group) {
+      mask.write_cfg = true;
+      sob_group = next_group;
+    }
+    return mask;
+  }
+};
+
+struct LongMonWriteMask {
+  bool write_cfg = false;
+  bool write_pay0_addr = false;
+  bool write_pay0_data = false;
+  bool write_pay1_wa = false;
+  bool write_hi_arm[3] = {false, false, false};  // k = 1, 2, 3 -> index k - 1
+};
+
+struct LongMonRegCache {
+  bool initialized = false;
+  uint64_t pay0_addr = 0u;
+  uint64_t wa_addr = 0u;
+  uint32_t fence_id = UINT32_MAX;
+  uint32_t so_idx = UINT32_MAX;
+  uint16_t hi_arm[3] = {0xFFFFu, 0xFFFFu, 0xFFFFu};
+
+  void invalidate() noexcept {
+    initialized = false;
+    pay0_addr = 0u;
+    wa_addr = 0u;
+    fence_id = UINT32_MAX;
+    so_idx = UINT32_MAX;
+    hi_arm[0] = hi_arm[1] = hi_arm[2] = 0xFFFFu;
+  }
+
+  LongMonWriteMask plan_and_update(uint64_t next_pay0_addr, uint64_t next_wa_addr,
+                                   uint32_t next_fence_id, uint32_t next_so_idx,
+                                   uint64_t next_target) noexcept {
+    LongMonWriteMask mask{};
+    const uint16_t h1 = static_cast<uint16_t>((next_target >> 15u) & 0x7FFFu);
+    const uint16_t h2 = static_cast<uint16_t>((next_target >> 30u) & 0x7FFFu);
+    const uint16_t h3 = static_cast<uint16_t>((next_target >> 45u) & 0x7FFFu);
+    const uint16_t cur[3] = {h1, h2, h3};
+    if (!initialized) {
+      mask.write_cfg = true;
+      mask.write_pay0_addr = true;
+      mask.write_pay0_data = true;
+      mask.write_pay1_wa = true;
+      mask.write_hi_arm[0] = mask.write_hi_arm[1] = mask.write_hi_arm[2] = true;
+      initialized = true;
+      pay0_addr = next_pay0_addr;
+      wa_addr = next_wa_addr;
+      fence_id = next_fence_id;
+      so_idx = next_so_idx;
+      hi_arm[0] = h1;
+      hi_arm[1] = h2;
+      hi_arm[2] = h3;
+      return mask;
+    }
+    if (so_idx != next_so_idx) {
+      mask.write_cfg = true;
+      so_idx = next_so_idx;
+    }
+    if (pay0_addr != next_pay0_addr) {
+      mask.write_pay0_addr = true;
+      pay0_addr = next_pay0_addr;
+    }
+    if (fence_id != next_fence_id) {
+      mask.write_pay0_data = true;
+      fence_id = next_fence_id;
+    }
+    if (wa_addr != next_wa_addr) {
+      mask.write_pay1_wa = true;
+      wa_addr = next_wa_addr;
+    }
+    for (int i = 0; i < 3; ++i) {
+      if (hi_arm[i] != cur[i]) {
+        mask.write_hi_arm[i] = true;
+        hi_arm[i] = cur[i];
+      }
+    }
+    return mask;
+  }
+};
 
 }  // namespace g2m::comm_detail

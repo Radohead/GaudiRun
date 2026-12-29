@@ -73,12 +73,15 @@ __local__ float64 vv_loc[6];
 } while (0)
 
 void main(tensor logits, tensor bias, tensor idx_local, tensor top_w, tensor idx_glob,
-          float route_scale, int k_top, int e_start, int e_count)
+          float route_scale, int k_top_cfg, int e_start, int e_count)
 {
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
     const int E = get_dim_size(logits, 0);  // 384 (6 vecs) or 128 (2 vecs)
     const int NV = E >> 6;                  // 6 or 2
+    const int split_k2 = (k_top_cfg >> 16) & 1;
+    const int k_top = k_top_cfg & 0xffff;
+    const int sk_off = split_k2 ? (get_dim_size(logits, 1) >> 1) : 0;
 
     const uint64 lanes_u = read_lane_id_4b_b();
     const int64 lane_i = (int64)lanes_u;
@@ -100,8 +103,14 @@ void main(tensor logits, tensor bias, tensor idx_local, tensor top_w, tensor idx
         for (int v = 0; v < NV; v += 2) {
             int5 lc0 = {v << 6, t, 0, 0, 0};
             int5 lc1 = {(v + 1) << 6, t, 0, 0, 0};
-            const float64 l0 = v_f32_ld_tnsr_b(lc0, logits);
-            const float64 l1 = v_f32_ld_tnsr_b(lc1, logits);
+            float64 l0 = v_f32_ld_tnsr_b(lc0, logits);
+            float64 l1 = v_f32_ld_tnsr_b(lc1, logits);
+            if (split_k2) {
+                int5 lc0b = {v << 6, t + sk_off, 0, 0, 0};
+                int5 lc1b = {(v + 1) << 6, t + sk_off, 0, 0, 0};
+                l0 += v_f32_ld_tnsr_b(lc0b, logits);
+                l1 += v_f32_ld_tnsr_b(lc1b, logits);
+            }
             float64 s0, s1;
             SQRT_SOFTPLUS_PAIR(l0, l1, s0, s1);
             sv_loc[v]     = s0;

@@ -7,17 +7,21 @@ void Dsv41Engine::ensure_flat_moe_plans() {
     if (flat_moe_built_) return;
     const uint32_t e_loc = uint32_t(ep_local_experts());  // 96 on EP4
     const int l_sram = hbm_fp8_layers_;
-    const bool pf_flat_w2_hilo = use_moe_w2_hilo_ && !use_pf_w2_1pass_;
+    const bool pf_flat_w2_hilo = any_w2_hilo_any(/*is_prefill=*/true);
     const uint32_t max_rows = sc_.moe_flat_max_rows;
+    const uint32_t max_rows_1p = sc_.moe_flat_max_rows_1p;
     const uint32_t y13_rows = sc_.moe_flat_y13_rows;
     const uint32_t act_rows = pf_flat_w2_hilo ? (2u * max_rows) : max_rows;
     const uint32_t sw_hilo_bit = pf_flat_w2_hilo ? 0x100u : 0u;
+    const bool build_sram_wht64 = any_wht64_sram() && use_moe_fp8_143_;
+    const bool build_hbm_wht64  = any_wht64_hbm() && use_moe_fp8_143_;
 
     if (l_sram < 40) {
         const uint32_t F_loc = uint32_t(moe_inter_dim());
         const uint32_t dyn_max_jobs = use_tp4_moe_ ? 1024u : ((pf_macro_T_ >= 2048) ? 768u : 512u);
         const uint32_t dyn_buf_bytes = use_tp4_moe_ ? (1536u << 10) : ((pf_macro_T_ >= 2048) ? (1024u << 10) : (768u << 10));
-        flat_sram_dyn_set_ = std::make_unique<DirectDynMmeSet>(rt_, 160u, dyn_max_jobs, dyn_buf_bytes);
+        const uint32_t flat_dyn_stages = std::max<uint32_t>(160u, e_loc + 3u * 24u);
+        flat_sram_dyn_set_ = std::make_unique<DirectDynMmeSet>(rt_, flat_dyn_stages, dyn_max_jobs, dyn_buf_bytes);
         const uint64_t sb = align4k_u(rt_.sram_base());
         const uint64_t w13_w = mxfp4_w13_w_addr_[l_sram];
         const uint64_t w13_s = mxfp4_w13_s_addr_[l_sram];
@@ -112,6 +116,85 @@ void Dsv41Engine::ensure_flat_moe_plans() {
                     pl.set_opt_id(-1);
                     pl.prepare();
                 }
+
+                if (build_sram_wht64) {
+                    flat_sram_w13_wht64_[c] = std::make_unique<DirectPlan>(rt_);
+                    {
+                        auto& pl = *flat_sram_w13_wht64_[c];
+                        const uint32_t n_b13 = (e_cnt + 3u) / 4u;
+                        for (uint32_t b = 0; b < n_b13; ++b) {
+                            const uint32_t buf = b & 1u;
+                            const int f_buf = (buf == 0u) ? 3 : 2;
+                            const int s_deq = int(b);
+                            const int s_mme = (b + 2u < n_b13) ? int(24u + b) : int(kTailSob13);
+                            const int w_deq = (b < 2u) ? -1 : int(24u + (b - 2u));
+                            pl.set_opt_id(int(b));
+                            if (b >= 2u) pl.set_next_dyn_wait(int(b - 2u));
+                            DirectTpcTensor td[5] = {
+                                t3(w13_w, DType::U8, 2u * F_loc, kDim / 2, e_all),
+                                t3(w13_s, DType::U8, 2u * F_loc, kDim / 32, e_all),
+                                t2(w13_c_code_addr_[l_sram], DType::U8, 2u * F_loc, e_all),
+                                t1(exp_list_addr, DType::I32, e_loc),
+                                t3(s_w13[buf], DType::U8, 2u * F_loc, kDim, 4u),
+                            };
+                            const uint32_t sd[3] = {e_beg + b * 4u, 4u, 4u};
+                            pl.add_tpc_grid(k_.mxfp4_deq_tp4_batched_f8_143, td, sd, {24u, 1, 1, 1, 1}, 0, 24,
+                                            w_deq, 2u, s_deq, 0xa, {}, 0, {}, f_buf);
+                            pl.add_dyn_mme(flat_sram_dyn_set_.get(), c * 24u + b, s_deq, s_mme, f_buf);
+                        }
+                        pl.set_opt_id(-1);
+                        pl.set_next_dyn_wait(int(kTailWait13));
+                        DirectTpcTensor t_sw[7] = {
+                            t2(sc_.moe_y_w13, DType::BF16, 2u * F_loc, y13_rows),
+                            t2(w13_c_scale_addr_[l_sram], DType::BF16, 2u * F_loc, e_all),
+                            t2(sc_.moe_exp_tw, DType::F32, 64u, max_rows_1p),
+                            t2(sc_.moe_exp_sx, DType::F32, 64u, max_rows_1p),
+                            t1(sc_.moe_meta, DType::I32, 2688u),
+                            t2(sc_.moe_act_exp, DType::U8, F_loc, max_rows_1p),
+                            t2(sc_.moe_exp_as, DType::F32, 64u, max_rows_1p),
+                        };
+                        const uint32_t s_f8[4] = {f32_bits(kSwigluLimit), e_beg, e_cnt,
+                                                  0x200u | dsv41_swiglu_wht_par_shift_bits(layer_wht_rot_)};
+                        pl.add_tpc_grid(k_.moe_swiglu_flat_f8, t_sw, s_f8, {24u, 1, 1, 1, 1},
+                                        0, 24, int(kTailSob13), 2u, -1);
+                        pl.prepare();
+                    }
+                    flat_sram_w2_wht64_[c] = std::make_unique<DirectPlan>(rt_);
+                    {
+                        auto& pl = *flat_sram_w2_wht64_[c];
+                        const uint32_t n_b2 = (e_cnt + 7u) / 8u;
+                        for (uint32_t p = 0; p < n_b2; ++p) {
+                            const uint32_t buf = p & 1u;
+                            const int f_buf = (buf == 0u) ? 3 : 2;
+                            const int s_deq = int(p);
+                            const int s_mme = (p + 2u < n_b2) ? int(12u + p) : 22;
+                            const int w_deq = (p < 2u) ? -1 : int(12u + (p - 2u));
+                            pl.set_opt_id(int(p));
+                            if (p >= 2u) pl.set_next_dyn_wait(int(p - 2u));
+                            for (uint32_t j = 0; j < 8u; ++j) {
+                                const int32_t slot_j = int32_t(e_beg + p * 8u + j);
+                                const uint32_t ks2 = dsv41_mxfp4_deq_wht_ksplits(3u, layer_wht_rot_, false, slot_j);
+                                DirectTpcTensor td[5] = {
+                                    t3(w2_w, DType::U8, kDim, F_loc / 2, e_all),
+                                    t3(w2_s, DType::U8, kDim, F_loc / 32, e_all),
+                                    t2(w2_c_code_addr_[l_sram], DType::U8, kDim, e_all),
+                                    t1(exp_list_addr, DType::I32, e_loc),
+                                    t2(s_w2_pair[buf] + uint64_t(j) * kW2SlotB, DType::U8, kDim, F_loc),
+                                };
+                                const uint32_t sd[3] = {0u, uint32_t(slot_j), ks2};
+                                pl.add_tpc_grid(k_.mxfp4_deq_f8_143, td, sd, {20u * 3u, 1, 1, 1, 1}, 0, 24,
+                                                (j == 0u) ? w_deq : -1, (j == 0u) ? 2u : 0u, s_deq,
+                                                0xa, {}, 0, {}, (j == 0u) ? f_buf : -1);
+                            }
+                            pl.add_dyn_mme(flat_sram_dyn_set_.get(), 96u + c * 12u + p, s_deq, s_mme, f_buf);
+                        }
+                        pl.set_opt_id(-1);
+                        pl.prepare();
+                    }
+                } else {
+                    flat_sram_w13_wht64_[c].reset();
+                    flat_sram_w2_wht64_[c].reset();
+                }
             }
         } else {
         constexpr uint64_t kW13Bytes = uint64_t(2 * kInterDim) * uint64_t(kDim);   // 22.50 MiB
@@ -201,6 +284,85 @@ void Dsv41Engine::ensure_flat_moe_plans() {
                 pl.set_opt_id(-1);
                 pl.prepare();
             }
+
+            if (build_sram_wht64) {
+                flat_sram_w13_wht64_[c] = std::make_unique<DirectPlan>(rt_);
+                {
+                    auto& pl = *flat_sram_w13_wht64_[c];
+                    for (uint32_t k = 0; k < e_cnt; ++k) {
+                        const uint32_t buf = k & 1u;
+                        const int f_buf = (buf == 0u) ? 3 : 2;
+                        const int s_deq = int(k);
+                        const int s_mme = (k + 2u < e_cnt) ? int(kChunk + k) : int(kTailSob13);
+                        const int w_deq = (k < 2u) ? -1 : int(kChunk + (k - 2u));
+                        pl.set_opt_id(int(k));
+                        if (k >= 2u) pl.set_next_dyn_wait(int(k - 2u));
+                        DirectTpcTensor td[5] = {
+                            t3(w13_w, DType::U8, 2 * kInterDim, kDim / 2, e_all),
+                            t3(w13_s, DType::U8, 2 * kInterDim, kDim / 32, e_all),
+                            t2(w13_c_code_addr_[l_sram], DType::U8, 2 * kInterDim, e_all),
+                            t1(sc_.moe_meta, DType::I32, e_loc),
+                            t2(s_w13[buf], DType::U8, 2 * kInterDim, kDim),
+                        };
+                        const uint32_t sd[3] = {0u, e_beg + k, 4u};
+                        pl.add_tpc_grid(k_.mxfp4_deq_f8_143, td, sd, {18u * 4u, 1, 1, 1, 1}, 0, 24, w_deq, 2u, s_deq,
+                                        0xa, {}, 0, {}, f_buf);
+                        pl.add_dyn_mme(flat_sram_dyn_set_.get(), e_beg + k, s_deq, s_mme, f_buf);
+                    }
+                    pl.set_opt_id(-1);
+                    pl.set_next_dyn_wait(int(kTailWait13));
+                    DirectTpcTensor t_sw[7] = {
+                        t2(sc_.moe_y_w13, DType::BF16, 2 * kInterDim, y13_rows),
+                        t2(w13_c_scale_addr_[l_sram], DType::BF16, 2 * kInterDim, e_all),
+                        t2(sc_.moe_exp_tw, DType::F32, 64u, max_rows_1p),
+                        t2(sc_.moe_exp_sx, DType::F32, 64u, max_rows_1p),
+                        t1(sc_.moe_meta, DType::I32, 1024u),
+                        t2(sc_.moe_act_exp, DType::U8, kInterDim, max_rows_1p),
+                        t2(sc_.moe_exp_as, DType::F32, 64u, max_rows_1p),
+                    };
+                    const uint32_t s_f8[4] = {f32_bits(kSwigluLimit), e_beg, e_cnt,
+                                              0x200u | dsv41_swiglu_wht_par_shift_bits(layer_wht_rot_)};
+                    pl.add_tpc_grid(k_.moe_swiglu_flat_f8, t_sw, s_f8, {24u, 1, 1, 1, 1},
+                                    0, 24, int(kTailSob13), 2u, -1);
+                    pl.prepare();
+                }
+
+                flat_sram_w2_wht64_[c] = std::make_unique<DirectPlan>(rt_);
+                {
+                    auto& pl = *flat_sram_w2_wht64_[c];
+                    const uint32_t n_pairs = (e_cnt + 1u) / 2u;
+                    for (uint32_t p = 0; p < n_pairs; ++p) {
+                        const uint32_t buf = p & 1u;
+                        const int f_buf = (buf == 0u) ? 3 : 2;
+                        const int s_deq = int(p);
+                        const int s_mme = (p + 2u < n_pairs) ? int(kPairsChunk + p) : int(2u * kPairsChunk - 3u);
+                        const int w_deq = (p < 2u) ? -1 : int(kPairsChunk + (p - 2u));
+                        pl.set_opt_id(int(p));
+                        if (p >= 2u) pl.set_next_dyn_wait(int(p - 2u));
+                        for (uint32_t j = 0; j < 2u; ++j) {
+                            const int32_t slot_j = int32_t(e_beg + p * 2u + j);
+                            const uint32_t ks2 = dsv41_mxfp4_deq_wht_ksplits(3u, layer_wht_rot_, false, slot_j);
+                            DirectTpcTensor td[5] = {
+                                t3(w2_w, DType::U8, kDim, kInterDim / 2, e_all),
+                                t3(w2_s, DType::U8, kDim, kInterDim / 32, e_all),
+                                t2(w2_c_code_addr_[l_sram], DType::U8, kDim, e_all),
+                                t1(sc_.moe_meta, DType::I32, 128u),
+                                t2(s_w2_pair[buf] + uint64_t(j) * kW2Bytes, DType::U8, kDim, kInterDim),
+                            };
+                            const uint32_t sd[3] = {0u, uint32_t(slot_j), ks2};
+                            pl.add_tpc_grid(k_.mxfp4_deq_f8_143, td, sd, {20u * 3u, 1, 1, 1, 1}, 0, 24,
+                                            (j == 0u) ? w_deq : -1, (j == 0u) ? 2u : 0u, s_deq,
+                                            0xa, {}, 0, {}, (j == 0u) ? f_buf : -1);
+                        }
+                        pl.add_dyn_mme(flat_sram_dyn_set_.get(), e_loc + c * kPairsChunk + p, s_deq, s_mme, f_buf);
+                    }
+                    pl.set_opt_id(-1);
+                    pl.prepare();
+                }
+            } else {
+                flat_sram_w13_wht64_[c].reset();
+                flat_sram_w2_wht64_[c].reset();
+            }
         }
         }
     }
@@ -208,8 +370,12 @@ void Dsv41Engine::ensure_flat_moe_plans() {
     if (hbm_fp8_layers_ > 0) {
         const uint32_t F_loc = uint32_t(moe_inter_dim());
         const uint32_t meta_sz = use_tp_moe() ? 2688u : 1024u;
-        const uint32_t hbm_max_jobs = use_tp8_moe_ ? 2048u : (use_tp_moe() ? 1024u : ((pf_macro_T_ >= 1024) ? 768u : 512u));
-        const uint32_t hbm_buf_bytes = use_tp8_moe_ ? (1024u << 10) : (512u << 10);
+        const uint32_t hbm_max_jobs = (use_tp8_moe_ || (use_tp4_moe_ && tp4_flat_min_rows_ > 18432ull))
+                                          ? 2048u
+                                          : (use_tp_moe() ? 1024u : ((pf_macro_T_ >= 1024) ? 768u : 512u));
+        const uint32_t hbm_buf_bytes = (use_tp8_moe_ || (use_tp4_moe_ && tp4_flat_min_rows_ > 18432ull))
+                                           ? (1024u << 10)
+                                           : (512u << 10);
         flat_hbm_dyn_set_ = std::make_unique<DirectDynMmeSet>(rt_, 4u, hbm_max_jobs, hbm_buf_bytes);
         const uint32_t kHalf = (e_loc + 1u) / 2u;
         const uint32_t kRem  = e_loc - kHalf;
@@ -264,6 +430,50 @@ void Dsv41Engine::ensure_flat_moe_plans() {
             pp.add_dyn_mme(flat_hbm_dyn_set_.get(), 3u, 3, 4, 2);
             pp.prepare();
         }
+        if (build_hbm_wht64) {
+            DirectTpcTensor t_sw_wht[7] = {
+                use_tp_w13_tb() ? t2(sc_.moe_y_w13, DType::BF16, F_loc, 2u * y13_rows)
+                                : t2(sc_.moe_y_w13, DType::BF16, 2u * F_loc, y13_rows),
+                t2(w13_c_scale_addr_[0], DType::BF16, 2u * F_loc, 40u * e_loc),
+                t2(sc_.moe_exp_tw, DType::F32, 64u, max_rows_1p),
+                t2(sc_.moe_exp_sx, DType::F32, 64u, max_rows_1p),
+                t1(sc_.moe_meta, DType::I32, meta_sz),
+                t2(sc_.moe_act_exp, DType::U8, F_loc, max_rows_1p),
+                t2(sc_.moe_exp_as, DType::F32, 64u, max_rows_1p),
+            };
+            auto emit_hbm_sw_wht = [&](DirectPlan& pl, uint32_t k_off, uint32_t k_cnt,
+                                       int wait_sob, int sig_sob, int override_fence) {
+                const uint32_t s_f8[4] = {f32_bits(kSwigluLimit), k_off, k_cnt,
+                                          0x200u | dsv41_swiglu_wht_par_shift_bits(layer_wht_rot_)};
+                pl.add_tpc_grid(k_.moe_swiglu_flat_f8, t_sw_wht, s_f8, {24u, 1, 1, 1, 1}, 0, 24,
+                                wait_sob, 1, sig_sob, 0xa, {}, 0, {}, override_fence);
+            };
+            flat_hbm_exec_2s_wht64_ = std::make_unique<DirectPlan>(rt_);
+            {
+                auto& pe = *flat_hbm_exec_2s_wht64_;
+                pe.add_dyn_mme(flat_hbm_dyn_set_.get(), 0u, -1, 0);
+                pe.set_next_dyn_wait(0);
+                emit_hbm_sw_wht(pe, 0u, kHalf, 0, 1, -1);
+                pe.add_dyn_mme(flat_hbm_dyn_set_.get(), 1u, 1, 2);
+                pe.prepare();
+            }
+            flat_hbm_exec_4s_wht64_ = std::make_unique<DirectPlan>(rt_);
+            {
+                auto& pp = *flat_hbm_exec_4s_wht64_;
+                pp.add_dyn_mme(flat_hbm_dyn_set_.get(), 0u, -1, 0, 3);
+                pp.add_dyn_mme(flat_hbm_dyn_set_.get(), 1u, -1, 1, 2);
+                pp.set_next_dyn_wait(0);
+                emit_hbm_sw_wht(pp, 0u, kHalf, 0, 2, 3);
+                pp.set_next_dyn_wait(1);
+                emit_hbm_sw_wht(pp, kHalf, kRem, 1, 3, 2);
+                pp.add_dyn_mme(flat_hbm_dyn_set_.get(), 2u, 2, 4, 3);
+                pp.add_dyn_mme(flat_hbm_dyn_set_.get(), 3u, 3, 4, 2);
+                pp.prepare();
+            }
+        } else {
+            flat_hbm_exec_2s_wht64_.reset();
+            flat_hbm_exec_4s_wht64_.reset();
+        }
     }
     flat_moe_built_ = true;
 }
@@ -271,6 +481,8 @@ void Dsv41Engine::ensure_flat_moe_plans() {
 void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool need_dp, bool force_hilo) {
     const bool is2048 = (chunk_T == 2048);
     const bool is1024 = (chunk_T == 1024);
+    const bool tbo_tag = pf_tbo_enabled_ && is1024;
+    auto ttag = [&](int t) -> int { return tbo_tag ? t : -1; };
     const bool is512  = (chunk_T == 512);
     const bool is_big = is512 || is1024 || is2048;
     const bool is256  = (chunk_T == kWinCap);
@@ -297,17 +509,25 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
     auto align256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
 
     const bool hilo = use_hbm_fp8_dense_hilo_;
-    const int hm_eff = (!force_hilo && (is256 || is_big) && use_pf_dense_1pass_) ? (pf_hilo_mask_ & 63) : 63;
+    const bool use_sym_pf = !force_hilo && use_pf_dense_1pass_ && use_sym_dense_hilo_;
+    const bool per_layer_dense_active = use_sym_pf;
+    const uint8_t pf_var_bits = per_layer_dense_active ? dense_hilo_var_bits_ : 0u;
+    const int hm_eff = use_sym_pf
+                           ? int(layer_hilo_mask_[0] & 63u)
+                           : ((!force_hilo && (is256 || is_big) && use_pf_dense_1pass_) ? (pf_hilo_mask_ & 63) : 63);
     const bool pf_eng_hilo  = hilo && ((hm_eff & 1) != 0);
     const bool pf_wqkv_hilo = hilo && ((hm_eff & 2) != 0);
     const bool pf_wqb_hilo  = hilo && ((hm_eff & 4) != 0);
     const bool pf_woa_hilo  = hilo && ((hm_eff & 8) != 0);
     const bool pf_wob_hilo  = hilo && ((hm_eff & 16) != 0);
     const bool pf_sh_hilo   = use_fp8_sh_hilo_ && ((hm_eff & 32) != 0);
-    const bool use_v41f_wqkv = is_big && use_v41f_wqkv_ && use_fp8_wqa_ && use_fp8_wkv_ &&
+    const bool use_v41f_wqkv = use_v41f_wqkv_ && use_fp8_wqa_ && use_fp8_wkv_ &&
                                (f8_wqkv_addr_[0] != 0) &&
                                (is2048 ? (f8_wqkv_.p2048.signal_count > 0)
-                                       : (is1024 ? (f8_wqkv_.p1024.signal_count > 0) : (f8_wqkv_.p512.signal_count > 0)));
+                                       : (is1024 ? (f8_wqkv_.p1024.signal_count > 0)
+                                                 : (is_big ? (f8_wqkv_.p512.signal_count > 0)
+                                                           : (is256 ? (f8_wqkv_.p256.signal_count > 0)
+                                                                    : (f8_wqkv_.p128.signal_count > 0)))));
     struct F8TiledPick {
         const MmeTemplate* tmpl;
         uint32_t slices;
@@ -369,8 +589,12 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
     const DenseF8Mmes& g_wob  = plan_tp4_attn  ? f8_wob_tp4_  : f8_wob_;
     const DenseF8Mmes& g_sh13 = use_tp4_dense_ ? f8_sh13_tp4_ : f8_sh13_;
     const DenseF8Mmes& g_sh2  = use_tp4_dense_ ? f8_sh2_tp4_  : f8_sh2_;
-    const MmeTemplate& tm_wqa      = is_big ? mme_p_wqa_512_          : (is256 ? mme_p_wqa_256_       : mme_p_wqa_128_);
-    const MmeTemplate& tm_wkv      = is_big ? mme_p_wkv_512_          : (is256 ? mme_p_wkv_256_       : mme_p_wkv_128_);
+    const MmeTemplate& tm_wqa      = use_bf16_wqkv_
+        ? (is_big ? mme_p_wqa_s1792_512_ : (is256 ? mme_p_wqa_s1792_256_ : mme_p_wqa_s1792_128_))
+        : (is_big ? mme_p_wqa_512_       : (is256 ? mme_p_wqa_256_       : mme_p_wqa_128_));
+    const MmeTemplate& tm_wkv      = use_bf16_wqkv_
+        ? (is_big ? mme_p_wkv_s1792_512_ : (is256 ? mme_p_wkv_s1792_256_ : mme_p_wkv_s1792_128_))
+        : (is_big ? mme_p_wkv_512_       : (is256 ? mme_p_wkv_256_       : mme_p_wkv_128_));
     const MmeTemplate& tm_wqb      = plan_tp4_attn
         ? (is_big ? mme_p_wqb_tp4_512_  : (is256 ? mme_p_wqb_tp4_256_  : mme_p_wqb_tp4_128_))
         : (is_big ? mme_p_wqb_512_      : (is256 ? mme_p_wqb_256_      : mme_p_wqb_128_));
@@ -427,17 +651,22 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
     const uint64_t my_win_base = sc_.sp4_kv_glob + uint64_t(cfg_.rank) * uint64_t(UT) * kHeadDim * 2ull;
 
     if (!pf.built) {
-        // 4B-W1.3 (#2A): Measured post-att_sp640-merge .104 KiB sizes: flat_moe=4.02 MiB, pf2048(sp4)=6.83 MiB,
+        // Measured post-att_sp640-merge 8x HL-225 KiB sizes: flat_moe=4.02 MiB, pf2048(sp4)=6.83 MiB,
         // pf1024(sp4)=3.06 MiB, pf512(sp4)=5.46 MiB, pf256=4.19 MiB, pf128=3.08 MiB.
         const bool will_use_sram_moe = !use_hbm_fp8_moe_ && use_sram_fp8_moe_ && (use_tp4_moe_ || (e_loc >= 96 && e_loc <= 128));
-        // On Full TP8-MoE (e_loc=384), restrict HBM flat_moe to SP8 macro buckets (sp4_only: pf512/1024/2048):
-        // non-SP pf128/pf256 (Gate 9 active_slice=512 & VL short turns) stays on dyn_moe (-25 ms/slice, 0% SLA/PPL drift).
-        const bool will_use_hbm_flat = use_hbm_fp8_moe_ && ((use_tp8_moe_ && sp4_only) || (!use_tp8_moe_ && e_loc >= 48 && e_loc <= 64));
+        // On Full TP8-MoE (e_loc=384), restrict HBM flat_moe to SP8 macro buckets (sp4_only: pf512/1024/2048),
+        // EXCEPT when WHT rotation is enabled (pf128/pf256 non-flat dyn_moe_exec_c1 has no WHT variant, so all
+        // TP8 prefill buckets must use flat_hbm_exec_*_wht64_ to keep PF/Dec rotation symmetric!).
+        const bool will_use_hbm_flat = use_hbm_fp8_moe_ &&
+                                       ((use_tp8_moe_ && (sp4_only || (layer_wht64_mask_ != 0ull))) ||
+                                        (!use_tp8_moe_ && e_loc >= 48 && e_loc <= 64));
         const bool will_use_flat_moe = use_pf_paged_moe_ && ((will_use_sram_moe && use_moe_fp8_143_) || will_use_hbm_flat);
         const uint64_t flat_extra = (will_use_flat_moe && !flat_moe_built_) ? (4608ull << 10) : 0ull;
         const uint64_t pf_need = (sp4_only
                                 ? (is2048 ? (7680ull << 10)
-                                 : (is1024 ? ((cfg_.world_size == 8) ? (7680ull << 10) : (3840ull << 10))
+                                 : (is1024 ? ((cfg_.world_size == 8)
+                                                  ? ((pf_macro_T_ >= 2048) ? (7680ull << 10) : (6144ull << 10))
+                                                  : (3840ull << 10))
                                            : (5888ull << 10)))
                                 : (is2048 ? (15ull << 20)
                                  : is1024 ? (14ull << 20)
@@ -477,7 +706,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         double(cur) / double(1ull << 20));
             pf_cp_prev = cur;
         };
-        // 1. embed (no patches)
+        // 1. embed (no patches when !tbo_tag; kH/kPreMixA when Wave 3B-P2 TBO active)
         pf.embed = std::make_unique<DirectPlan>(rt_);
         {
             DirectTpcTensor t_em[4] = {
@@ -486,7 +715,9 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 t3(sc_.h, DType::BF16, kDim, 4, UT),
                 t2(sc_.pre_mix_a, DType::F32, 4, UT),
             };
-            pf.embed->add_tpc_grid(k_.embed_init, t_em, {}, {40u * UT, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+            const int tt_em[4] = {-1, -1, ttag(TboPatchTag::kH), ttag(TboPatchTag::kPreMixA)};
+            pf.embed->add_tpc_grid(k_.embed_init, t_em, {}, {40u * UT, 1, 1, 1, 1}, 0, 24, -1, 0, -1, 0xa,
+                                   tbo_tag ? std::span<const int>(tt_em, 4) : std::span<const int>{});
             pf.embed->prepare();
         }
 
@@ -505,10 +736,11 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
         }
 
         // 3. engram (L1, L14; tags 0=emb, 1=engwkv, 2=qk_w, [3=f8_engwkv_scale])
-        pf.engram = std::make_unique<DirectPlan>(rt_);
-        {
+        auto build_engram = [&](bool eng_hilo_v) -> std::unique_ptr<DirectPlan> {
+            auto plp = std::make_unique<DirectPlan>(rt_);
+            auto& pl = *plp;
             SobTracker sob;
-            const uint32_t hm_e = pf_eng_hilo ? 2u : 1u;
+            const uint32_t hm_e = eng_hilo_v ? 2u : 1u;
             if (use_fp8_engwkv_) {
                 DirectTpcTensor t_eq[3] = {
                     t2(sc_.engram_emb_l1, DType::BF16, 6144, UT),
@@ -516,12 +748,12 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t2(sc_.dense_x_scale, DType::F32, 64, UT),
                 };
                 const int tt_eq[3] = {0, -1, -1};
-                sob.add_tpc(*pf.engram, pf_eng_hilo ? k_.bf16_to_f8_hilo : k_.bf16_to_f8_dyn, t_eq, {}, UT,
+                sob.add_tpc(pl, eng_hilo_v ? k_.bf16_to_f8_hilo : k_.bf16_to_f8_dyn, t_eq, {}, UT,
                             false, -2, 0, 24, tt_eq);
                 const F8TiledPick eng_pick = pick_f8_tiled(f8_engwkv_, hm_e * UT);
                 if (eng_pick.slices > 1u) {
                     const int s_ekv = sob.next_sob++;
-                    const uint32_t c_ekv = emit_mme_tiled(sob, *pf.engram, *eng_pick.tmpl,
+                    const uint32_t c_ekv = emit_mme_tiled(sob, pl, *eng_pick.tmpl,
                                                           sc_.act_f8, bf16_engwkv_addr_[0], sc_.engram_kv,
                                                           eng_pick.slices,
                                                           uint64_t(eng_pick.slice_rows) * 6144ull,
@@ -530,7 +762,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     sob.last_sob = s_ekv;
                     sob.last_credits = c_ekv;
                 } else {
-                    sob.add_mme(*pf.engram, *eng_pick.tmpl, sc_.act_f8, bf16_engwkv_addr_[0], sc_.engram_kv,
+                    sob.add_mme(pl, *eng_pick.tmpl, sc_.act_f8, bf16_engwkv_addr_[0], sc_.engram_kv,
                                 false, -2, 0, {-1, 1, -1, -1});
                 }
                 DirectTpcTensor t_eg[6] = {
@@ -541,9 +773,9 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t1(f8_engwkv_scale_addr_[0], DType::F32, 25600),
                     t2(sc_.dense_x_scale, DType::F32, 64, UT),
                 };
-                const uint32_t s_eg[2] = {f32_bits(kNormEps), pf_eng_hilo ? 1u : 0u};
-                const int tt_eg[6] = {-1, -1, 2, -1, 3, -1};
-                sob.add_tpc(*pf.engram, k_.engram_gate_f8, t_eg, s_eg, 4u * UT, true, -2, 0, 24, tt_eg);
+                const uint32_t s_eg[2] = {f32_bits(kNormEps), eng_hilo_v ? 1u : 0u};
+                const int tt_eg[6] = {ttag(TboPatchTag::kH), -1, 2, ttag(TboPatchTag::kH), 3, -1};
+                sob.add_tpc(pl, k_.engram_gate_f8, t_eg, s_eg, 4u * UT, true, -2, 0, 24, tt_eg);
             } else if (use_mxfp8_engwkv_) {
                 DirectTpcTensor t_ew[4] = {
                     t3(sc_.engram_emb_l1, DType::BF16, 6144, 1, UT),
@@ -552,22 +784,22 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t3(sc_.engram_kv, DType::BF16, 25600, 1, UT),
                 };
                 const int tt_ew[4] = {0, 1, 3, -1};
-                sob.add_tpc(*pf.engram, k_.mxfp8_gemm_b, t_ew, {}, 100u * tb4, false, -2, 0, 24, tt_ew);
+                sob.add_tpc(pl, k_.mxfp8_gemm_b, t_ew, {}, 100u * tb4, false, -2, 0, 24, tt_ew);
                 DirectTpcTensor t_eg[4] = {
                     t3(sc_.h, DType::BF16, kDim, 4, UT),
                     t2(sc_.engram_kv, DType::BF16, 25600, UT),
                     t2(shared_w_->addr("l1.engram.qk_w"), DType::F32, kDim, 4),
                     t3(sc_.h, DType::BF16, kDim, 4, UT),
                 };
-                const int tt_eg[4] = {-1, -1, 2, -1};
-                sob.add_tpc(*pf.engram, k_.engram_gate, t_eg, s_eps, 4u * UT, true, -2, 0, 24, tt_eg);
+                const int tt_eg[4] = {ttag(TboPatchTag::kH), -1, 2, ttag(TboPatchTag::kH)};
+                sob.add_tpc(pl, k_.engram_gate, t_eg, s_eps, 4u * UT, true, -2, 0, 24, tt_eg);
             } else {
                 if (big_m_slices > 1u) {
                     const int s_ekv = sob.next_sob++;
                     uint32_t c_ekv = 0u;
                     static constexpr int kEngTag[4] = {0, 4, 5, 6};
                     for (uint32_t s = 0u; s < big_m_slices; ++s) {
-                        c_ekv += sob.add_mme_into(*pf.engram, tm_engwkv,
+                        c_ekv += sob.add_mme_into(pl, tm_engwkv,
                                                   sc_.engram_emb_l1 + uint64_t(s) * 512ull * 6144ull * 2ull,
                                                   bf16_engwkv_addr_[0],
                                                   sc_.engram_kv + uint64_t(s) * 512ull * 25600ull * 2ull,
@@ -576,7 +808,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     sob.last_sob = s_ekv;
                     sob.last_credits = c_ekv;
                 } else {
-                    sob.add_mme(*pf.engram, tm_engwkv, sc_.engram_emb_l1, bf16_engwkv_addr_[0], sc_.engram_kv,
+                    sob.add_mme(pl, tm_engwkv, sc_.engram_emb_l1, bf16_engwkv_addr_[0], sc_.engram_kv,
                                 false, -2, 0, {0, 1, -1, -1});
                 }
                 DirectTpcTensor t_eg[4] = {
@@ -585,31 +817,124 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t2(shared_w_->addr("l1.engram.qk_w"), DType::F32, kDim, 4),
                     t3(sc_.h, DType::BF16, kDim, 4, UT),
                 };
-                const int tt_eg[4] = {-1, -1, 2, -1};
-                sob.add_tpc(*pf.engram, k_.engram_gate, t_eg, s_eps, 4u * UT, true, -2, 0, 24, tt_eg);
+                const int tt_eg[4] = {ttag(TboPatchTag::kH), -1, 2, ttag(TboPatchTag::kH)};
+                sob.add_tpc(pl, k_.engram_gate, t_eg, s_eps, 4u * UT, true, -2, 0, 24, tt_eg);
             }
-            pf.engram->prepare();
+            pl.prepare();
+            return plp;
+        };
+        pf.engram = build_engram(pf_eng_hilo);
+        pf.engram_var[0].reset();
+        pf.engram_var[1].reset();
+        if (per_layer_dense_active && use_fp8_engwkv_) {
+            for (int k = 0; k < 2; ++k) {
+                if (dsv41_engram_pf_hilo_variant_needed(layer_hilo_mask_, pf_eng_hilo, k != 0)) {
+                    pf.engram_var[k] = build_engram(k != 0);
+                }
+            }
         }
         log_pf_cp("1-3_emb_eng");
 
-        // 4. qkv (commits first 128 tokens to win_kv for T=128/256; linear_win quantizes kv_cur in-place!)
+        // 4. qkv (+ Wave 1.5 R1-2 qkv_idx / q_proj_idx colocating wq_b+idx.wq_b in one merged MME FIFO, +0 B HBM!)
         //    tags: 0=hc_fn, 1=hc_scale, 2=hc_base, 3=attn_norm, 4=wqa, 5=wkv, 6=q_norm, 7=kv_norm,
-        //          8=wqb, 9=cos, 10=sin, 11=win_kv (non-linear_win), [12=f8_wqb_scale, 13=f8_wqa_scale, 14=f8_wkv_scale]
-        pf.qkv = std::make_unique<DirectPlan>(rt_);
-        {
+        //          8=wqb, 9=cos, 10=sin, 11=win_kv (non-linear_win), [12=f8_wqb_scale, 13=f8_wqa_scale, 14=f8_wkv_scale],
+        //          15=win_sc, 16=idx_qb (qkv_idx only)
+        const bool can_fuse_idx_qb =
+            (bf16_idxqb_addr_[2] != 0ull) &&
+            (use_fp8_idxqb_ ? (f8_idxqb_.p128.signal_count > 0) : (tm_idxqb.signal_count > 0));
+        const bool split_q_proj = sp4_only && (cfg_.world_size == 8 || tbo_tag) && linear_win;
+        auto build_q_proj_plan = [&](bool fuse_iq, bool wqb_hilo_v) -> std::unique_ptr<DirectPlan> {
+            const uint32_t hm_wqb_v = wqb_hilo_v ? 2u : 1u;
+            const F8TiledPick wqb_pick_v = use_hbm_fp8_dense_
+                                               ? pick_f8_tiled(g_wqb, hm_wqb_v * UT)
+                                               : F8TiledPick{&tm_wqb, big_m_slices, 512u};
+            const uint64_t wqb_a_slice_v = uint64_t(wqb_pick_v.slice_rows) * kQLora * (use_hbm_fp8_dense_ ? 1ull : 2ull);
+            const uint64_t wqb_c_slice_v = uint64_t(wqb_pick_v.slice_rows) * H_loc * kHeadDim * 2ull;
+            const uint64_t qr_w3_addr_v = use_hbm_fp8_dense_ ? sc_.act_f8 : sc_.qr;
+            auto pqp = std::make_unique<DirectPlan>(rt_);
+            SobTracker sobq;
+            auto& pq = *pqp;
+            if (cfg_.dsv41_mme_merge) pq.set_mme_merge(true);
+            const int sob_q = sobq.next_sob++;
+            uint32_t cred_q = 0u;
+            cred_q += emit_mme_tiled(sobq, pq, *wqb_pick_v.tmpl, qr_w3_addr_v, bf16_wqb_addr_[0], sc_.q,
+                                     wqb_pick_v.slices, wqb_a_slice_v, wqb_c_slice_v,
+                                     -1, 0u, sob_q, {-1, 0, -1, -1});
+            if (fuse_iq) {
+                if (use_fp8_idxqb_) {
+                    const F8TiledPick iq_pick = pick_f8_tiled(f8_idxqb_, hm_wqb_v * UT);
+                    cred_q += emit_mme_tiled(sobq, pq, *iq_pick.tmpl, sc_.act_f8, bf16_idxqb_addr_[2], sc_.iq,
+                                             iq_pick.slices,
+                                             uint64_t(iq_pick.slice_rows) * kQLora,
+                                             uint64_t(iq_pick.slice_rows) * kIdxHeads * kIdxDim * 2ull,
+                                             -1, 0u, sob_q, {-1, 4, -1, -1});
+                } else {
+                    cred_q += emit_mme_tiled(sobq, pq, tm_idxqb, sc_.qr, bf16_idxqb_addr_[2], sc_.iq,
+                                             big_m_slices, 512ull * kQLora * 2ull, 512ull * kIdxHeads * kIdxDim * 2ull,
+                                             -1, 0u, sob_q, {-1, 4, -1, -1});
+                }
+            }
+            if (use_s64 && use_v41f_wqkv) {
+                DirectTpcTensor t_sh[2] = {
+                    t2(sc_.hc_comb, DType::F32, UT, 16),
+                    t2(sc_.hc_comb, DType::F32, UT, 16),
+                };
+                const uint32_t s_sh[2] = {20u, f32_bits(kHcEps)};
+                const int tt_sh[2] = {ttag(TboPatchTag::kHcComb), ttag(TboPatchTag::kHcComb)};
+                cred_q += sobq.add_tpc_into(pq, k_.sinkhorn_64lane, t_sh, s_sh, UT / 64u, -1, 0u, sob_q, 24,
+                                            tbo_tag ? std::span<const int>(tt_sh, 2) : std::span<const int>{});
+            }
+            sobq.last_sob = sob_q;
+            sobq.last_credits = cred_q;
+            if (use_hbm_fp8_dense_) {
+                const uint32_t s_rp1_f8[4] = {s_rp1[0], s_rp1[1], s_rp1[2], wqb_hilo_v ? 1u : 0u};
+                DirectTpcTensor t_qrp[6] = {
+                    t3(sc_.q, DType::BF16, kHeadDim, H_loc, hm_wqb_v * UT),
+                    t2(f8_wqb_scale_addr_[0], DType::F32, kHeadDim, H_loc),
+                    t2(sc_.dense_x_scale, DType::F32, 64, UT),
+                    rope_tensor(cos_win, rope_, 0x3f800000u),
+                    rope_tensor(sin_win, rope_),
+                    t1(sc_.pos_buf, DType::I32, 1),
+                };
+                const int tt_qrp[6] = {-1, 3, -1, 1, 2, -1};
+                sobq.add_tpc(pq, k_.q_rescale_rope, t_qrp, s_rp1_f8, H_loc * UT, true, -2, 0, 24, tt_qrp);
+            } else {
+                DirectTpcTensor t_qrp[4] = {
+                    t3(sc_.q, DType::BF16, kHeadDim, H_loc, UT),
+                    rope_tensor(cos_win, rope_, 0x3f800000u),
+                    rope_tensor(sin_win, rope_),
+                    t1(sc_.pos_buf, DType::I32, 1),
+                };
+                const int tt_rp_q[4] = {-1, 1, 2, -1};
+                sobq.add_tpc(pq, k_.rope_64, t_qrp, s_rp1, H_loc * UT, true, -2, 0, 24, tt_rp_q);
+            }
+            pq.prepare();
+            return pqp;
+        };
+        auto build_qkv_plan = [&](bool fuse_idx_qb, bool wqkv_hilo_v, bool wqb_hilo_v) -> std::unique_ptr<DirectPlan> {
+            auto plp = std::make_unique<DirectPlan>(rt_);
             SobTracker sob;
-            auto& pl = *pf.qkv;
-            if (use_mme_hcmix) {
+            auto& pl = *plp;
+            if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
+            const bool use_sk2_hc = cfg_.mme_splitk && use_mme_hcmix && (UT == 128u) &&
+                                    (mme_p_hcmix_sk2_128_.signal_count > 0) &&
+                                    (rt_.sram_usable() >= (512ull << 10));
+            const uint32_t hc_sk_rows = use_sk2_hc ? dsv41_split_k2_row_stride(UT, 24u) : UT;
+            const uint64_t hc_mix_dst = use_sk2_hc ? align256(rt_.sram_base()) : sc_.hc_mixes;
+            if (use_sk2_hc) {
+                sob.add_mme(pl, mme_p_hcmix_sk2_128_, sc_.h, bf16_hc_attn_fn_[0], hc_mix_dst,
+                            false, -2, 0, {ttag(TboPatchTag::kH), 0, -1, -1});
+            } else if (use_mme_hcmix) {
                 if (hcmix_slices > 1u) {
                     const int s_hc = sob.next_sob++;
                     const uint32_t c_hc = emit_mme_tiled(sob, pl, tm_hcmix, sc_.h, bf16_hc_attn_fn_[0], sc_.hc_mixes,
                                                          hcmix_slices, 512ull * 4ull * kDim * 2ull, 512ull * 24ull * 4ull,
-                                                         -1, 0u, s_hc, {-1, 0, -1, -1});
+                                                         -1, 0u, s_hc, {ttag(TboPatchTag::kH), 0, -1, -1});
                     sob.last_sob = s_hc;
                     sob.last_credits = c_hc;
                 } else {
                     sob.add_mme(pl, tm_hcmix, sc_.h, bf16_hc_attn_fn_[0], sc_.hc_mixes,
-                                false, -2, 0, {-1, 0, -1, -1});
+                                false, -2, 0, {ttag(TboPatchTag::kH), 0, -1, -1});
                 }
             } else {
                 DirectTpcTensor t_mp[3] = {
@@ -618,14 +943,15 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t2(sc_.hc_mixes, DType::F32, 24, UT),
                 };
                 const uint32_t s_mp[1] = {f32_bits(kNormEps)};
-                const int tt_mp[3] = {-1, 0, -1};
+                const int tt_mp[3] = {ttag(TboPatchTag::kH), 0, -1};
                 sob.add_tpc(pl, k_.hc_mix_proj, t_mp, s_mp, 24u * ((UT + 5u) / 6u), false, -2, 0, 24, tt_mp);
             }
+            const bool fuse_qkv_f8 = cfg_.epilogue_f8_fuse && use_s64 && (use_fp8_wqa_ || use_fp8_wkv_) && !wqkv_hilo_v;
             if (use_s64) {
-                DirectTpcTensor t_sk[10] = {
+                DirectTpcTensor t_sk[12] = {
                     t3(sc_.h, DType::BF16, kDim, 4, UT),
                     t2(sc_.pre_mix_a, DType::F32, 4, UT),
-                    t2(sc_.hc_mixes, DType::F32, 24, UT),
+                    t2(hc_mix_dst, DType::F32, 24, use_sk2_hc ? (2u * hc_sk_rows) : UT),
                     t1(shared_w_->addr("l0.hc_attn.scale"), DType::F32, 3),
                     t1(shared_w_->addr("l0.hc_attn.base"), DType::F32, 24),
                     t1(shared_w_->addr("l0.attn_norm"), DType::BF16, kDim),
@@ -633,15 +959,23 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t2(sc_.pre_mix_b, DType::F32, 4, UT),
                     t2(sc_.hc_post, DType::F32, 4, UT),
                     t2(sc_.hc_comb, DType::F32, UT, 16),
+                    t2(sc_.x_ffn_f8 ? sc_.x_ffn_f8 : sc_.x_norm, DType::U8, kDim, UT),
+                    t2(sc_.dense_x_scale_b ? sc_.dense_x_scale_b : sc_.pre_mix_b, DType::F32, 64, UT),
                 };
-                const uint32_t s_sk[3] = {f32_bits(kNormEps), f32_bits(kHcEps), use_mme_hcmix ? 0x100u : 0u};
-                const int tt_sk[10] = {-1, -1, -1, 1, 2, 3, -1, -1, -1, -1};
+                const uint32_t s_sk[3] = {f32_bits(kNormEps), f32_bits(kHcEps),
+                                          (use_mme_hcmix ? 0x100u : 0u) | (use_sk2_hc ? 0x200u : 0u) |
+                                          (fuse_qkv_f8 ? 0x400u : 0u)};
+                const int tt_sk[12] = {
+                    ttag(TboPatchTag::kH), ttag(TboPatchTag::kPreMixA), -1, 1, 2, 3,
+                    ttag(TboPatchTag::kXNorm), -1, ttag(TboPatchTag::kHcPost), ttag(TboPatchTag::kHcComb),
+                    sc_.x_ffn_f8 ? ttag(TboPatchTag::kXFfnF8) : ttag(TboPatchTag::kXNorm), -1
+                };
                 sob.add_tpc(pl, k_.hc_pre_norm_s64, t_sk, s_sk, UT, false, -2, 0, 24, tt_sk);
             } else {
                 DirectTpcTensor t_sk[10] = {
                     t3(sc_.h, DType::BF16, kDim, 4, UT),
                     t2(sc_.pre_mix_a, DType::F32, 4, UT),
-                    t2(sc_.hc_mixes, DType::F32, 24, UT),
+                    t2(hc_mix_dst, DType::F32, 24, use_sk2_hc ? (2u * hc_sk_rows) : UT),
                     t1(shared_w_->addr("l0.hc_attn.scale"), DType::F32, 3),
                     t1(shared_w_->addr("l0.hc_attn.base"), DType::F32, 24),
                     t1(shared_w_->addr("l0.attn_norm"), DType::BF16, kDim),
@@ -650,20 +984,26 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t2(sc_.hc_post, DType::F32, 4, UT),
                     t2(sc_.hc_comb, DType::F32, 16, UT),
                 };
-                const uint32_t s_sk[3] = {f32_bits(kNormEps), f32_bits(kHcEps), 20u | (use_mme_hcmix ? 0x100u : 0u)};
-                const int tt_sk[10] = {-1, -1, -1, 1, 2, 3, -1, -1, -1, -1};
+                const uint32_t s_sk[3] = {f32_bits(kNormEps), f32_bits(kHcEps),
+                                          20u | (use_mme_hcmix ? 0x100u : 0u) | (use_sk2_hc ? 0x400u : 0u)};
+                const int tt_sk[10] = {
+                    ttag(TboPatchTag::kH), ttag(TboPatchTag::kPreMixA), -1, 1, 2, 3,
+                    ttag(TboPatchTag::kXNorm), -1, ttag(TboPatchTag::kHcPost), ttag(TboPatchTag::kHcComb)
+                };
                 sob.add_tpc(pl, k_.hc_sinkhorn_pre_norm, t_sk, s_sk, UT, false, -2, 0, 24, tt_sk);
             }
 
-            const uint32_t hm_wqkv = pf_wqkv_hilo ? 2u : 1u;
-            const uint32_t hm_wqb  = pf_wqb_hilo ? 2u : 1u;
-            if (use_fp8_wqa_ || use_fp8_wkv_) {
+            const uint32_t hm_wqkv = wqkv_hilo_v ? 2u : 1u;
+            const uint32_t hm_wqb  = wqb_hilo_v ? 2u : 1u;
+            if ((use_fp8_wqa_ || use_fp8_wkv_) && !fuse_qkv_f8) {
                 DirectTpcTensor t_xf[3] = {
                     t2(sc_.x_norm, DType::BF16, kDim, UT),
                     t2(sc_.x_ffn_f8, DType::U8, kDim, hm_wqkv * UT),
                     t2(sc_.dense_x_scale_b, DType::F32, 64, UT),
                 };
-                sob.add_tpc(pl, pf_wqkv_hilo ? k_.bf16_to_f8_hilo : k_.bf16_to_f8_dyn, t_xf, {}, UT);
+                const int tt_xf[3] = {ttag(TboPatchTag::kXNorm), ttag(TboPatchTag::kXFfnF8), -1};
+                sob.add_tpc(pl, wqkv_hilo_v ? k_.bf16_to_f8_hilo : k_.bf16_to_f8_dyn, t_xf, {}, UT,
+                            false, -2, 0, 24, tbo_tag ? std::span<const int>(tt_xf, 3) : std::span<const int>{});
             }
 
             const int sob_w1 = sob.next_sob++;
@@ -675,7 +1015,8 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                                           wqkv_pick.slices,
                                           uint64_t(wqkv_pick.slice_rows) * kDim,
                                           uint64_t(wqkv_pick.slice_rows) * (kQLora + kHeadDim) * 2ull,
-                                          sob.last_sob, sob.last_credits, sob_w1, {-1, 4, -1, -1});
+                                          sob.last_sob, sob.last_credits, sob_w1,
+                                          {ttag(TboPatchTag::kXFfnF8), 4, -1, -1});
             } else {
                 if (use_fp8_wqa_) {
                     const F8TiledPick wqa_pick = pick_f8_tiled(f8_wqa_, hm_wqkv * UT);
@@ -683,11 +1024,13 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                                               wqa_pick.slices,
                                               uint64_t(wqa_pick.slice_rows) * kDim,
                                               uint64_t(wqa_pick.slice_rows) * kQLora * 2ull,
-                                              sob.last_sob, sob.last_credits, sob_w1, {-1, 4, -1, -1});
+                                              sob.last_sob, sob.last_credits, sob_w1,
+                                              {ttag(TboPatchTag::kXFfnF8), 4, -1, -1});
                 } else {
                     cred_w1 += emit_mme_tiled(sob, pl, tm_wqa, sc_.x_norm, bf16_wqa_addr_[0], sc_.qr,
                                               big_m_slices, 512ull * kDim * 2ull, 512ull * kQLora * 2ull,
-                                              sob.last_sob, sob.last_credits, sob_w1, {-1, 4, -1, -1});
+                                              sob.last_sob, sob.last_credits, sob_w1,
+                                              {ttag(TboPatchTag::kXNorm), 4, -1, -1});
                 }
                 if (use_fp8_wkv_) {
                     const F8TiledPick wkv_pick = pick_f8_tiled(f8_wkv_, hm_wqkv * UT);
@@ -695,11 +1038,11 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                                               wkv_pick.slices,
                                               uint64_t(wkv_pick.slice_rows) * kDim,
                                               uint64_t(wkv_pick.slice_rows) * kHeadDim * 2ull,
-                                              -1, 0u, sob_w1, {-1, 5, -1, -1});
+                                              -1, 0u, sob_w1, {ttag(TboPatchTag::kXFfnF8), 5, -1, -1});
                 } else {
                     cred_w1 += emit_mme_tiled(sob, pl, tm_wkv, sc_.x_norm, bf16_wkv_addr_[0], sc_.kv_cur,
                                               big_m_slices, 512ull * kDim * 2ull, 512ull * kHeadDim * 2ull,
-                                              -1, 0, sob_w1, {-1, 5, -1, -1});
+                                              -1, 0, sob_w1, {ttag(TboPatchTag::kXNorm), 5, -1, -1});
                 }
             }
             if (use_s64 && !use_v41f_wqkv) {
@@ -709,8 +1052,10 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t2(sc_.hc_comb, DType::F32, UT, 16),
                 };
                 const uint32_t s_sh[2] = {20u, f32_bits(kHcEps)};
+                const int tt_sh[2] = {ttag(TboPatchTag::kHcComb), ttag(TboPatchTag::kHcComb)};
                 cred_w1 += sob.add_tpc_into(pl, k_.sinkhorn_64lane, t_sh, s_sh, UT / 64u,
-                                            sob.last_sob, sob.last_credits, sob_w1, 24);
+                                            sob.last_sob, sob.last_credits, sob_w1, 24,
+                                            tbo_tag ? std::span<const int>(tt_sh, 2) : std::span<const int>{});
             }
 
             const int sob_w2 = sob.next_sob++;
@@ -728,7 +1073,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t2(sc_.act_f8, DType::U8, kQLora, hm_wqb * UT),
                     t2(sc_.dense_x_scale, DType::F32, 64, UT),
                 };
-                const uint32_t s_qnr[2] = {f32_bits(kNormEps), (pf_wqkv_hilo ? 1u : 0u) | 2u | (pf_wqb_hilo ? 4u : 0u)};
+                const uint32_t s_qnr[2] = {f32_bits(kNormEps), (wqkv_hilo_v ? 1u : 0u) | 2u | (wqb_hilo_v ? 4u : 0u)};
                 const int tt_qn[7] = {-1, 13, -1, 6, -1, -1, -1};
                 cred_w2 += sob.add_tpc_into(pl, k_.rmsnorm_rescale_f8, t_qn, s_qnr, UT, sob_w1, cred_w1, sob_w2, 24, tt_qn);
             } else {
@@ -754,7 +1099,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t2(sc_.act_f8, DType::U8, kHeadDim, hm_wqb * UT),
                     t2(sc_.dense_x_scale, DType::F32, 64, UT),
                 };
-                const uint32_t s_kvnr[2] = {f32_bits(kNormEps), pf_wqkv_hilo ? 1u : 0u};
+                const uint32_t s_kvnr[2] = {f32_bits(kNormEps), wqkv_hilo_v ? 1u : 0u};
                 const int tt_kvn[7] = {-1, 14, -1, 7, -1, -1, -1};
                 cred_w2 += sob.add_tpc_into(pl, k_.rmsnorm_rescale_f8, t_kvn, s_kvnr, UT, -1, 0, sob_w2, 24, tt_kvn);
             } else {
@@ -767,7 +1112,6 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 cred_w2 += sob.add_tpc_into(pl, k_.rmsnorm, t_kvn, s_eps, UT, -1, 0, sob_w2, 24, tt_kvn);
             }
 
-            const bool split_q_proj = sp4_only && (cfg_.world_size == 8) && linear_win;
             const bool ran_qrf8_tpc = use_hbm_fp8_dense_ && !use_fp8_wqa_;
             int sob_wqb_wait = sob_w2;
             uint32_t cred_wqb_wait = cred_w2;
@@ -779,7 +1123,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t3(sc_.act_f8, DType::U8, kQLora, hm_wqb * UT, 1),
                     t3(sc_.dense_x_scale, DType::F32, 64, UT, 1),
                 };
-                const uint32_t cred_qrf8 = sob.add_tpc_into(pl, pf_wqb_hilo ? k_.bf16_to_f8_hilo : k_.bf16_to_f8_dyn, t_qf8, {}, UT,
+                const uint32_t cred_qrf8 = sob.add_tpc_into(pl, wqb_hilo_v ? k_.bf16_to_f8_hilo : k_.bf16_to_f8_dyn, t_qf8, {}, UT,
                                                             sob_w2, cred_w2, sob_qrf8, 24);
                 sob_wqb_wait = sob_qrf8;
                 cred_wqb_wait = cred_qrf8;
@@ -812,55 +1156,26 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     sob.add_tpc(pl, k_.kv_commit, t_qd, s_qd, UT, true, -2, 0, 24);
                 }
                 pl.prepare();
-
-                // 4a-2. pf.q_proj (tags: 0=wqb, 1=cos, 2=sin, 3=f8_wqb_scale)
-                pf.q_proj = std::make_unique<DirectPlan>(rt_);
-                SobTracker sobq;
-                auto& pq = *pf.q_proj;
-                const int sob_q = sobq.next_sob++;
-                uint32_t cred_q = 0u;
-                cred_q += emit_mme_tiled(sobq, pq, *wqb_pick.tmpl, qr_w3_addr, bf16_wqb_addr_[0], sc_.q,
-                                         wqb_pick.slices, wqb_a_slice, wqb_c_slice,
-                                         -1, 0u, sob_q, {-1, 0, -1, -1});
-                if (use_s64 && use_v41f_wqkv) {
-                    DirectTpcTensor t_sh[2] = {
-                        t2(sc_.hc_comb, DType::F32, UT, 16),
-                        t2(sc_.hc_comb, DType::F32, UT, 16),
-                    };
-                    const uint32_t s_sh[2] = {20u, f32_bits(kHcEps)};
-                    cred_q += sobq.add_tpc_into(pq, k_.sinkhorn_64lane, t_sh, s_sh, UT / 64u, -1, 0u, sob_q, 24);
-                }
-                sobq.last_sob = sob_q;
-                sobq.last_credits = cred_q;
-                if (use_hbm_fp8_dense_) {
-                    const uint32_t s_rp1_f8[4] = {s_rp1[0], s_rp1[1], s_rp1[2], pf_wqb_hilo ? 1u : 0u};
-                    DirectTpcTensor t_qrp[6] = {
-                        t3(sc_.q, DType::BF16, kHeadDim, H_loc, hm_wqb * UT),
-                        t2(f8_wqb_scale_addr_[0], DType::F32, kHeadDim, H_loc),
-                        t2(sc_.dense_x_scale, DType::F32, 64, UT),
-                        rope_tensor(cos_win, rope_, 0x3f800000u),
-                        rope_tensor(sin_win, rope_),
-                        t1(sc_.pos_buf, DType::I32, 1),
-                    };
-                    const int tt_qrp[6] = {-1, 3, -1, 1, 2, -1};
-                    sobq.add_tpc(pq, k_.q_rescale_rope, t_qrp, s_rp1_f8, H_loc * UT, true, -2, 0, 24, tt_qrp);
-                } else {
-                    DirectTpcTensor t_qrp[4] = {
-                        t3(sc_.q, DType::BF16, kHeadDim, H_loc, UT),
-                        rope_tensor(cos_win, rope_, 0x3f800000u),
-                        rope_tensor(sin_win, rope_),
-                        t1(sc_.pos_buf, DType::I32, 1),
-                    };
-                    const int tt_rp_q[4] = {-1, 1, 2, -1};
-                    sobq.add_tpc(pq, k_.rope_64, t_qrp, s_rp1, H_loc * UT, true, -2, 0, 24, tt_rp_q);
-                }
-                pq.prepare();
             } else {
                 const int sob_w3 = sob.next_sob++;
                 uint32_t cred_w3 = 0;
                 cred_w3 += emit_mme_tiled(sob, pl, *wqb_pick.tmpl, qr_w3_addr, bf16_wqb_addr_[0], sc_.q,
                                           wqb_pick.slices, wqb_a_slice, wqb_c_slice,
                                           sob_wqb_wait, cred_wqb_wait, sob_w3, {-1, 8, -1, -1});
+                if (fuse_idx_qb) {
+                    if (use_fp8_idxqb_) {
+                        const F8TiledPick iq_pick = pick_f8_tiled(f8_idxqb_, hm_wqb * UT);
+                        cred_w3 += emit_mme_tiled(sob, pl, *iq_pick.tmpl, sc_.act_f8, bf16_idxqb_addr_[2], sc_.iq,
+                                                  iq_pick.slices,
+                                                  uint64_t(iq_pick.slice_rows) * kQLora,
+                                                  uint64_t(iq_pick.slice_rows) * kIdxHeads * kIdxDim * 2ull,
+                                                  -1, 0u, sob_w3, {-1, 16, -1, -1});
+                    } else {
+                        cred_w3 += emit_mme_tiled(sob, pl, tm_idxqb, sc_.qr, bf16_idxqb_addr_[2], sc_.iq,
+                                                  big_m_slices, 512ull * kQLora * 2ull, 512ull * kIdxHeads * kIdxDim * 2ull,
+                                                  -1, 0u, sob_w3, {-1, 16, -1, -1});
+                    }
+                }
                 cred_w3 += sob.add_tpc_into(pl, k_.rope_64, t_kvrp, s_rp1, UT,
                                             ran_qrf8_tpc ? -1 : sob_w2,
                                             ran_qrf8_tpc ? 0u : cred_w2,
@@ -872,15 +1187,17 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         t2(sc_.hc_comb, DType::F32, UT, 16),
                     };
                     const uint32_t s_sh[2] = {20u, f32_bits(kHcEps)};
+                    const int tt_sh[2] = {ttag(TboPatchTag::kHcComb), ttag(TboPatchTag::kHcComb)};
                     cred_w3 += sob.add_tpc_into(pl, k_.sinkhorn_64lane, t_sh, s_sh, UT / 64u,
-                                                -1, 0u, sob_w3, 24);
+                                                -1, 0u, sob_w3, 24,
+                                                tbo_tag ? std::span<const int>(tt_sh, 2) : std::span<const int>{});
                 }
 
                 sob.last_sob = sob_w3;
                 sob.last_credits = cred_w3;
                 const bool need_qkv_commit = !linear_win || (qm_win != 0u);
                 if (use_hbm_fp8_dense_) {
-                    const uint32_t s_rp1_f8[4] = {s_rp1[0], s_rp1[1], s_rp1[2], pf_wqb_hilo ? 1u : 0u};
+                    const uint32_t s_rp1_f8[4] = {s_rp1[0], s_rp1[1], s_rp1[2], wqb_hilo_v ? 1u : 0u};
                     DirectTpcTensor t_qrp[6] = {
                         t3(sc_.q, DType::BF16, kHeadDim, H_loc, hm_wqb * UT),
                         t2(f8_wqb_scale_addr_[0], DType::F32, kHeadDim, H_loc),
@@ -936,6 +1253,39 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 }
                 pl.prepare();
             }
+            return plp;
+        };
+        pf.qkv = build_qkv_plan(false, pf_wqkv_hilo, pf_wqb_hilo);
+        if (split_q_proj) {
+            pf.q_proj = build_q_proj_plan(false, pf_wqb_hilo);
+            if (can_fuse_idx_qb) pf.q_proj_idx = build_q_proj_plan(true, pf_wqb_hilo);
+        } else if (can_fuse_idx_qb) {
+            pf.qkv_idx = build_qkv_plan(true, pf_wqkv_hilo, pf_wqb_hilo);
+        }
+        if ((pf_var_bits & (kDenseHiloBitWqkv | kDenseHiloBitWqb)) != 0u) {
+            bool need_qkv_k[4] = {false, false, false, false};
+            bool need_wqb_k[2] = {false, false};
+            for (int l = 0; l < 40; ++l) {
+                const int wqkv_b = (layer_hilo_mask_[size_t(l)] & kDenseHiloBitWqkv) ? 1 : 0;
+                const int wqb_b  = (layer_hilo_mask_[size_t(l)] & kDenseHiloBitWqb)  ? 1 : 0;
+                need_qkv_k[(wqkv_b << 1) | wqb_b] = true;
+                need_wqb_k[wqb_b] = true;
+            }
+            const int base_qkv_k = (pf_wqkv_hilo ? 2 : 0) | (pf_wqb_hilo ? 1 : 0);
+            for (int k = 0; k < 4; ++k) {
+                if (!need_qkv_k[k] || k == base_qkv_k) continue;
+                pf.qkv_var[k] = build_qkv_plan(false, (k & 2) != 0, (k & 1) != 0);
+                if (!split_q_proj && can_fuse_idx_qb) {
+                    pf.qkv_idx_var[k] = build_qkv_plan(true, (k & 2) != 0, (k & 1) != 0);
+                }
+            }
+            if (split_q_proj) {
+                for (int w = 0; w < 2; ++w) {
+                    if (!need_wqb_k[w] || (w != 0) == pf_wqb_hilo) continue;
+                    pf.q_proj_var[w] = build_q_proj_plan(false, w != 0);
+                    if (can_fuse_idx_qb) pf.q_proj_idx_var[w] = build_q_proj_plan(true, w != 0);
+                }
+            }
         }
         // 4b. qkv_kv_only (L20 prefix-only fast path: skips hcmix, sinkhorn, wqa, q_norm, bf16_to_f8, wqb, q_rope!)
         //     tags: 0=attn_norm, 1=wkv, 2=kv_norm, 3=win_kv (non-linear_win only), 4=f8_wkv_scale (when use_fp8_wkv_)
@@ -943,14 +1293,15 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
             pf.qkv_kv_only = std::make_unique<DirectPlan>(rt_);
             SobTracker sob;
             auto& pl = *pf.qkv_kv_only;
-            const uint32_t hm_kv = pf_wqkv_hilo ? 2u : 1u;
+            const bool l20_wqkv_hilo = per_layer_dense_active ? layer_dense_hilo(20, kDenseHiloBitWqkv, pf_wqkv_hilo) : pf_wqkv_hilo;
+            const uint32_t hm_kv = l20_wqkv_hilo ? 2u : 1u;
             DirectTpcTensor t_fn[4] = {
                 t3(sc_.h, DType::BF16, kDim, 4, UT),
                 t2(sc_.pre_mix_a, DType::F32, 4, UT),
                 t1(shared_w_->addr("l20.attn_norm"), DType::BF16, kDim),
                 t2(sc_.x_norm, DType::BF16, kDim, UT),
             };
-            const int tt_fn[4] = {-1, -1, 0, -1};
+            const int tt_fn[4] = {ttag(TboPatchTag::kH), ttag(TboPatchTag::kPreMixA), 0, ttag(TboPatchTag::kXNorm)};
             sob.add_tpc(pl, k_.final_norm, t_fn, s_eps, UT, false, -2, 0, 24, tt_fn);
             if (use_fp8_wkv_) {
                 DirectTpcTensor t_xf[3] = {
@@ -958,7 +1309,9 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t2(sc_.x_ffn_f8, DType::U8, kDim, hm_kv * UT),
                     t2(sc_.dense_x_scale_b, DType::F32, 64, UT),
                 };
-                sob.add_tpc(pl, pf_wqkv_hilo ? k_.bf16_to_f8_hilo : k_.bf16_to_f8_dyn, t_xf, {}, UT);
+                const int tt_xf[3] = {ttag(TboPatchTag::kXNorm), ttag(TboPatchTag::kXFfnF8), -1};
+                sob.add_tpc(pl, l20_wqkv_hilo ? k_.bf16_to_f8_hilo : k_.bf16_to_f8_dyn, t_xf, {}, UT,
+                            false, -2, 0, 24, tbo_tag ? std::span<const int>(tt_xf, 3) : std::span<const int>{});
                 const F8TiledPick wkv_pick = pick_f8_tiled(f8_wkv_, hm_kv * UT);
                 if (wkv_pick.slices > 1u) {
                     const int s_wk = sob.next_sob++;
@@ -966,12 +1319,13 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                                                          wkv_pick.slices,
                                                          uint64_t(wkv_pick.slice_rows) * kDim,
                                                          uint64_t(wkv_pick.slice_rows) * kHeadDim * 2ull,
-                                                         sob.last_sob, sob.last_credits, s_wk, {-1, 1, -1, -1});
+                                                         sob.last_sob, sob.last_credits, s_wk,
+                                                         {ttag(TboPatchTag::kXFfnF8), 1, -1, -1});
                     sob.last_sob = s_wk;
                     sob.last_credits = c_wk;
                 } else {
                     sob.add_mme(pl, *wkv_pick.tmpl, sc_.x_ffn_f8, bf16_wkv_addr_[20], sc_.kv_cur,
-                                false, -2, 0, {-1, 1, -1, -1});
+                                false, -2, 0, {ttag(TboPatchTag::kXFfnF8), 1, -1, -1});
                 }
                 DirectTpcTensor t_kvn[7] = {
                     t2(sc_.kv_cur, DType::BF16, kHeadDim, hm_kv * UT),
@@ -982,19 +1336,25 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t2(sc_.kv_cur, DType::BF16, kHeadDim, UT),
                     t2(sc_.dense_x_scale_b, DType::F32, 64, UT),
                 };
-                const uint32_t s_kvn[2] = {f32_bits(kNormEps), pf_wqkv_hilo ? 1u : 0u};
+                const uint32_t s_kvn[2] = {f32_bits(kNormEps), l20_wqkv_hilo ? 1u : 0u};
                 const int tt_kvn[7] = {-1, 4, -1, 2, -1, -1, -1};
                 sob.add_tpc(pl, k_.rmsnorm_rescale_f8, t_kvn, s_kvn, UT, false, -2, 0, 24, tt_kvn);
             } else {
+                // Phase 4A W4.8 (E8-a): YOCO reads the merged wkv sub-block with ldb = 1792 (bf16_wkv_addr_[20]).
+                const MmeTemplate& tm_wkv_eff = use_bf16_wqkv_
+                    ? (is_big ? mme_p_wkv_s1792_512_ : (is256 ? mme_p_wkv_s1792_256_ : mme_p_wkv_s1792_128_))
+                    : tm_wkv;
                 if (big_m_slices > 1u) {
                     const int s_wk = sob.next_sob++;
-                    const uint32_t c_wk = emit_mme_tiled(sob, pl, tm_wkv, sc_.x_norm, bf16_wkv_addr_[20], sc_.kv_cur,
+                    const uint32_t c_wk = emit_mme_tiled(sob, pl, tm_wkv_eff, sc_.x_norm, bf16_wkv_addr_[20], sc_.kv_cur,
                                                          big_m_slices, 512ull * kDim * 2ull, 512ull * kHeadDim * 2ull,
-                                                         sob.last_sob, sob.last_credits, s_wk, {-1, 1, -1, -1});
+                                                         sob.last_sob, sob.last_credits, s_wk,
+                                                         {ttag(TboPatchTag::kXNorm), 1, -1, -1});
                     sob.last_sob = s_wk;
                     sob.last_credits = c_wk;
                 } else {
-                    sob.add_mme(pl, tm_wkv, sc_.x_norm, bf16_wkv_addr_[20], sc_.kv_cur, false, -2, 0, {-1, 1, -1, -1});
+                    sob.add_mme(pl, tm_wkv_eff, sc_.x_norm, bf16_wkv_addr_[20], sc_.kv_cur, false, -2, 0,
+                                {ttag(TboPatchTag::kXNorm), 1, -1, -1});
                 }
                 DirectTpcTensor t_kvn[3] = {
                     t2(sc_.kv_cur, DType::BF16, kHeadDim, UT),
@@ -1079,27 +1439,42 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
         {
             SobTracker sob;
             auto& pl = *pf.comp_r2;
+            if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
             const uint32_t max_cmp = uint32_t(kv_.max_cmp_r2);
             const int s_cp_mme = sob.next_sob++;
             uint32_t cred_cp = 0;
-            cred_cp += emit_mme_tiled(sob, pl, tm_comp, sc_.x_norm, shared_w_->addr("l2.comp.wkv"), sc_.ckv_f32,
-                                      comp_slices, 512ull * kDim * 2ull, 512ull * kHeadDim * 4ull,
-                                      -1, 0u, s_cp_mme, {-1, 0, -1, -1});
-            cred_cp += emit_mme_tiled(sob, pl, tm_comp, sc_.x_norm, shared_w_->addr("l2.comp.wgate"), sc_.csc_f32,
-                                      comp_slices, 512ull * kDim * 2ull, 512ull * kHeadDim * 4ull,
-                                      -1, 0u, s_cp_mme, {-1, 1, -1, -1});
+            if (use_comp_pair_) {
+                const MmeTemplate& tm_cp_pair =
+                    is2048 ? mme_p_comp_pair_2048_
+                           : (is1024 ? mme_p_comp_pair_1024_
+                                     : (is_big ? mme_p_comp_pair_512_
+                                               : (is256 ? mme_p_comp_pair_256_ : mme_p_comp_pair_128_)));
+                cred_cp += sob.add_mme_into(pl, tm_cp_pair, sc_.x_norm, shared_w_->addr("l2.comp.wkv"),
+                                            sc_.ckv_f32, -1, 0u, s_cp_mme, {ttag(TboPatchTag::kXNorm), 0, -1, -1});
+            } else {
+                cred_cp += emit_mme_tiled(sob, pl, tm_comp, sc_.x_norm, shared_w_->addr("l2.comp.wkv"), sc_.ckv_f32,
+                                          comp_slices, 512ull * kDim * 2ull, 512ull * kHeadDim * 4ull,
+                                          -1, 0u, s_cp_mme, {ttag(TboPatchTag::kXNorm), 0, -1, -1});
+                cred_cp += emit_mme_tiled(sob, pl, tm_comp, sc_.x_norm, shared_w_->addr("l2.comp.wgate"), sc_.csc_f32,
+                                          comp_slices, 512ull * kDim * 2ull, 512ull * kHeadDim * 4ull,
+                                          -1, 0u, s_cp_mme, {ttag(TboPatchTag::kXNorm), 1, -1, -1});
+            }
             sob.last_sob = s_cp_mme;
             sob.last_credits = cred_cp;
 
             DirectTpcTensor t_cp[7] = {
                 t2(sc_.ckv_f32, DType::F32, kHeadDim, UT),
-                t2(sc_.csc_f32, DType::F32, kHeadDim, UT),
+                t2(use_comp_pair_ ? (sc_.ckv_f32 + uint64_t(kHeadDim) * 4ull) : sc_.csc_f32, DType::F32, kHeadDim, UT),
                 t2(kv_.comp_kv_addr(0, 0), DType::F32, kHeadDim, 2),
                 t2(kv_.comp_sc_addr(0, 0), DType::F32, kHeadDim, 2),
                 t1(shared_w_->addr("l2.comp.norm"), DType::BF16, kHeadDim),
                 t1(sc_.pos_buf, DType::I32, 1),
                 t2(sc_.latent, DType::BF16, kHeadDim, r2_lat),
             };
+            if (use_comp_pair_) {
+                t_cp[0].strides[1] = 2u * uint32_t(kHeadDim);
+                t_cp[1].strides[1] = 2u * uint32_t(kHeadDim);
+            }
             const uint32_t s_cp[3] = {f32_bits(kNormEps), 1u, kSlotFoldLegacy};
             const int tt_cp[7] = {-1, -1, 2, 3, 4, -1, -1};
             sob.add_tpc(pl, k_.compressor, t_cp, s_cp, r2_lat, false, -2, 0, 24, tt_cp);
@@ -1185,16 +1560,18 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
         {
             SobTracker sob;
             auto& pl = *pf.comp_r1;
+            if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
             const uint32_t max_cmp = uint32_t(kv_.max_cmp_r1);
             if (comp_bf_slices > 1u) {
                 const int s_c1 = sob.next_sob++;
                 const uint32_t c_c1 = emit_mme_tiled(sob, pl, tm_comp_bf, sc_.x_norm, shared_w_->addr("l20.comp.wkv"), sc_.latent,
                                                      comp_bf_slices, 512ull * kDim * 2ull, 512ull * kHeadDim * 2ull,
-                                                     -1, 0u, s_c1);
+                                                     -1, 0u, s_c1, {ttag(TboPatchTag::kXNorm), -1, -1, -1});
                 sob.last_sob = s_c1;
                 sob.last_credits = c_c1;
             } else {
-                sob.add_mme(pl, tm_comp_bf, sc_.x_norm, shared_w_->addr("l20.comp.wkv"), sc_.latent);
+                sob.add_mme(pl, tm_comp_bf, sc_.x_norm, shared_w_->addr("l20.comp.wkv"), sc_.latent,
+                            false, -2, 0, {ttag(TboPatchTag::kXNorm), -1, -1, -1});
             }
 
             DirectTpcTensor t_cn[3] = {
@@ -1289,12 +1666,12 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
         log_pf_cp("4-6_qkv_comp");
 
         // 7. idx_score_r2 & idx_score_r1 (tags: 0=idx_qb, 1=idx_wproj, 2=idx_k, [3=f8_idxqb_scale]; srf tag 0=cand_mode)
-        auto build_idx_score = [&](int ratio) -> std::unique_ptr<DirectPlan> {
+        auto build_idx_score = [&](int ratio, bool wqb_hilo_v) -> std::unique_ptr<DirectPlan> {
             auto plp = std::make_unique<DirectPlan>(rt_);
             auto& pl = *plp;
             SobTracker sob;
             const uint32_t max_cmp = uint32_t((ratio == 2) ? kv_.max_cmp_r2 : kv_.max_cmp_r1);
-            const uint32_t hm_i = pf_wqb_hilo ? 2u : 1u;
+            const uint32_t hm_i = wqb_hilo_v ? 2u : 1u;
 
             const int sob_iq = sob.next_sob++;
             uint32_t cred_iq = 0;
@@ -1316,7 +1693,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 t2(sc_.iw, DType::F32, kIdxHeads, UT),
             };
             const uint32_t s_iwp[1] = {f32_bits(kIdxWeightScale)};
-            const int tt_iwp[3] = {-1, 1, -1};
+            const int tt_iwp[3] = {ttag(TboPatchTag::kXNorm), 1, -1};
             cred_iq += sob.add_tpc_into(pl, k_.bf16_gemm4, t_iwp, s_iwp, uint32_t(kIdxHeads) * tb4,
                                         -1, 0, sob_iq, 24, tt_iwp);
             sob.last_sob = sob_iq;
@@ -1331,7 +1708,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     rope_tensor(sin_cmp, rope_),
                     t1(sc_.pos_buf, DType::I32, 1),
                 };
-                const uint32_t s_iqrp[4] = {0u, 1u, 0u, pf_wqb_hilo ? 1u : 0u};
+                const uint32_t s_iqrp[4] = {0u, 1u, 0u, wqb_hilo_v ? 1u : 0u};
                 const int tt_iqrp[6] = {-1, 3, -1, -1, -1, -1};
                 sob.add_tpc(pl, k_.iq_rescale_rope, t_iqrp, s_iqrp, uint32_t(kIdxHeads) * UT, false, -2, 0, 24, tt_iqrp);
             } else {
@@ -1417,38 +1794,86 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 t2(sc_.stream_topk_val, DType::F32, kIdxTopK, UT),
                 t2(sc_.stream_cand_val, DType::F32, 2048u, UT),
             };
-            sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_0, UT, false, -2, 0, 24, {}, st_p1);
-            sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_1, UT, true, -2, 0, 24, {}, st_p1);
+            const int tt_p2[10] = {-1, -1, -1, -1, -1, -1, -1, ttag(TboPatchTag::kCIdxs), -1, -1};
+            sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_0, UT, false, -2, 0, 24,
+                        tbo_tag ? std::span<const int>(tt_p2, 10) : std::span<const int>{}, st_p1);
+            sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_1, UT, true, -2, 0, 24,
+                        tbo_tag ? std::span<const int>(tt_p2, 10) : std::span<const int>{}, st_p1);
             pl.prepare();
             return plp;
         };
-        const bool need_tpc_idx = !sp4_only ||
-                                  (chunk_T <= 1024 && (kv_.compact_idx && !kv_.index_mirror));
+        const uint32_t idx_sub_T = is2048 ? 1024u : UT;
+        const int n_idx_halves = is2048 ? 2 : 1;
+        const bool have_idx_4k =
+            (use_pf_idx_fp8_ &&
+             ((is_big && mme_p_idx_dot_f8_152_t32_4096_.signal_count > 0) ||
+              (is256 && mme_p_idx_dot_f8_152_t16_4096_.signal_count > 0) ||
+              (!is_big && !is256 && mme_p_idx_dot_f8_152_t8_4096_.signal_count > 0))) ||
+            (!use_pf_idx_fp8_ && is_big &&
+             ((use_pf_idx_bf16_out_ && mme_p_idx_dot_bf16_t16_4096_.signal_count > 0) ||
+              mme_p_idx_dot_t32_4096_.signal_count > 0 ||
+              mme_p_idx_dot_t16_4096_.signal_count > 0)) ||
+            (!use_pf_idx_fp8_ && (is256 || is128) &&
+             ((use_pf_idx_bf16_out_ && mme_p_idx_dot_bf16_t16_4096_.signal_count > 0) ||
+              mme_p_idx_dot_t16_4096_.signal_count > 0));
+        const bool have_idx_8k =
+            (use_pf_idx_fp8_ &&
+             ((is_big && mme_p_idx_dot_f8_152_t32_8192_.signal_count > 0) ||
+              (is256 && mme_p_idx_dot_f8_152_t16_8192_.signal_count > 0))) ||
+            (!use_pf_idx_fp8_ && is_big && use_pf_idx_bf16_out_ && mme_p_idx_dot_bf16_t16_8192_.signal_count > 0) ||
+            (!use_pf_idx_fp8_ && is_big && idx_sub_T <= 512u && mme_p_idx_dot_t16_8192_.signal_count > 0) ||
+            (!use_pf_idx_fp8_ && (is256 || is128) && use_pf_idx_bf16_out_ && mme_p_idx_dot_bf16_t16_8192_.signal_count > 0) ||
+            (!use_pf_idx_fp8_ && (is256 || is128) && mme_p_idx_dot_t16_8192_.signal_count > 0);
+        const PfIdxPoolPolicyDecision idx_pool_pol = resolve_pf_idx_pool_policy({
+            chunk_T,
+            pf_macro_T_,
+            sp4_only,
+            /*use_tiled_mme_idx=*/(!kv_.compact_idx || kv_.index_mirror),
+            use_pf_cand_l24_,
+            have_idx_4k,
+            have_idx_8k,
+            use_pf_stream_idx_,
+            kv_.max_cmp_r2,
+            kv_.max_cmp_r1,
+            isc_stride});
+        const bool need_tpc_idx = idx_pool_pol.need_tpc_idx;
+        for (int k = 0; k < 2; ++k) {
+            pf.idx_score_r2_var[k].reset();
+            pf.idx_score_r1_var[k].reset();
+        }
         if (need_tpc_idx) {
-            pf.idx_score_r2 = build_idx_score(2);
-            pf.idx_score_r1 = build_idx_score(1);
+            pf.idx_score_r2 = build_idx_score(2, pf_wqb_hilo);
+            pf.idx_score_r1 = build_idx_score(1, pf_wqb_hilo);
+            if (per_layer_dense_active && use_fp8_idxqb_ && ((dense_hilo_var_bits_ & kDenseHiloBitWqb) != 0)) {
+                const int alt_k = pf_wqb_hilo ? 0 : 1;
+                pf.idx_score_r2_var[alt_k] = build_idx_score(2, alt_k != 0);
+                pf.idx_score_r1_var[alt_k] = build_idx_score(1, alt_k != 0);
+            }
         }
 
         // 7b. Direct MME Indexer plans for chunked Prefill (T=128, 256, or 512!)
-        // idx_prep: idx_qb + iw + rope_idx + kv_commit(iq); tags: addr 0=idx_qb, addr 1=idx_wproj, [addr 2=f8_idxqb_scale]
-        pf.idx_prep = std::make_unique<DirectPlan>(rt_);
-        {
-            auto& pl = *pf.idx_prep;
+        // idx_prep / idx_prep_nomme: idx_qb + iw + rope_idx + kv_commit(iq); tags: 0=idx_qb, 1=idx_wproj, [2=f8_idxqb_scale]
+        auto build_idx_prep = [&](bool skip_idx_qb, bool wqb_hilo_v) -> std::unique_ptr<DirectPlan> {
+            auto plp = std::make_unique<DirectPlan>(rt_);
+            auto& pl = *plp;
+            if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
             SobTracker sob;
-            const uint32_t hm_i = pf_wqb_hilo ? 2u : 1u;
+            const uint32_t hm_i = wqb_hilo_v ? 2u : 1u;
             const int sob_iq = sob.next_sob++;
             uint32_t cred_iq = 0;
-            if (use_fp8_idxqb_) {
-                const F8TiledPick iq_pick = pick_f8_tiled(f8_idxqb_, hm_i * UT);
-                cred_iq += emit_mme_tiled(sob, pl, *iq_pick.tmpl, sc_.act_f8, bf16_idxqb_addr_[2], sc_.iq,
-                                          iq_pick.slices,
-                                          uint64_t(iq_pick.slice_rows) * kQLora,
-                                          uint64_t(iq_pick.slice_rows) * kIdxHeads * kIdxDim * 2ull,
-                                          -1, 0u, sob_iq, {-1, 0, -1, -1});
-            } else {
-                cred_iq += emit_mme_tiled(sob, pl, tm_idxqb, sc_.qr, bf16_idxqb_addr_[2], sc_.iq,
-                                          big_m_slices, 512ull * kQLora * 2ull, 512ull * kIdxHeads * kIdxDim * 2ull,
-                                          -1, 0, sob_iq, {-1, 0, -1, -1});
+            if (!skip_idx_qb) {
+                if (use_fp8_idxqb_) {
+                    const F8TiledPick iq_pick = pick_f8_tiled(f8_idxqb_, hm_i * UT);
+                    cred_iq += emit_mme_tiled(sob, pl, *iq_pick.tmpl, sc_.act_f8, bf16_idxqb_addr_[2], sc_.iq,
+                                              iq_pick.slices,
+                                              uint64_t(iq_pick.slice_rows) * kQLora,
+                                              uint64_t(iq_pick.slice_rows) * kIdxHeads * kIdxDim * 2ull,
+                                              -1, 0u, sob_iq, {-1, 0, -1, -1});
+                } else {
+                    cred_iq += emit_mme_tiled(sob, pl, tm_idxqb, sc_.qr, bf16_idxqb_addr_[2], sc_.iq,
+                                              big_m_slices, 512ull * kQLora * 2ull, 512ull * kIdxHeads * kIdxDim * 2ull,
+                                              -1, 0, sob_iq, {-1, 0, -1, -1});
+                }
             }
             DirectTpcTensor t_iwp[3] = {
                 t2(sc_.x_norm, DType::BF16, kDim, UT),
@@ -1456,7 +1881,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 t2(sc_.iw, DType::F32, kIdxHeads, UT),
             };
             const uint32_t s_iwp[1] = {f32_bits(kIdxWeightScale)};
-            const int tt_iwp[3] = {-1, 1, -1};
+            const int tt_iwp[3] = {ttag(TboPatchTag::kXNorm), 1, -1};
             cred_iq += sob.add_tpc_into(pl, k_.bf16_gemm4, t_iwp, s_iwp, uint32_t(kIdxHeads) * tb4,
                                         -1, 0, sob_iq, 24, tt_iwp);
             sob.last_sob = sob_iq;
@@ -1471,7 +1896,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     rope_tensor(sin_cmp, rope_),
                     t1(sc_.pos_buf, DType::I32, 1),
                 };
-                const uint32_t s_iqrp[4] = {0u, 1u, 0u, pf_wqb_hilo ? 1u : 0u};
+                const uint32_t s_iqrp[4] = {0u, 1u, 0u, wqb_hilo_v ? 1u : 0u};
                 const int tt_iqrp[6] = {-1, 2, -1, -1, -1, -1};
                 sob.add_tpc(pl, k_.iq_rescale_rope, t_iqrp, s_iqrp, uint32_t(kIdxHeads) * UT,
                             /*is_final=*/(qm_idx == 0 && !use_pf_idx_fp8_), -2, 0, 24, tt_iqrp);
@@ -1496,21 +1921,34 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                             /*is_final=*/!use_pf_idx_fp8_);
             }
             if (use_pf_idx_fp8_) {
+                const auto iq_out = dsv41_iq_to_f8_out_dims(uint32_t(kIdxDim), uint32_t(kIdxHeads));
+                validate_iq_to_f8_out_shape(iq_out.dim0, iq_out.dim1, uint32_t(kIdxDim), uint32_t(kIdxHeads));
                 DirectTpcTensor t_q8[4] = {
                     t3(sc_.iq, DType::BF16, kIdxDim, kIdxHeads, UT),
                     t2(sc_.iw, DType::F32, kIdxHeads, UT),
-                    t3(sc_.iq_f8, DType::U8, 256u, uint32_t(kIdxHeads / 2), UT),
+                    t3(sc_.iq_f8, DType::U8, iq_out.dim0, iq_out.dim1, UT),
                     t2(sc_.iw_eff, DType::F32, kIdxHeads, UT),
                 };
                 sob.add_tpc(pl, k_.iq_to_f8, t_q8, {}, UT, /*is_final=*/true);
             }
             pl.prepare();
+            return plp;
+        };
+        pf.idx_prep = build_idx_prep(false, pf_wqb_hilo);
+        pf.idx_prep_nomme = build_idx_prep(true, pf_wqb_hilo);
+        for (int k = 0; k < 2; ++k) {
+            pf.idx_prep_var[k].reset();
+            pf.idx_prep_nomme_var[k].reset();
+        }
+        if (per_layer_dense_active && use_fp8_idxqb_ && ((dense_hilo_var_bits_ & kDenseHiloBitWqb) != 0)) {
+            for (int k = 0; k < 2; ++k) {
+                pf.idx_prep_var[k] = build_idx_prep(false, k != 0);
+                pf.idx_prep_nomme_var[k] = build_idx_prep(true, k != 0);
+            }
         }
         // idx_mme_tile builder: 16 or 32 waves x TW tokens double-buffered in 2-32 MiB SRAM via 3-SOB Parity FIFO!
         // For is2048, splits UT=2048 into 2 halves of 1024 tokens (reusing idx_scores[0..1023] & staying <= 880 monitors!).
         // Tags: addr 0=ik_tile_addr, srf 0=k_base, srf 1=ratio
-        const uint32_t idx_sub_T = is2048 ? 1024u : UT;
-        const int n_idx_halves = is2048 ? 2 : 1;
         auto build_pf_idx_mme = [&](const MmeTemplate& tmpl, uint32_t tile_n, bool split_2x = false,
                                     int half_idx = 0, bool bf16_out = false, uint32_t tw_override = 0u,
                                     bool f8_mode = false, bool half_patchable = false) -> std::shared_ptr<DirectPlan> {
@@ -1525,7 +1963,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
             const uint64_t iw_base = (f8_mode ? sc_.iw_eff : sc_.iw) + uint64_t(half_off) * kIdxHeads * 4ull;
             const uint64_t pos_base = sc_.pos_buf + uint64_t(half_off) * 4ull;
             const uint64_t ccnt_base = sc_.cand_cnt + uint64_t(half_off) * 64ull * 4ull;
-            const uint64_t elem_b = bf16_out ? 2ull : 4ull;
+            const uint64_t elem_b = f8_mode ? 1ull : (bf16_out ? 2ull : 4ull);
             const uint64_t wave_out_bytes = uint64_t(TW) * kIdxHeads * tile_n * elem_b;
             const uint64_t s_d0 = align256(rt_.sram_base());
             const uint64_t s_d1 = align256(s_d0 + wave_out_bytes);
@@ -1541,10 +1979,10 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                                              : (kv_.index_mirror ? kv_.idx_mirror(3)
                                                                  : (kv_.paged_idx ? kv_.idx_pool.pool_base_addr()
                                                                                   : kv_.idx_addr(3, 0)));
-            const DType dot_dt = bf16_out ? DType::BF16 : DType::F32;
-            const uint64_t red_kern = f8_mode ? k_.indexer_mme_reduce_f8_bf16
+            const DType dot_dt = f8_mode ? DType::U8 : (bf16_out ? DType::BF16 : DType::F32);
+            const uint64_t red_kern = f8_mode ? k_.indexer_mme_reduce_f8_152_sqz
                                               : (bf16_out ? k_.indexer_mme_reduce_bf16 : k_.indexer_mme_reduce);
-            const uint32_t red_grid = f8_mode ? ((tile_n >> 7) * TW)
+            const uint32_t red_grid = f8_mode ? (((tile_n == 8192u || tile_n == 4096u) ? 3u : (tile_n >> 7)) * TW)
                                               : (bf16_out ? (((tile_n == 8192u || tile_n == 4096u) ? 3u : (tile_n >> 7)) * TW)
                                                           : ((tile_n >> 6) * TW));
             auto emit_idx_mme_wave = [&](uint32_t w) {
@@ -1567,17 +2005,20 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 const int sig = (w + 2u < NW) ? sob_r[b] : -1;
                 uint32_t cr = 0u;
                 if (f8_mode) {
-                    DirectTpcTensor tr[6] = {
+                    // W7.5-PF: FP8_152 (E5M2, bias_a/b=11, bias_out=15, HW relu=true) + 24-chunk Dual-SQZ filter.
+                    DirectTpcTensor tr[8] = {
                         t3(s_d[b], dot_dt, tile_n, kIdxHeads, TW),
                         t2(iw_base, DType::F32, kIdxHeads, idx_sub_T),
                         t1(pos_base, DType::I32, 1u),
                         t2(ccnt_base, DType::I32, 64u, idx_sub_T),
                         t2(sc_.idx_scores, DType::F32, isc_stride, idx_sub_T),
+                        t2(sc_.topk_tmp_val, DType::F32, 12288u, idx_sub_T),
+                        t2(sc_.cand_bmax, DType::F32, bmax_stride, idx_sub_T),
                         t1(sc_.ik_kscale, DType::F32, 65536u),
                     };
-                    const int tt6[6] = {-1, 2, 3, 4, -1, -1};
+                    const int tt8[8] = {-1, 2, 3, 4, -1, -1, -1, -1};
                     cr = sob.add_tpc_into(pl, red_kern, tr, sr, red_grid, sob_m[b], acc_m[b], sig, 24,
-                                          half_patchable ? std::span<const int>(tt6) : std::span<const int>{}, st, f_buf);
+                                          half_patchable ? std::span<const int>(tt8) : std::span<const int>{}, st, f_buf);
                 } else if (bf16_out) {
                     DirectTpcTensor tr[7] = {
                         t3(s_d[b], dot_dt, tile_n, kIdxHeads, TW),
@@ -1614,17 +2055,11 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
             pl.prepare();
             return plp;
         };
-        // Reclaim code_pool when 8192-key tiles exist:
+        // Reclaim code_pool when 8192-key tiles exist (Lane A25 SSOT: idx_pool_pol):
         // - sp4_only big buckets (pf2048_/pf1024_): drop unused idx_mme_1024/2048
         // - all 8K-capable buckets (pf256/pf1024/pf2048): keep only needed 4K remainder slots ([0,2] for pf2048, [0] otherwise)
-        //   and 2 8K ping-pong slots per half ([0..3] for pf2048's 2 halves, [0..1] for pf1024/pf256), plus drop dead idx_mme_2048[1].
-        const bool have_idx_8k =
-            (use_pf_idx_fp8_ && (is_big || is256)) ||
-            (is_big && use_pf_idx_bf16_out_ && mme_p_idx_dot_bf16_t16_8192_.signal_count > 0) ||
-            (is_big && idx_sub_T <= 512u && mme_p_idx_dot_t16_8192_.signal_count > 0) ||
-            ((is256 || is128) && use_pf_idx_bf16_out_ && mme_p_idx_dot_bf16_t16_8192_.signal_count > 0) ||
-            ((is256 || is128) && mme_p_idx_dot_t16_8192_.signal_count > 0);
-        const bool trim_idx_pool = sp4_only && is_big && have_idx_8k;
+        //   and 2 8K ping-pong slots per active half ([0..3] when pf2048_ eligible, [0..1] on 8c pf1024_/pf512_/pf256_).
+        const bool trim_idx_pool = idx_pool_pol.trim_idx_pool;
         SharedPfIdxPlans* shared_idx = (idx_sub_T == 1024u) ? &shared_idx1024_
                                                             : ((idx_sub_T == 256u) ? &shared_idx256_ : nullptr);
         const bool reuse_shared_idx = shared_idx && shared_idx->built &&
@@ -1655,11 +2090,12 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     if (!sp4_only && !have_idx_8k) pf.idx_mme_2048[1] = build_pf_idx_mme(tm_idxdot2k, 2048u);
                 }
             }
-            // Phase 1B.3a: Share idx_mme_8192 & idx_mme_4096 across BOTH halves of pf2048_ AND across pf2048_/pf1024_
-            // via DirectPlan::patch_addr_delta! Reclaims ~2.3-3.3 MiB code_pool AND multiplies n_slots per half (2 -> 4..8)!
-            const bool share_idx_halves = (idx_sub_T == 1024u) && have_idx_8k;
+            // Phase 1B.3a + Lane A25: Share idx_mme_8192 & idx_mme_4096 across BOTH halves of pf2048_
+            // when pf2048_ is eligible (pf_macro_T_ >= 2048 || is2048); on 8c default (pf_macro_T_ == 1024,
+            // no pf2048_), keep single-half 2-slot ping-pong (reclaims ~2.5 MiB code_pool, 0-ULP identical).
+            const bool share_idx_halves = idx_pool_pol.share_idx_halves;
             pf.idx_half_shared = share_idx_halves;
-            const int n8k_slots = share_idx_halves ? 4 : (is2048 ? 4 : 2);
+            const int n8k_slots = idx_pool_pol.n8k_slots;
             auto want_4k_slot = [&](int ti) -> bool {
                 if (!have_idx_8k) return true;
                 if (share_idx_halves) return ti == 0;
@@ -1671,21 +2107,21 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
             if (use_pf_idx_fp8_) {
                 if (is_big) {
                     for (int ti = 0; ti < 4; ++ti) if (want_4k_slot(ti))
-                        pf.idx_mme_4096[ti] = build_pf_idx_mme(mme_p_idx_dot_f8_bf16_t32_4096_, 4096u, /*split_2x=*/false,
+                        pf.idx_mme_4096[ti] = build_pf_idx_mme(mme_p_idx_dot_f8_152_t32_4096_, 4096u, /*split_2x=*/false,
                                                                (is2048 && !share_idx_halves) ? (ti >> 1) : 0, /*bf16_out=*/true, 32u, /*f8_mode=*/true, share_idx_halves);
                     for (int ti = 0; ti < n8k_slots; ++ti) if (want_8k_slot(ti))
-                        pf.idx_mme_8192[ti] = build_pf_idx_mme(mme_p_idx_dot_f8_bf16_t32_8192_, 8192u, /*split_2x=*/false,
+                        pf.idx_mme_8192[ti] = build_pf_idx_mme(mme_p_idx_dot_f8_152_t32_8192_, 8192u, /*split_2x=*/false,
                                                                (is2048 && !share_idx_halves) ? (ti >> 1) : 0, /*bf16_out=*/true, 32u, /*f8_mode=*/true, share_idx_halves);
                 } else if (is256) {
                     for (int ti = 0; ti < 4; ++ti) if (want_4k_slot(ti))
-                        pf.idx_mme_4096[ti] = build_pf_idx_mme(mme_p_idx_dot_f8_bf16_t16_4096_, 4096u, /*split_2x=*/false,
+                        pf.idx_mme_4096[ti] = build_pf_idx_mme(mme_p_idx_dot_f8_152_t16_4096_, 4096u, /*split_2x=*/false,
                                                                0, /*bf16_out=*/true, 16u, /*f8_mode=*/true);
                     for (int ti = 0; ti < n8k_slots; ++ti) if (want_8k_slot(ti))
-                        pf.idx_mme_8192[ti] = build_pf_idx_mme(mme_p_idx_dot_f8_bf16_t16_8192_, 8192u, /*split_2x=*/false,
+                        pf.idx_mme_8192[ti] = build_pf_idx_mme(mme_p_idx_dot_f8_152_t16_8192_, 8192u, /*split_2x=*/false,
                                                                0, /*bf16_out=*/true, 16u, /*f8_mode=*/true);
                 } else {
                     for (int ti = 0; ti < 4; ++ti)
-                        pf.idx_mme_4096[ti] = build_pf_idx_mme(mme_p_idx_dot_f8_bf16_t8_4096_, 4096u, /*split_2x=*/false,
+                        pf.idx_mme_4096[ti] = build_pf_idx_mme(mme_p_idx_dot_f8_152_t8_4096_, 4096u, /*split_2x=*/false,
                                                                0, /*bf16_out=*/true, 8u, /*f8_mode=*/true);
                 }
             } else {
@@ -1755,8 +2191,10 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
 
         // idx_topk: 1-token-per-workitem 3-phase direct emit / VPU radix / 24-chunk SQZ merge (G2M_PF_TOPK_1T=1),
         // or fallback 24-slice topk_p1(0,1) + topk_p2(0,1); srf tag 0=ratio, srf tag 1=cand_mode
+        // Lane B18 (G2-BUG-79): When tbo_tag==true, build dedicated idx_topk with TboPatchTag::kCIdxs on sc_.c_idxs
+        // so MB0 and MB1 never clobber each other's Top-512 indices across L2->L3..7, L8->L9..13, L14->L15..19!
         for (int hi = 0; hi < n_idx_halves; ++hi) {
-            if (reuse_shared_idx && shared_idx->topk[hi]) {
+            if (!tbo_tag && reuse_shared_idx && shared_idx->topk[hi]) {
                 pf.idx_topk[hi] = shared_idx->topk[hi];
                 continue;
             }
@@ -1768,6 +2206,8 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
             const uint32_t s_p1_1[6] = {1u, 1u, 0u, uint32_t(kIdxTopK), 2048u, 1u};
             const uint32_t s_p1_2[6] = {1u, 1u, 0u, uint32_t(kIdxTopK), 2048u, 2u};
             const int st_p1[6] = {0, -1, 1, -1, -1, -1};
+            const int tt_ci10[10] = {-1, -1, -1, -1, -1, -1, -1, ttag(TboPatchTag::kCIdxs), -1, -1};
+            const std::span<const int> tt_ci_sp = tbo_tag ? std::span<const int>(tt_ci10, 10) : std::span<const int>{};
             if (use_pf_topk_1t_ && isc_stride <= 65536u && idx_sub_T >= 64u) {
                 DirectTpcTensor t_pf[10] = {
                     t2(sc_.idx_scores, DType::F32, isc_stride, idx_sub_T),
@@ -1781,9 +2221,9 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t2(sc_.stream_topk_val + uint64_t(half_off) * kIdxTopK * 4ull, DType::F32, kIdxTopK, idx_sub_T),
                     t2(sc_.stream_cand_val + uint64_t(half_off) * 2048ull * 4ull, DType::F32, 2048u, idx_sub_T),
                 };
-                sob.add_tpc(pl, k_.indexer_topk_pf0, t_pf, s_p1_0, idx_sub_T, false, -2, 0, 24, {}, st_p1);
-                sob.add_tpc(pl, k_.indexer_topk_pf1, t_pf, s_p1_1, idx_sub_T, false, -2, 0, 24, {}, st_p1);
-                sob.add_tpc(pl, k_.indexer_topk_pf2, t_pf, s_p1_2, idx_sub_T, true, -2, 0, 24, {}, st_p1);
+                sob.add_tpc(pl, k_.indexer_topk_pf0, t_pf, s_p1_0, idx_sub_T, false, -2, 0, 24, tt_ci_sp, st_p1);
+                sob.add_tpc(pl, k_.indexer_topk_pf1, t_pf, s_p1_1, idx_sub_T, false, -2, 0, 24, tt_ci_sp, st_p1);
+                sob.add_tpc(pl, k_.indexer_topk_pf2, t_pf, s_p1_2, idx_sub_T, true, -2, 0, 24, tt_ci_sp, st_p1);
             } else {
                 DirectTpcTensor t_p1[8] = {
                     t2(sc_.idx_scores, DType::F32, isc_stride, idx_sub_T),
@@ -1809,11 +2249,11 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t2(sc_.stream_topk_val + uint64_t(half_off) * kIdxTopK * 4ull, DType::F32, kIdxTopK, idx_sub_T),
                     t2(sc_.stream_cand_val + uint64_t(half_off) * 2048ull * 4ull, DType::F32, 2048u, idx_sub_T),
                 };
-                sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_0, idx_sub_T, false, -2, 0, 24, {}, st_p1);
-                sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_1, idx_sub_T, true, -2, 0, 24, {}, st_p1);
+                sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_0, idx_sub_T, false, -2, 0, 24, tt_ci_sp, st_p1);
+                sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_1, idx_sub_T, true, -2, 0, 24, tt_ci_sp, st_p1);
             }
             pl.prepare();
-            if (shared_idx && shared_idx->built && (shared_idx->isc_stride == isc_stride) &&
+            if (!tbo_tag && shared_idx && shared_idx->built && (shared_idx->isc_stride == isc_stride) &&
                 (shared_idx->bmax_stride == bmax_stride) && (shared_idx->trim_idx_pool == trim_idx_pool)) {
                 shared_idx->topk[hi] = pf.idx_topk[hi];
             }
@@ -1852,7 +2292,8 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                                     (u_max_tiles >= 8u) && (u_B <= 64u) && ((UT / 128u) <= 16u) &&
                                     mme_p_att_qk_1024_512_.signal_count > 0 && mme_p_att_pv_1024_512_.signal_count > 0 &&
                                     mme_p_att_qk_512_256_.signal_count > 0 && mme_p_att_pv_512_256_.signal_count > 0;
-        const bool fuse_pf_o_f8 = use_hbm_fp8_dense_ && !can_union_attn;
+        const bool woa_varies = per_layer_dense_active && ((dense_hilo_var_bits_ & kDenseHiloBitWoa) != 0);
+        const bool fuse_pf_o_f8 = use_hbm_fp8_dense_ && !can_union_attn && !woa_varies;
         const uint32_t hm_att = pf_woa_hilo ? 2u : 1u;
 
         // 9. att_win (L0..L1, N_kv=256, 20.25 MiB SRAM; tags: 0=win_kv (non-linear_win), 1=sink)
@@ -1860,6 +2301,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
         auto build_att_win = [&](int slice_beg, int n_slices) -> std::unique_ptr<DirectPlan> {
             auto plp = std::make_unique<DirectPlan>(rt_);
             auto& pl = *plp;
+            if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
             SobTracker sob;
             const uint32_t UH = uint32_t(kWinSize);
             const uint32_t n_k = (UH * H_loc) / 512u;
@@ -1985,6 +2427,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
         auto build_att_sh768 = [&](int ratio, int slice_beg, int n_slices) -> std::unique_ptr<DirectPlan> {
             auto plp = std::make_unique<DirectPlan>(rt_);
             auto& pl = *plp;
+            if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
             SobTracker sob;
             const uint32_t UH = uint32_t(kWinSize);
             const uint32_t n_k = (64u * H_loc) / 512u;
@@ -2027,7 +2470,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         t1(pos_h, DType::I32, 1),
                         t3(s_kv, DType::BF16, kHeadDim, 768u, 1u),
                     };
-                    const int tt_pk[6] = {linear_win ? -1 : 0, 1, 3, -1, -1, -1};
+                    const int tt_pk[6] = {linear_win ? -1 : 0, 1, 3, ttag(TboPatchTag::kCIdxs), -1, -1};
                     sob.add_tpc(pl, k_.mme_attn_pack_kv_f4, t_pk, s_pk_v2, 768u, false, -2, 0, 24, tt_pk);
                 } else {
                     DirectTpcTensor t_pk[5] = {
@@ -2037,7 +2480,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         t1(pos_h, DType::I32, 1),
                         t3(s_kv, DType::BF16, kHeadDim, 768u, 1u),
                     };
-                    const int tt_pk[5] = {linear_win ? -1 : 0, 1, -1, -1, -1};
+                    const int tt_pk[5] = {linear_win ? -1 : 0, 1, ttag(TboPatchTag::kCIdxs), -1, -1};
                     sob.add_tpc(pl, k_.mme_attn_pack_kv, t_pk, s_pk, 768u, false, -2, 0, 24, tt_pk);
                 }
 
@@ -2066,7 +2509,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         t3(s_P, DType::BF16, 768u, H_loc, 64u),
                     };
                     const uint32_t s_sm[5] = {1000u + t_base, 1u, uint32_t(ratio), uint32_t(kWinSize), f32_bits(kAttnScale)};
-                    const int tt_sm[5] = {-1, use_fixed_sink ? -1 : 2, -1, -1, -1};
+                    const int tt_sm[5] = {-1, use_fixed_sink ? -1 : 2, ttag(TboPatchTag::kCIdxs), -1, -1};
                     const int st_sm_r1[5] = {-1, -1, -1, 0, -1};
                     sob.add_tpc(pl, k_.mme_attn_softmax, t_sm, s_sm, H_loc * 64u, false, -2, 0, 24, tt_sm,
                                 (ratio == 1) ? std::span<const int>(st_sm_r1) : std::span<const int>{});
@@ -2133,8 +2576,10 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
         auto build_att_sp640 = [&](int ratio, uint32_t h_off, uint32_t UH, bool multi_p) -> std::unique_ptr<DirectPlan> {
             auto plp = std::make_unique<DirectPlan>(rt_);
             auto& pl = *plp;
+            if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
             SobTracker sob;
             auto pt_mp = [&](int tag) -> int { return multi_p ? tag : -1; };
+            const int ci_tag = multi_p ? 11 : ttag(TboPatchTag::kCIdxs);
             const MmeTemplate& tm_sp_qk = plan_tp4_attn ? mme_att_qk_16_640_ : mme_att_qk_64_640_;
             const MmeTemplate& tm_sp_pv = plan_tp4_attn ? mme_att_pv_16_640_ : mme_att_pv_64_640_;
             const uint64_t q_h = sc_.q + uint64_t(h_off) * H_loc * kHeadDim * 2ull;
@@ -2182,7 +2627,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         t1(pos_h, DType::I32, 1),
                         t3(s_kv[b], DType::BF16, kHeadDim, 640u, W),
                     };
-                    const int tt_pk[7] = {0, 4, 1, 3, pt_mp(11), pt_mp(12), -1};
+                    const int tt_pk[7] = {0, 4, 1, 3, ci_tag, pt_mp(12), -1};
                     acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_pack_kv_swa, t_pk, spk_v2, 640u * W, wsob, wcred, sob_tpc[b], 24, tt_pk);
                 } else if (kv_.compact_cmp) {
                     DirectTpcTensor t_pk[6] = {
@@ -2193,7 +2638,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         t1(pos_h, DType::I32, 1),
                         t3(s_kv[b], DType::BF16, kHeadDim, 640u, W),
                     };
-                    const int tt_pk[6] = {linear_win ? pt_mp(17) : 0, 1, 3, pt_mp(11), pt_mp(12), -1};
+                    const int tt_pk[6] = {linear_win ? pt_mp(17) : 0, 1, 3, ci_tag, pt_mp(12), -1};
                     acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_pack_kv_f4, t_pk, spk_v2, 640u * W, wsob, wcred, sob_tpc[b], 24, tt_pk);
                 } else {
                     DirectTpcTensor t_pk[5] = {
@@ -2203,7 +2648,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         t1(pos_h, DType::I32, 1),
                         t3(s_kv[b], DType::BF16, kHeadDim, 640u, W),
                     };
-                    const int tt_pk[5] = {linear_win ? pt_mp(17) : 0, 1, pt_mp(11), pt_mp(12), -1};
+                    const int tt_pk[5] = {linear_win ? pt_mp(17) : 0, 1, ci_tag, pt_mp(12), -1};
                     acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_pack_kv, t_pk, spk, 640u * W, wsob, wcred, sob_tpc[b], 24, tt_pk);
                 }
             };
@@ -2235,7 +2680,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t3(s_P[b], DType::BF16, 640u, H_loc, W),
                 };
                 const uint32_t ssm[5] = {4u + t_base, 1u, uint32_t(ratio), uint32_t(kWinSize), f32_bits(kAttnScale)};
-                const int tt_sm[5] = {-1, use_fixed_sink ? -1 : 2, pt_mp(11), pt_mp(12), -1};
+                const int tt_sm[5] = {-1, use_fixed_sink ? -1 : 2, ci_tag, pt_mp(12), -1};
                 const int st_sm_r1[5] = {-1, -1, -1, 0, -1};
                 acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_softmax, t_sm, ssm, H_loc * W,
                                                sob_mme[b], acc_mme[b], sob_tpc[b], 24, tt_sm,
@@ -2319,35 +2764,95 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
         auto build_att_sp512_split = [&](int ratio, uint32_t h_off, uint32_t UH, bool multi_p) -> std::unique_ptr<DirectPlan> {
             auto plp = std::make_unique<DirectPlan>(rt_);
             auto& pl = *plp;
+            if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
             SobTracker sob;
             auto pt_mp = [&](int tag) -> int { return multi_p ? tag : -1; };
+            const int ci_tag = multi_p ? 11 : ttag(TboPatchTag::kCIdxs);
             const uint64_t q_h = sc_.q + uint64_t(h_off) * kNumHeads * kHeadDim * 2ull;
             const uint64_t ci_h = sc_.c_idxs + uint64_t(h_off) * kIdxTopK * 4ull;
             const uint64_t pos_h = sc_.pos_buf + uint64_t(h_off) * 4ull;
             const uint32_t cmp_cap = uint32_t(kv_.pf_cmp_cap((ratio == 2) ? 0 : 3));
-            constexpr uint32_t W = 16u;
-            const uint32_t NW = UH / W;                                   // 2 (UH=32), 4 (64), 8 (128), or 16 (256)
-            const uint32_t n_slices = std::max(1u, UH / uint32_t(kWinSize));  // 1 (<=128) or 2 (256)
+            const bool use_fp8_qk = (pf_attn_fp8_ >= 1) && linear_win && kv_.compact_cmp &&
+                                    (mme_p_att_qk_f8_b16_.signal_count > 0) &&
+                                    (mme_p_att_qk_f8_win_.signal_count > 0) &&
+                                    ((UH % 32u) == 0u);
+            const bool use_fp8_pv = use_fp8_qk && (pf_attn_fp8_ >= 2) &&
+                                    (mme_p_att_pv_f8_b32_.signal_count > 0) &&
+                                    (mme_p_att_pv_f8_win_.signal_count > 0);
+            const uint64_t preunpack_max_rows = std::max(sc_.pf_cmp_kv_f8_cap_rows, sc_.pf_cmp_kv_f8_persist_rows);
+            const uint64_t preunpack_default_addr = (sc_.pf_cmp_kv_f8 != 0ull) ? sc_.pf_cmp_kv_f8 : sc_.pf_cmp_kv_f8_persist;
+            const bool can_preunpack_f8 = use_fp8_qk && kv_.compact_cmp && (preunpack_default_addr != 0ull) &&
+                                          (preunpack_max_rows > 0ull);
+            if (can_preunpack_f8 && !pf_pack_cmp_kv_f8_) {
+                pf_pack_cmp_kv_f8_ = std::make_unique<DirectPlan>(rt_);
+                const uint32_t cmp_cap_all = uint32_t(kv_.max_cmp_kv_rows_all());
+                const uint32_t out_cap_rows = uint32_t(preunpack_max_rows);
+                DirectTpcTensor t_pre[9] = {
+                    t3(preunpack_default_addr, DType::U8, kHeadDim, out_cap_rows, 1u),
+                    t3(kv_.cmp_addr(0, 0), DType::U8, 256u, cmp_cap_all, 1u),
+                    t3(kv_.cmp_sc_addr(0, 0), DType::U8, 32u, cmp_cap_all, 1u),
+                    t2(sc_.c_idxs, DType::I32, kIdxTopK, 1u),
+                    t1(sc_.pos_buf, DType::I32, 1u),
+                    t3(sc_.q, DType::BF16, kHeadDim, kNumHeads, 1u),
+                    t3(preunpack_default_addr, DType::U8, kHeadDim, out_cap_rows, 1u),
+                    t3(preunpack_default_addr, DType::U8, kHeadDim, 1u, 1u),
+                    t3(sc_.dense_x_scale, DType::F32, 4u, 16u, 1u),
+                };
+                const uint32_t s_pre[3] = {2u, 0u, 0u};
+                const int tt_pre[9] = {-1, 0, 1, -1, -1, -1, 2, -1, -1};
+                const int st_pre[3] = {-1, 0, -1};
+                pf_pack_cmp_kv_f8_->add_tpc_grid(k_.mme_attn_pack_kv_f8, t_pre, s_pre, {24u, 1u, 1u, 1u, 1u},
+                                                 0, 24, -1, 0, -1, 0xa, tt_pre, 0, st_pre);
+                if (rt_.device_tick_enabled()) pf_pack_cmp_kv_f8_->set_prof_tag("pf_pack_cmp_kv_f8");
+                pf_pack_cmp_kv_f8_->prepare();
+            }
+            if (can_preunpack_f8) pf.sp640_has_preunpack = true;
+            const uint32_t W = (use_fp8_pv && UH >= 64u && (UH % 64u) == 0u) ? 32u : 16u;
+            const uint32_t NW = UH / W;                                   // 2..16 (even)
+            const uint32_t n_slices = std::max(1u, UH / uint32_t(kWinSize));  // 1 (<=128), 2 (256), or 4 (512)
+            if (n_slices > 4u) throw std::runtime_error("dsv41: build_att_sp512_split n_slices > 4");
             const uint32_t sl_base = h_off & ~uint32_t(kWinSize - 1);
             uint64_t sp = align256(rt_.sram_base());
-            uint64_t s_kv_win[2] = {};
+            uint64_t s_kv_win[4] = {};
+            uint64_t s_kv_win_f8[4] = {};
             for (uint32_t sl = 0; sl < n_slices; ++sl) {
-                s_kv_win[sl] = sp;
-                sp = align256(sp + 256ull * kHeadDim * 2ull);
+                if (!use_fp8_pv) {
+                    s_kv_win[sl] = sp;
+                    sp = align256(sp + 256ull * kHeadDim * 2ull);
+                }
+                if (use_fp8_qk) {
+                    s_kv_win_f8[sl] = sp;
+                    sp = align256(sp + 256ull * kHeadDim * 1ull);
+                }
             }
-            uint64_t s_kv_cmp[2], s_S_cmp[2], s_P_cmp[2], s_S_win[2], s_P_win[2], s_O_cmp[2], s_O_win[2];
+            uint64_t s_kv_cmp[2] = {}, s_kv_cmp_f8[2] = {}, s_q_f8[2] = {}, s_q_sc[2] = {}, s_o_sc[2] = {};
+            uint64_t s_S_cmp[2], s_P_cmp[2], s_S_win[2], s_P_win[2], s_O_cmp[2], s_O_win[2];
+            const uint64_t p_elem_b = use_fp8_pv ? 1ull : 2ull;
             for (int b = 0; b < 2; ++b) {
-                s_kv_cmp[b] = sp; sp = align256(sp + uint64_t(W) * 512ull * kHeadDim * 2ull);
+                if (!use_fp8_pv) {
+                    s_kv_cmp[b] = sp; sp = align256(sp + uint64_t(W) * 512ull * kHeadDim * 2ull);
+                }
+                if (use_fp8_qk) {
+                    s_kv_cmp_f8[b] = sp; sp = align256(sp + uint64_t(W) * 512ull * kHeadDim * 1ull);
+                    s_q_f8[b]      = sp; sp = align256(sp + uint64_t(W) * kNumHeads * kHeadDim * 1ull);
+                    s_q_sc[b]      = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 4ull);
+                }
+                if (use_fp8_pv) {
+                    s_o_sc[b] = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 4ull);
+                }
                 s_S_cmp[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 512ull * 4ull);
-                s_P_cmp[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 512ull * 2ull);
+                s_P_cmp[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 512ull * p_elem_b);
                 s_S_win[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 256ull * 4ull);
-                s_P_win[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 256ull * 2ull);
+                s_P_win[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * 256ull * p_elem_b);
                 s_O_cmp[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * kHeadDim * 2ull);
                 s_O_win[b]  = sp; sp = align256(sp + uint64_t(W) * kNumHeads * kHeadDim * 2ull);
             }
-            const bool use_sram_ci = kv_.compact_cmp && (sp + uint64_t(UH) * kIdxTopK * 4ull <= rt_.sram_base() + rt_.sram_size());
+            const bool use_sram_ci = kv_.compact_cmp && (sp + uint64_t(UH) * kIdxTopK * 4ull <= rt_.sram_base() + rt_.sram_usable());
             const uint64_t ci_eff = use_sram_ci ? sp : ci_h;
             if (use_sram_ci) sp = align256(sp + uint64_t(UH) * kIdxTopK * 4ull);
+            if (sp > rt_.sram_base() + rt_.sram_usable()) {
+                throw std::runtime_error("dsv41: build_att_sp512_split SRAM overflow");
+            }
             const int sob_tpc[2] = {0, 1};
             const int sob_mme[2] = {2, 3};
             const int sob_ir[2]  = {4, 5};
@@ -2361,7 +2866,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
             if (use_sram_ci) {
                 const uint32_t n_ci = UH * uint32_t(kIdxTopK);
                 DirectTpcTensor t_ci[6] = {
-                    t3(s_kv_win[0], DType::BF16, kHeadDim, 256u, 1),
+                    t3(use_fp8_pv ? s_kv_win_f8[0] : s_kv_win[0], DType::BF16, kHeadDim, 256u, 1),
                     t3(kv_.cmp_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 256u, cmp_cap, 1),
                     t3(kv_.cmp_sc_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 32u, cmp_cap, 1),
                     t1(ci_h, DType::I32, n_ci),
@@ -2369,9 +2874,9 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t1(ci_eff, DType::I32, n_ci),
                 };
                 const uint32_t sci[5] = {uint32_t(-2), 0u, 0u, 0u, kSlotFoldLegacy};
-                const int tt_ci[6] = {-1, -1, -1, pt_mp(11), pt_mp(12), -1};
+                const int tt_ci[6] = {-1, -1, -1, ci_tag, pt_mp(12), -1};
                 acc_win += sob.add_tpc_into(pl, k_.mme_attn_pack_kv_f4, t_ci, sci, n_ci / 64u, -1, 0u, sob_win, 24,
-                                            multi_p ? std::span<const int>(tt_ci) : std::span<const int>{});
+                                            (multi_p || tbo_tag) ? std::span<const int>(tt_ci) : std::span<const int>{});
             }
 
             // Pack 256 shared window KV rows once per 128-token slice (64x fewer window copies!)
@@ -2382,28 +2887,47 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 const uint64_t pos_sl = sc_.pos_buf + uint64_t(sl_base + sl * uint32_t(kWinSize)) * 4ull;
                 const uint32_t spkw[4] = {3u, 0u, 0u, uint32_t(kWinSize) | (linear_win ? (1u << 16) : 0u)};
                 const uint32_t spkw_v2[5] = {3u, 0u, 0u, uint32_t(kWinSize) | (linear_win ? (1u << 16) : 0u), kSlotFoldLegacy};
-                if (!linear_win && kv_.compact_win) {
-                    DirectTpcTensor t_pkw[7] = {
-                        t3(win_addr_sl, DType::U8, kHeadDim, kWinCap, 1),
-                        t3(kv_.win_sc_addr(2, 0), DType::U8, 16u, kWinCap, 1),
-                        t3(kv_.cmp_kv_addr[0], DType::U8, 256u, uint32_t(kv_.pf_cmp_cap(0)), 1),
-                        t3(kv_.cmp_kv_sc_addr[0], DType::U8, 32u, uint32_t(kv_.pf_cmp_cap(0)), 1),
-                        t2(ci_h, DType::I32, kIdxTopK, UH),
-                        t1(pos_sl, DType::I32, 1),
-                        t3(s_kv_win[sl], DType::BF16, kHeadDim, 256u, 1u),
-                    };
-                    const int tt_pkw[7] = {0, 4, -1, -1, pt_mp(11), pt_mp(15), -1};
-                    acc_win += sob.add_tpc_into(pl, k_.mme_attn_pack_kv_swa, t_pkw, spkw_v2, 256u, -1, 0u, sob_win, 24, tt_pkw);
-                } else {
-                    DirectTpcTensor t_pkw[5] = {
+                if (!use_fp8_pv) {
+                    if (!linear_win && kv_.compact_win) {
+                        DirectTpcTensor t_pkw[7] = {
+                            t3(win_addr_sl, DType::U8, kHeadDim, kWinCap, 1),
+                            t3(kv_.win_sc_addr(2, 0), DType::U8, 16u, kWinCap, 1),
+                            t3(kv_.cmp_kv_addr[0], DType::U8, 256u, uint32_t(kv_.pf_cmp_cap(0)), 1),
+                            t3(kv_.cmp_kv_sc_addr[0], DType::U8, 32u, uint32_t(kv_.pf_cmp_cap(0)), 1),
+                            t2(ci_h, DType::I32, kIdxTopK, UH),
+                            t1(pos_sl, DType::I32, 1),
+                            t3(s_kv_win[sl], DType::BF16, kHeadDim, 256u, 1u),
+                        };
+                        const int tt_pkw[7] = {0, 4, -1, -1, ci_tag, pt_mp(15), -1};
+                        acc_win += sob.add_tpc_into(pl, k_.mme_attn_pack_kv_swa, t_pkw, spkw_v2, 256u, -1, 0u, sob_win, 24, tt_pkw);
+                    } else {
+                        DirectTpcTensor t_pkw[5] = {
+                            t3(win_addr_sl, DType::BF16, kHeadDim, kWinCap, 1),
+                            t3(win_addr_sl, DType::BF16, kHeadDim, kWinCap, 1),
+                            t2(ci_h, DType::I32, kIdxTopK, UH),
+                            t1(pos_sl, DType::I32, 1),
+                            t3(s_kv_win[sl], DType::BF16, kHeadDim, 256u, 1u),
+                        };
+                        const int tt_pkw[5] = {linear_win ? pt_mp(13) : 0, linear_win ? pt_mp(13) : 0, ci_tag, pt_mp(15), -1};
+                        acc_win += sob.add_tpc_into(pl, k_.mme_attn_pack_kv, t_pkw, spkw, 256u, -1, 0u, sob_win, 24, tt_pkw);
+                    }
+                }
+                if (use_fp8_qk) {
+                    DirectTpcTensor t_pkw8[9] = {
                         t3(win_addr_sl, DType::BF16, kHeadDim, kWinCap, 1),
-                        t3(win_addr_sl, DType::BF16, kHeadDim, kWinCap, 1),
-                        t2(ci_h, DType::I32, kIdxTopK, UH),
+                        t3(kv_.cmp_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 256u, cmp_cap, 1),
+                        t3(kv_.cmp_sc_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 32u, cmp_cap, 1),
+                        t2(ci_eff, DType::I32, kIdxTopK, UH),
                         t1(pos_sl, DType::I32, 1),
-                        t3(s_kv_win[sl], DType::BF16, kHeadDim, 256u, 1u),
+                        t3(q_h, DType::BF16, kHeadDim, kNumHeads, W),
+                        t3(s_kv_win_f8[sl], DType::U8, kHeadDim, 256u, 1u),
+                        t3(s_q_f8[0], DType::U8, kHeadDim, kNumHeads, W),
+                        t3(s_q_sc[0], DType::F32, 4u, 16u, W),
                     };
-                    const int tt_pkw[5] = {linear_win ? pt_mp(13) : 0, linear_win ? pt_mp(13) : 0, pt_mp(11), pt_mp(15), -1};
-                    acc_win += sob.add_tpc_into(pl, k_.mme_attn_pack_kv, t_pkw, spkw, 256u, -1, 0u, sob_win, 24, tt_pkw);
+                    const uint32_t spkw8[3] = {0u, uint32_t(kWinSize) | (1u << 16), 0u};
+                    const int tt_pkw8[9] = {pt_mp(13), -1, -1, use_sram_ci ? -1 : ci_tag, pt_mp(15), -1, -1, -1, -1};
+                    acc_win += sob.add_tpc_into(pl, k_.mme_attn_pack_kv_f8, t_pkw8, spkw8, 256u, -1, 0u, sob_win, 24,
+                                                (multi_p || (!use_sram_ci && tbo_tag)) ? std::span<const int>(tt_pkw8) : std::span<const int>{});
                 }
             }
 
@@ -2415,33 +2939,65 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 const uint32_t spk[4] = {4u + t_base, 3u /*sparse-only N_kv=512*/, uint32_t(ratio), uint32_t(kWinSize)};
                 const uint32_t spk_v2[5] = {4u + t_base, 3u /*sparse-only N_kv=512*/, uint32_t(ratio), uint32_t(kWinSize),
                                             kSlotFoldLegacy};
-                if (kv_.compact_cmp) {
-                    DirectTpcTensor t_pk[6] = {
-                        t3(s_kv_win[0], DType::BF16, kHeadDim, 256u, 1),
+                bool waited = false;
+                if (!use_fp8_pv) {
+                    if (kv_.compact_cmp) {
+                        DirectTpcTensor t_pk[6] = {
+                            t3(s_kv_win[0], DType::BF16, kHeadDim, 256u, 1),
+                            t3(kv_.cmp_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 256u, cmp_cap, 1),
+                            t3(kv_.cmp_sc_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 32u, cmp_cap, 1),
+                            t2(ci_eff, DType::I32, kIdxTopK, UH),
+                            t1(pos_h, DType::I32, 1),
+                            t3(s_kv_cmp[b], DType::BF16, kHeadDim, 512u, W),
+                        };
+                        const int tt_pk[6] = {-1, 1, 3, use_sram_ci ? -1 : ci_tag, pt_mp(12), -1};
+                        acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_pack_kv_f4, t_pk, spk_v2, 512u * W, wsob, wcred, sob_tpc[b], 24, tt_pk, {}, f_buf);
+                    } else {
+                        DirectTpcTensor t_pk[5] = {
+                            t3(s_kv_win[0], DType::BF16, kHeadDim, 256u, 1),
+                            t3(kv_.cmp_addr((ratio == 2) ? 0 : 3, 0), DType::BF16, kHeadDim, cmp_cap, 1),
+                            t2(ci_h, DType::I32, kIdxTopK, UH),
+                            t1(pos_h, DType::I32, 1),
+                            t3(s_kv_cmp[b], DType::BF16, kHeadDim, 512u, W),
+                        };
+                        const int tt_pk[5] = {-1, 1, ci_tag, pt_mp(12), -1};
+                        acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_pack_kv, t_pk, spk, 512u * W, wsob, wcred, sob_tpc[b], 24, tt_pk, {}, f_buf);
+                    }
+                    waited = true;
+                }
+                if (use_fp8_qk) {
+                    DirectTpcTensor t_pk8[9] = {
+                        can_preunpack_f8
+                            ? t3(preunpack_default_addr, DType::U8, kHeadDim, uint32_t(preunpack_max_rows), 1u)
+                            : t3(my_win_base, DType::BF16, kHeadDim, kWinCap, 1),
                         t3(kv_.cmp_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 256u, cmp_cap, 1),
                         t3(kv_.cmp_sc_addr((ratio == 2) ? 0 : 3, 0), DType::U8, 32u, cmp_cap, 1),
                         t2(ci_eff, DType::I32, kIdxTopK, UH),
                         t1(pos_h, DType::I32, 1),
-                        t3(s_kv_cmp[b], DType::BF16, kHeadDim, 512u, W),
+                        t3(q_h + uint64_t(t_base) * kNumHeads * kHeadDim * 2ull, DType::BF16, kHeadDim, kNumHeads, W),
+                        t3(s_kv_cmp_f8[b], DType::U8, kHeadDim, 512u, W),
+                        t3(s_q_f8[b], DType::U8, kHeadDim, kNumHeads, W),
+                        t3(s_q_sc[b], DType::F32, 4u, 16u, W),
                     };
-                    const int tt_pk[6] = {-1, 1, 3, use_sram_ci ? -1 : pt_mp(11), pt_mp(12), -1};
-                    acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_pack_kv_f4, t_pk, spk_v2, 512u * W, wsob, wcred, sob_tpc[b], 24, tt_pk, {}, f_buf);
-                } else {
-                    DirectTpcTensor t_pk[5] = {
-                        t3(s_kv_win[0], DType::BF16, kHeadDim, 256u, 1),
-                        t3(kv_.cmp_addr((ratio == 2) ? 0 : 3, 0), DType::BF16, kHeadDim, cmp_cap, 1),
-                        t2(ci_h, DType::I32, kIdxTopK, UH),
-                        t1(pos_h, DType::I32, 1),
-                        t3(s_kv_cmp[b], DType::BF16, kHeadDim, 512u, W),
-                    };
-                    const int tt_pk[5] = {-1, 1, pt_mp(11), pt_mp(12), -1};
-                    acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_pack_kv, t_pk, spk, 512u * W, wsob, wcred, sob_tpc[b], 24, tt_pk, {}, f_buf);
+                    const uint32_t spk8[3] = {1u, t_base, 0u};
+                    const int tt_pk8[9] = {can_preunpack_f8 ? 18 : -1, 1, 3,
+                                           use_sram_ci ? -1 : ci_tag, pt_mp(12), pt_mp(10), -1, -1, -1};
+                    const int st_pk8[3] = {can_preunpack_f8 ? 1 : -1, -1, -1};
+                    acc_tpc[b] += sob.add_tpc_into(
+                        pl, k_.mme_attn_pack_kv_f8, t_pk8, spk8, 512u * W,
+                        waited ? -1 : wsob, waited ? 0u : wcred, sob_tpc[b], 24, tt_pk8,
+                        can_preunpack_f8 ? std::span<const int>(st_pk8, 3) : std::span<const int>{}, f_buf);
                 }
             };
             const MmeTemplate* bg_qk = nullptr;
             const MmeTemplate* bg_pv = nullptr;
             uint32_t bg_B = 1u;
-            if (use_pf_attn_bgemm_) {
+            if (use_fp8_qk) {
+                bg_qk = (W == 32u) ? &mme_p_att_qk_f8_b32_ : &mme_p_att_qk_f8_b16_;
+                bg_pv = use_fp8_pv ? ((W == 32u) ? &mme_p_att_pv_f8_b32_ : &mme_p_att_pv_f8_b16_)
+                                   : &mme_p_att_bgemm_pv_16_64_512_;
+                bg_B = W;
+            } else if (use_pf_attn_bgemm_) {
                 if (mme_p_att_bgemm_qk_16_64_512_.signal_count > 0 && mme_p_att_bgemm_pv_16_64_512_.signal_count > 0) {
                     bg_qk = &mme_p_att_bgemm_qk_16_64_512_;
                     bg_pv = &mme_p_att_bgemm_pv_16_64_512_;
@@ -2459,98 +3015,170 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
             auto emit_qk = [&](uint32_t w) {
                 const uint32_t b = w & 1u;
                 const int f_buf = (b == 0u) ? 3 : 2;
-                const uint32_t sl = w >> 3;
                 const uint32_t t_base = w * W;
-                const std::array<int, 4> pt_qk = {pt_mp(10), -1, -1, -1};
-                for (uint32_t k = 0; k < 2u; ++k) {
-                    pl.add_mme(mme_p_att_qk_512_256_,
-                               q_h + uint64_t(t_base + k * 8u) * kNumHeads * kHeadDim * 2ull,
-                               s_kv_win[sl],
-                               s_S_win[b] + uint64_t(k) * 512ull * 256ull * 4ull,
-                               0, (k == 0) ? sob_tpc[b] : -1, (k == 0) ? acc_tpc[b] : 0u, sob_mme[b],
-                               pt_qk, f_buf);
-                }
-                if (bg_qk) {
-                    const uint32_t n_bg = W / bg_B;
-                    for (uint32_t g = 0; g < n_bg; ++g) {
-                        pl.add_mme(*bg_qk,
-                                   q_h + uint64_t(t_base + g * bg_B) * kNumHeads * kHeadDim * 2ull,
-                                   s_kv_cmp[b] + uint64_t(g * bg_B) * 512ull * kHeadDim * 2ull,
-                                   s_S_cmp[b] + uint64_t(g * bg_B) * kNumHeads * 512ull * 4ull,
-                                   0, -1, 0u, sob_mme[b], pt_qk, f_buf);
+                const uint32_t sl = t_base >> 7;
+                const uint32_t n_win_calls = W / 8u;
+                if (use_fp8_qk) {
+                    for (uint32_t k = 0; k < n_win_calls; ++k) {
+                        pl.add_mme(mme_p_att_qk_f8_win_,
+                                   s_q_f8[b] + uint64_t(k) * 512ull * kHeadDim * 1ull,
+                                   s_kv_win_f8[sl],
+                                   s_S_win[b] + uint64_t(k) * 512ull * 256ull * 4ull,
+                                   0, (k == 0) ? sob_tpc[b] : -1, (k == 0) ? acc_tpc[b] : 0u, sob_mme[b],
+                                   {-1, -1, -1, -1}, f_buf);
                     }
-                    acc_mme[b] += 2u * mme_p_att_qk_512_256_.signal_count + n_bg * bg_qk->signal_count;
+                    pl.add_mme(*bg_qk, s_q_f8[b], s_kv_cmp_f8[b], s_S_cmp[b],
+                               0, -1, 0u, sob_mme[b], {-1, -1, -1, -1}, f_buf);
+                    acc_mme[b] += n_win_calls * mme_p_att_qk_f8_win_.signal_count + bg_qk->signal_count;
                 } else {
-                    for (uint32_t g = 0; g < W; ++g) {
-                        pl.add_mme(mme_att_qk_64_512_,
-                                   q_h + uint64_t(t_base + g) * kNumHeads * kHeadDim * 2ull,
-                                   s_kv_cmp[b] + uint64_t(g) * 512ull * kHeadDim * 2ull,
-                                   s_S_cmp[b] + uint64_t(g) * kNumHeads * 512ull * 4ull,
-                                   0, -1, 0u, sob_mme[b], pt_qk, f_buf);
+                    const std::array<int, 4> pt_qk = {pt_mp(10), -1, -1, -1};
+                    for (uint32_t k = 0; k < n_win_calls; ++k) {
+                        pl.add_mme(mme_p_att_qk_512_256_,
+                                   q_h + uint64_t(t_base + k * 8u) * kNumHeads * kHeadDim * 2ull,
+                                   s_kv_win[sl],
+                                   s_S_win[b] + uint64_t(k) * 512ull * 256ull * 4ull,
+                                   0, (k == 0) ? sob_tpc[b] : -1, (k == 0) ? acc_tpc[b] : 0u, sob_mme[b],
+                                   pt_qk, f_buf);
                     }
-                    acc_mme[b] += 2u * mme_p_att_qk_512_256_.signal_count + W * mme_att_qk_64_512_.signal_count;
+                    if (bg_qk) {
+                        const uint32_t n_bg = W / bg_B;
+                        for (uint32_t g = 0; g < n_bg; ++g) {
+                            pl.add_mme(*bg_qk,
+                                       q_h + uint64_t(t_base + g * bg_B) * kNumHeads * kHeadDim * 2ull,
+                                       s_kv_cmp[b] + uint64_t(g * bg_B) * 512ull * kHeadDim * 2ull,
+                                       s_S_cmp[b] + uint64_t(g * bg_B) * kNumHeads * 512ull * 4ull,
+                                       0, -1, 0u, sob_mme[b], pt_qk, f_buf);
+                        }
+                        acc_mme[b] += n_win_calls * mme_p_att_qk_512_256_.signal_count + n_bg * bg_qk->signal_count;
+                    } else {
+                        for (uint32_t g = 0; g < W; ++g) {
+                            pl.add_mme(mme_att_qk_64_512_,
+                                       q_h + uint64_t(t_base + g) * kNumHeads * kHeadDim * 2ull,
+                                       s_kv_cmp[b] + uint64_t(g) * 512ull * kHeadDim * 2ull,
+                                       s_S_cmp[b] + uint64_t(g) * kNumHeads * 512ull * 4ull,
+                                       0, -1, 0u, sob_mme[b], pt_qk, f_buf);
+                        }
+                        acc_mme[b] += n_win_calls * mme_p_att_qk_512_256_.signal_count + W * mme_att_qk_64_512_.signal_count;
+                    }
                 }
             };
             auto emit_sm = [&](uint32_t w) {
                 const uint32_t b = w & 1u;
                 const int f_buf = (b == 0u) ? 3 : 2;
-                const uint32_t sl = w >> 3;
-                const uint32_t t_in_sl = (h_off & uint32_t(kWinSize - 1)) + (w & 7u) * W;
+                const uint32_t t_base = w * W;
+                const uint32_t sl = t_base >> 7;
+                const uint32_t t_in_sl = (h_off & uint32_t(kWinSize - 1)) + (t_base & uint32_t(kWinSize - 1));
                 const uint64_t ci_sl = (UH < uint32_t(kWinSize))
                                            ? (sc_.c_idxs + uint64_t(sl_base) * kIdxTopK * 4ull)
                                            : (ci_eff + uint64_t(sl * uint32_t(kWinSize)) * kIdxTopK * 4ull);
                 const uint64_t pos_sl = sc_.pos_buf + uint64_t(sl_base + sl * uint32_t(kWinSize)) * 4ull;
                 const bool use_fixed_sink = (sc_.cur_attn_sink != 0);
-                DirectTpcTensor t_sm[7] = {
-                    t3(s_S_win[b], DType::F32, 256u, kNumHeads, W),
-                    t3(s_S_cmp[b], DType::F32, 512u, kNumHeads, W),
-                    t1(use_fixed_sink ? sc_.cur_attn_sink : shared_w_->addr("l2.attn.sink"), DType::F32, kNumHeads),
-                    t2(ci_sl, DType::I32, kIdxTopK, uint32_t(kWinSize)),
-                    t1(pos_sl, DType::I32, 1),
-                    t3(s_P_win[b], DType::BF16, 256u, kNumHeads, W),
-                    t3(s_P_cmp[b], DType::BF16, 512u, kNumHeads, W),
-                };
-                const uint32_t ssm[3] = {t_in_sl, uint32_t(kWinSize), f32_bits(kAttnScale)};
-                const int ci_sl_tag = (UH < uint32_t(kWinSize)) ? pt_mp(16) : (use_sram_ci ? -1 : pt_mp(11));
-                const int tt_sm[7] = {-1, -1, use_fixed_sink ? -1 : 2, ci_sl_tag, pt_mp(15), -1, -1};
+                const int ci_sl_tag = (UH < uint32_t(kWinSize))
+                                          ? (multi_p ? 16 : ttag(TboPatchTag::kCIdxs))
+                                          : (use_sram_ci ? -1 : ci_tag);
                 const bool need_srf_sm = (ratio == 1) || (multi_p && UH < uint32_t(kWinSize));
-                const int st_sm[3] = {(multi_p && UH < uint32_t(kWinSize)) ? (30 + int(w)) : -1,
-                                      (ratio == 1) ? 0 : -1, -1};
-                acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_softmax_split, t_sm, ssm, (uint32_t(kNumHeads) >> 2) * W,
-                                               sob_mme[b], acc_mme[b], sob_tpc[b], 24, tt_sm,
-                                               need_srf_sm ? std::span<const int>(st_sm) : std::span<const int>{}, f_buf);
+                if (use_fp8_pv) {
+                    DirectTpcTensor t_sm[9] = {
+                        t3(s_S_win[b], DType::F32, 256u, kNumHeads, W),
+                        t3(s_S_cmp[b], DType::F32, 512u, kNumHeads, W),
+                        t1(use_fixed_sink ? sc_.cur_attn_sink : shared_w_->addr("l2.attn.sink"), DType::F32, kNumHeads),
+                        t2(ci_sl, DType::I32, kIdxTopK, uint32_t(kWinSize)),
+                        t1(pos_sl, DType::I32, 1),
+                        t3(s_q_sc[b], DType::F32, 4u, 16u, W),
+                        t3(s_P_win[b], DType::U8, 256u, kNumHeads, W),
+                        t3(s_P_cmp[b], DType::U8, 512u, kNumHeads, W),
+                        t3(s_o_sc[b], DType::F32, 4u, 16u, W),
+                    };
+                    const uint32_t ssm[3] = {t_in_sl, uint32_t(kWinSize), f32_bits(kAttnScale)};
+                    const int tt_sm[9] = {-1, -1, use_fixed_sink ? -1 : 2, ci_sl_tag, pt_mp(15), -1, -1, -1, -1};
+                    const int st_sm[3] = {(multi_p && UH < uint32_t(kWinSize)) ? (30 + int(w)) : -1,
+                                          (ratio == 1) ? 0 : -1, -1};
+                    acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_softmax_split_f8, t_sm, ssm, (uint32_t(kNumHeads) >> 2) * W,
+                                                   sob_mme[b], acc_mme[b], sob_tpc[b], 24, tt_sm,
+                                                   need_srf_sm ? std::span<const int>(st_sm) : std::span<const int>{}, f_buf);
+                } else if (use_fp8_qk) {
+                    DirectTpcTensor t_sm[8] = {
+                        t3(s_S_win[b], DType::F32, 256u, kNumHeads, W),
+                        t3(s_S_cmp[b], DType::F32, 512u, kNumHeads, W),
+                        t1(use_fixed_sink ? sc_.cur_attn_sink : shared_w_->addr("l2.attn.sink"), DType::F32, kNumHeads),
+                        t2(ci_sl, DType::I32, kIdxTopK, uint32_t(kWinSize)),
+                        t1(pos_sl, DType::I32, 1),
+                        t3(s_q_sc[b], DType::F32, 4u, 16u, W),
+                        t3(s_P_win[b], DType::BF16, 256u, kNumHeads, W),
+                        t3(s_P_cmp[b], DType::BF16, 512u, kNumHeads, W),
+                    };
+                    const uint32_t ssm[3] = {t_in_sl, uint32_t(kWinSize), f32_bits(kAttnScale)};
+                    const int tt_sm[8] = {-1, -1, use_fixed_sink ? -1 : 2, ci_sl_tag, pt_mp(15), -1, -1, -1};
+                    const int st_sm[3] = {(multi_p && UH < uint32_t(kWinSize)) ? (30 + int(w)) : -1,
+                                          (ratio == 1) ? 0 : -1, -1};
+                    acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_softmax_split_qsc, t_sm, ssm, uint32_t(kNumHeads) * W,
+                                                   sob_mme[b], acc_mme[b], sob_tpc[b], 24, tt_sm,
+                                                   need_srf_sm ? std::span<const int>(st_sm) : std::span<const int>{}, f_buf);
+                } else {
+                    DirectTpcTensor t_sm[7] = {
+                        t3(s_S_win[b], DType::F32, 256u, kNumHeads, W),
+                        t3(s_S_cmp[b], DType::F32, 512u, kNumHeads, W),
+                        t1(use_fixed_sink ? sc_.cur_attn_sink : shared_w_->addr("l2.attn.sink"), DType::F32, kNumHeads),
+                        t2(ci_sl, DType::I32, kIdxTopK, uint32_t(kWinSize)),
+                        t1(pos_sl, DType::I32, 1),
+                        t3(s_P_win[b], DType::BF16, 256u, kNumHeads, W),
+                        t3(s_P_cmp[b], DType::BF16, 512u, kNumHeads, W),
+                    };
+                    const uint32_t ssm[3] = {t_in_sl, uint32_t(kWinSize), f32_bits(kAttnScale)};
+                    const int tt_sm[7] = {-1, -1, use_fixed_sink ? -1 : 2, ci_sl_tag, pt_mp(15), -1, -1};
+                    const int st_sm[3] = {(multi_p && UH < uint32_t(kWinSize)) ? (30 + int(w)) : -1,
+                                          (ratio == 1) ? 0 : -1, -1};
+                    acc_tpc[b] += sob.add_tpc_into(pl, k_.mme_attn_softmax_split, t_sm, ssm, (uint32_t(kNumHeads) >> 2) * W,
+                                                   sob_mme[b], acc_mme[b], sob_tpc[b], 24, tt_sm,
+                                                   need_srf_sm ? std::span<const int>(st_sm) : std::span<const int>{}, f_buf);
+                }
             };
             auto emit_pv = [&](uint32_t w) {
                 const uint32_t b = w & 1u;
                 const int f_buf = (b == 0u) ? 3 : 2;
-                const uint32_t sl = w >> 3;
-                for (uint32_t k = 0; k < 2u; ++k) {
-                    pl.add_mme(mme_p_att_pv_512_256_,
-                               s_P_win[b] + uint64_t(k) * 512ull * 256ull * 2ull,
-                               s_kv_win[sl],
-                               s_O_win[b] + uint64_t(k) * 512ull * kHeadDim * 2ull,
-                               0, (k == 0) ? sob_tpc[b] : -1, (k == 0) ? acc_tpc[b] : 0u, sob_mme[b],
-                               {-1, -1, -1, -1}, f_buf);
-                }
-                if (bg_pv) {
-                    const uint32_t n_bg = W / bg_B;
-                    for (uint32_t g = 0; g < n_bg; ++g) {
-                        pl.add_mme(*bg_pv,
-                                   s_P_cmp[b] + uint64_t(g * bg_B) * kNumHeads * 512ull * 2ull,
-                                   s_kv_cmp[b] + uint64_t(g * bg_B) * 512ull * kHeadDim * 2ull,
-                                   s_O_cmp[b] + uint64_t(g * bg_B) * kNumHeads * kHeadDim * 2ull,
-                                   0, -1, 0u, sob_mme[b], {-1, -1, -1, -1}, f_buf);
+                const uint32_t sl = (w * W) >> 7;
+                const uint32_t n_win_calls = W / 8u;
+                if (use_fp8_pv) {
+                    for (uint32_t k = 0; k < n_win_calls; ++k) {
+                        pl.add_mme(mme_p_att_pv_f8_win_,
+                                   s_P_win[b] + uint64_t(k) * 512ull * 256ull * 1ull,
+                                   s_kv_win_f8[sl],
+                                   s_O_win[b] + uint64_t(k) * 512ull * kHeadDim * 2ull,
+                                   0, (k == 0) ? sob_tpc[b] : -1, (k == 0) ? acc_tpc[b] : 0u, sob_mme[b],
+                                   {-1, -1, -1, -1}, f_buf);
                     }
-                    acc_mme[b] += 2u * mme_p_att_pv_512_256_.signal_count + n_bg * bg_pv->signal_count;
+                    pl.add_mme(*bg_pv, s_P_cmp[b], s_kv_cmp_f8[b], s_O_cmp[b],
+                               0, -1, 0u, sob_mme[b], {-1, -1, -1, -1}, f_buf);
+                    acc_mme[b] += n_win_calls * mme_p_att_pv_f8_win_.signal_count + bg_pv->signal_count;
                 } else {
-                    for (uint32_t g = 0; g < W; ++g) {
-                        pl.add_mme(mme_att_pv_64_512_,
-                                   s_P_cmp[b] + uint64_t(g) * kNumHeads * 512ull * 2ull,
-                                   s_kv_cmp[b] + uint64_t(g) * 512ull * kHeadDim * 2ull,
-                                   s_O_cmp[b] + uint64_t(g) * kNumHeads * kHeadDim * 2ull,
-                                   0, -1, 0u, sob_mme[b], {-1, -1, -1, -1}, f_buf);
+                    for (uint32_t k = 0; k < n_win_calls; ++k) {
+                        pl.add_mme(mme_p_att_pv_512_256_,
+                                   s_P_win[b] + uint64_t(k) * 512ull * 256ull * 2ull,
+                                   s_kv_win[sl],
+                                   s_O_win[b] + uint64_t(k) * 512ull * kHeadDim * 2ull,
+                                   0, (k == 0) ? sob_tpc[b] : -1, (k == 0) ? acc_tpc[b] : 0u, sob_mme[b],
+                                   {-1, -1, -1, -1}, f_buf);
                     }
-                    acc_mme[b] += 2u * mme_p_att_pv_512_256_.signal_count + W * mme_att_pv_64_512_.signal_count;
+                    if (bg_pv) {
+                        const uint32_t n_bg = W / bg_B;
+                        for (uint32_t g = 0; g < n_bg; ++g) {
+                            pl.add_mme(*bg_pv,
+                                       s_P_cmp[b] + uint64_t(g * bg_B) * kNumHeads * 512ull * 2ull,
+                                       s_kv_cmp[b] + uint64_t(g * bg_B) * 512ull * kHeadDim * 2ull,
+                                       s_O_cmp[b] + uint64_t(g * bg_B) * kNumHeads * kHeadDim * 2ull,
+                                       0, -1, 0u, sob_mme[b], {-1, -1, -1, -1}, f_buf);
+                        }
+                        acc_mme[b] += n_win_calls * mme_p_att_pv_512_256_.signal_count + n_bg * bg_pv->signal_count;
+                    } else {
+                        for (uint32_t g = 0; g < W; ++g) {
+                            pl.add_mme(mme_att_pv_64_512_,
+                                       s_P_cmp[b] + uint64_t(g) * kNumHeads * 512ull * 2ull,
+                                       s_kv_cmp[b] + uint64_t(g) * 512ull * kHeadDim * 2ull,
+                                       s_O_cmp[b] + uint64_t(g) * kNumHeads * kHeadDim * 2ull,
+                                       0, -1, 0u, sob_mme[b], {-1, -1, -1, -1}, f_buf);
+                        }
+                        acc_mme[b] += n_win_calls * mme_p_att_pv_512_256_.signal_count + W * mme_att_pv_64_512_.signal_count;
+                    }
                 }
             };
             auto emit_ir = [&](uint32_t w, bool is_final) {
@@ -2560,7 +3188,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 const int ssob = is_final ? -1 : sob_ir[b];
                 uint32_t cr = 0u;
                 if (fuse_pf_o_f8) {
-                    DirectTpcTensor t_ir[7] = {
+                    DirectTpcTensor t_ir[8] = {
                         t3(s_O_cmp[b], DType::BF16, kHeadDim, kNumHeads, W),
                         t3(s_O_win[b], DType::BF16, kHeadDim, kNumHeads, W),
                         rope_tensor(cos_cmp, rope_, 0x3f800000u),
@@ -2568,14 +3196,34 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         t1(pos_h + uint64_t(t_base) * 4ull, DType::I32, W),
                         t3(sc_.act_f8, DType::U8, 4096u, hm_att * UT, kOGroups),
                         t3(sc_.dense_x_scale, DType::F32, 64u, UT, kOGroups),
+                        use_fp8_pv ? t3(s_o_sc[b], DType::F32, 4u, 16u, W)
+                                   : t3(sc_.dense_x_scale, DType::F32, 1u, 1u, 1u),
                     };
                     const uint32_t sir[3] = {UT, h_off + t_base, pf_woa_hilo ? 1u : 0u};
-                    const int tt_ir[7] = {-1, -1, -1, -1, pt_mp(12), -1, -1};
+                    const int tt_ir[8] = {-1, -1, -1, -1, pt_mp(12), -1, -1, -1};
                     const int st_ir[3] = {-1, pt_mp(10 + int(w)), -1};
                     cr = sob.add_tpc_into(pl, k_.o_invrope_add_f8, t_ir, sir, uint32_t(kOGroups) * W,
                                           sob_mme[b], acc_mme[b], ssob, 24,
                                           multi_p ? std::span<const int>(tt_ir) : std::span<const int>{},
                                           multi_p ? std::span<const int>(st_ir) : std::span<const int>{}, f_buf);
+                } else if (use_fp8_pv) {
+                    DirectTpcTensor t_ogrp = t3(sc_.o_grp + uint64_t(h_off + t_base) * 4096ull * 2ull, DType::BF16, 4096, W, kOGroups);
+                    t_ogrp.strides[0] = 1;
+                    t_ogrp.strides[1] = 4096;
+                    t_ogrp.strides[2] = UT * 4096u;
+                    DirectTpcTensor t_ir[7] = {
+                        t3(s_O_cmp[b], DType::BF16, kHeadDim, kNumHeads, W),
+                        t3(s_O_win[b], DType::BF16, kHeadDim, kNumHeads, W),
+                        rope_tensor(cos_cmp, rope_, 0x3f800000u),
+                        rope_tensor(sin_cmp, rope_),
+                        t1(pos_h + uint64_t(t_base) * 4ull, DType::I32, W),
+                        t3(s_o_sc[b], DType::F32, 4u, 16u, W),
+                        t_ogrp,
+                    };
+                    const int tt_ir[7] = {-1, -1, -1, -1, pt_mp(12), -1, pt_mp(14)};
+                    cr = sob.add_tpc_into(pl, k_.o_invrope_add_tr_sc, t_ir, {}, uint32_t(kNumHeads) * W,
+                                          sob_mme[b], acc_mme[b], ssob, 24,
+                                          multi_p ? std::span<const int>(tt_ir) : std::span<const int>{}, {}, f_buf);
                 } else {
                     DirectTpcTensor t_ogrp = t3(sc_.o_grp + uint64_t(h_off + t_base) * 4096ull * 2ull, DType::BF16, 4096, W, kOGroups);
                     t_ogrp.strides[0] = 1;
@@ -2645,15 +3293,22 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
         };
         log_pf_cp("9-10_win_sh768");
         pf.sp640_q_h_loc = can_split_attn ? uint32_t(kNumHeads) : H_loc;
+        pf.sp640_has_preunpack = false;
         if (is_big) {
-            const uint32_t base_uh = (rt_.monitor_count() >= 1264u) ? 256u : 128u;
+            const bool can_w32_sp = can_split_attn && (pf_attn_fp8_ >= 2) && linear_win && kv_.compact_cmp &&
+                                    (mme_p_att_qk_f8_b16_.signal_count > 0) &&
+                                    (mme_p_att_qk_f8_win_.signal_count > 0) &&
+                                    (mme_p_att_pv_f8_b32_.signal_count > 0) &&
+                                    (mme_p_att_pv_f8_win_.signal_count > 0);
+            const uint32_t base_uh = dsv41_pf_att_sp_base_uh(cfg_.pf_att_sp_dedup, can_w32_sp,
+                                                             rt_.monitor_count(), UT);
             const uint32_t plan_uh = safe_hk_uh(base_uh, 2);
             pf.n_sp640_plans = int(UT / plan_uh);
             pf.sp640_plan_uh = int(plan_uh);
-            // Phase 4B W1.3 (#2A / Blueprint C-1): Merge pf2048(8->1) & pf1024(4->1) on 4c to save 10.5 MiB;
-            // Phase 9B W9B.1: Keep dedicated p=0..n-1 on 8c for pf512 (2) and pf1024 (4, +3 MiB << 85 MiB cap) -> 0 host syncs!
-            const bool ded_sp640 = (pf.n_sp640_plans == 2) ||
-                                   (cfg_.world_size == 8 && pf.n_sp640_plans >= 2 && pf.n_sp640_plans <= 4);
+            pf.sp640_wave_w = (can_w32_sp && plan_uh >= 64u && (plan_uh % 64u) == 0u) ? 32u : 16u;
+            // Wave 1.5 R1-1: On 4c T=2048, UH=512 (W=32, NW=16) cuts 8->4 dedicated plans -> 0 host sync drains!
+            const bool ded_sp640 = dsv41_pf_att_sp_dedup_enabled(cfg_.pf_att_sp_dedup, cfg_.world_size,
+                                                                 pf.n_sp640_plans);
             if (ded_sp640) {
                 pf.att_sp640_r2 = build_att_sparse(2, 0u, plan_uh, false);
                 for (int pp = 1; pp < pf.n_sp640_plans; ++pp) {
@@ -2667,6 +3322,9 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
             const uint32_t plan_uh = std::min(safe_hk_uh(uint32_t(kWinSize), 2), safe_hk_uh(uint32_t(kWinSize), 1));
             pf.n_sp640_plans = int(UT / plan_uh);
             pf.sp640_plan_uh = int(plan_uh);
+            pf.sp640_wave_w = (can_split_attn && pf_attn_fp8_ >= 2 && linear_win && kv_.compact_cmp &&
+                               mme_p_att_pv_f8_b32_.signal_count > 0 && plan_uh >= 64u && (plan_uh % 64u) == 0u)
+                                  ? 32u : 16u;
             pf.att_sp640_r2 = build_att_sparse(2, 0u, plan_uh, pf.n_sp640_plans > 1);
             log_pf_cp("11_sp640_r2");
             pf.att_sp640_r1 = build_att_sparse(1, 0u, plan_uh, pf.n_sp640_plans > 1);
@@ -2890,11 +3548,16 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
         log_pf_cp("11c_union");
 
         // 12. post_attn (tags: 0..7=woa_grp, 8=wob, 9=hc_ffn_fn, 10=hc_ffn_scale, 11=hc_ffn_base, 12=ffn_norm, 13=f8_woa_scale, 14=f8_wob_scale)
-        pf.post_attn = std::make_unique<DirectPlan>(rt_);
-        {
+        const bool sh13_varies = per_layer_dense_active && ((dense_hilo_var_bits_ & kDenseHiloBitSh13) != 0);
+        const bool fuse_sh_ep = cfg_.epilogue_f8_fuse && use_s64 && use_fp8_shared_expert_ && !plan_tp4_attn &&
+                                ((!pf_sh_hilo) || sh13_varies);
+        pf.shared_fused_epilogue = fuse_sh_ep;
+        auto build_post_attn = [&](bool woa_hilo_v, bool wob_hilo_v) -> std::unique_ptr<DirectPlan> {
+            auto plp = std::make_unique<DirectPlan>(rt_);
             SobTracker sob;
-            auto& pl = *pf.post_attn;
-            const uint32_t hm = pf_woa_hilo ? 2u : 1u;
+            auto& pl = *plp;
+            if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
+            const uint32_t hm = woa_hilo_v ? 2u : 1u;
             const uint64_t kWoaGrpW = uint64_t(kOLora) * 4096ull * (use_hbm_fp8_dense_ ? 1ull : 2ull);
             const uint64_t a_grp_bytes = uint64_t(UT) * 4096ull * (use_hbm_fp8_dense_ ? hm : 2ull);
             const uint64_t c_grp_bytes = uint64_t(UT) * kOLora * 2ull * (use_hbm_fp8_dense_ ? hm : 1ull);
@@ -2904,7 +3567,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t3(sc_.act_f8, DType::U8, 4096, hm * UT, G_loc),
                     t3(sc_.dense_x_scale, DType::F32, 64, UT, G_loc),
                 };
-                sob.add_tpc(pl, pf_woa_hilo ? k_.bf16_to_f8_hilo : k_.bf16_to_f8_dyn, t_of8, {}, G_loc * UT);
+                sob.add_tpc(pl, woa_hilo_v ? k_.bf16_to_f8_hilo : k_.bf16_to_f8_dyn, t_of8, {}, G_loc * UT);
             }
             const uint64_t o_in_base = use_hbm_fp8_dense_ ? sc_.act_f8 : sc_.o_grp;
             const F8TiledPick woa_pick = use_hbm_fp8_dense_
@@ -2930,7 +3593,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
             sob.last_sob = s_woa;
             sob.last_credits = woa_pick.tmpl->signal_count * G_loc * woa_n_slices;
 
-            const uint32_t hm_wob = pf_wob_hilo ? 2u : 1u;
+            const uint32_t hm_wob = wob_hilo_v ? 2u : 1u;
             if (use_hbm_fp8_dense_) {
                 DirectTpcTensor t_wq[5] = {
                     t3(sc_.o_proj_grp, DType::BF16, kOLora, hm * UT, G_loc),
@@ -2939,7 +3602,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t2(sc_.act_f8, DType::U8, Wob_K, hm_wob * UT),
                     t2(sc_.dense_x_scale_b, DType::F32, 64, UT),
                 };
-                const uint32_t s_wq[1] = {4u | (pf_woa_hilo ? 1u : 0u) | (pf_wob_hilo ? 2u : 0u)};
+                const uint32_t s_wq[1] = {4u | (woa_hilo_v ? 1u : 0u) | (wob_hilo_v ? 2u : 0u)};
                 const int tt_wq[5] = {-1, 13, -1, -1, -1};
                 sob.add_tpc(pl, k_.woa_rescale_quant, t_wq, s_wq, UT, false, -2, 0, 24, tt_wq);
             }
@@ -2975,7 +3638,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         t2(sc_.dense_x_scale_b, DType::F32, 64, UT),
                         t2(sc_.attn_out_part, DType::BF16, kDim, UT),
                     };
-                    const uint32_t s_wr[1] = {pf_wob_hilo ? 1u : 0u};
+                    const uint32_t s_wr[1] = {wob_hilo_v ? 1u : 0u};
                     const int tt_wr[4] = {-1, 14, -1, -1};
                     sob.add_tpc(pl, k_.wob_rescale_bf16, t_wr, s_wr, 40u * UT, /*is_final=*/true, -2, 0, 24, tt_wr);
                 }
@@ -2992,8 +3655,11 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         t1(f8_wob_scale_addr_[0], DType::F32, kDim),
                         t2(sc_.dense_x_scale_b, DType::F32, 64, UT),
                     };
-                    const uint32_t s_hp[2] = {use_s64 ? 8u : 0u, pf_wob_hilo ? 1u : 0u};
-                    const int tt_hp[8] = {-1, -1, -1, -1, -1, -1, 14, -1};
+                    const uint32_t s_hp[2] = {use_s64 ? 8u : 0u, wob_hilo_v ? 1u : 0u};
+                    const int tt_hp[8] = {
+                        -1, -1, ttag(TboPatchTag::kH), ttag(TboPatchTag::kHcPost),
+                        ttag(TboPatchTag::kHcComb), ttag(TboPatchTag::kH), 14, -1
+                    };
                     sob.add_tpc(pl, k_.hc_post_f8, t_hp, s_hp, 40u * UT, false, -2, 0, 24, tt_hp);
                 } else {
                     DirectTpcTensor t_hp[6] = {
@@ -3005,7 +3671,12 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         t3(sc_.h, DType::BF16, kDim, 4, UT),
                     };
                     const uint32_t s_hp[1] = {use_s64 ? 8u : 0u};
-                    sob.add_tpc(pl, k_.hc_post, t_hp, s_hp, 40u * UT);
+                    const int tt_hp[6] = {
+                        -1, -1, ttag(TboPatchTag::kH), ttag(TboPatchTag::kHcPost),
+                        ttag(TboPatchTag::kHcComb), ttag(TboPatchTag::kH)
+                    };
+                    sob.add_tpc(pl, k_.hc_post, t_hp, s_hp, 40u * UT, false, -2, 0, 24,
+                                tbo_tag ? std::span<const int>(tt_hp, 6) : std::span<const int>{});
                 }
 
                 if (use_mme_hcmix) {
@@ -3013,12 +3684,13 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         const int s_hc = sob.next_sob++;
                         const uint32_t c_hc = emit_mme_tiled(sob, pl, tm_hcmix, sc_.h, bf16_hc_ffn_fn_[0], sc_.hc_mixes,
                                                              hcmix_slices, 512ull * 4ull * kDim * 2ull, 512ull * 24ull * 4ull,
-                                                             sob.last_sob, sob.last_credits, s_hc, {-1, 9, -1, -1});
+                                                             sob.last_sob, sob.last_credits, s_hc,
+                                                             {ttag(TboPatchTag::kH), 9, -1, -1});
                         sob.last_sob = s_hc;
                         sob.last_credits = c_hc;
                     } else {
                         sob.add_mme(pl, tm_hcmix, sc_.h, bf16_hc_ffn_fn_[0], sc_.hc_mixes,
-                                    false, -2, 0, {-1, 9, -1, -1});
+                                    false, -2, 0, {ttag(TboPatchTag::kH), 9, -1, -1});
                     }
                 } else {
                     DirectTpcTensor t_mp[3] = {
@@ -3027,12 +3699,12 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         t2(sc_.hc_mixes, DType::F32, 24, UT),
                     };
                     const uint32_t s_mp[1] = {f32_bits(kNormEps)};
-                    const int tt_mp[3] = {-1, 9, -1};
+                    const int tt_mp[3] = {ttag(TboPatchTag::kH), 9, -1};
                     sob.add_tpc(pl, k_.hc_mix_proj, t_mp, s_mp, 24u * ((UT + 5u) / 6u), false, -2, 0, 24, tt_mp);
                 }
 
                 if (use_s64) {
-                    DirectTpcTensor t_sk[10] = {
+                    DirectTpcTensor t_sk[12] = {
                         t3(sc_.h, DType::BF16, kDim, 4, UT),
                         t2(sc_.pre_mix_b, DType::F32, 4, UT),
                         t2(sc_.hc_mixes, DType::F32, 24, UT),
@@ -3043,9 +3715,18 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         t2(sc_.pre_mix_a, DType::F32, 4, UT),
                         t2(sc_.hc_post, DType::F32, 4, UT),
                         t2(sc_.hc_comb, DType::F32, UT, 16),
+                        t2(sc_.x_ffn_f8 ? sc_.x_ffn_f8 : sc_.x_norm, DType::U8, kDim, UT),
+                        t2(sc_.sh_x_scale ? sc_.sh_x_scale : sc_.pre_mix_a, DType::F32, 64, UT),
                     };
-                    const uint32_t s_sk[3] = {f32_bits(kNormEps), f32_bits(kHcEps), use_mme_hcmix ? 0x100u : 0u};
-                    const int tt_sk[10] = {-1, -1, -1, 10, 11, 12, -1, -1, -1, -1};
+                    const uint32_t s_sk[3] = {f32_bits(kNormEps), f32_bits(kHcEps),
+                                              (use_mme_hcmix ? 0x100u : 0u) | (fuse_sh_ep ? 0x400u : 0u)};
+                    const int tt_sk[12] = {
+                        ttag(TboPatchTag::kH), -1, -1, 10, 11, 12,
+                        ttag(TboPatchTag::kXNorm), ttag(TboPatchTag::kPreMixA),
+                        ttag(TboPatchTag::kHcPost), ttag(TboPatchTag::kHcComb),
+                        sc_.x_ffn_f8 ? ttag(TboPatchTag::kXFfnF8) : ttag(TboPatchTag::kXNorm),
+                        sc_.sh_x_scale ? ttag(TboPatchTag::kShXScale) : ttag(TboPatchTag::kPreMixA)
+                    };
                     // On sp4_only, defer FFN sinkhorn_64lane into shared_dn[db] (overlapped 100% with sh2 MME + ReduceScatter!)
                     sob.add_tpc(pl, k_.hc_pre_norm_s64, t_sk, s_sk, UT, /*is_final=*/sp4_only, -2, 0, 24, tt_sk);
                     if (!sp4_only) {
@@ -3054,7 +3735,9 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                             t2(sc_.hc_comb, DType::F32, UT, 16),
                         };
                         const uint32_t s_sh[2] = {20u, f32_bits(kHcEps)};
-                        sob.add_tpc(pl, k_.sinkhorn_64lane, t_sh, s_sh, UT / 64u, true, -2, 0, 24);
+                        const int tt_sh[2] = {ttag(TboPatchTag::kHcComb), ttag(TboPatchTag::kHcComb)};
+                        sob.add_tpc(pl, k_.sinkhorn_64lane, t_sh, s_sh, UT / 64u, true, -2, 0, 24,
+                                    tbo_tag ? std::span<const int>(tt_sh, 2) : std::span<const int>{});
                     }
                 } else {
                     DirectTpcTensor t_sk[10] = {
@@ -3070,18 +3753,38 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         t2(sc_.hc_comb, DType::F32, 16, UT),
                     };
                     const uint32_t s_sk[3] = {f32_bits(kNormEps), f32_bits(kHcEps), 20u | (use_mme_hcmix ? 0x100u : 0u)};
-                    const int tt_sk[10] = {-1, -1, -1, 10, 11, 12, -1, -1, -1, -1};
+                    const int tt_sk[10] = {
+                        ttag(TboPatchTag::kH), -1, -1, 10, 11, 12,
+                        ttag(TboPatchTag::kXNorm), ttag(TboPatchTag::kPreMixA),
+                        ttag(TboPatchTag::kHcPost), ttag(TboPatchTag::kHcComb)
+                    };
                     sob.add_tpc(pl, k_.hc_sinkhorn_pre_norm, t_sk, s_sk, UT, true, -2, 0, 24, tt_sk);
                 }
                 pl.prepare();
             }
+            return plp;
+        };
+        pf.post_attn = build_post_attn(pf_woa_hilo, pf_wob_hilo);
+        for (int k = 0; k < 4; ++k) pf.post_attn_var[k].reset();
+        if (per_layer_dense_active && ((dense_hilo_var_bits_ & (kDenseHiloBitWoa | kDenseHiloBitWob)) != 0)) {
+            uint8_t used_pa = 0u;
+            for (int l = 0; l < 40; ++l) {
+                const uint8_t m = layer_hilo_mask_[size_t(l)];
+                const int k = (((m & kDenseHiloBitWoa) != 0) ? 2 : 0) | (((m & kDenseHiloBitWob) != 0) ? 1 : 0);
+                used_pa |= uint8_t(1u << k);
+            }
+            for (int k = 0; k < 4; ++k) {
+                if ((used_pa & uint8_t(1u << k)) == 0) continue;
+                pf.post_attn_var[k] = build_post_attn((k & 2) != 0, (k & 1) != 0);
+            }
         }
         if (plan_tp4_attn) {
             // 12b. TP4 post_attn_b (after Attn AllReduce or AllGather(attn_out_part -> attn_out), tags: 0=hc_ffn_fn, 1=hc_ffn_scale, 2=hc_ffn_base, 3=ffn_norm)
-            const bool pf_tp4_ag = use_tp4_moe_ && !sp4_only && tp4_use_ag(chunk_T);
+            const bool pf_tp4_ag = use_tp4_dense_ && !is_dp2_tp4() && !sp4_only && tp4_use_ag(chunk_T);
             pf.post_attn_b = std::make_unique<DirectPlan>(rt_);
             SobTracker sob;
             auto& pl = *pf.post_attn_b;
+            if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
             DirectTpcTensor t_hp[6] = {
                 pf_tp4_ag ? t3(sc_.attn_out, DType::BF16, kDim, UT, uint32_t(cfg_.world_size))
                           : t2(sc_.attn_out, DType::BF16, kDim, UT),
@@ -3116,7 +3819,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 sob.add_tpc(pl, k_.hc_mix_proj, t_mp, s_mp, 24u * ((UT + 5u) / 6u), false, -2, 0, 24, tt_mp);
             }
             if (use_s64) {
-                DirectTpcTensor t_sk[10] = {
+                DirectTpcTensor t_sk[12] = {
                     t3(sc_.h, DType::BF16, kDim, 4, UT),
                     t2(sc_.pre_mix_b, DType::F32, 4, UT),
                     t2(sc_.hc_mixes, DType::F32, 24, UT),
@@ -3127,9 +3830,11 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     t2(sc_.pre_mix_a, DType::F32, 4, UT),
                     t2(sc_.hc_post, DType::F32, 4, UT),
                     t2(sc_.hc_comb, DType::F32, UT, 16),
+                    t2(sc_.x_ffn_f8 ? sc_.x_ffn_f8 : sc_.x_norm, DType::U8, kDim, UT),
+                    t2(sc_.sh_x_scale ? sc_.sh_x_scale : sc_.pre_mix_a, DType::F32, 64, UT),
                 };
                 const uint32_t s_sk[3] = {f32_bits(kNormEps), f32_bits(kHcEps), use_mme_hcmix ? 0x100u : 0u};
-                const int tt_sk[10] = {-1, -1, -1, 1, 2, 3, -1, -1, -1, -1};
+                const int tt_sk[12] = {-1, -1, -1, 1, 2, 3, -1, -1, -1, -1, -1, -1};
                 sob.add_tpc(pl, k_.hc_pre_norm_s64, t_sk, s_sk, UT, false, -2, 0, 24, tt_sk);
                 DirectTpcTensor t_sh[2] = {
                     t2(sc_.hc_comb, DType::F32, UT, 16),
@@ -3186,8 +3891,9 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     uint64_t s_cnt = 0, s_hits = 0;
                     uint32_t cnt_stride = 128u;
                     sram_route_addrs(rt_.sram_base(), /*high_sram=*/pf.use_sram_moe, s_cnt, s_hits, cnt_stride, e_loc_u);
-                    const bool pf_flat_w2_hilo = use_moe_fp8_143_ && use_moe_w2_hilo_ && !use_pf_w2_1pass_;
+                    const bool pf_flat_w2_hilo = use_moe_fp8_143_ && any_w2_hilo_any(/*is_prefill=*/true);
                     const uint32_t flat_max_rows = sc_.moe_flat_max_rows;
+                    const uint32_t flat_max_rows_1p = sc_.moe_flat_max_rows_1p;
                     const uint32_t flat_w2_rows = pf_flat_w2_hilo ? (2u * flat_max_rows) : flat_max_rows;
                     const uint32_t flat_rd_hilo_bit = pf_flat_w2_hilo ? 0x200u : 0u;
 
@@ -3255,6 +3961,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
 
                     pf.moe_gather_flat_c1 = std::make_unique<DirectPlan>(rt_);
                     {
+                        const uint32_t gather_rows_c1 = std::max(flat_max_rows, flat_max_rows_1p);
                         DirectTpcTensor t_gf[10] = {
                             t2(sc_.x_glob_fp8, DType::U8, kDim, UT),
                             t1(sc_.top_w, DType::F32, uint32_t(kTopK) * UT),
@@ -3262,9 +3969,9 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                             t2(s_cnt, DType::I32, cnt_stride, 24u),
                             t2(sc_.idx_local, DType::I32, kTopK, UT),
                             t1(sc_.moe_meta, DType::I32, use_tp_moe() ? 2688u : 1024u),
-                            t2(sc_.moe_x_exp, DType::U8, kDim, flat_max_rows),
-                            t2(sc_.moe_exp_tw, DType::F32, 64u, flat_max_rows),
-                            t2(sc_.moe_exp_sx, DType::F32, 64u, flat_max_rows),
+                            t2(sc_.moe_x_exp, DType::U8, kDim, gather_rows_c1),
+                            t2(sc_.moe_exp_tw, DType::F32, 64u, gather_rows_c1),
+                            t2(sc_.moe_exp_sx, DType::F32, 64u, gather_rows_c1),
                             t3(sc_.moe_tok_em, DType::I32, 64u, kTopK, UT),
                         };
                         const uint32_t s_gf[1] = {uint32_t(kTopK) | (4u << 8) | (e_loc_u << 12)};
@@ -3273,7 +3980,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                         pf.moe_gather_flat_c1->prepare();
                     }
 
-                    const bool do_1cat_c1 = !use_tp4_dense_ && !use_hcl_fp32_ && use_pf_1cat_moe_;
+                    const bool do_1cat_c1 = !use_tp4_dense_ && use_pf_1cat_moe_;
                     const uint32_t flat_1cat_c1 = do_1cat_c1 ? 0x800u : 0u;
                     const uint32_t g_sh_c1 = (UT >= 256u) ? 0u : ((UT >= 48u) ? 1u : 0u);
                     auto build_flat_red_c1 = [&](std::unique_ptr<DirectPlan>& out_pl, bool accum) {
@@ -3306,8 +4013,33 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     };
                     build_flat_red_c1(pf.moe_reduce_flat_c1, false);
                     build_flat_red_c1(pf.moe_reduce_flat_acc_c1, true);
+                    if (layer_wht64_mask_ != 0ull && use_moe_fp8_143_) {
+                        // Wave 3A code_pool slimming: reuse pf.moe_gather_flat_c1 (sized to max(flat_max_rows, flat_max_rows_1p)).
+                        pf.moe_gather_flat_c1_wht64.reset();
+                        auto build_flat_red_c1_wht64 = [&](std::unique_ptr<DirectPlan>& out_pl, bool accum) {
+                            out_pl = std::make_unique<DirectPlan>(rt_);
+                            DirectTpcTensor t_rd[7] = {
+                                t2(sc_.moe_y_w2, DType::BF16, kDim, flat_max_rows_1p),
+                                t2(w2_c_scale_base_, DType::BF16, kDim, 40u * e_loc_u),
+                                t2(sc_.moe_exp_as, DType::F32, 64u, flat_max_rows_1p),
+                                t2(sc_.idx_local, DType::I32, kTopK, UT),
+                                t3(sc_.moe_tok_em, DType::I32, 64u, kTopK, UT),
+                                t2(y_out_addr, y_out_dt, kDim, UT),
+                                t1(sc_.moe_meta, DType::I32, use_tp_moe() ? 2688u : 1024u),
+                            };
+                            const uint32_t s_rd[2] = {g_sh_c1 | (accum ? 0x100u : 0u) | rd_f32_bit | flat_1cat_c1, uint32_t(-1)};
+                            out_pl->add_tpc_grid(k_.moe_reduce_flat_f8, t_rd, s_rd, {UT << g_sh_c1, 1, 1, 1, 1},
+                                                 0, 24, -1, 0, -1);
+                            out_pl->prepare();
+                        };
+                        build_flat_red_c1_wht64(pf.moe_reduce_flat_c1_wht64, false);
+                        build_flat_red_c1_wht64(pf.moe_reduce_flat_acc_c1_wht64, true);
+                    }
                 }
             } else {
+            if (layer_wht64_mask_ != 0ull) {
+                throw std::logic_error("dsv41: fail-closed: non-flat prefill C1 MoE does not support WHT rotation");
+            }
             if (!sp4_only) {
                 pf.moe_prep_c1 = std::make_unique<DirectPlan>(rt_);
                 SobTracker sob;
@@ -3725,6 +4457,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 {
                     SobTracker sob;
                     auto& pl = *pf.shared_tp4_sp4[db];
+                    if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
                     const bool pf_sp_f32 = dp2_moe_f32();
                     const uint32_t s_sw[2] = {0u, f32_bits(kSwigluLimit)};
                     const uint32_t s_wr[1] = {4u | (pf_sp_f32 ? 8u : 0u)};  // pure_add: y_moe_glob += s_out
@@ -3767,99 +4500,134 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     pl.prepare();
                 }
             } else if (use_fp8_shared_expert_) {
-                const uint32_t hm = pf_sh_hilo ? 2u : 1u;
-                const uint32_t sw_flags = (pf_sh_hilo ? 1u : 0u) | (use_fp8_sh2_ ? 0u : 2u);
-                const F8TiledPick sh13_pick = pick_f8_tiled(g_sh13, hm * UT);
-                const F8TiledPick sh2_pick  = use_fp8_sh2_ ? pick_f8_tiled(g_sh2, hm * UT)
-                                                           : F8TiledPick{&tm_sh2, sh2_bf_slices, 512u};
-                const MmeTemplate& t_s13 = *sh13_pick.tmpl;
-                const MmeTemplate& t_s2  = *sh2_pick.tmpl;
-                const uint32_t s_sw[2] = {f32_bits(kSwigluLimit), sw_flags};
-                const int tt_sw[5] = {-1, 1, -1, -1, -1};
+                auto build_shared_fp8 = [&](bool sh_hilo_v, bool skip_q,
+                                            std::unique_ptr<DirectPlan>& out_sh,
+                                            std::unique_ptr<DirectPlan>& out_up) {
+                    const uint32_t hm_v = sh_hilo_v ? 2u : 1u;
+                    const uint32_t sw_flags_v = (sh_hilo_v ? 1u : 0u) | (use_fp8_sh2_ ? 0u : 2u);
+                    const F8TiledPick sh13_pick_v = pick_f8_tiled(g_sh13, hm_v * UT);
+                    const F8TiledPick sh2_pick_v  = use_fp8_sh2_ ? pick_f8_tiled(g_sh2, hm_v * UT)
+                                                                 : F8TiledPick{&tm_sh2, sh2_bf_slices, 512u};
+                    const MmeTemplate& t_s13_v = *sh13_pick_v.tmpl;
+                    const MmeTemplate& t_s2_v  = *sh2_pick_v.tmpl;
+                    const uint32_t s_sw_v[2] = {f32_bits(kSwigluLimit), sw_flags_v};
+                    const int tt_sw_v[5] = {
+                        ttag(TboPatchTag::kShY), 1, ttag(TboPatchTag::kShXScale),
+                        use_fp8_sh2_ ? ttag(TboPatchTag::kShActF8) : ttag(TboPatchTag::kShAct),
+                        ttag(TboPatchTag::kShActScale)
+                    };
 
-                if (!sp4_only) {
-                    pf.shared[db] = std::make_unique<DirectPlan>(rt_);
-                    SobTracker sob;
-                    auto& pl = *pf.shared[db];
-                    DirectTpcTensor t_q[3] = {
-                        t2(sc_.x_norm, DType::BF16, kDim, UT),
-                        t2(sc_.x_ffn_f8, DType::U8, kDim, hm * UT),
-                        t2(sc_.sh_x_scale, DType::F32, 64u, UT),
-                    };
-                    sob.add_tpc(pl, pf_sh_hilo ? k_.bf16_to_f8_hilo : k_.bf16_to_f8_dyn, t_q, {}, UT);
-                    sob.add_mme(pl, t_s13, sc_.x_ffn_f8, bf16_sh13_addr_[0], sc_.sh_y,
-                                false, -2, 0, {-1, 0, -1, -1});
-                    DirectTpcTensor t_sw[5] = {
-                        t2(sc_.sh_y, DType::BF16, Sh_w13, hm * UT),
-                        t1(f8_sh13_scale_addr_[0], DType::F32, Sh_w13),
-                        t2(sc_.sh_x_scale, DType::F32, 64u, UT),
-                        use_fp8_sh2_ ? t2(sc_.sh_act_f8, DType::U8, Sh_in, hm * UT)
-                                     : t2(sc_.sh_act, DType::BF16, Sh_in, UT),
-                        t2(sc_.sh_act_scale, DType::F32, 64u, UT),
-                    };
-                    sob.add_tpc(pl, k_.sh_swiglu_f8, t_sw, s_sw, UT, false, -2, 0, 24, tt_sw);
-                    sob.add_mme(pl, t_s2, use_fp8_sh2_ ? sc_.sh_act_f8 : sc_.sh_act, bf16_sh2_addr_[0], sc_.s_out,
-                                true, -2, 0, {-1, 2, -1, -1});
-                    pl.prepare();
-                }
-                pf.shared_up[db] = std::make_unique<DirectPlan>(rt_);
-                {
-                    SobTracker sob;
-                    auto& pl = *pf.shared_up[db];
-                    DirectTpcTensor t_q[3] = {
-                        t2(sc_.x_norm, DType::BF16, kDim, UT),
-                        t2(sc_.x_ffn_f8, DType::U8, kDim, hm * UT),
-                        t2(sc_.sh_x_scale, DType::F32, 64u, UT),
-                    };
-                    sob.add_tpc(pl, pf_sh_hilo ? k_.bf16_to_f8_hilo : k_.bf16_to_f8_dyn, t_q, {}, UT);
-                    if (sh13_pick.slices > 1u) {
-                        const int s_s13 = sob.next_sob++;
-                        const uint64_t sh13_a_slice = uint64_t(sh13_pick.slice_rows) * kDim;
-                        const uint64_t sh13_c_slice = uint64_t(sh13_pick.slice_rows) * Sh_w13 * 2ull;
-                        const uint32_t c_s13 = emit_mme_tiled(sob, pl, t_s13, sc_.x_ffn_f8, bf16_sh13_addr_[0], sc_.sh_y,
-                                                              sh13_pick.slices, sh13_a_slice, sh13_c_slice,
-                                                              sob.last_sob, sob.last_credits, s_s13, {-1, 0, -1, -1});
-                        sob.last_sob = s_s13;
-                        sob.last_credits = c_s13;
-                    } else {
-                        sob.add_mme(pl, t_s13, sc_.x_ffn_f8, bf16_sh13_addr_[0], sc_.sh_y,
+                    if (!sp4_only) {
+                        out_sh = std::make_unique<DirectPlan>(rt_);
+                        SobTracker sob;
+                        auto& pl = *out_sh;
+                        if (!skip_q) {
+                            DirectTpcTensor t_q[3] = {
+                                t2(sc_.x_norm, DType::BF16, kDim, UT),
+                                t2(sc_.x_ffn_f8, DType::U8, kDim, hm_v * UT),
+                                t2(sc_.sh_x_scale, DType::F32, 64u, UT),
+                            };
+                            sob.add_tpc(pl, sh_hilo_v ? k_.bf16_to_f8_hilo : k_.bf16_to_f8_dyn, t_q, {}, UT);
+                        }
+                        sob.add_mme(pl, t_s13_v, sc_.x_ffn_f8, bf16_sh13_addr_[0], sc_.sh_y,
                                     false, -2, 0, {-1, 0, -1, -1});
+                        DirectTpcTensor t_sw[5] = {
+                            t2(sc_.sh_y, DType::BF16, Sh_w13, hm_v * UT),
+                            t1(f8_sh13_scale_addr_[0], DType::F32, Sh_w13),
+                            t2(sc_.sh_x_scale, DType::F32, 64u, UT),
+                            use_fp8_sh2_ ? t2(sc_.sh_act_f8, DType::U8, Sh_in, hm_v * UT)
+                                         : t2(sc_.sh_act, DType::BF16, Sh_in, UT),
+                            t2(sc_.sh_act_scale, DType::F32, 64u, UT),
+                        };
+                        sob.add_tpc(pl, k_.sh_swiglu_f8, t_sw, s_sw_v, UT, false, -2, 0, 24, tt_sw_v);
+                        sob.add_mme(pl, t_s2_v, use_fp8_sh2_ ? sc_.sh_act_f8 : sc_.sh_act, bf16_sh2_addr_[0], sc_.s_out,
+                                    true, -2, 0, {-1, 2, -1, -1});
+                        pl.prepare();
                     }
-                    DirectTpcTensor t_sw[5] = {
-                        t2(sc_.sh_y, DType::BF16, Sh_w13, hm * UT),
-                        t1(f8_sh13_scale_addr_[0], DType::F32, Sh_w13),
-                        t2(sc_.sh_x_scale, DType::F32, 64u, UT),
-                        use_fp8_sh2_ ? t2(sc_.sh_act_f8, DType::U8, Sh_in, hm * UT)
-                                     : t2(sc_.sh_act, DType::BF16, Sh_in, UT),
-                        t2(sc_.sh_act_scale, DType::F32, 64u, UT),
-                    };
-                    sob.add_tpc(pl, k_.sh_swiglu_f8, t_sw, s_sw, UT, true, -2, 0, 24, tt_sw);
-                    pl.prepare();
+                    out_up = std::make_unique<DirectPlan>(rt_);
+                    {
+                        SobTracker sob;
+                        auto& pl = *out_up;
+                        if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
+                        if (!skip_q) {
+                            DirectTpcTensor t_q[3] = {
+                                t2(sc_.x_norm, DType::BF16, kDim, UT),
+                                t2(sc_.x_ffn_f8, DType::U8, kDim, hm_v * UT),
+                                t2(sc_.sh_x_scale, DType::F32, 64u, UT),
+                            };
+                            const int tt_q[3] = {
+                                ttag(TboPatchTag::kXNorm), ttag(TboPatchTag::kXFfnF8), ttag(TboPatchTag::kShXScale)
+                            };
+                            sob.add_tpc(pl, sh_hilo_v ? k_.bf16_to_f8_hilo : k_.bf16_to_f8_dyn, t_q, {}, UT,
+                                        false, -2, 0, 24, tbo_tag ? std::span<const int>(tt_q, 3) : std::span<const int>{});
+                        }
+                        if (sh13_pick_v.slices > 1u) {
+                            const int s_s13 = sob.next_sob++;
+                            const uint64_t sh13_a_slice = uint64_t(sh13_pick_v.slice_rows) * kDim;
+                            const uint64_t sh13_c_slice = uint64_t(sh13_pick_v.slice_rows) * Sh_w13 * 2ull;
+                            const uint32_t c_s13 = emit_mme_tiled(sob, pl, t_s13_v, sc_.x_ffn_f8, bf16_sh13_addr_[0], sc_.sh_y,
+                                                                  sh13_pick_v.slices, sh13_a_slice, sh13_c_slice,
+                                                                  sob.last_sob, sob.last_credits, s_s13,
+                                                                  {ttag(TboPatchTag::kXFfnF8), 0, ttag(TboPatchTag::kShY), -1});
+                            sob.last_sob = s_s13;
+                            sob.last_credits = c_s13;
+                        } else {
+                            sob.add_mme(pl, t_s13_v, sc_.x_ffn_f8, bf16_sh13_addr_[0], sc_.sh_y,
+                                        false, -2, 0, {ttag(TboPatchTag::kXFfnF8), 0, ttag(TboPatchTag::kShY), -1});
+                        }
+                        DirectTpcTensor t_sw[5] = {
+                            t2(sc_.sh_y, DType::BF16, Sh_w13, hm_v * UT),
+                            t1(f8_sh13_scale_addr_[0], DType::F32, Sh_w13),
+                            t2(sc_.sh_x_scale, DType::F32, 64u, UT),
+                            use_fp8_sh2_ ? t2(sc_.sh_act_f8, DType::U8, Sh_in, hm_v * UT)
+                                         : t2(sc_.sh_act, DType::BF16, Sh_in, UT),
+                            t2(sc_.sh_act_scale, DType::F32, 64u, UT),
+                        };
+                        sob.add_tpc(pl, k_.sh_swiglu_f8, t_sw, s_sw_v, UT, true, -2, 0, 24, tt_sw_v);
+                        pl.prepare();
+                    }
+                };
+                const F8TiledPick sh2_pick  = use_fp8_sh2_ ? pick_f8_tiled(g_sh2, (pf_sh_hilo ? 2u : 1u) * UT)
+                                                           : F8TiledPick{&tm_sh2, sh2_bf_slices, 512u};
+                const MmeTemplate& t_s2  = *sh2_pick.tmpl;
+                build_shared_fp8(pf_sh_hilo, pf.shared_fused_epilogue && !pf_sh_hilo, pf.shared[db], pf.shared_up[db]);
+                pf.shared_hilo[0][db].reset();
+                pf.shared_hilo[1][db].reset();
+                pf.shared_up_hilo[0][db].reset();
+                pf.shared_up_hilo[1][db].reset();
+                if (sh13_varies) {
+                    build_shared_fp8(false, pf.shared_fused_epilogue, pf.shared_hilo[0][db], pf.shared_up_hilo[0][db]);
+                    build_shared_fp8(true,  false, pf.shared_hilo[1][db], pf.shared_up_hilo[1][db]);
                 }
                 pf.shared_dn[db] = std::make_unique<DirectPlan>(rt_);
                 {
                     SobTracker sob;
                     auto& pl = *pf.shared_dn[db];
+                    if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
                     const uint64_t sh2_a_slice = uint64_t(sh2_pick.slice_rows) * Sh_in * (use_fp8_sh2_ ? 1ull : 2ull);
                     const uint64_t sh2_c_slice = uint64_t(sh2_pick.slice_rows) * kDim * 2ull;
                     emit_mme_tiled(sob, pl, t_s2, use_fp8_sh2_ ? sc_.sh_act_f8 : sc_.sh_act, bf16_sh2_addr_[0], sc_.s_out,
-                                   sh2_pick.slices, sh2_a_slice, sh2_c_slice, -1, 0u, -1, {-1, 0, -1, -1});
+                                   sh2_pick.slices, sh2_a_slice, sh2_c_slice, -1, 0u, -1,
+                                   {use_fp8_sh2_ ? ttag(TboPatchTag::kShActF8) : ttag(TboPatchTag::kShAct), 0, ttag(TboPatchTag::kSOut), -1});
                     if (sp4_only && use_s64) {
                         DirectTpcTensor t_sh[2] = {
                             t2(sc_.hc_comb, DType::F32, UT, 16),
                             t2(sc_.hc_comb, DType::F32, UT, 16),
                         };
                         const uint32_t s_sh[2] = {20u, f32_bits(kHcEps)};
-                        sob.add_tpc_into(pl, k_.sinkhorn_64lane, t_sh, s_sh, UT / 64u, -1, 0u, -1, 24);
+                        const int tt_sh[2] = {ttag(TboPatchTag::kHcComb), ttag(TboPatchTag::kHcComb)};
+                        sob.add_tpc_into(pl, k_.sinkhorn_64lane, t_sh, s_sh, UT / 64u, -1, 0u, -1, 24,
+                                         tbo_tag ? std::span<const int>(tt_sh, 2) : std::span<const int>{});
                     }
                     pl.prepare();
                 }
                 if (use_fp8_sh2_ && !use_tp4_dense_) {
-                    const bool do_1cat_pm = pf.use_flat_moe && !use_hcl_fp32_ && use_pf_1cat_moe_;
+                    const bool do_1cat_pm = pf.use_flat_moe && use_pf_1cat_moe_;
                     pf.post_moe_db[db] = std::make_unique<DirectPlan>(rt_);
                     emit_layer_post_moe(*pf.post_moe_db[db], 0, chunk_T, !use_tp4_dense_ && use_hcl_fp32_ && (cfg_.world_size > 1),
                                         /*fp8_sh2=*/true, /*c_scale_tag=*/0, /*ag_reduce=*/false, /*comb_tr=*/use_s64,
-                                        /*sh_hilo_override=*/pf_sh_hilo ? 1 : 0, /*deinter_sub=*/do_1cat_pm);
+                                        /*sh_hilo_override=*/pf_sh_hilo ? 1 : 0, /*deinter_sub=*/do_1cat_pm,
+                                        /*no_aux=*/false, /*y_sum_override=*/0ull, /*add_tbo_tags=*/tbo_tag);
                     pf.post_moe_db[db]->prepare();
                 }
             } else {
@@ -3883,39 +4651,46 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                 {
                     SobTracker sob;
                     auto& pl = *pf.shared_up[db];
+                    if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
                     if (big_m_slices > 1u) {
                         const int s_s13 = sob.next_sob++;
                         const uint32_t c_s13 = emit_mme_tiled(sob, pl, tm_sh13, sc_.x_norm, bf16_sh13_addr_[0], sc_.sh_y,
                                                               big_m_slices, 512ull * kDim * 2ull, 512ull * Sh_w13 * 2ull,
-                                                              -1, 0u, s_s13, {-1, 0, -1, -1});
+                                                              -1, 0u, s_s13,
+                                                              {ttag(TboPatchTag::kXNorm), 0, ttag(TboPatchTag::kShY), -1});
                         sob.last_sob = s_s13;
                         sob.last_credits = c_s13;
                     } else {
                         sob.add_mme(pl, tm_sh13, sc_.x_norm, bf16_sh13_addr_[0], sc_.sh_y,
-                                    false, -2, 0, {-1, 0, -1, -1});
+                                    false, -2, 0, {ttag(TboPatchTag::kXNorm), 0, ttag(TboPatchTag::kShY), -1});
                     }
                     DirectTpcTensor t_sw[2] = {
                         t2(sc_.sh_y, DType::BF16, Sh_w13, UT),
                         t2(sc_.sh_act, DType::BF16, Sh_in, UT),
                     };
                     const uint32_t s_sw[2] = {0u, f32_bits(kSwigluLimit)};
-                    sob.add_tpc(pl, k_.bf16_swiglu, t_sw, s_sw, (Sh_in / 128u) * UT, /*is_final=*/true);
+                    const int tt_sw2[2] = {ttag(TboPatchTag::kShY), ttag(TboPatchTag::kShAct)};
+                    sob.add_tpc(pl, k_.bf16_swiglu, t_sw, s_sw, (Sh_in / 128u) * UT, /*is_final=*/true,
+                                -2, 0, 24, tbo_tag ? std::span<const int>(tt_sw2, 2) : std::span<const int>{});
                     pl.prepare();
                 }
                 pf.shared_dn[db] = std::make_unique<DirectPlan>(rt_);
                 {
                     SobTracker sob;
                     auto& pl = *pf.shared_dn[db];
+                    if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
                     emit_mme_tiled(sob, pl, tm_sh2, sc_.sh_act, bf16_sh2_addr_[0], sc_.s_out,
                                    big_m_slices, 512ull * Sh_in * 2ull, 512ull * kDim * 2ull,
-                                   -1, 0u, -1, {-1, 0, -1, -1});
+                                   -1, 0u, -1, {ttag(TboPatchTag::kShAct), 0, ttag(TboPatchTag::kSOut), -1});
                     if (sp4_only && use_s64) {
                         DirectTpcTensor t_sh[2] = {
                             t2(sc_.hc_comb, DType::F32, UT, 16),
                             t2(sc_.hc_comb, DType::F32, UT, 16),
                         };
                         const uint32_t s_sh[2] = {20u, f32_bits(kHcEps)};
-                        sob.add_tpc_into(pl, k_.sinkhorn_64lane, t_sh, s_sh, UT / 64u, -1, 0u, -1, 24);
+                        const int tt_sh[2] = {ttag(TboPatchTag::kHcComb), ttag(TboPatchTag::kHcComb)};
+                        sob.add_tpc_into(pl, k_.sinkhorn_64lane, t_sh, s_sh, UT / 64u, -1, 0u, -1, 24,
+                                         tbo_tag ? std::span<const int>(tt_sh, 2) : std::span<const int>{});
                     }
                     pl.prepare();
                 }
@@ -3942,13 +4717,14 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
 
         // 15. post_moe (no patches) + reusable pre-built head (srf tag 0 = kv_slot for dfly_save_state)
         if (!use_fp8_sh2_ || use_tp4_dense_) {
-            const bool do_1cat_pm = !use_tp4_dense_ && pf.use_flat_moe && !use_hcl_fp32_ && use_pf_1cat_moe_;
-            const bool pf_tp4_ag = use_tp4_moe_ && !sp4_only && tp4_use_ag(chunk_T);
+            const bool do_1cat_pm = !use_tp4_dense_ && pf.use_flat_moe && use_pf_1cat_moe_;
+            const bool pf_tp4_ag = use_tp4_dense_ && !is_dp2_tp4() && !sp4_only && tp4_use_ag(chunk_T);
             pf.post_moe = std::make_unique<DirectPlan>(rt_);
             emit_layer_post_moe(*pf.post_moe, 0, chunk_T,
                                 (!use_tp4_dense_ && use_hcl_fp32_ && (cfg_.world_size > 1)) || dp2_moe_f32(),
                                 /*fp8_sh2=*/false, /*c_scale_tag=*/-1, /*ag_reduce=*/pf_tp4_ag, /*comb_tr=*/use_s64,
-                                /*sh_hilo_override=*/-1, /*deinter_sub=*/do_1cat_pm, /*no_aux=*/use_tp4_dense_);
+                                /*sh_hilo_override=*/-1, /*deinter_sub=*/do_1cat_pm, /*no_aux=*/use_tp4_dense_,
+                                /*y_sum_override=*/0ull, /*add_tbo_tags=*/tbo_tag);
             pf.post_moe->prepare();
         }
 
@@ -4047,10 +4823,12 @@ void Dsv41Engine::prepare_pf48_plans() {
         !use_tp4_dense_ || !use_hbm_bf16_dense_ || use_hbm_fp8_dense_ || use_fp8_shared_expert_ ||
         use_fp8_wqa_ || use_fp8_wkv_ || use_fp8_engwkv_ || use_mxfp8_engwkv_ || use_fp8_idxqb_ ||
         use_hbm_fp8_moe_ || !use_sram_fp8_moe_ || !use_moe_fp8_143_ || !use_pf_paged_moe_ ||
-        kv_.compact_win || rt_.sram_usable() < (47ull << 20)) {
+        kv_.compact_win || rt_.sram_usable() < kDsv41HighSramMinUsable) {
         throw std::runtime_error("dsv41: prepare_pf48_plans requires 4-card TP4-Dense BF16 + paged flat SRAM MoE profile");
     }
-    if (mme_hcmix_t48_.signal_count == 0 || mme_wqa_t48_.signal_count == 0 || mme_wkv_t48_.signal_count == 0 ||
+    if (mme_hcmix_t48_.signal_count == 0 ||
+        (use_bf16_wqkv_ ? (mme_wqa_s1792_t48_.signal_count == 0 || mme_wkv_s1792_t48_.signal_count == 0)
+                        : (mme_wqa_t48_.signal_count == 0 || mme_wkv_t48_.signal_count == 0)) ||
         mme_wqb_tp4_t48_.signal_count == 0 || mme_woa_s8_t48_.signal_count == 0 || mme_wob_tp4_t48_.signal_count == 0 ||
         mme_sh13_tp4_t48_.signal_count == 0 || mme_sh2_tp4_t48_.signal_count == 0 || mme_engwkv_t48_.signal_count == 0 ||
         mme_idxqb_t48_.signal_count == 0 || mme_gate_t48_.signal_count == 0 || mme_comp_t48_.signal_count == 0 ||
@@ -4090,9 +4868,9 @@ void Dsv41Engine::prepare_pf48_plans() {
     const int e_loc = ep_local_experts();
     const int e_start = ep_e_start_default();
     const uint32_t e_loc_u = uint32_t(e_loc);
-    // Under 4c Full TP4-MoE, use exact-FP32 rank-order AllGather + hc_post (+0 B HBM) to match pf128/decode;
-    // keep ag48=false on 4c 1M Track C for parity with pf128_ AllReduce and +0 B touch.
-    const bool ag48 = use_tp4_moe_;
+    // Under 4c TP4-Dense (both EP4 1M Track C and Full TP4-MoE), use exact-FP32 rank-order
+    // AllGather + hc_post (+0 B HBM since 48 <= 96 <= ag_min_t) to match Decode B=1..16.
+    const bool ag48 = use_tp4_dense_ && tp4_use_ag(48);
     const uint32_t isc_stride = sc_.idx_scores_stride;
     const uint32_t bmax_stride = sc_.cand_bmax_stride;
     auto align256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
@@ -4157,11 +4935,17 @@ void Dsv41Engine::prepare_pf48_plans() {
     {
         SobTracker sob;
         auto& pl = *pf.qkv;
-        sob.add_mme(pl, mme_hcmix_t48_, sc_.h, bf16_hc_attn_fn_[0], sc_.hc_mixes, false, -2, 0, {-1, 0, -1, -1});
+        if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
+        const bool use_sk2_hc = cfg_.mme_splitk && (mme_hcmix_sk2_t48_.signal_count > 0) &&
+                                (rt_.sram_usable() >= (512ull << 10));
+        const uint32_t hc_sk_rows = use_sk2_hc ? dsv41_split_k2_row_stride(UT, 24u) : UT;
+        const uint64_t hc_mix_dst = use_sk2_hc ? align256(rt_.sram_base()) : sc_.hc_mixes;
+        sob.add_mme(pl, use_sk2_hc ? mme_hcmix_sk2_t48_ : mme_hcmix_t48_, sc_.h, bf16_hc_attn_fn_[0],
+                    hc_mix_dst, false, -2, 0, {-1, 0, -1, -1});
         DirectTpcTensor t_sk[10] = {
             t3(sc_.h, DType::BF16, kDim, 4, UT),
             t2(sc_.pre_mix_a, DType::F32, 4, UT),
-            t2(sc_.hc_mixes, DType::F32, 24, UT),
+            t2(hc_mix_dst, DType::F32, 24, use_sk2_hc ? (2u * hc_sk_rows) : UT),
             t1(shared_w_->addr("l0.hc_attn.scale"), DType::F32, 3),
             t1(shared_w_->addr("l0.hc_attn.base"), DType::F32, 24),
             t1(shared_w_->addr("l0.attn_norm"), DType::BF16, kDim),
@@ -4170,15 +4954,18 @@ void Dsv41Engine::prepare_pf48_plans() {
             t2(sc_.hc_post, DType::F32, 4, UT),
             t2(sc_.hc_comb, DType::F32, 16, UT),
         };
-        const uint32_t s_sk[3] = {f32_bits(kNormEps), f32_bits(kHcEps), 20u | 0x100u};
+        const uint32_t s_sk[3] = {f32_bits(kNormEps), f32_bits(kHcEps), 20u | 0x100u | (use_sk2_hc ? 0x400u : 0u)};
         const int tt_sk[10] = {-1, -1, -1, 1, 2, 3, -1, -1, -1, -1};
         sob.add_tpc(pl, k_.hc_sinkhorn_pre_norm, t_sk, s_sk, UT, false, -2, 0, 24, tt_sk);
 
         const int sob_w1 = sob.next_sob++;
         uint32_t cred_w1 = 0u;
-        cred_w1 += sob.add_mme_into(pl, mme_wqa_t48_, sc_.x_norm, bf16_wqa_addr_[0], sc_.qr,
+        // Phase 4A W4.8 (E8-a): pf48 reads merged [5120, 1792] weights via 0-ULP strided wqa (k_chunk=2560) + wkv.
+        cred_w1 += sob.add_mme_into(pl, use_bf16_wqkv_ ? mme_wqa_s1792_t48_ : mme_wqa_t48_,
+                                    sc_.x_norm, bf16_wqa_addr_[0], sc_.qr,
                                     sob.last_sob, sob.last_credits, sob_w1, {-1, 4, -1, -1});
-        cred_w1 += sob.add_mme_into(pl, mme_wkv_t48_, sc_.x_norm, bf16_wkv_addr_[0], sc_.kv_cur,
+        cred_w1 += sob.add_mme_into(pl, use_bf16_wqkv_ ? mme_wkv_s1792_t48_ : mme_wkv_t48_,
+                                    sc_.x_norm, bf16_wkv_addr_[0], sc_.kv_cur,
                                     -1, 0u, sob_w1, {-1, 5, -1, -1});
 
         const int sob_w2 = sob.next_sob++;
@@ -4240,25 +5027,35 @@ void Dsv41Engine::prepare_pf48_plans() {
     {
         SobTracker sob;
         auto& pl = *pf.comp_r2;
+        if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
         const uint32_t max_cmp = uint32_t(kv_.max_cmp_r2);
         const int s_cp_mme = sob.next_sob++;
         uint32_t cred_cp = 0u;
-        cred_cp += sob.add_mme_into(pl, mme_comp_t48_, sc_.x_norm, shared_w_->addr("l2.comp.wkv"), sc_.ckv_f32,
-                                    -1, 0u, s_cp_mme, {-1, 0, -1, -1});
-        cred_cp += sob.add_mme_into(pl, mme_comp_t48_, sc_.x_norm, shared_w_->addr("l2.comp.wgate"), sc_.csc_f32,
-                                    -1, 0u, s_cp_mme, {-1, 1, -1, -1});
+        if (use_comp_pair_) {
+            cred_cp += sob.add_mme_into(pl, mme_comp_pair_t48_, sc_.x_norm, shared_w_->addr("l2.comp.wkv"),
+                                        sc_.ckv_f32, -1, 0u, s_cp_mme, {-1, 0, -1, -1});
+        } else {
+            cred_cp += sob.add_mme_into(pl, mme_comp_t48_, sc_.x_norm, shared_w_->addr("l2.comp.wkv"), sc_.ckv_f32,
+                                        -1, 0u, s_cp_mme, {-1, 0, -1, -1});
+            cred_cp += sob.add_mme_into(pl, mme_comp_t48_, sc_.x_norm, shared_w_->addr("l2.comp.wgate"), sc_.csc_f32,
+                                        -1, 0u, s_cp_mme, {-1, 1, -1, -1});
+        }
         sob.last_sob = s_cp_mme;
         sob.last_credits = cred_cp;
 
         DirectTpcTensor t_cp[7] = {
             t2(sc_.ckv_f32, DType::F32, kHeadDim, UT),
-            t2(sc_.csc_f32, DType::F32, kHeadDim, UT),
+            t2(use_comp_pair_ ? (sc_.ckv_f32 + uint64_t(kHeadDim) * 4ull) : sc_.csc_f32, DType::F32, kHeadDim, UT),
             t2(kv_.comp_kv_addr(0, 0), DType::F32, kHeadDim, 2),
             t2(kv_.comp_sc_addr(0, 0), DType::F32, kHeadDim, 2),
             t1(shared_w_->addr("l2.comp.norm"), DType::BF16, kHeadDim),
             t1(sc_.pos_buf, DType::I32, UT),
             t2(sc_.latent, DType::BF16, kHeadDim, UT),
         };
+        if (use_comp_pair_) {
+            t_cp[0].strides[1] = 2u * uint32_t(kHeadDim);
+            t_cp[1].strides[1] = 2u * uint32_t(kHeadDim);
+        }
         const uint32_t s_cp[3] = {f32_bits(kNormEps), 0u /*is_prefill=0*/, kSlotFoldLegacy};
         const int tt_cp[7] = {-1, -1, 2, 3, 4, -1, -1};
         sob.add_tpc(pl, k_.compressor, t_cp, s_cp, 1u, false, -2, 0, 24, tt_cp);
@@ -4943,8 +5740,9 @@ void Dsv41Engine::prepare_pf48_plans() {
         uint64_t s_cnt = 0, s_hits = 0;
         uint32_t cnt_stride = 128u;
         sram_route_addrs(rt_.sram_base(), /*high_sram=*/true, s_cnt, s_hits, cnt_stride, e_loc_u);
-        const bool pf_flat_w2_hilo = use_moe_w2_hilo_ && !use_pf_w2_1pass_;
+        const bool pf_flat_w2_hilo = any_w2_hilo_any(/*is_prefill=*/true);
         const uint32_t flat_max_rows = sc_.moe_flat_max_rows;
+        const uint32_t flat_max_rows_1p = sc_.moe_flat_max_rows_1p;
         const uint32_t flat_w2_rows = pf_flat_w2_hilo ? (2u * flat_max_rows) : flat_max_rows;
         const uint32_t flat_rd_hilo_bit = pf_flat_w2_hilo ? 0x200u : 0u;
 
@@ -5039,6 +5837,44 @@ void Dsv41Engine::prepare_pf48_plans() {
         };
         build_flat_red(pf.moe_reduce_flat_c1, false);
         build_flat_red(pf.moe_reduce_flat_acc_c1, true);
+        if (layer_wht64_mask_ != 0ull && use_moe_fp8_143_) {
+            pf.moe_gather_flat_c1_wht64 = std::make_unique<DirectPlan>(rt_);
+            {
+                DirectTpcTensor t_gf[10] = {
+                    t2(sc_.x_glob_fp8, DType::U8, kDim, UT),
+                    t1(sc_.top_w, DType::F32, uint32_t(kTopK) * UT),
+                    t2(sc_.moe_x_scale, DType::F32, 64u, UT),
+                    t2(s_cnt, DType::I32, cnt_stride, 24u),
+                    t2(sc_.idx_local, DType::I32, kTopK, UT),
+                    t1(sc_.moe_meta, DType::I32, use_tp_moe() ? 2688u : 1024u),
+                    t2(sc_.moe_x_exp, DType::U8, kDim, flat_max_rows_1p),
+                    t2(sc_.moe_exp_tw, DType::F32, 64u, flat_max_rows_1p),
+                    t2(sc_.moe_exp_sx, DType::F32, 64u, flat_max_rows_1p),
+                    t3(sc_.moe_tok_em, DType::I32, 64u, kTopK, UT),
+                };
+                const uint32_t s_gf[1] = {uint32_t(kTopK) | (4u << 8) | (e_loc_u << 12)};
+                pf.moe_gather_flat_c1_wht64->add_tpc_grid(k_.moe_gather_flat_f8, t_gf, s_gf, {24u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+                pf.moe_gather_flat_c1_wht64->prepare();
+            }
+            auto build_flat_red_wht64 = [&](std::unique_ptr<DirectPlan>& out_pl, bool accum) {
+                out_pl = std::make_unique<DirectPlan>(rt_);
+                DirectTpcTensor t_rd[7] = {
+                    t2(sc_.moe_y_w2, DType::BF16, kDim, flat_max_rows_1p),
+                    t2(w2_c_scale_base_, DType::BF16, kDim, 40u * e_loc_u),
+                    t2(sc_.moe_exp_as, DType::F32, 64u, flat_max_rows_1p),
+                    t2(sc_.idx_local, DType::I32, kTopK, UT),
+                    t3(sc_.moe_tok_em, DType::I32, 64u, kTopK, UT),
+                    t2(sc_.y_moe_part, DType::BF16, kDim, UT),
+                    t1(sc_.moe_meta, DType::I32, use_tp_moe() ? 2688u : 1024u),
+                };
+                const uint32_t g_sh = 1u;
+                const uint32_t s_rd[2] = {g_sh | (accum ? 0x100u : 0u), uint32_t(-1)};
+                out_pl->add_tpc_grid(k_.moe_reduce_flat_f8, t_rd, s_rd, {UT << g_sh, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+                out_pl->prepare();
+            };
+            build_flat_red_wht64(pf.moe_reduce_flat_c1_wht64, false);
+            build_flat_red_wht64(pf.moe_reduce_flat_acc_c1_wht64, true);
+        }
     }
 
     // 12. shared[0..1] + add_sh_to_moe[0..1] + post_moe

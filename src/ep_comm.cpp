@@ -2,11 +2,18 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace g2m {
+
+static_assert(sizeof(OpaqueHcclUid) == sizeof(hcclUniqueId),
+              "OpaqueHcclUid size must match hcclUniqueId");
+static_assert(std::is_trivially_copyable_v<hcclUniqueId>,
+              "hcclUniqueId must be trivially copyable for OpaqueHcclUid memcpy conversion");
 
 namespace {
 void hccl_check(hcclResult_t rc, const char* op) {
@@ -31,13 +38,18 @@ public:
 
         if (world_size_ > 1) {
             hcclUniqueId uid{};
+            OpaqueHcclUid opaque_uid{};
             if (rank_ == 0) {
                 hccl_check(hcclGetUniqueId(&uid), "hcclGetUniqueId");
+                std::memcpy(&opaque_uid, &uid, sizeof(opaque_uid));
             }
             if (group_id >= 0) {
-                coord.broadcast_hccl_uid_group(group_id, rank_, uid);
+                coord.broadcast_hccl_uid_group(group_id, rank_, opaque_uid);
             } else {
-                coord.broadcast_hccl_uid(rank_, uid);
+                coord.broadcast_hccl_uid(rank_, opaque_uid);
+            }
+            if (rank_ != 0) {
+                std::memcpy(&uid, &opaque_uid, sizeof(uid));
             }
             hccl_check(hcclCommInitRank(&comm_, world_size_, uid, rank_), "hcclCommInitRank");
 
@@ -182,6 +194,10 @@ public:
         stream_.synchronize();
     }
 
+    // Stock HCCL exposes one Synapse/HCL stream per communicator; Lane 1 is safely
+    // FIFO-multiplexed onto this stream while reporting true concurrency honestly as 1.
+    uint32_t max_concurrent_lanes() const noexcept override { return 1u; }
+
     synStreamHandle syn_stream() const noexcept override { return stream_.handle(); }
 
 private:
@@ -257,8 +273,81 @@ HclSyncInfo EpCommunicator::record_long_so() const {
     return backend_->record_long_so();
 }
 
+CommToken CommBackend::all_gather_async(uint64_t send_addr, uint64_t recv_addr, size_t send_count,
+                                        hcclDataType_t dtype, const CommStreamDesc& desc) const {
+    validate_comm_lane(desc.lane, "CommBackend::all_gather_async");
+    if (send_count == 0u) return CommToken{0u, 0u, desc.lane};
+    if (desc.dep_target != 0u) wait_long_so(desc.dep_sm3_long_so_idx, desc.dep_target);
+    all_gather(send_addr, recv_addr, send_count, dtype);
+    if (hw_chain_supported()) {
+        const HclSyncInfo info = record_long_so();
+        return CommToken{static_cast<uint32_t>(info.long_so_index), info.target_value, desc.lane};
+    }
+    synchronize();
+    return CommToken{0u, 0u, desc.lane};
+}
+
+CommToken CommBackend::reduce_scatter_async(uint64_t send_addr, uint64_t recv_addr, size_t recv_count,
+                                            hcclDataType_t dtype, hcclRedOp_t op,
+                                            const CommStreamDesc& desc) const {
+    validate_comm_lane(desc.lane, "CommBackend::reduce_scatter_async");
+    if (recv_count == 0u) return CommToken{0u, 0u, desc.lane};
+    if (desc.dep_target != 0u) wait_long_so(desc.dep_sm3_long_so_idx, desc.dep_target);
+    reduce_scatter(send_addr, recv_addr, recv_count, dtype, op);
+    if (hw_chain_supported()) {
+        const HclSyncInfo info = record_long_so();
+        return CommToken{static_cast<uint32_t>(info.long_so_index), info.target_value, desc.lane};
+    }
+    synchronize();
+    return CommToken{0u, 0u, desc.lane};
+}
+
+CommToken CommBackend::all_reduce_async(uint64_t send_addr, uint64_t recv_addr, size_t count,
+                                        hcclDataType_t dtype, hcclRedOp_t op,
+                                        const CommStreamDesc& desc) const {
+    validate_comm_lane(desc.lane, "CommBackend::all_reduce_async");
+    if (count == 0u) return CommToken{0u, 0u, desc.lane};
+    if (desc.dep_target != 0u) wait_long_so(desc.dep_sm3_long_so_idx, desc.dep_target);
+    all_reduce(send_addr, recv_addr, count, dtype, op);
+    if (hw_chain_supported()) {
+        const HclSyncInfo info = record_long_so();
+        return CommToken{static_cast<uint32_t>(info.long_so_index), info.target_value, desc.lane};
+    }
+    synchronize();
+    return CommToken{0u, 0u, desc.lane};
+}
+
 void EpCommunicator::synchronize() const {
     backend_->synchronize();
+}
+
+uint32_t EpCommunicator::max_concurrent_lanes() const noexcept {
+    return backend_->max_concurrent_lanes();
+}
+
+CommToken EpCommunicator::all_gather_async(uint64_t send_addr, uint64_t recv_addr, size_t send_count,
+                                           hcclDataType_t dtype, const CommStreamDesc& desc) const {
+    return backend_->all_gather_async(send_addr, recv_addr, send_count, dtype, desc);
+}
+
+CommToken EpCommunicator::reduce_scatter_async(uint64_t send_addr, uint64_t recv_addr, size_t recv_count,
+                                               hcclDataType_t dtype, hcclRedOp_t op,
+                                               const CommStreamDesc& desc) const {
+    return backend_->reduce_scatter_async(send_addr, recv_addr, recv_count, dtype, op, desc);
+}
+
+CommToken EpCommunicator::all_reduce_async(uint64_t send_addr, uint64_t recv_addr, size_t count,
+                                           hcclDataType_t dtype, hcclRedOp_t op,
+                                           const CommStreamDesc& desc) const {
+    return backend_->all_reduce_async(send_addr, recv_addr, count, dtype, op, desc);
+}
+
+bool EpCommunicator::poll_token(const CommToken& tok) const noexcept {
+    return backend_->poll_token(tok);
+}
+
+void EpCommunicator::wait_token_host(const CommToken& tok, uint64_t timeout_us) const {
+    backend_->wait_token_host(tok, timeout_us);
 }
 
 }  // namespace g2m

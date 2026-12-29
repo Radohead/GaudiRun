@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "g2m/expected.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -117,18 +119,22 @@ struct AttentionPlan {
   AttentionUnitBudget work_unit_budget(uint32_t unit_idx) const;
   // True iff every individual work unit fits within Gaudi2 per-GraphExec Virtual SOB limits
   // (kMaxGraphTpcOps and kMaxGraphMmeOps), i.e., compilable by CompiledAttention into >=1 segments.
-  bool fits_graph_unit_budget() const;
+  [[nodiscard]] bool fits_graph_unit_budget() const;
 
   // Total int32 elements in the paged KV gather index buffer:
   //   [num_kv_tiles, num_kv_heads, tile_k]
-  size_t paged_gather_index_count() const;
+  [[nodiscard]] size_t paged_gather_index_count() const;
 
   // Build flat paged KV gather indices according to `cfg.kv_layout`:
   //   NHD: [num_pages, page_size, num_kv_heads, head_dim] (equiv. [max_slots, num_kv_heads, head_dim])
   //   HND: [num_pages, num_kv_heads, page_size, head_dim] (requires max_slots % page_size == 0)
   // `page_table` maps logical page `p` -> physical page id (slot = page * page_size + off).
   // Padding slots beyond `kv_len` safely alias logical slot 0 (masked out in softmax).
-  std::vector<int32_t> build_paged_gather_indices(
+  [[nodiscard]] Expected<std::vector<int32_t>, Error> try_build_paged_gather_indices(
+      const std::vector<int32_t>& page_table,
+      uint32_t page_size,
+      uint32_t max_slots) const;
+  [[nodiscard]] std::vector<int32_t> build_paged_gather_indices(
       const std::vector<int32_t>& page_table,
       uint32_t page_size,
       uint32_t max_slots) const;

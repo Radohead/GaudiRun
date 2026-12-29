@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <optional>
 
-#include "g2m/runtime.hpp"
+#include "g2m/dtype.hpp"
 
 namespace g2m::ops {
 
@@ -103,7 +103,7 @@ struct DeltaRulePlan {
 
   DeltaWySramLayout layout{};
 
-  static DeltaRulePlan plan(const DeltaRuleConfig& cfg,
+  [[nodiscard]] static DeltaRulePlan plan(const DeltaRuleConfig& cfg,
                             uint32_t num_tokens,
                             uint32_t batch_size,
                             size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull);

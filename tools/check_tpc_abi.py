@@ -67,6 +67,7 @@ def main() -> int:
         (os.path.join("src", "dsv41_engine.cpp"), os.path.join("src", "dsv41_*.cpp")),
         (os.path.join("src", "mistral5_engine.cpp"), os.path.join("src", "mistral5_*.cpp")),
         (os.path.join("src", "vision_encoder.cpp"), os.path.join("src", "vision_encoder.cpp")),
+        (os.path.join("src", "vision_tower_runner.cpp"), os.path.join("src", "vision_tower_runner.cpp")),
     ]
     errors = []
     checked = 0

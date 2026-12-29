@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Layer 2: Unified Radix Prefix Cache + PCIe DevVA THP Slab Pool + Optional NVMe L2.
 #include "g2m/unified_prefix_cache.hpp"
+#include "g2m/pmmu_guards.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -208,11 +209,39 @@ PrefixDevVaSlot PrefixDevVaSlabPool::acquire_slot() {
         const uint32_t max_sl = std::max(1u, cfg_.max_slots_per_slab);
         const uint32_t cap = std::clamp<uint32_t>(
             uint32_t(cfg_.ram_budget_bytes / bb), 1u, max_sl);
+        constexpr size_t k2M = 2ull << 20;
         const size_t raw_bytes = size_t(cap) * size_t(block_stride_);
-        const size_t slab_bytes = align_up_sz(raw_bytes, size_t(2ull << 20));
-        void* p = ::mmap(nullptr, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) {
-            throw std::runtime_error("PrefixDevVaSlabPool: mmap slab failed");
+        const size_t slab_bytes = align_up_sz(raw_bytes, k2M);
+        // Over-allocate by 2 MiB and trim head/tail because mmap only guarantees 4 KiB alignment
+        // (preserving 0x1ffe1 2 MiB Host PMMU hits on Gaudi2; G2-BUG-31). Retry up to 2 fresh VMAs
+        // on transient MADV_COLLAPSE EAGAIN/ENOMEM/EBUSY strictly before exposing the pointer (0 UAF).
+        void* p = nullptr;
+        constexpr int kMaxThpAttempts = 2;
+        for (int attempt = 0; attempt < kMaxThpAttempts; ++attempt) {
+            const size_t req_bytes = slab_bytes + k2M;
+            void* raw_p = ::mmap(nullptr, req_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw_p == MAP_FAILED) {
+                throw std::runtime_error("PrefixDevVaSlabPool: mmap slab failed");
+            }
+            const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw_p);
+            const uintptr_t aligned_addr = (raw_addr + k2M - 1u) & ~(k2M - 1u);
+            const size_t head = size_t(aligned_addr - raw_addr);
+            const size_t tail = req_bytes - head - slab_bytes;
+            if (head > 0u) ::munmap(raw_p, head);
+            if (tail > 0u) ::munmap(reinterpret_cast<void*>(aligned_addr + slab_bytes), tail);
+            void* cand = reinterpret_cast<void*>(aligned_addr);
+#ifdef MADV_HUGEPAGE
+            (void)::madvise(cand, slab_bytes, MADV_HUGEPAGE);
+#endif
+            std::memset(cand, 0, slab_bytes);
+            const auto pres = promote_host_thp_2m(cand, slab_bytes, /*max_attempts=*/2);
+            if (pres.attempted && !pres.succeeded && attempt + 1 < kMaxThpAttempts &&
+                (pres.last_errno == EAGAIN || pres.last_errno == ENOMEM || pres.last_errno == EBUSY)) {
+                ::munmap(cand, slab_bytes);
+                continue;
+            }
+            p = cand;
+            break;
         }
         struct SlabAllocGuard {
             void* ptr = nullptr;
@@ -226,10 +255,6 @@ PrefixDevVaSlot PrefixDevVaSlabPool::acquire_slot() {
                 if (ptr != nullptr) ::munmap(ptr, len);
             }
         } guard{p, slab_bytes, 0ull, &cfg_.unmap_host_pcie};
-#ifdef MADV_HUGEPAGE
-        (void)::madvise(p, slab_bytes, MADV_HUGEPAGE);
-#endif
-        std::memset(p, 0, slab_bytes);
         if (cfg_.map_host_pcie) {
             guard.va = cfg_.map_host_pcie(p, slab_bytes);
         }
@@ -256,11 +281,36 @@ PrefixDevVaSlot PrefixDevVaSlabPool::acquire_slot() {
 
 PrefixDevVaSlot PrefixDevVaSlabPool::acquire_fixed_slab(uint64_t bytes) {
     std::lock_guard<std::mutex> lk(mu_);
+    constexpr size_t k2M = 2ull << 20;
     const size_t raw = std::max<size_t>(1u, size_t(bytes));
-    const size_t slab_bytes = align_up_sz(raw, size_t(2ull << 20));
-    void* p = ::mmap(nullptr, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) {
-        throw std::runtime_error("PrefixDevVaSlabPool: mmap fixed slab failed");
+    const size_t slab_bytes = align_up_sz(raw, k2M);
+    void* p = nullptr;
+    constexpr int kMaxThpAttempts = 2;
+    for (int attempt = 0; attempt < kMaxThpAttempts; ++attempt) {
+        const size_t req_bytes = slab_bytes + k2M;
+        void* raw_p = ::mmap(nullptr, req_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw_p == MAP_FAILED) {
+            throw std::runtime_error("PrefixDevVaSlabPool: mmap fixed slab failed");
+        }
+        const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw_p);
+        const uintptr_t aligned_addr = (raw_addr + k2M - 1u) & ~(k2M - 1u);
+        const size_t head = size_t(aligned_addr - raw_addr);
+        const size_t tail = req_bytes - head - slab_bytes;
+        if (head > 0u) ::munmap(raw_p, head);
+        if (tail > 0u) ::munmap(reinterpret_cast<void*>(aligned_addr + slab_bytes), tail);
+        void* cand = reinterpret_cast<void*>(aligned_addr);
+#ifdef MADV_HUGEPAGE
+        (void)::madvise(cand, slab_bytes, MADV_HUGEPAGE);
+#endif
+        std::memset(cand, 0, slab_bytes);
+        const auto pres = promote_host_thp_2m(cand, slab_bytes, /*max_attempts=*/2);
+        if (pres.attempted && !pres.succeeded && attempt + 1 < kMaxThpAttempts &&
+            (pres.last_errno == EAGAIN || pres.last_errno == ENOMEM || pres.last_errno == EBUSY)) {
+            ::munmap(cand, slab_bytes);
+            continue;
+        }
+        p = cand;
+        break;
     }
     struct SlabAllocGuard {
         void* ptr = nullptr;
@@ -274,10 +324,6 @@ PrefixDevVaSlot PrefixDevVaSlabPool::acquire_fixed_slab(uint64_t bytes) {
             if (ptr != nullptr) ::munmap(ptr, len);
         }
     } guard{p, slab_bytes, 0ull, &cfg_.unmap_host_pcie};
-#ifdef MADV_HUGEPAGE
-    (void)::madvise(p, slab_bytes, MADV_HUGEPAGE);
-#endif
-    std::memset(p, 0, slab_bytes);
     if (cfg_.map_host_pcie) {
         guard.va = cfg_.map_host_pcie(p, slab_bytes);
     }

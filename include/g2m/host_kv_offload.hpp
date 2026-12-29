@@ -167,6 +167,29 @@ public:
                                int src, const int* tok_slots, int T, uint64_t c_idxs_dev_addr,
                                int layer_id = -1);
 
+    // Phase 4A W4.8 (E5-P0): 4c >64K batch async ingest + dual-buffer fence63 c_idxs remap.
+    // Bookkeeping-only notification that an observed host/chain wait completed the last fence63 batch.
+    void mark_fence63_drained() noexcept { fence63_state_.mark_drained(); }
+    // Drain any still-in-flight fence63 H2D batch before reusing staging buffers via a synchronous path.
+    void drain_pending_fence63(DirectRuntime& rt) {
+        if (fence63_state_.any_in_flight()) {
+            rt.drain_fence63_sync();
+            fence63_state_.mark_drained();
+        }
+    }
+    uint64_t fence63_sync_drains() const noexcept { return fence63_state_.sync_drains; }
+    // Batched async zero-copy D2H ingest of newly committed decode/verify positions for all active slots.
+    // pos_flat layout: pos_flat[b * k_ver + k] for b in [0, B_local), k in [0, k_ver).
+    // Returns host_sob credits to drain via rt.wait_host_credits(...) (0 if fully synchronous fallback).
+    uint32_t ingest_positions_batch_async(DirectRuntime& rt, const CompressedKvCache& kv, int src, int slot_base,
+                                          const uint8_t* active_mask, const int32_t* pos_flat, int B_local,
+                                          int k_ver, int ratio);
+    // One-round-trip fence63 variant: waits batch-ingest D2H credits + c_idxs D2H credits in a single
+    // wait_host_credits() and submits miss H2D + c_idxs remap H2D as ONE dual-buffer fence63 batch.
+    void sync_and_remap_c_idxs_fence63(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
+                                       int src, const int* tok_slots, int T, uint64_t c_idxs_dev_addr,
+                                       int layer_id = -1, uint32_t prior_ingest_d2h_credits = 0u);
+
     // Non-throwing variant for large prefill batches (e.g. T=2048 SP4): caches logical c_idxs in Host RAM,
     // returns false WITHOUT mutating HBM cache tables if unique rows exceed hbm_cap (caller then invokes
     // remap_cached_subrange per attention sub-plan!).
@@ -224,7 +247,8 @@ private:
 
     bool remap_range_impl(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                           int src, const int* tok_slots, int tok_start, int tok_count,
-                          uint64_t c_idxs_dev_addr, bool throw_on_overflow, int layer_id);
+                          uint64_t c_idxs_dev_addr, bool throw_on_overflow, int layer_id,
+                          bool use_fence63 = false);
     void release_stage_buffers();
     void reset_slot_to_decode_empty(int slot, CompressedKvCache* kv, bool keep_host_storage = false);
     void upload_linear_rows(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
@@ -273,6 +297,7 @@ private:
     std::vector<RunJob> scratch_runs_;
     std::vector<DirectRuntime::PdmaDevVaXfer> scratch_zc_xfers_;
     std::vector<DirectRuntime::PdmaH2D> scratch_pdma_xfers_;
+    HostKvFence63RingState fence63_state_{};  // Phase 4A W4.8 (E5-P0): dual-buffer fence63 state
     const int32_t* last_cidx_logical_ptr_ = nullptr;
     size_t last_cidx_logical_elems_ = 0;
     HostKvStats stats_{};

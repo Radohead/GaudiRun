@@ -270,12 +270,95 @@ void test_compaction_data_preservation() {
     std::cout << "[PASS] 3. Compaction data preservation (Path 1/2/3A/3B up to 100% fill)\n";
 }
 
+void test_dummy_sink_frame_under_100pct_pool_pressure() {
+    // 10 user frames (0..9) + hidden dedicated sink frame 10 for discardable multi-DP dummy prefills.
+    IdxPageAllocator alloc;
+    alloc.init(/*n_phys_slots=*/5, /*num_frames=*/10, /*pool_base_addr=*/0x1000000ull,
+               /*enforce_single_bank=*/true, /*sink_frame=*/10);
+    CHECK(alloc.has_sink_frame() && alloc.sink_frame() == 10 && alloc.num_frames() == 10);
+    CHECK(alloc.free_frames() == 10 && alloc.admission_free_pages() == 10);
+
+    // Fill 100% of user frames (slot 0 takes 5 frames [16320 toks], slot 1 takes 5 frames [16320 toks] -> 0 free!).
+    CHECK(alloc.ensure_mapped_for_tokens(0, 16320));
+    CHECK(alloc.ensure_mapped_for_tokens(1, 16320));
+    CHECK(alloc.free_frames() == 0 && alloc.admission_free_pages() == 0);
+    CHECK(alloc.check_invariants());
+
+    // Prove RED: regular user mapping on dummy_slot (slot 4) MUST fail when 0 user frames remain.
+    CHECK(!alloc.ensure_mapped_for_tokens(4, 256));
+
+    // Prove GREEN: dedicated sink mapping succeeds for 256 and 32768 tokens with 0 user frames consumed.
+    std::vector<std::pair<int, int>> dirty;
+    CHECK(alloc.map_slot_to_sink_for_tokens(4, 256, &dirty));
+    CHECK(dirty.size() == 4u);
+    CHECK(alloc.page_of(0, 4, 0) == 10 && alloc.page_of(3, 4, 0) == 10);
+    CHECK(alloc.mapped_pages_of(4) == 0 && alloc.free_frames() == 0 && alloc.admission_free_pages() == 0);
+    CHECK(alloc.freed_admission_pages_on_release(4) == 0);
+    CHECK(alloc.check_invariants());
+
+    dirty.clear();
+    CHECK(alloc.map_slot_to_sink_for_tokens(4, 32768, &dirty));
+    CHECK(alloc.page_of(3, 4, 4) == 10);  // ratio-1 page 4 maps to sink frame 10
+    CHECK(alloc.is_sink_frame(10) && !alloc.is_sink_frame(0) && alloc.slot_has_sink_pages(4) && !alloc.slot_has_sink_pages(0));
+    int src_p = -1, dst_p = -1;
+    CHECK(alloc.cow_split_page(3, 4, 0, src_p, dst_p) == CowSplitStatus::ExclusiveNoOp);
+    CHECK(alloc.check_invariants());
+
+    // Fail-closed RED checks:
+    // (a) Cannot map sink_frame onto a slot that already owns live user frames.
+    CHECK(!alloc.map_slot_to_sink_for_tokens(0, 256));
+    // (b) Cannot silently treat a sink-mapped slot as a normal user slot in ensure_mapped_for_tokens/src.
+    CHECK(!alloc.ensure_mapped_for_tokens(4, 256));
+    CHECK(!alloc.ensure_mapped_src(0, 4, 16));
+    // (c) Cannot swap_slots a sink-mapped slot into a real user slot (prevents silent MoveSlot corruption).
+    bool swap_threw = false;
+    try {
+        alloc.swap_slots(4, 0);
+    } catch (const std::logic_error&) {
+        swap_threw = true;
+    }
+    CHECK(swap_threw);
+    CHECK(alloc.check_invariants());
+
+    // Release dummy_slot -> clears all sink PT entries back to -1 without mutating user frames.
+    std::vector<int> freed;
+    dirty.clear();
+    alloc.release_slot(4, &freed, &dirty);
+    CHECK(freed.empty() && dirty.size() == 4u);
+    CHECK(!alloc.slot_has_sink_pages(4));
+    CHECK(alloc.page_of(0, 4, 0) == -1 && alloc.page_of(3, 4, 4) == -1);
+    CHECK(alloc.mapped_pages_of(4) == 0 && alloc.free_frames() == 0);
+    CHECK(alloc.check_invariants());
+
+    // Release user slots -> exact 10/10 frame conservation.
+    alloc.release_slot(0);
+    alloc.release_slot(1);
+    CHECK(alloc.free_frames() == 10 && alloc.admission_free_pages() == 10);
+    CHECK(alloc.check_invariants());
+
+    // Single-bank 32-bit AGU ceiling boundary check: user_frames=3854, sink_frame=3854 (total=3855) PASSES;
+    // user_frames=3855, sink_frame=3855 (total=3856 > 3855) MUST throw.
+    IdxPageAllocator max_ok;
+    max_ok.init(5, KvGeometry::kMaxSingleBankFrames - 1, 0x2000000ull, true, KvGeometry::kMaxSingleBankFrames - 1);
+    CHECK(max_ok.has_sink_frame() && max_ok.sink_frame() == KvGeometry::kMaxSingleBankFrames - 1);
+    bool agu_threw = false;
+    try {
+        IdxPageAllocator over_agu;
+        over_agu.init(5, KvGeometry::kMaxSingleBankFrames, 0x2000000ull, true, KvGeometry::kMaxSingleBankFrames);
+    } catch (const std::invalid_argument&) {
+        agu_threw = true;
+    }
+    CHECK(agu_threw);
+    std::cout << "[PASS] 4. Multi-DP dummy_slot sink frame under 100% user KV pool pressure + fail-closed guards\n";
+}
+
 }  // namespace
 
 int main() {
     test_dsv41_idx_page_allocator();
     test_m5_block_pool_capacity_scenarios();
     test_compaction_data_preservation();
+    test_dummy_sink_frame_under_100pct_pool_pressure();
     std::cout << "[PASS] test_kv_pages all tests passed\n";
     return 0;
 }

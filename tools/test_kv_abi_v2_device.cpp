@@ -108,6 +108,241 @@ struct DevKvBackend final : KBackend {
     std::unique_ptr<KExec> open(const KImage& img) override { return std::make_unique<DevKvExec>(rt, dev, img); }
 };
 
+void run_route_gate_eplb_silicon_suite(g2m::DirectRuntime& rt, const g2m::Device& dev, const std::string& obj_dir) {
+    constexpr uint32_t E = 384u, K_top = 6u, e_loc = 100u;
+    constexpr float route_scale = 1.5f;
+    const uint64_t k_rge = rt.load_tpc_elf(obj_dir + "/dsv41_route_gate_eplb_gaudi2.o");
+
+    auto f32_bits_u = [](float v) -> uint32_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        return u;
+    };
+    auto mk1 = [](uint64_t addr, g2m::DType dt, uint32_t s0) {
+        g2m::DirectTpcTensor t;
+        t.addr = addr;
+        t.dtype = dt;
+        t.dims = 1;
+        t.sizes[0] = s0;
+        return t;
+    };
+    auto mk2 = [](uint64_t addr, g2m::DType dt, uint32_t s0, uint32_t s1) {
+        g2m::DirectTpcTensor t;
+        t.addr = addr;
+        t.dtype = dt;
+        t.dims = 2;
+        t.sizes[0] = s0;
+        t.sizes[1] = s1;
+        return t;
+    };
+    auto check_guards = [](const std::vector<uint8_t>& stage, size_t payload_bytes, const char* label) {
+        for (size_t g = 0; g < kGuard; ++g) {
+            if (stage[g] != kCanary || stage[kGuard + payload_bytes + g] != kCanary) {
+                throw std::runtime_error(std::string("route_gate_eplb guard band corrupted: ") + label);
+            }
+        }
+    };
+
+    // Build realistic EPLB LUT covering n_rep in {1,2,4}, le in 0..99 (including 96..99), and -1
+    std::vector<int32_t> lut(E, -1);
+    for (uint32_t e = 0; e < E; ++e) {
+        if ((e % 4u) == 0u) {
+            lut[e] = int32_t((e / 4u) | (0u << 8) | (0u << 12));           // n_rep=1, le=0..95
+        } else if (e == 1u || e == 5u || e == 9u || e == 13u) {
+            lut[e] = int32_t((96u + (e / 4u)) | (1u << 8) | (1u << 12));   // n_rep=2, ord=1, le=96..99
+        } else if ((e % 4u) == 1u) {
+            lut[e] = int32_t(((e / 4u) & 0x5fu) | (1u << 8) | (0u << 12)); // n_rep=2, ord=0
+        } else if (e == 2u || e == 10u || e == 18u || e == 26u) {
+            lut[e] = int32_t((96u + (e / 8u)) | (3u << 8) | ((e / 8u) << 12)); // n_rep=4, le=96..99
+        } else {
+            lut[e] = -1;
+        }
+    }
+
+    int total_cases = 0;
+    int total_checks = 0;
+    int total_mismatches = 0;
+    int printed_mismatches = 0;
+    std::string first_err;
+
+    for (uint32_t T : {1u, 6u, 24u, 48u}) {
+        const size_t logits_b = size_t(E) * T * 4u;
+        const size_t bias_b = size_t(E) * 4u;
+        const size_t lut_b = size_t(E) * 4u;
+        const size_t out_i_b = size_t(K_top) * T * 4u;
+        const size_t out_f_b = size_t(K_top) * T * 4u;
+
+        g2m::DeviceBuffer b_logits(dev, logits_b + 2 * kGuard);
+        g2m::DeviceBuffer b_bias(dev, bias_b + 2 * kGuard);
+        g2m::DeviceBuffer b_lut(dev, lut_b + 2 * kGuard);
+        g2m::DeviceBuffer b_iloc(dev, out_i_b + 2 * kGuard);
+        g2m::DeviceBuffer b_tw(dev, out_f_b + 2 * kGuard);
+        g2m::DeviceBuffer b_iglob(dev, out_i_b + 2 * kGuard);
+
+        std::vector<uint8_t> st_lut(lut_b + 2 * kGuard, kCanary);
+        std::memcpy(st_lut.data() + kGuard, lut.data(), lut_b);
+        rt.pdma_h2d_sync(st_lut.data(), b_lut.address(), st_lut.size());
+
+        std::vector<float> logits(size_t(E) * T);
+        std::vector<float> bias(E);
+        for (int pattern = 0; pattern < 4; ++pattern) {
+            std::mt19937 rng(0x52474500u + T * 17u + uint32_t(pattern) * 101u);
+            std::uniform_real_distribution<float> ld(-4.0f, 4.0f), bd(-0.5f, 0.5f);
+            for (uint32_t e = 0; e < E; ++e) bias[e] = bd(rng);
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t e = 0; e < E; ++e) logits[size_t(t) * E + e] = ld(rng);
+            }
+            if (pattern == 1) {
+                // Adversarial Group-1-only winners (lane & 8 != 0)
+                const uint32_t g1_winners[] = {8u, 11u, 15u, 27u, 45u, 61u, 77u, 333u};
+                for (uint32_t t = 0; t < T; ++t) {
+                    for (int wi = 0; wi < 8; ++wi) {
+                        const uint32_t e = g1_winners[(wi + int(t)) % 8];
+                        logits[size_t(t) * E + e] = 6.5f - 0.12f * float(wi);
+                        bias[e] = 0.25f;
+                    }
+                }
+            } else if (pattern == 2) {
+                // Mixed Group-0 and Group-1 winners with close scores
+                const uint32_t mix_winners[] = {3u, 12u, 20u, 28u, 41u, 59u, 64u, 79u};
+                for (uint32_t t = 0; t < T; ++t) {
+                    for (int wi = 0; wi < 8; ++wi) {
+                        const uint32_t e = mix_winners[(wi + int(t)) % 8];
+                        logits[size_t(t) * E + e] = 5.0f - 0.05f * float(wi);
+                        bias[e] = 0.1f;
+                    }
+                }
+            } else if (pattern == 3) {
+                // Exact ties across dual-groups and within Group-0 & Group-1 (ascending index tie-break!)
+                for (uint32_t e = 0; e < E; ++e) bias[e] = 0.25f;
+                const uint32_t tie_e[] = {0u, 4u, 8u, 12u, 15u, 68u, 76u, 328u, 335u};
+                for (uint32_t t = 0; t < T; ++t) {
+                    for (uint32_t e : tie_e) logits[size_t(t) * E + e] = 6.0f;
+                }
+            }
+
+            std::vector<uint8_t> st_log(logits_b + 2 * kGuard, kCanary);
+            std::vector<uint8_t> st_bias(bias_b + 2 * kGuard, kCanary);
+            std::memcpy(st_log.data() + kGuard, logits.data(), logits_b);
+            std::memcpy(st_bias.data() + kGuard, bias.data(), bias_b);
+            rt.pdma_h2d_sync(st_log.data(), b_logits.address(), st_log.size());
+            rt.pdma_h2d_sync(st_bias.data(), b_bias.address(), st_bias.size());
+
+            // Precompute exact CPU FP64 top-6 reference
+            std::vector<std::array<int32_t, K_top>> ref_ge(T);
+            std::vector<std::array<double, K_top>> ref_w(T);
+            for (uint32_t t = 0; t < T; ++t) {
+                std::vector<std::tuple<double, int, double>> cand;
+                cand.reserve(E);
+                for (uint32_t e = 0; e < E; ++e) {
+                    const double x = double(logits[size_t(t) * E + e]);
+                    const double sp = std::log1p(std::exp(-std::abs(x))) + std::max(x, 0.0);
+                    const double s = std::sqrt(sp);
+                    cand.emplace_back(-(s + double(bias[e])), int(e), s);
+                }
+                std::sort(cand.begin(), cand.end());
+                double wsum = 1e-20;
+                for (uint32_t k = 0; k < K_top; ++k) wsum += std::get<2>(cand[k]);
+                for (uint32_t k = 0; k < K_top; ++k) {
+                    ref_ge[t][k] = int32_t(std::get<1>(cand[k]));
+                    ref_w[t][k] = std::get<2>(cand[k]) / wsum * double(route_scale);
+                }
+            }
+
+            for (int e_start : {0, -1, -7, -40, -1000000}) {
+                ++total_cases;
+                std::vector<uint8_t> st_iloc(out_i_b + 2 * kGuard, kCanary);
+                std::vector<uint8_t> st_tw(out_f_b + 2 * kGuard, kCanary);
+                std::vector<uint8_t> st_iglob(out_i_b + 2 * kGuard, kCanary);
+                rt.pdma_h2d_sync(st_iloc.data(), b_iloc.address(), st_iloc.size());
+                rt.pdma_h2d_sync(st_tw.data(), b_tw.address(), st_tw.size());
+                rt.pdma_h2d_sync(st_iglob.data(), b_iglob.address(), st_iglob.size());
+
+                g2m::DirectTpcTensor ts[6] = {
+                    mk2(b_logits.address() + kGuard, g2m::DType::F32, E, T),
+                    mk1(b_bias.address() + kGuard, g2m::DType::F32, E),
+                    mk1(b_lut.address() + kGuard, g2m::DType::I32, E),
+                    mk2(b_iloc.address() + kGuard, g2m::DType::I32, K_top, T),
+                    mk2(b_tw.address() + kGuard, g2m::DType::F32, K_top, T),
+                    mk2(b_iglob.address() + kGuard, g2m::DType::I32, K_top, T),
+                };
+                const uint32_t srfs[4] = {f32_bits_u(route_scale), K_top, uint32_t(e_start), e_loc};
+                g2m::DirectPlan pl(rt);
+                pl.add_tpc_grid(k_rge, ts, srfs, {T, 1, 1, 1, 1}, 0u, std::min<uint32_t>(24u, T), -1, 0u, -1);
+                pl.prepare();
+                pl.run();
+
+                rt.pdma_d2h_sync(b_iloc.address(), st_iloc.data(), st_iloc.size());
+                rt.pdma_d2h_sync(b_tw.address(), st_tw.data(), st_tw.size());
+                rt.pdma_d2h_sync(b_iglob.address(), st_iglob.data(), st_iglob.size());
+                check_guards(st_iloc, out_i_b, "idx_local");
+                check_guards(st_tw, out_f_b, "top_w");
+                check_guards(st_iglob, out_i_b, "idx_glob");
+
+                const auto* got_iloc = reinterpret_cast<const int32_t*>(st_iloc.data() + kGuard);
+                const auto* got_tw = reinterpret_cast<const float*>(st_tw.data() + kGuard);
+                const auto* got_iglob = reinterpret_cast<const int32_t*>(st_iglob.data() + kGuard);
+
+                const bool identity_freeze = (e_start <= -1000000);
+                const int home_base = identity_freeze ? (-1000000 - e_start) : 0;
+                const int home_cnt = (e_loc >= 96) ? 96 : ((e_loc >= 48) ? 48 : 16);
+                const bool decode_coalesce = (!identity_freeze && e_start < 0);
+                const int coal_bias = decode_coalesce ? (-e_start - 1) : 0;
+
+                for (uint32_t t = 0; t < T; ++t) {
+                    for (uint32_t k = 0; k < K_top; ++k) {
+                        ++total_checks;
+                        const int rge = ref_ge[t][k];
+                        int rle = -1;
+                        if (identity_freeze) {
+                            const int rel = rge - home_base;
+                            if (rel >= 0 && rel < home_cnt) rle = rel;
+                        } else {
+                            const int ent = lut[size_t(rge)];
+                            if (ent >= 0) {
+                                const int rmask = (ent >> 8) & 3;
+                                const int rord = (ent >> 12) & 3;
+                                const int t_sel = decode_coalesce ? (rge + coal_bias) : int(t);
+                                if ((t_sel & rmask) == rord) rle = ent & 0xff;
+                            }
+                        }
+                        const int gge = got_iglob[size_t(t) * K_top + k];
+                        const int gle = got_iloc[size_t(t) * K_top + k];
+                        const float gw = got_tw[size_t(t) * K_top + k];
+                        const double rw = ref_w[t][k];
+                        if (gge != rge || gle != rle || !std::isfinite(gw) || std::abs(double(gw) - rw) > 1e-5) {
+                            ++total_mismatches;
+                            if (printed_mismatches < 10) {
+                                std::fprintf(stderr,
+                                             "[MISMATCH] route_gate_eplb T=%u pat=%d e_start=%d t=%u k=%u | "
+                                             "got_ge=%d ref_ge=%d (g1=%d/%d) | got_le=%d ref_le=%d | "
+                                             "got_w=%.6f ref_w=%.6f\n",
+                                             T, pattern, e_start, t, k,
+                                             gge, rge, ((gge & 8) != 0 ? 1 : 0), ((rge & 8) != 0 ? 1 : 0),
+                                             gle, rle, double(gw), rw);
+                                ++printed_mismatches;
+                            }
+                            if (first_err.empty()) {
+                                first_err = "T=" + std::to_string(T) + " pat=" + std::to_string(pattern) +
+                                            " e_start=" + std::to_string(e_start) + " t=" + std::to_string(t) +
+                                            " k=" + std::to_string(k) + " got_ge=" + std::to_string(gge) +
+                                            " ref_ge=" + std::to_string(rge);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (total_mismatches > 0) {
+        throw std::runtime_error("route_gate_eplb silicon FAIL: " + std::to_string(total_mismatches) +
+                                 "/" + std::to_string(total_checks) + " mismatches (first: " + first_err + ")");
+    }
+    std::printf("[PASS] silicon route_gate_eplb (%d cases, %d checks, T={1,6,24,48}, 4 patterns incl. Group-1 & ties, "
+                "e_start={0,-1,-7,-40,-1000000}, 0 guard-band hits, 0 mismatches)\n",
+                total_cases, total_checks);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -164,7 +399,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else {
-            std::fprintf(stderr, "usage: %s [--module N] [--v1-ref-dir=DIR] [--suite=legacy|fold|paged|sync_slope|all] [--obj-dir=DIR]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s [--module N] [--v1-ref-dir=DIR] [--suite=legacy|fold|paged|sync_slope|route_gate_eplb|all] [--obj-dir=DIR]\n", argv[0]);
             return 2;
         }
     }
@@ -172,8 +407,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[FAIL] test_kv_abi_v2_device is restricted to g2m_4a modules 0..3 (got %d)\n", mod_id);
         return 2;
     }
-    if (suite != "all" && suite != "legacy" && suite != "fold" && suite != "paged" && suite != "sync_slope") {
-        std::fprintf(stderr, "[FAIL] unknown --suite='%s' (expected legacy|fold|paged|sync_slope|all)\n", suite.c_str());
+    if (suite != "all" && suite != "legacy" && suite != "fold" && suite != "paged" &&
+        suite != "sync_slope" && suite != "route_gate_eplb") {
+        std::fprintf(stderr, "[FAIL] unknown --suite='%s' (expected legacy|fold|paged|sync_slope|route_gate_eplb|all)\n", suite.c_str());
         return 2;
     }
     if (!g2m::DirectRuntime::ensure_scal_config()) {
@@ -210,7 +446,7 @@ int main(int argc, char** argv) {
         if (suite == "all" || suite == "paged") run("kv_abi_v2_paged_idx", &kv_suite_paged_idx);
 
         // Phase 6 W1.1 L0 Guard: Pitfall #12 128B MME alignment assertions + OUTER_LOOP descriptor sanity
-        if (suite != "sync_slope") {
+        if (suite != "sync_slope" && suite != "route_gate_eplb") {
             const auto pv4w = g2m::MmeTemplate::make_attn_pv_4w1h_single(16, 256, 512);
             if (!pv4w.can_outer_loop() || pv4w.signal_count != 1u) {
                 throw std::runtime_error("W1.1 L0: make_attn_pv_4w1h_single failed can_outer_loop/signal_count check");
@@ -362,7 +598,7 @@ int main(int argc, char** argv) {
         // Compares G=8 batched shared-page F32 MME (idx_gather_iq + idx_unpack_page_sram + p_idx_dot_t16_8192 +
         // indexer_mme_reduce_shared) against G=1 baseline (idx_unpack_page_sram + d_idx_dot_t2_8192 +
         // indexer_mme_reduce_paged) on real Gaudi2 HPU, asserting 0.000000e+00 max_abs_diff (0 ULP)!
-        if (suite != "sync_slope") {
+        if (suite != "sync_slope" && suite != "route_gate_eplb") {
             std::string mme_dir = std::string(G2M_SOURCE_DIR) + "/mme_descs";
             if (!std::filesystem::exists(mme_dir + "/p_idx_dot_t16_8192/mme_debug")) {
                 mme_dir = "mme_descs";
@@ -1009,6 +1245,10 @@ int main(int argc, char** argv) {
                         min_ser_gap, dep_gap_us);
         }
 
+        if (suite == "all" || suite == "route_gate_eplb") {
+            run_route_gate_eplb_silicon_suite(rt, dev, obj_dir);
+        }
+
         if (suite == "all" || suite == "p9c_topk") {
             // Phase 9C-1 silicon unit test: indexer_topk_p1 (use_bm=1 @ 500K & use_bm=2 @ 1M) + indexer_topk vs CPU Top-512!
             const uint64_t k_p1 = rt.load_tpc_elf(obj_dir + "/dsv41_indexer_topk_p1_gaudi2.o");
@@ -1185,6 +1425,439 @@ int main(int argc, char** argv) {
                 }
             }
             std::printf("[PASS] silicon phase9c_topk_1m_parity (N=500K [use_bm=1], N=999936 & N=999939 [use_bm=2, non-mod4 tail], 4 adversarial dists x 512 exact Top-K, 0 misses, 0 dups)\n");
+
+            // P1.3: Long-Context Indexer Top-K & L20 cand_blocks Adversarial Parity (cm in {0, 1}):
+            // Verifies 0 misses, 0 dups, 0 sub-threshold on N in {122880, 500000, 999936, 999939 [3 mod 4]} across
+            // normal, heavy-tie, causal-recency p==23 overflow, and ALL-ZERO distributions + L20 Top-2048 cand_blocks!
+            {
+                const int b8_ns[4] = {122880, 500000, 999936, 999939};
+                const int b8_ratios[4] = {1, 2, 1, 1};
+                const uint32_t b8_cms[4] = {1u, 0u, 1u, 1u};
+                std::vector<float> h_bmax(size_t(kMaxB) * kT, -1.0e30f);
+                for (int ci = 0; ci < 4; ++ci) {
+                    const int N = b8_ns[ci];
+                    const int ratio = b8_ratios[ci];
+                    const uint32_t cm_val = b8_cms[ci];
+                    const int pos_val = (ratio == 2) ? (2 * N - 1) : (N - 1);
+                    std::vector<int32_t> h_pos(64, pos_val);
+                    std::fill(h_scores.begin(), h_scores.end(), -1.0e30f);
+                    std::fill(h_bmax.begin(), h_bmax.end(), -1.0e30f);
+                    for (uint32_t t = 0; t < kT; ++t) {
+                        float* row = h_scores.data() + size_t(t) * kMaxN;
+                        std::mt19937 rng(202613u + ci * 131u + t * 29u);
+                        if (t == 0) {
+                            std::normal_distribution<float> nd(5.0f, 1.2f);
+                            for (int i = 0; i < N; ++i) row[i] = nd(rng);
+                        } else if (t == 1) {
+                            // Heavy ties right at Top-512 threshold + non-mod4 tail
+                            for (int i = 0; i < N; ++i) row[i] = -2.0f + float(i % 7) * 0.1f;
+                            for (int i = 0; i < 300; ++i) row[(i * 1597) % N] = 10.0f + float(i) * 0.01f;
+                            for (int i = 0; i < 1200; ++i) row[(i * 791 + 13) % N] = 8.5f;
+                            if (N > 999936) {
+                                row[N - 7] = 12.5f;
+                                row[N - 3] = 8.5f;
+                                row[N - 2] = 8.5f;
+                                row[N - 1] = 8.5f;
+                            }
+                        } else if (t == 2) {
+                            // Skewed causal-recency overflow (>1500 hot keys inside last partition p==23 incl. partial tail -> triggers SLM binary search!)
+                            std::uniform_real_distribution<float> ud(-5.0f, 1.0f);
+                            for (int i = 0; i < N; ++i) row[i] = ud(rng);
+                            const int hot0 = std::max(0, N - 3000);
+                            for (int i = hot0; i < N; ++i) row[i] = 15.0f + float((i - hot0) % 1600) * 0.01f;
+                            if (N > 999936) {
+                                row[N - 5] = 35.0f;
+                                row[N - 1] = 36.0f;
+                            }
+                        } else {
+                            // Extreme ALL-ZERO / ALL-TIED distribution (tests ascending tie-break [0..511])
+                            for (int i = 0; i < N; ++i) row[i] = 0.0f;
+                        }
+                        const int n_blk = (N + 7) >> 3;
+                        float* brow = h_bmax.data() + size_t(t) * kMaxB;
+                        for (int b = 0; b < n_blk; ++b) {
+                            float mx = -1.0e30f;
+                            const int j1 = std::min(N, (b + 1) * 8);
+                            for (int j = b * 8; j < j1; ++j) {
+                                if (row[j] > mx) mx = row[j];
+                            }
+                            brow[b] = mx;
+                        }
+                    }
+                    std::vector<float> poison_bmax(size_t(kMaxB) * kT, -999.0f);
+                    rt.pdma_h2d_sync(h_scores.data(), buf_scores.address(), uint32_t(h_scores.size() * 4));
+                    rt.pdma_h2d_sync(poison_bmax.data(), buf_cbmx.address(), uint32_t(poison_bmax.size() * 4));
+                    rt.pdma_h2d_sync(h_pos.data(), buf_pos.address(), uint32_t(h_pos.size() * 4));
+
+                    g2m::DirectTpcTensor t_p1[8] = {
+                        mk2(buf_scores.address(), g2m::DType::F32, kMaxN, kT),
+                        mk1(buf_pos.address(), g2m::DType::I32, kT),
+                        mk2(buf_cblk.address(), g2m::DType::I32, 2048u, kT),
+                        mk2(buf_ccnt.address(), g2m::DType::I32, 64u, kT),
+                        mk2(buf_cbmx.address(), g2m::DType::F32, kMaxB, kT),
+                        mk3(buf_tval.address(), g2m::DType::F32, kTopK, 24u, kT),
+                        mk3(buf_tidx.address(), g2m::DType::I32, kTopK, 24u, kT),
+                        mk3(buf_tcnt.address(), g2m::DType::I32, 64u, 24u, kT),
+                    };
+                    g2m::DirectTpcTensor t_p2[10] = {
+                        mk1(buf_pos.address(), g2m::DType::I32, kT),
+                        mk2(buf_cblk.address(), g2m::DType::I32, 2048u, kT),
+                        mk2(buf_ccnt.address(), g2m::DType::I32, 64u, kT),
+                        mk2(buf_cbmx.address(), g2m::DType::F32, kMaxB, kT),
+                        mk3(buf_tval.address(), g2m::DType::F32, kTopK, 24u, kT),
+                        mk3(buf_tidx.address(), g2m::DType::I32, kTopK, 24u, kT),
+                        mk3(buf_tcnt.address(), g2m::DType::I32, 64u, 24u, kT),
+                        mk2(buf_cidx.address(), g2m::DType::I32, kTopK, kT),
+                        mk2(buf_sval.address(), g2m::DType::F32, kTopK, kT),
+                        mk2(buf_scvl.address(), g2m::DType::F32, 2048u, kT),
+                    };
+                    const uint32_t s0[6] = {uint32_t(ratio), 0u, cm_val, kTopK, 2048u, 0u};
+                    const uint32_t s1[6] = {uint32_t(ratio), 0u, cm_val, kTopK, 2048u, 1u};
+                    const uint32_t s0_p2[6] = {uint32_t(ratio), 0u, cm_val & 0xffu, kTopK, 2048u, 0u};
+                    const uint32_t s1_p2[6] = {uint32_t(ratio), 0u, cm_val & 0xffu, kTopK, 2048u, 1u};
+                    g2m::DirectPlan pl(rt);
+                    pl.add_tpc_grid(k_p1, t_p1, s0, {24u * kT, 1, 1, 1, 1}, 0u, 24u, -1, 0u, 0);
+                    pl.add_tpc_grid(k_p1, t_p1, s1, {24u * kT, 1, 1, 1, 1}, 0u, 24u, 0, 24u, 1);
+                    pl.add_tpc_grid(k_p2, t_p2, s0_p2, {kT, 1, 1, 1, 1}, 0u, kT, 1, 24u, 2);
+                    pl.add_tpc_grid(k_p2, t_p2, s1_p2, {kT, 1, 1, 1, 1}, 0u, kT, 2, kT, -1);
+                    pl.prepare();
+                    pl.run();
+
+                    std::vector<int32_t> got_idx(size_t(kTopK) * kT, -1);
+                    std::vector<int32_t> got_blk(size_t(2048u) * kT, -1);
+                    rt.pdma_d2h_sync(buf_cidx.address(), got_idx.data(), uint32_t(got_idx.size() * 4));
+                    if ((cm_val & 0xffu) == 1u) {
+                        rt.pdma_d2h_sync(buf_cblk.address(), got_blk.data(), uint32_t(got_blk.size() * 4));
+                    }
+                    auto f32_to_u16 = [](float x) -> uint32_t {
+                        uint32_t b; std::memcpy(&b, &x, 4);
+                        const uint32_t ord = (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
+                        return ord >> 16;
+                    };
+                    for (uint32_t t = 0; t < kT; ++t) {
+                        const float* row = h_scores.data() + size_t(t) * kMaxN;
+                        std::vector<int> ref(static_cast<size_t>(N));
+                        std::iota(ref.begin(), ref.end(), 0);
+                        std::nth_element(ref.begin(), ref.begin() + kTopK, ref.end(), [&](int a, int b) {
+                            return (row[a] != row[b]) ? (row[a] > row[b]) : (a < b);
+                        });
+                        std::sort(ref.begin(), ref.begin() + kTopK, [&](int a, int b) {
+                            return (row[a] != row[b]) ? (row[a] > row[b]) : (a < b);
+                        });
+                        const float thr = row[ref[kTopK - 1]];
+                        std::vector<int> got(got_idx.begin() + size_t(t) * kTopK, got_idx.begin() + size_t(t + 1) * kTopK);
+                        std::vector<int> got_s = got;
+                        std::sort(got_s.begin(), got_s.end());
+                        for (uint32_t k = 0; k < kTopK; ++k) {
+                            if (got_s[k] < 0 || got_s[k] >= N) {
+                                throw std::runtime_error("p13_bmax8_topk: OOB idx=" + std::to_string(got_s[k]) +
+                                                         " at N=" + std::to_string(N) + " t=" + std::to_string(t));
+                            }
+                            if (k > 0 && got_s[k] == got_s[k - 1]) {
+                                throw std::runtime_error("p13_bmax8_topk: dup idx=" + std::to_string(got_s[k]) +
+                                                         " at N=" + std::to_string(N) + " t=" + std::to_string(t));
+                            }
+                            if (t == 3 && got_s[k] != int(k)) {
+                                throw std::runtime_error("p13_bmax8_topk: all-zero tie break mismatch at k=" +
+                                                         std::to_string(k) + " got=" + std::to_string(got_s[k]));
+                            }
+                        }
+                        const uint32_t thr_u16 = f32_to_u16(thr);
+                        int strict_miss = 0, sub_thr = 0;
+                        for (uint32_t k = 0; k < kTopK; ++k) {
+                            if (row[got[k]] < thr && f32_to_u16(row[got[k]]) < thr_u16) ++sub_thr;
+                        }
+                        for (uint32_t k = 0; k < kTopK; ++k) {
+                            const int ri = ref[k];
+                            if (f32_to_u16(row[ri]) > thr_u16) {
+                                if (!std::binary_search(got_s.begin(), got_s.end(), ri)) ++strict_miss;
+                            }
+                        }
+                        if (strict_miss > 0 || sub_thr > 0) {
+                            throw std::runtime_error("p13_bmax8_topk: mismatch at N=" + std::to_string(N) + " t=" + std::to_string(t) +
+                                                     " strict_miss=" + std::to_string(strict_miss) +
+                                                     " sub_thr=" + std::to_string(sub_thr));
+                        }
+                        if ((cm_val & 0xffu) == 1u) {
+                            const int n_blk = (N + 7) >> 3;
+                            const int last_blk = (N - 1) >> 3;
+                            const float* brow = h_bmax.data() + size_t(t) * kMaxB;
+                            std::vector<int> bref;
+                            bref.reserve(size_t(n_blk - 1));
+                            for (int b = 0; b < n_blk; ++b) if (b != last_blk) bref.push_back(b);
+                            std::nth_element(bref.begin(), bref.begin() + 2047, bref.end(), [&](int a, int b) {
+                                return (brow[a] != brow[b]) ? (brow[a] > brow[b]) : (a < b);
+                            });
+                            const uint32_t bthr_u16 = f32_to_u16(brow[bref[2047]]);
+                            std::vector<int> gb(got_blk.begin() + size_t(t) * 2048u, got_blk.begin() + size_t(t + 1) * 2048u);
+                            std::sort(gb.begin(), gb.end());
+                            if (!std::binary_search(gb.begin(), gb.end(), last_blk)) {
+                                throw std::runtime_error("p13_bmax8_cand: missing pinned last_blk at N=" + std::to_string(N) + " t=" + std::to_string(t));
+                            }
+                            int b_miss = 0, b_sub = 0;
+                            for (int k = 0; k < 2048; ++k) {
+                                if (gb[k] < 0 || gb[k] >= n_blk || (k > 0 && gb[k] == gb[k - 1])) {
+                                    throw std::runtime_error("p13_bmax8_cand: bad/dup blk at N=" + std::to_string(N) + " t=" + std::to_string(t));
+                                }
+                                if (gb[k] != last_blk && f32_to_u16(brow[gb[k]]) < bthr_u16) ++b_sub;
+                            }
+                            for (int k = 0; k < 2047; ++k) {
+                                if (f32_to_u16(brow[bref[k]]) > bthr_u16 && !std::binary_search(gb.begin(), gb.end(), bref[k])) ++b_miss;
+                            }
+                            if (b_miss > 0 || b_sub > 0) {
+                                throw std::runtime_error("p13_bmax8_cand: mismatch at N=" + std::to_string(N) + " t=" + std::to_string(t) +
+                                                         " b_miss=" + std::to_string(b_miss) + " b_sub=" + std::to_string(b_sub));
+                            }
+                        }
+                    }
+                }
+                std::printf("[PASS] silicon phase9c_topk_1m_l20_parity (N=120K/500K/999936/999939 [3 mod 4], normal/ties/causal-p23-overflow/all-zero + L20 Top-2048 cand_blocks, 0 misses, 0 dups)\n");
+            }
+
+            // Lane B6 W7.5 Route 3B: F32 bmax128 in scores tail (+0 new tensors) + L20 tau_2047 lossless pigeonhole pruning
+            // Verifies (1) on-device mme_reduce emit_bmax128 bit-exactness, (2) 1M parity (0 miss / 0 dup / pinned last_blk),
+            // and (3) steady-state A/B latency (Route 3B ON vs OFF) at N=999,939, T=4 for cm in {0, 1}.
+            {
+                const uint64_t k_red = rt.load_tpc_elf(obj_dir + "/dsv41_indexer_mme_reduce_gaudi2.o");
+                const uint64_t k_bf = rt.load_tpc_elf(obj_dir + "/dsv41_indexer_bmax128_filter_gaudi2.o");
+                constexpr uint32_t kBmaxTail = 8256u;
+                constexpr uint32_t kMaxNr3b = kMaxN + kBmaxTail;
+                g2m::DeviceBuffer buf_scores_r3b(dev, uint64_t(kMaxNr3b) * kT * 4ull);
+                // (1) Verify on-device dsv41_indexer_mme_reduce_gaudi2 emit_bmax128 bit-exactness (TILE_N=8192, TW=1)
+                {
+                    constexpr uint32_t kTileN = 8192u;
+                    constexpr uint32_t kStrR = kTileN + kBmaxTail;
+                    std::vector<float> h_dots(size_t(kTileN) * 32u, 0.0f);
+                    std::vector<float> h_iw(32u, 0.0f);
+                    std::mt19937 rng(202631u);
+                    std::normal_distribution<float> nd(0.0f, 1.5f);
+                    for (auto& x : h_dots) x = nd(rng);
+                    for (auto& x : h_iw) x = std::abs(nd(rng)) * 0.25f + 0.05f;
+                    std::vector<int32_t> h_p(4, int32_t(kTileN - 1));
+                    g2m::DeviceBuffer b_dots(dev, h_dots.size() * 4ull);
+                    g2m::DeviceBuffer b_iw(dev, 32ull * 4ull);
+                    g2m::DeviceBuffer b_pos(dev, 64ull * 4ull);
+                    g2m::DeviceBuffer b_sc(dev, uint64_t(kStrR) * 4ull);
+                    rt.pdma_h2d_sync(h_dots.data(), b_dots.address(), uint32_t(h_dots.size() * 4));
+                    rt.pdma_h2d_sync(h_iw.data(), b_iw.address(), uint32_t(h_iw.size() * 4));
+                    rt.pdma_h2d_sync(h_p.data(), b_pos.address(), 16u);
+                    g2m::DirectTpcTensor tr[5] = {
+                        mk3(b_dots.address(), g2m::DType::F32, kTileN, 32u, 1u),
+                        mk2(b_iw.address(), g2m::DType::F32, 32u, 1u),
+                        mk1(b_pos.address(), g2m::DType::I32, 1u),
+                        mk2(buf_ccnt.address(), g2m::DType::I32, 64u, 1u),
+                        mk2(b_sc.address(), g2m::DType::F32, kStrR, 1u),
+                    };
+                    const uint32_t sr[5] = {0u, 0u, 1u, 1u /*is_prefill=1*/, 0x200u | ((kTileN >> 6) << 16)};
+                    g2m::DirectPlan pr(rt);
+                    pr.add_tpc_grid(k_red, tr, sr, {kTileN / 128u, 1, 1, 1, 1}, 0u, 24u, -1, 0u, -1);
+                    pr.prepare();
+                    pr.run();
+                    std::vector<float> got_sc(kStrR, -999.0f);
+                    rt.pdma_d2h_sync(b_sc.address(), got_sc.data(), uint32_t(got_sc.size() * 4));
+                    for (uint32_t sb = 0u; sb < kTileN / 128u; ++sb) {
+                        float ref_mx = -1.0e30f;
+                        for (uint32_t j = sb * 128u; j < (sb + 1u) * 128u; ++j) {
+                            if (got_sc[j] > ref_mx) ref_mx = got_sc[j];
+                        }
+                        if (std::fabs(got_sc[kTileN + sb] - ref_mx) > 1e-6f) {
+                            throw std::runtime_error("route3b mme_reduce bmax128 mismatch at sb=" + std::to_string(sb) +
+                                                     " got=" + std::to_string(got_sc[kTileN + sb]) +
+                                                     " ref=" + std::to_string(ref_mx));
+                        }
+                    }
+                    std::printf("[PASS] silicon route3b_mme_reduce_bmax128_parity (TILE_N=8192, 64/64 exact super-block maxes)\n");
+                }
+                // (2) Verify 1M Route 3B parity (N=999,936 & 999,939 [3 mod 4], cm in {0, 1}, 4 adversarial dists)
+                std::vector<float> h_sr3b(size_t(kMaxNr3b) * kT, -1.0e30f);
+                std::vector<float> h_bmax(size_t(kMaxB) * kT, -1.0e30f);
+                const int r3b_ns[2] = {999936, 999939};
+                for (int ci = 0; ci < 2; ++ci) {
+                    const int N = r3b_ns[ci];
+                    for (uint32_t cm_val : {0u, 1u}) {
+                        const int pos_val = N - 1;
+                        std::vector<int32_t> h_pos(64, pos_val);
+                        std::fill(h_sr3b.begin(), h_sr3b.end(), -1.0e30f);
+                        std::fill(h_bmax.begin(), h_bmax.end(), -1.0e30f);
+                        for (uint32_t t = 0; t < kT; ++t) {
+                            float* row = h_sr3b.data() + size_t(t) * kMaxNr3b;
+                            std::mt19937 rng(202633u + ci * 131u + t * 29u + cm_val * 7u);
+                            if (t == 0) {
+                                std::normal_distribution<float> nd(5.0f, 1.2f);
+                                for (int i = 0; i < N; ++i) row[i] = nd(rng);
+                            } else if (t == 1) {
+                                for (int i = 0; i < N; ++i) row[i] = -2.0f + float(i % 7) * 0.1f;
+                                for (int i = 0; i < 300; ++i) row[(i * 1597) % N] = 10.0f + float(i) * 0.01f;
+                                for (int i = 0; i < 1200; ++i) row[(i * 791 + 13) % N] = 8.5f;
+                                if (N > 999936) { row[N - 7] = 12.5f; row[N - 3] = 8.5f; row[N - 2] = 8.5f; row[N - 1] = 8.5f; }
+                            } else if (t == 2) {
+                                std::uniform_real_distribution<float> ud(-5.0f, 1.0f);
+                                for (int i = 0; i < N; ++i) row[i] = ud(rng);
+                                const int hot0 = std::max(0, N - 3000);
+                                for (int i = hot0; i < N; ++i) row[i] = 15.0f + float((i - hot0) % 1600) * 0.01f;
+                                if (N > 999936) { row[N - 5] = 35.0f; row[N - 1] = 36.0f; }
+                            } else {
+                                for (int i = 0; i < N; ++i) row[i] = 0.0f;
+                            }
+                            const int n_sb = (N + 127) >> 7;
+                            for (int sb = 0; sb < n_sb; ++sb) {
+                                float mx = -1.0e30f;
+                                const int j1 = std::min(N, (sb + 1) * 128);
+                                for (int j = sb * 128; j < j1; ++j) if (row[j] > mx) mx = row[j];
+                                row[kMaxN + sb] = mx;
+                            }
+                            const int n_blk = (N + 7) >> 3;
+                            float* brow = h_bmax.data() + size_t(t) * kMaxB;
+                            for (int b = 0; b < n_blk; ++b) {
+                                float mx = -1.0e30f;
+                                const int j1 = std::min(N, (b + 1) * 8);
+                                for (int j = b * 8; j < j1; ++j) if (row[j] > mx) mx = row[j];
+                                brow[b] = mx;
+                            }
+                        }
+                        std::vector<float> poison_bmax(size_t(kMaxB) * kT, -999.0f);
+                        rt.pdma_h2d_sync(h_sr3b.data(), buf_scores_r3b.address(), uint32_t(h_sr3b.size() * 4));
+                        rt.pdma_h2d_sync(poison_bmax.data(), buf_cbmx.address(), uint32_t(poison_bmax.size() * 4));
+                        rt.pdma_h2d_sync(h_pos.data(), buf_pos.address(), uint32_t(h_pos.size() * 4));
+                        g2m::DirectTpcTensor t_p1[8] = {
+                            mk2(buf_scores_r3b.address(), g2m::DType::F32, kMaxNr3b, kT),
+                            mk1(buf_pos.address(), g2m::DType::I32, kT),
+                            mk2(buf_cblk.address(), g2m::DType::I32, 2048u, kT),
+                            mk2(buf_ccnt.address(), g2m::DType::I32, 64u, kT),
+                            mk2(buf_cbmx.address(), g2m::DType::F32, kMaxB, kT),
+                            mk3(buf_tval.address(), g2m::DType::F32, kTopK, 24u, kT),
+                            mk3(buf_tidx.address(), g2m::DType::I32, kTopK, 24u, kT),
+                            mk3(buf_tcnt.address(), g2m::DType::I32, 64u, 24u, kT),
+                        };
+                        g2m::DirectTpcTensor t_p2[10] = {
+                            mk1(buf_pos.address(), g2m::DType::I32, kT),
+                            mk2(buf_cblk.address(), g2m::DType::I32, 2048u, kT),
+                            mk2(buf_ccnt.address(), g2m::DType::I32, 64u, kT),
+                            mk2(buf_cbmx.address(), g2m::DType::F32, kMaxB, kT),
+                            mk3(buf_tval.address(), g2m::DType::F32, kTopK, 24u, kT),
+                            mk3(buf_tidx.address(), g2m::DType::I32, kTopK, 24u, kT),
+                            mk3(buf_tcnt.address(), g2m::DType::I32, 64u, 24u, kT),
+                            mk2(buf_cidx.address(), g2m::DType::I32, kTopK, kT),
+                            mk2(buf_sval.address(), g2m::DType::F32, kTopK, kT),
+                            mk2(buf_scvl.address(), g2m::DType::F32, 2048u, kT),
+                        };
+                        const uint32_t cm_on = cm_val | 0x800u;
+                        g2m::DirectTpcTensor t_bf[3] = {
+                            mk2(buf_scores_r3b.address(), g2m::DType::F32, kMaxNr3b, kT),
+                            mk1(buf_pos.address(), g2m::DType::I32, kT),
+                            mk3(buf_tcnt.address(), g2m::DType::I32, 64u, 24u, kT),
+                        };
+                        const uint32_t s_bf[5] = {1u, 0u, cm_val, kTopK, 2048u};
+                        const uint32_t s0[6] = {1u, 0u, cm_on, kTopK, 2048u, 0u};
+                        const uint32_t s1[6] = {1u, 0u, cm_on, kTopK, 2048u, 1u};
+                        const uint32_t s0_p2[6] = {1u, 0u, cm_val, kTopK, 2048u, 0u};
+                        const uint32_t s1_p2[6] = {1u, 0u, cm_val, kTopK, 2048u, 1u};
+                        g2m::DirectPlan pl_on(rt);
+                        pl_on.add_tpc_grid(k_bf, t_bf, s_bf, {24u * kT, 1, 1, 1, 1}, 0u, 24u, -1, 0u, 0);
+                        pl_on.add_tpc_grid(k_p1, t_p1, s0, {24u * kT, 1, 1, 1, 1}, 0u, 24u, 0, 24u, 1);
+                        pl_on.add_tpc_grid(k_p1, t_p1, s1, {24u * kT, 1, 1, 1, 1}, 0u, 24u, 1, 24u, 2);
+                        pl_on.add_tpc_grid(k_p2, t_p2, s0_p2, {kT, 1, 1, 1, 1}, 0u, kT, 2, 24u, 3);
+                        pl_on.add_tpc_grid(k_p2, t_p2, s1_p2, {kT, 1, 1, 1, 1}, 0u, kT, 3, kT, -1);
+                        pl_on.prepare();
+                        pl_on.run();
+
+                        std::vector<int32_t> got_idx(size_t(kTopK) * kT, -1);
+                        std::vector<int32_t> got_blk(size_t(2048u) * kT, -1);
+                        rt.pdma_d2h_sync(buf_cidx.address(), got_idx.data(), uint32_t(got_idx.size() * 4));
+                        if (cm_val == 1u) rt.pdma_d2h_sync(buf_cblk.address(), got_blk.data(), uint32_t(got_blk.size() * 4));
+                        auto f32_to_u16 = [](float x) -> uint32_t {
+                            uint32_t b; std::memcpy(&b, &x, 4);
+                            return ((b & 0x80000000u) ? ~b : (b ^ 0x80000000u)) >> 16;
+                        };
+                        for (uint32_t t = 0; t < kT; ++t) {
+                            const float* row = h_sr3b.data() + size_t(t) * kMaxNr3b;
+                            std::vector<int> ref(static_cast<size_t>(N));
+                            std::iota(ref.begin(), ref.end(), 0);
+                            std::nth_element(ref.begin(), ref.begin() + kTopK, ref.end(), [&](int a, int b) {
+                                return (row[a] != row[b]) ? (row[a] > row[b]) : (a < b);
+                            });
+                            std::sort(ref.begin(), ref.begin() + kTopK, [&](int a, int b) {
+                                return (row[a] != row[b]) ? (row[a] > row[b]) : (a < b);
+                            });
+                            const uint32_t thr_u16 = std::max<uint32_t>(256u, f32_to_u16(row[ref[kTopK - 1]]));
+                            std::vector<int> got(got_idx.begin() + size_t(t) * kTopK, got_idx.begin() + size_t(t + 1) * kTopK);
+                            std::sort(got.begin(), got.end());
+                            for (uint32_t k = 0; k < kTopK; ++k) {
+                                if (got[k] < 0 || got[k] >= N || (k > 0 && got[k] == got[k - 1])) {
+                                    throw std::runtime_error("route3b_topk: OOB/dup at N=" + std::to_string(N) + " cm=" + std::to_string(cm_val) + " t=" + std::to_string(t));
+                                }
+                                if (t == 3 && got[k] != int(k)) {
+                                    throw std::runtime_error("route3b_topk: all-zero tie mismatch");
+                                }
+                                if (std::max<uint32_t>(256u, f32_to_u16(row[got[k]])) < thr_u16) {
+                                    throw std::runtime_error("route3b_topk: sub-thr at N=" + std::to_string(N) + " cm=" + std::to_string(cm_val) + " t=" + std::to_string(t));
+                                }
+                            }
+                            for (uint32_t k = 0; k < kTopK; ++k) {
+                                if (std::max<uint32_t>(256u, f32_to_u16(row[ref[k]])) > thr_u16 &&
+                                    !std::binary_search(got.begin(), got.end(), ref[k])) {
+                                    throw std::runtime_error("route3b_topk: strict miss at N=" + std::to_string(N) + " cm=" + std::to_string(cm_val) + " t=" + std::to_string(t));
+                                }
+                            }
+                            if (cm_val == 1u) {
+                                const int n_blk = (N + 7) >> 3;
+                                const int last_blk = (N - 1) >> 3;
+                                const float* brow = h_bmax.data() + size_t(t) * kMaxB;
+                                std::vector<int> bref;
+                                bref.reserve(size_t(n_blk - 1));
+                                for (int b = 0; b < n_blk; ++b) if (b != last_blk) bref.push_back(b);
+                                std::nth_element(bref.begin(), bref.begin() + 2047, bref.end(), [&](int a, int b) {
+                                    return (brow[a] != brow[b]) ? (brow[a] > brow[b]) : (a < b);
+                                });
+                                const uint32_t bthr_u16 = f32_to_u16(brow[bref[2047]]);
+                                std::vector<int> gb(got_blk.begin() + size_t(t) * 2048u, got_blk.begin() + size_t(t + 1) * 2048u);
+                                std::sort(gb.begin(), gb.end());
+                                if (!std::binary_search(gb.begin(), gb.end(), last_blk)) {
+                                    throw std::runtime_error("route3b_cand: missing pinned last_blk");
+                                }
+                                for (int k = 0; k < 2048; ++k) {
+                                    if (gb[k] < 0 || gb[k] >= n_blk || (k > 0 && gb[k] == gb[k - 1])) {
+                                        throw std::runtime_error("route3b_cand: bad/dup blk");
+                                    }
+                                    if (gb[k] != last_blk && f32_to_u16(brow[gb[k]]) < bthr_u16) {
+                                        throw std::runtime_error("route3b_cand: sub-thr blk");
+                                    }
+                                }
+                                for (int k = 0; k < 2047; ++k) {
+                                    if (f32_to_u16(brow[bref[k]]) > bthr_u16 && !std::binary_search(gb.begin(), gb.end(), bref[k])) {
+                                        throw std::runtime_error("route3b_cand: strict miss blk");
+                                    }
+                                }
+                            }
+                        }
+
+                        // (3) Timing A/B at N=999,939 (last iteration ci==1): Route 3B ON vs OFF (20 runs after 3 warmup)
+                        if (ci == 1) {
+                            const uint32_t s0_off[6] = {1u, 0u, cm_val, kTopK, 2048u, 0u};
+                            const uint32_t s1_off[6] = {1u, 0u, cm_val, kTopK, 2048u, 1u};
+                            g2m::DirectPlan pl_off(rt);
+                            pl_off.add_tpc_grid(k_p1, t_p1, s0_off, {24u * kT, 1, 1, 1, 1}, 0u, 24u, -1, 0u, 0);
+                            pl_off.add_tpc_grid(k_p1, t_p1, s1_off, {24u * kT, 1, 1, 1, 1}, 0u, 24u, 0, 24u, 1);
+                            pl_off.add_tpc_grid(k_p2, t_p2, s0_p2, {kT, 1, 1, 1, 1}, 0u, kT, 1, 24u, 2);
+                            pl_off.add_tpc_grid(k_p2, t_p2, s1_p2, {kT, 1, 1, 1, 1}, 0u, kT, 2, kT, -1);
+                            pl_off.prepare();
+                            auto bench_us = [&](g2m::DirectPlan& p) -> double {
+                                for (int w = 0; w < 3; ++w) p.run();
+                                const auto t0 = std::chrono::steady_clock::now();
+                                for (int it = 0; it < 20; ++it) p.run();
+                                const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - t0).count();
+                                return double(dt) / 20.0;
+                            };
+                            const double us_off = bench_us(pl_off);
+                            const double us_on = bench_us(pl_on);
+                            std::printf("[BENCH] route3b_1m_ab N=%d T=%u cm=%u: off=%.2f us  on=%.2f us  speedup=%.3fx (delta=%.2f us)\n",
+                                        N, kT, cm_val, us_off, us_on, (us_on > 0.0) ? (us_off / us_on) : 0.0, us_off - us_on);
+                        }
+                    }
+                }
+                std::printf("[PASS] silicon route3b_bmax128_1m_parity (N=999936/999939 [3 mod 4], cm=0/1, 4 dists, 0 misses, 0 dups)\n");
+            }
 
             // Post-9C L4-1/L4-2: Streaming 64K-segment T in {1, 6} (24-TPC Regime 2 + 64-lane SIMD Butterfly Left-Pack)
             // verifies BOTH c_idxs (Top-512) AND cand_blocks (Top-2048 + pinned last_blk) across boundary N

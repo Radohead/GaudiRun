@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Standardized wrapper around local gengchaogit/llm_speedtest (v3.5+) for Guadi-dev.
+"""Standardized wrapper around local gengchaogit/llm_speedtest (v3.5+) for GaudiRun.
 
-Runs reproducible offline benchmarks against g2m_server (default: 127.0.0.1:8081)
+Runs reproducible offline benchmarks against g2m_server (default: 127.0.0.1:18081)
 using a local llm_speedtest checkout (via --tool-dir or LLM_SPEEDTEST_DIR) and its
 isolated .venv, archives JSON reports under <tool_dir>/reports/<timestamp>_<tag>/,
 and optionally diffs against a saved baseline directory.
@@ -21,7 +21,7 @@ import urllib.request
 from typing import Any
 
 
-DEFAULT_API_URL = "http://127.0.0.1:8081/v1"
+DEFAULT_API_URL = "http://127.0.0.1:18081/v1"
 DEFAULT_MODEL = "deepseek-v4.1-flash-g2m-dp4"
 DEFAULT_HARDWARE = "4x Intel Gaudi2 HL-225 (DP4xEP4)"
 DEFAULT_FRAMEWORK = "g2m_server (Direct-SCAL C++20)"

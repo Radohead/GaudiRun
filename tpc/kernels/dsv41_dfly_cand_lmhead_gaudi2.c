@@ -1,7 +1,7 @@
-// DFly2-B6 24-TPC Sparse Candidate LM Head Rescoring + On-Device Argmax -> prev_tok / out_toks!
-// Replaces 580 us full-vocab MME lm_head per slot with ~15-30 us exact F32 dot product over K_cand in {256, 512}!
-// Also provides mode == 1 (1 TPC/stream, ~2 us) to reduce 24 partial argmaxes ON DEVICE and write directly into
-// prev_tok[b] (feeding next slot with ZERO host sync!) AND out_toks[b*5 + slot_s] (works for full lm_head too!).
+// DFly2-B6 / DSpark Sparse Candidate LM Head Rescoring + Pure-VPU Vectorized On-Device Reductions (Wave 4A Bonus 3C).
+// Preserves exact 7-tensor + 2-scalar ABI and all 8 modes (0..7).
+// Modes 1, 3, 4, 6, 7 are 100% vectorized pure-VPU butterfly reductions (0 ld_g in reduce loops, NaN-safe index masking).
+// Kept in [HBM] (0 B kHot SRAM code pool).
 //
 // Tensors (TPC dim 0 fastest):
 //   h_corr   bf16 [5120, B]
@@ -11,29 +11,58 @@
 //   part_idx i32  [64, 24, B]
 //   prev_tok i32  [B]
 //   out_toks i32  [5 * B]
-// Index space:
-//   mode == 0 (rescore + local argmax): [24 * B]
-//   mode == 1 (24-way reduce on device): [B]
-// Params: slot_s (0..4), mode (0 or 1).
+// Params: slot_s (0..4 or <0 for BoundedW8A8 cert), mode (0..7).
 #include "g2m_math_gaudi2.h"
 
 __local__ bfloat128 h_loc[40];
-__local__ float loc_v[192];
-__local__ int loc_i[192];
 
-static inline float g2m_sexp_lm(float x) {
-    float xc = (x < -87.0f) ? -87.0f : ((x > 88.0f) ? 88.0f : x);
-    float t = xc * 1.4426950408889634f;
-    int n = (t >= 0.0f) ? (int)(t + 0.5f) : (int)(t - 0.5f);
-    float f = t - (float)n;
-    float p = 0.0013333558f;
-    p = p * f + 0.0096181291f;
-    p = p * f + 0.0555041087f;
-    p = p * f + 0.2402265070f;
-    p = p * f + 0.6931471806f;
-    p = p * f + 1.0f;
-    return p * as_float((n + 127) << 23);
+#define RD2_DG0_F(V, LN) v_f32_shuffle_b(v_f32_mov_dual_group_all_b((V), 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0), (uchar256)(0x80 | (LN)), 0, (V))
+#define RD2_DG0_I(V, LN) v_i32_shuffle_b(v_i32_mov_dual_group_all_b((V), 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0), (uchar256)(0x80 | (LN)), 0, (V))
+#define RD2_DG0_G1_F(V, LN) v_f32_shuffle_b(v_f32_mov_group_b(v_f32_mov_dual_group_all_b((V), 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0), 0xffffffff, SW_GROUP0_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN, (V)), (uchar256)(0x80 | (LN)), 0, (V))
+#define RD2_LANE63_F(V) v_f32_shuffle_b(v_f32_mov_group_b(v_f32_mov_dual_group_all_b((V), 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0), 0xffffffff, SW_GROUP0_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN, (V)), (uchar256)0x87, 0, (V))
+
+static inline float64 rd2_max64(float64 v, uchar256 sh1, uchar256 sh2, uchar256 sh4) {
+    v = v_f32_max_b(v, v_f32_mov_dual_group_all_b(v, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0));
+    v = v_f32_max_b(v, v_f32_mov_dual_group_all_b(v, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0));
+    v = v_f32_max_b(v, v_f32_mov_group_b(v, 0xffffffff, 63, 0));
+    v = v_f32_max_b(v, v_f32_shuffle_b(v, sh4, 0, v));
+    v = v_f32_max_b(v, v_f32_shuffle_b(v, sh2, 0, v));
+    return v_f32_max_b(v, v_f32_shuffle_b(v, sh1, 0, v));
 }
+
+static inline int64 rd2_min64_i32(int64 v, uchar256 sh1, uchar256 sh2, uchar256 sh4) {
+    v = v_i32_min_b(v, v_i32_mov_dual_group_all_b(v, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0));
+    v = v_i32_min_b(v, v_i32_mov_dual_group_all_b(v, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0));
+    v = v_i32_min_b(v, v_i32_mov_group_b(v, 0xffffffff, 63, 0));
+    v = v_i32_min_b(v, v_i32_shuffle_b(v, sh4, 0, v));
+    v = v_i32_min_b(v, v_i32_shuffle_b(v, sh2, 0, v));
+    return v_i32_min_b(v, v_i32_shuffle_b(v, sh1, 0, v));
+}
+
+static inline int64 rd2_max64_i32(int64 v, uchar256 sh1, uchar256 sh2, uchar256 sh4) {
+    v = v_i32_max_b(v, v_i32_mov_dual_group_all_b(v, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0));
+    v = v_i32_max_b(v, v_i32_mov_dual_group_all_b(v, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0));
+    v = v_i32_max_b(v, v_i32_mov_group_b(v, 0xffffffff, 63, 0));
+    v = v_i32_max_b(v, v_i32_shuffle_b(v, sh4, 0, v));
+    v = v_i32_max_b(v, v_i32_shuffle_b(v, sh2, 0, v));
+    return v_i32_max_b(v, v_i32_shuffle_b(v, sh1, 0, v));
+}
+
+static inline float64 rd2_sum64(float64 v, uchar256 sh1, uchar256 sh2, uchar256 sh4) {
+    v += v_f32_mov_dual_group_all_b(v, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0);
+    v += v_f32_mov_dual_group_all_b(v, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0);
+    v += v_f32_mov_group_b(v, 0xffffffff, 63, 0);
+    v += v_f32_shuffle_b(v, sh4, 0, v);
+    v += v_f32_shuffle_b(v, sh2, 0, v);
+    return v + v_f32_shuffle_b(v, sh1, 0, v);
+}
+
+#define RD2_ARGMAX_TIE(VV, VI, OUT_V, OUT_I) do { \
+    const float64 _mx = rd2_max64((VV), sh1, sh2, sh4); \
+    const int64 _cand = v_i32_sel_eq_f32_b((VV), _mx, (VI), (int64)0x7fffffff); \
+    (OUT_V) = _mx; \
+    (OUT_I) = rd2_min64_i32(_cand, sh1, sh2, sh4); \
+} while (0)
 
 void main(tensor h_corr, tensor head_w, tensor cand_ids, tensor part_val, tensor part_idx,
           tensor prev_tok, tensor out_toks, int slot_s, int mode)
@@ -41,89 +70,223 @@ void main(tensor h_corr, tensor head_w, tensor cand_ids, tensor part_val, tensor
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
 
-    if (mode == 1) {
-        for (int b = start[0]; b < end[0]; ++b) {
-            float best_v = -1.0e30f;
-            int best_i = 0;
-            for (int p = 0; p < 24; ++p) {
-                int5 vc = {0, p, b, 0, 0};
-                const float v = s_f32_ld_g((__global__ float*)gen_addr(vc, part_val));
-                const int id = s_i32_ld_g((__global__ int*)gen_addr(vc, part_idx));
-                if (v > best_v || (v == best_v && id < best_i)) {
-                    best_v = v;
-                    best_i = id;
+    if (mode == 1 || mode == 3 || mode == 4 || mode == 6 || mode == 7) {
+        const uint64 lanes_u = read_lane_id_4b_b();
+        const int64 lanes = (int64)lanes_u;
+        const uint64 ul = lanes_u & 7;
+        const uint64 g1_bit = (lanes_u & 8) << 2;
+        const uint64 u1 = ((ul ^ 1) | g1_bit | 0x80) * 0x01010101;
+        const uint64 u2 = ((ul ^ 2) | g1_bit | 0x80) * 0x01010101;
+        const uint64 u4 = ((ul ^ 4) | g1_bit | 0x80) * 0x01010101;
+        const uchar256 sh1 = *((const uchar256*)&u1);
+        const uchar256 sh2 = *((const uchar256*)&u2);
+        const uchar256 sh4 = *((const uchar256*)&u4);
+
+        if (mode == 1) {
+            const bool64 m24 = v_i32_cmp_less_b(lanes, 24);
+#pragma loop_unroll(1)
+            for (int b = start[0]; b < end[0]; ++b) {
+                float64 vv = (float64)(-1.0e30f);
+                int64   vi = (int64)0x7fffffff;
+#pragma loop_unroll(1)
+                for (int p = 0; p < 24; ++p) {
+                    int5 vc = {0, p, b, 0, 0};
+                    const float64 rv = v_f32_ld_tnsr_b(vc, part_val, SW_L0CS);
+                    const int64   ri = v_i32_ld_tnsr_b(vc, part_idx, SW_L0CS);
+                    vv = v_f32_sel_eq_i32_b(lanes, p, RD2_DG0_F(rv, 0), vv);
+                    vi = v_i32_sel_eq_i32_b(lanes, p, RD2_DG0_I(ri, 0), vi);
+                }
+                const int64 bad_v = v_i32_sel_geq_i32_b(as_int64(vv) & (int64)0x7fffffff, 0x7f800000, 1, 0);
+                const float64 clean_v = v_f32_mov_vb(v_f32_sel_eq_i32_b(bad_v, 0, vv, (float64)(-1.0e30f)), 0, (float64)(-1.0e30f), m24, 0);
+                const int64   clean_i = v_i32_sel_eq_i32_b(bad_v, 0, vi, (int64)0x7fffffff);
+                float64 best_v; int64 best_i;
+                RD2_ARGMAX_TIE(clean_v, clean_i, best_v, best_i);
+                const int64 out_i = v_i32_sel_eq_i32_b(best_i, (int64)0x7fffffff, (int64)0, best_i);
+                v_i32_st_tnsr_partial((int5){b, 0, 0, 0, 0}, prev_tok, out_i, 0, 0);
+                v_i32_st_tnsr_partial((int5){b * 5 + slot_s, 0, 0, 0, 0}, out_toks, out_i, 0, 0);
+            }
+            return;
+        }
+
+        if (mode == 3) {
+            const bool64 m24 = v_i32_cmp_less_b(lanes, 24);
+#pragma loop_unroll(1)
+            for (int b = start[0]; b < end[0]; ++b) {
+                float64 vv = (float64)(-1.0e30f), vub = (float64)(-1.0e30f);
+                int64   vi = (int64)0x7fffffff;
+#pragma loop_unroll(1)
+                for (int p = 0; p < 24; ++p) {
+                    int5 vc = {0, p, b, 0, 0};
+                    const float64 rv = v_f32_ld_tnsr_b(vc, part_val, SW_L0CS);
+                    const int64   ri = v_i32_ld_tnsr_b(vc, part_idx, SW_L0CS);
+                    vv = v_f32_sel_eq_i32_b(lanes, p, RD2_DG0_F(rv, 0), vv);
+                    vi = v_i32_sel_eq_i32_b(lanes, p, RD2_DG0_I(ri, 0), vi);
+                    if (slot_s != 0) vub = v_f32_sel_eq_i32_b(lanes, p, RD2_LANE63_F(rv), vub);
+                }
+                const int64 bad_v = v_i32_sel_geq_i32_b(as_int64(vv) & (int64)0x7fffffff, 0x7f800000, 1, 0);
+                const int64 bad_u = (slot_s != 0) ? v_i32_sel_geq_i32_b(as_int64(vub) & (int64)0x7fffffff, 0x7f800000, 1, 0) : (int64)0;
+                const int64 any_bad = rd2_max64_i32(v_i32_sel_less_i32_b(lanes, 24, bad_v | bad_u, 0), sh1, sh2, sh4);
+                const float64 clean_v = v_f32_mov_vb(v_f32_sel_eq_i32_b(bad_v, 0, vv, (float64)(-1.0e30f)), 0, (float64)(-1.0e30f), m24, 0);
+                const int64   clean_i = v_i32_sel_eq_i32_b(bad_v, 0, vi, (int64)0x7fffffff);
+                float64 best_v; int64 best_i;
+                RD2_ARGMAX_TIE(clean_v, clean_i, best_v, best_i);
+                float64 max_ub = (slot_s != 0) ? rd2_max64(v_f32_sel_eq_i32_b(bad_u, 0, vub, (float64)(-1.0e30f)), sh1, sh2, sh4) : (float64)(-1.0e30f);
+                max_ub = v_f32_sel_neq_i32_b(any_bad, 0, (float64)1.0e30f, max_ub);
+                int64 out_v = as_int64(best_v);
+                out_v = v_i32_sel_eq_i32_b(lanes, 1, best_i, out_v);
+                out_v = v_i32_sel_eq_i32_b(lanes, 2, as_int64(max_ub), out_v);
+                v_i32_st_tnsr_partial((int5){0, b, 0, 0, 0}, out_toks, out_v, 2, 0);
+            }
+            return;
+        }
+
+        if (mode == 4) {
+#pragma loop_unroll(1)
+            for (int b = start[0]; b < end[0]; ++b) {
+                float64 vv = (float64)(-1.0e30f), vub = (float64)(-1.0e30f);
+                int64   vi = (int64)0x7fffffff;
+#pragma loop_unroll(1)
+                for (int r = 0; r < 4; ++r) {
+                    const float64 rv = v_f32_ld_tnsr_b((int5){0, b, r, 0, 0}, part_val, SW_L0CS);
+                    vv = v_f32_sel_eq_i32_b(lanes, r, RD2_DG0_F(rv, 0), vv);
+                    vi = v_i32_sel_eq_i32_b(lanes, r, RD2_DG0_I(as_int64(rv), 1), vi);
+                    if (slot_s < 0) vub = v_f32_sel_eq_i32_b(lanes, r, RD2_DG0_F(rv, 2), vub);
+                }
+                const int64 bad_v = v_i32_sel_geq_i32_b(as_int64(vv) & (int64)0x7fffffff, 0x7f800000, 1, 0);
+                const int64 bad_u = (slot_s < 0) ? v_i32_sel_geq_i32_b(as_int64(vub) & (int64)0x7fffffff, 0x7f800000, 1, 0) : (int64)0;
+                const int64 any_bad = rd2_max64_i32(v_i32_sel_less_i32_b(lanes, 4, bad_v | bad_u, 0), sh1, sh2, sh4);
+                const float64 clean_v = v_f32_sel_eq_i32_b(bad_v, 0, vv, (float64)(-1.0e30f));
+                const int64   clean_i = v_i32_sel_eq_i32_b(bad_v, 0, vi, (int64)0x7fffffff);
+                float64 best_v; int64 best_i;
+                RD2_ARGMAX_TIE(clean_v, clean_i, best_v, best_i);
+                if (slot_s >= 0) {
+                    const int64 safe_i = v_i32_sel_eq_i32_b(best_i, (int64)0x7fffffff, (int64)0, best_i);
+                    v_i32_st_tnsr_partial((int5){b, 0, 0, 0, 0}, prev_tok, safe_i, 0, 0);
+                    v_i32_st_tnsr_partial((int5){b * 5 + slot_s, 0, 0, 0, 0}, out_toks, safe_i, 0, 0);
+                } else {
+                    const float64 g_ub = rd2_max64(v_f32_sel_eq_i32_b(bad_u, 0, vub, (float64)(-1.0e30f)), sh1, sh2, sh4);
+                    const int64 ok_id = v_i32_sel_geq_i32_b(best_i, 0, v_i32_sel_neq_i32_b(best_i, 0x7fffffff, 1, 0), 0);
+                    const int64 cert = v_i32_sel_grt_f32_b(best_v, g_ub, v_i32_sel_eq_i32_b(any_bad, 0, ok_id, 0), 0);
+                    const int64 safe_i = v_i32_sel_neq_i32_b(ok_id, 0, best_i, 0);
+                    const int64 out_w = v_i32_sel_neq_i32_b(cert, 0, best_i, safe_i | (int64)0x40000000);
+                    v_i32_st_tnsr_partial((int5){b, 0, 0, 0, 0}, out_toks, out_w, 0, 0);
                 }
             }
-            int5 pc = {b, 0, 0, 0, 0};
-            v_i32_st_tnsr_partial(pc, prev_tok, (int64)best_i, 0, 0);
-            int5 oc = {b * 5 + slot_s, 0, 0, 0, 0};
-            v_i32_st_tnsr_partial(oc, out_toks, (int64)best_i, 0, 0);
+            return;
         }
-        return;
-    }
 
-    // TP4 Mode 3: 24->1 local reduction per token b -> writes (best_v, best_i) to out[0..1, b] in F32[64, T]
-    // (Uses out_toks as tp4_ag_part f32[64, T] so a single 256B*T HCL AllGather carries both val and idx!)
-    if (mode == 3) {
-        for (int b = start[0]; b < end[0]; ++b) {
-            float best_v = -1.0e30f;
-            int best_i = 0x7fffffff;
-            for (int p = 0; p < 24; ++p) {
-                int5 vc = {0, p, b, 0, 0};
-                const float v = s_f32_ld_g((__global__ float*)gen_addr(vc, part_val));
-                const int id = s_i32_ld_g((__global__ int*)gen_addr(vc, part_idx));
-                if (v > best_v || (v == best_v && id < best_i)) {
-                    best_v = v;
-                    best_i = id;
+        if (mode == 6) {
+            const bool64 m24 = v_i32_cmp_less_b(lanes, 24);
+            const bool64 m48 = v_i32_cmp_less_b(lanes, 48);
+#pragma loop_unroll(1)
+            for (int b = start[0]; b < end[0]; ++b) {
+                float64 vv = (float64)(-1.0e30f), vv1 = (float64)(-1.0e30f), vlp = (float64)0.0f;
+                int64   vi = (int64)0x7fffffff;
+#pragma loop_unroll(1)
+                for (int p = 0; p < 24; ++p) {
+                    int5 vc = {0, p, b, 0, 0};
+                    const float64 rv = v_f32_ld_tnsr_b(vc, part_val, SW_L0CS);
+                    const int64   ri = v_i32_ld_tnsr_b(vc, part_idx, SW_L0CS);
+                    const float64 v1 = RD2_DG0_F(rv, 0);
+                    vv  = v_f32_sel_eq_i32_b(lanes, p,      v1, vv);
+                    vv  = v_f32_sel_eq_i32_b(lanes, p + 24, RD2_DG0_F(rv, 1), vv);
+                    vi  = v_i32_sel_eq_i32_b(lanes, p,      RD2_DG0_I(ri, 0), vi);
+                    vi  = v_i32_sel_eq_i32_b(lanes, p + 24, RD2_DG0_I(ri, 1), vi);
+                    vv1 = v_f32_sel_eq_i32_b(lanes, p,      v1, vv1);
+                    vlp = v_f32_sel_eq_i32_b(lanes, p,      RD2_DG0_F(rv, 2), vlp);
                 }
+                float64 bv1, bv2; int64 bi1, bi2;
+                RD2_ARGMAX_TIE(v_f32_mov_vb(vv, 0, (float64)(-1.0e30f), m24, 0), vi, bv1, bi1);
+                RD2_ARGMAX_TIE(v_f32_mov_vb(v_f32_sel_eq_i32_b(vi, bi1, (float64)(-1.0e30f), vv), 0, (float64)(-1.0e30f), m48, 0), vi, bv2, bi2);
+                const float64 z_rank = rd2_sum64(v_f32_mov_vb(vlp * g2m_exp(vv1 - bv1), 0, (float64)0.0f, m24, 0), sh1, sh2, sh4);
+                int64 out_v = as_int64(bv1);
+                out_v = v_i32_sel_eq_i32_b(lanes, 1, bi1, out_v);
+                out_v = v_i32_sel_eq_i32_b(lanes, 2, as_int64(bv2), out_v);
+                out_v = v_i32_sel_eq_i32_b(lanes, 3, bi2, out_v);
+                out_v = v_i32_sel_eq_i32_b(lanes, 4, as_int64(z_rank), out_v);
+                v_i32_st_tnsr_partial((int5){0, b, 0, 0, 0}, out_toks, out_v, 4, 0);
             }
-            int5 o0 = {0, b, 0, 0, 0};
-            int5 o1 = {1, b, 0, 0, 0};
-            v_f32_st_tnsr_partial(o0, out_toks, (float64)best_v, 0, 0);
-            v_i32_st_tnsr_partial(o1, out_toks, (int64)best_i, 0, 0);
+            return;
         }
-        return;
-    }
 
-    // TP4 Mode 4: 4->1 global reduction over gathered tp4_ag_recv f32[64, T_stride, 4] (passed via part_val).
-    // If slot_s >= 0: Markov mode (T_loc=1, slot=slot_s): writes prev_tok[b] AND out_toks[b*5 + slot_s] (B = end/start).
-    // Wait: if batched or T tokens: T_stride = get_dim_size(part_val, 1), and when slot_s < 0: out_toks[b] = best_i.
-    if (mode == 4) {
-        for (int b = start[0]; b < end[0]; ++b) {
-            float best_v = -1.0e30f;
-            int best_i = 0x7fffffff;
-            for (int r = 0; r < 4; ++r) {
-                int5 c0 = {0, b, r, 0, 0};
-                int5 c1 = {1, b, r, 0, 0};
-                const float v = s_f32_ld_g((__global__ float*)gen_addr(c0, part_val));
-                const int id = s_i32_ld_g((__global__ int*)gen_addr(c1, part_val));
-                if (v > best_v || (v == best_v && id < best_i)) {
-                    best_v = v;
-                    best_i = id;
+        // mode == 7
+        {
+            const int nr_raw = get_dim_size(part_val, 2);
+            const int nr = (nr_raw > 4) ? 4 : nr_raw;
+            const bool64 mnr = v_i32_cmp_less_b(lanes, nr);
+            if (slot_s == 0) {
+                float64 vv = (float64)(-1.0e30f), vv1 = (float64)(-1.0e30f), vrz = (float64)0.0f;
+                int64   vi = (int64)0x7fffffff;
+#pragma loop_unroll(1)
+                for (int r = 0; r < nr; ++r) {
+                    const float64 rv = v_f32_ld_tnsr_b((int5){0, 0, r, 0, 0}, part_val, SW_L0CS);
+                    const float64 v1 = RD2_DG0_F(rv, 0);
+                    vv  = v_f32_sel_eq_i32_b(lanes, r,     v1, vv);
+                    vv  = v_f32_sel_eq_i32_b(lanes, r + 4, RD2_DG0_F(rv, 2), vv);
+                    vi  = v_i32_sel_eq_i32_b(lanes, r,     RD2_DG0_I(as_int64(rv), 1), vi);
+                    vi  = v_i32_sel_eq_i32_b(lanes, r + 4, RD2_DG0_I(as_int64(rv), 3), vi);
+                    vv1 = v_f32_sel_eq_i32_b(lanes, r,     v1, vv1);
+                    vrz = v_f32_sel_eq_i32_b(lanes, r,     RD2_DG0_F(rv, 4), vrz);
                 }
+                float64 gv1, gv2; int64 gi1, gi2;
+                RD2_ARGMAX_TIE(v_f32_mov_vb(vv, 0, (float64)(-1.0e30f), mnr, 0), vi, gv1, gi1);
+                RD2_ARGMAX_TIE(v_f32_mov_vb(v_f32_sel_eq_i32_b(vi, gi1, (float64)(-1.0e30f), vv), 0, (float64)(-1.0e30f), v_i32_cmp_less_b(lanes, nr + 4), 0), vi, gv2, gi2);
+                const float64 z_tot = rd2_sum64(v_f32_mov_vb(vrz * g2m_exp(vv1 - gv1), 0, (float64)0.0f, mnr, 0), sh1, sh2, sh4);
+                const float64 p1 = v_f32_sel_grt_f32_b(z_tot, 0.0f, g2m_recip(z_tot), (float64)1.0f);
+                const float64 p2 = g2m_exp(gv2 - gv1) * p1;
+                const int64 ot_cfg = v_i32_ld_tnsr_b((int5){0, 0, 0, 0, 0}, out_toks, SW_L0CS);
+                const int64 allow_tree = RD2_DG0_I(ot_cfg, 6);
+                const float64 max_p1   = RD2_DG0_F(as_float64(ot_cfg), 7);
+                const float64 min_p2   = RD2_DG0_G1_F(as_float64(ot_cfg), 0);
+                const float64 min_rat  = RD2_DG0_G1_F(as_float64(ot_cfg), 1);
+                const int64 valid_g2 = v_i32_sel_geq_i32_b(gi2, 0, v_i32_sel_neq_i32_b(gi2, gi1, v_i32_sel_neq_i32_b(gi2, 0x7fffffff, 1, 0), 0), 0);
+                const int64 cond1 = v_i32_sel_less_f32_b(p1, max_p1, v_i32_sel_geq_f32_b(p2, min_p2, v_i32_sel_grt_f32_b(p2, min_rat * p1, 1, 0), 0), 0);
+                const int64 tree_raw = v_i32_sel_eq_i32_b(allow_tree, 2, 1, v_i32_sel_eq_i32_b(allow_tree, 1, cond1, 0));
+                const int64 is_tree = v_i32_sel_neq_i32_b(valid_g2, 0, tree_raw, 0);
+                v_i32_st_tnsr_partial((int5){0, 0, 0, 0, 0}, prev_tok, gi1, 0, 0);
+                v_i32_st_tnsr_partial((int5){0, 0, 0, 0, 0}, out_toks, gi1, 0, 0);
+                v_i32_st_tnsr_partial((int5){3, 0, 0, 0, 0}, out_toks, gi2, 0, 0);
+                v_i32_st_tnsr_partial((int5){5, 0, 0, 0, 0}, out_toks, is_tree, 0, 0);
+                v_i32_st_tnsr_partial((int5){63, 0, 0, 0, 0}, part_idx, is_tree, 0, 0);
+                return;
             }
-            if (slot_s >= 0) {
-                int5 pc = {b, 0, 0, 0, 0};
-                v_i32_st_tnsr_partial(pc, prev_tok, (int64)best_i, 0, 0);
-                int5 oc = {b * 5 + slot_s, 0, 0, 0, 0};
-                v_i32_st_tnsr_partial(oc, out_toks, (int64)best_i, 0, 0);
-            } else {
-                int5 oc = {b, 0, 0, 0, 0};
-                v_i32_st_tnsr_partial(oc, out_toks, (int64)best_i, 0, 0);
+            const int64 ot_cur = v_i32_ld_tnsr_b((int5){0, 0, 0, 0, 0}, out_toks, SW_L0CS);
+            const int64 is_tree = RD2_DG0_I(ot_cur, 5);
+            float64 vv = (float64)(-1.0e30f);
+            int64   vi = (int64)0x7fffffff;
+#pragma loop_unroll(1)
+            for (int r = 0; r < nr; ++r) {
+                const float64 rv = v_f32_ld_tnsr_b((int5){0, 0, r, 0, 0}, part_val, SW_L0CS);
+                vv = v_f32_sel_eq_i32_b(lanes, r, RD2_DG0_F(rv, 0), vv);
+                vi = v_i32_sel_eq_i32_b(lanes, r, RD2_DG0_I(as_int64(rv), 1), vi);
             }
+            float64 best_v; int64 best_i;
+            RD2_ARGMAX_TIE(v_f32_mov_vb(vv, 0, (float64)(-1.0e30f), mnr, 0), vi, best_v, best_i);
+            if (slot_s == 4) {
+                v_i32_st_tnsr_partial((int5){4, 0, 0, 0, 0}, out_toks, v_i32_sel_neq_i32_b(is_tree, 0, RD2_DG0_I(ot_cur, 4), best_i), 0, 0);
+                v_i32_st_tnsr_partial((int5){0, 0, 0, 0, 0}, prev_tok, v_i32_sel_neq_i32_b(is_tree, 0, v_i32_ld_tnsr_b((int5){0, 0, 0, 0, 0}, prev_tok, SW_L0CS), best_i), 0, 0);
+                return;
+            }
+            if (slot_s == 3) {
+                v_i32_st_tnsr_partial((int5){3, 0, 0, 0, 0}, out_toks, v_i32_sel_neq_i32_b(is_tree, 0, RD2_DG0_I(ot_cur, 3), best_i), 0, 0);
+                v_i32_st_tnsr_partial((int5){4, 0, 0, 0, 0}, out_toks, v_i32_sel_neq_i32_b(is_tree, 0, best_i, RD2_DG0_I(ot_cur, 4)), 0, 0);
+                v_i32_st_tnsr_partial((int5){0, 0, 0, 0, 0}, prev_tok, best_i, 0, 0);
+                return;
+            }
+            v_i32_st_tnsr_partial((int5){slot_s, 0, 0, 0, 0}, out_toks, best_i, 0, 0);
+            const int64 next_prev = (slot_s == 2) ? v_i32_sel_neq_i32_b(is_tree, 0, RD2_DG0_I(ot_cur, 3), best_i) : best_i;
+            v_i32_st_tnsr_partial((int5){0, 0, 0, 0, 0}, prev_tok, next_prev, 0, 0);
+            if (slot_s == 2) v_i32_st_tnsr_partial((int5){63, 0, 0, 0, 0}, part_idx, is_tree, 0, 0);
+            return;
         }
-        return;
     }
 
-    // TP4 Mode 5 (Phase 6 W1.2 Topic 6A): Pure-VPU 3-register Top-48 selection from 24*8=192 candidates!
-    // Exact bit-for-bit match to selection sort (largest value, smallest id tie-break), ~4 us vs 174 us!
-    // Writes 48 values to out_toks[0..7, p=0..5] and 48 IDs to out_toks[32..39, p=0..5] (1536 B contiguous!).
+    // TP4 Mode 5: Pure-VPU 3-register Top-48 selection from 24*8=192 candidates (preserved bit-for-bit).
     if (mode == 5) {
         const int64 pos0 = (int64)read_lane_id_4b_b();
         const int64 pos1 = pos0 + 64;
         const int64 pos2 = pos0 + 128;
 
-        // Pack 24 rows x 8 lanes into 3 float64 + 3 int64 registers (0 VLM spills!)
         float64 v0, v1, v2;
         int64 i0, i1, i2;
 #define M5_PACK8(PBASE, VOUT, IOUT) do { \
@@ -156,8 +319,6 @@ void main(tensor h_corr, tensor head_w, tensor cand_ids, tensor part_val, tensor
         M5_PACK8(16, v2, i2);
 #undef M5_PACK8
 
-        // Unique tie-break keys preserving signed `ij < bi` for id in [-1, 0x7ffffd); clamp out-of-range
-        // sentinels (e.g. 0x7fffffff) to 0x7fffff00|pos so `(id + 2) << 8` never overflows signed int32.
         const int64 ok0 = v_i32_sel_geq_i32_b(i0, -1, v_i32_sel_less_i32_b(i0, 0x7ffffd, 1, 0), 0);
         const int64 ok1 = v_i32_sel_geq_i32_b(i1, -1, v_i32_sel_less_i32_b(i1, 0x7ffffd, 1, 0), 0);
         const int64 ok2 = v_i32_sel_geq_i32_b(i2, -1, v_i32_sel_less_i32_b(i2, 0x7ffffd, 1, 0), 0);
@@ -194,142 +355,11 @@ void main(tensor h_corr, tensor head_w, tensor cand_ids, tensor part_val, tensor
         return;
     }
 
-    // TP4 Mode 6: 24->1 local top-2 + exact rescaled Z_rank reduction for Adaptive Tree Step 0!
-    // Writes [bv1, bi1, bv2, bi2, Z_rank] into out_toks[0..4, b] (tp4_ag_part, same 256B AllGather!).
-    if (mode == 6) {
-        for (int b = start[0]; b < end[0]; ++b) {
-            float bv1 = -1.0e30f, bv2 = -1.0e30f;
-            int bi1 = 0x7fffffff, bi2 = 0x7fffffff;
-            for (int p = 0; p < 24; ++p) {
-                int5 c0 = {0, p, b, 0, 0}, c1 = {1, p, b, 0, 0}, c2 = {2, p, b, 0, 0};
-                const float v1 = s_f32_ld_g((__global__ float*)gen_addr(c0, part_val));
-                const int   i1 = s_i32_ld_g((__global__ int*)gen_addr(c0, part_idx));
-                const float v2 = s_f32_ld_g((__global__ float*)gen_addr(c1, part_val));
-                const int   i2 = s_i32_ld_g((__global__ int*)gen_addr(c1, part_idx));
-                const float lp = s_f32_ld_g((__global__ float*)gen_addr(c2, part_val));
-                loc_v[p] = v1;
-                loc_v[24 + p] = lp;
-                if (v1 > bv1 || (v1 == bv1 && i1 < bi1)) {
-                    bv2 = bv1; bi2 = bi1;
-                    bv1 = v1;  bi1 = i1;
-                } else if (i1 != bi1 && (v1 > bv2 || (v1 == bv2 && i1 < bi2))) {
-                    bv2 = v1;  bi2 = i1;
-                }
-                if (i2 != bi1 && (v2 > bv2 || (v2 == bv2 && i2 < bi2))) {
-                    bv2 = v2;  bi2 = i2;
-                }
-            }
-            float z_rank = 0.0f;
-            for (int p = 0; p < 24; ++p) {
-                z_rank += loc_v[24 + p] * g2m_sexp_lm(loc_v[p] - bv1);
-            }
-            int5 o0 = {0, b, 0, 0, 0}, o1 = {1, b, 0, 0, 0}, o2 = {2, b, 0, 0, 0};
-            int5 o3 = {3, b, 0, 0, 0}, o4 = {4, b, 0, 0, 0};
-            v_f32_st_tnsr_partial(o0, out_toks, (float64)bv1, 0, 0);
-            v_i32_st_tnsr_partial(o1, out_toks, (int64)bi1, 0, 0);
-            v_f32_st_tnsr_partial(o2, out_toks, (float64)bv2, 0, 0);
-            v_i32_st_tnsr_partial(o3, out_toks, (int64)bi2, 0, 0);
-            v_f32_st_tnsr_partial(o4, out_toks, (float64)z_rank, 0, 0);
-        }
-        return;
-    }
-
-    // TP4 Mode 7: Tree-aware 4->1 global reduction over tp4_ag_recv f32[64, 1, 4] (C1 B=1).
-    //   slot_s == 0: global top-2 + exact p1/p2 -> adaptive is_tree decision -> out_toks[0]=rA, [3]=rB, [5]=is_tree.
-    //   slot_s == 1: linear/branch-A a1 -> out_toks[1], prev_tok[0]=a1.
-    //   slot_s == 2: linear/branch-A a2 -> out_toks[2]; if is_tree, prev_tok[0]=rB & part_idx[63,0,0]=1!
-    //   slot_s == 3: if is_tree -> b1 written to out_toks[4] (keeping out_toks[3]=rB); else a3 -> out_toks[3].
-    //   slot_s == 4: if is_tree -> no-op (keeps out_toks[4]=b1); else a4 -> out_toks[4].
-    if (mode == 7) {
-        const int nr_raw = get_dim_size(part_val, 2);
-        const int nr = (nr_raw > 4) ? 4 : nr_raw;
-        if (slot_s == 0) {
-            float gv1 = -1.0e30f, gv2 = -1.0e30f;
-            int gi1 = 0x7fffffff, gi2 = 0x7fffffff;
-            float rv1[4], rz[4];
-            for (int r = 0; r < nr; ++r) {
-                int5 c0 = {0, 0, r, 0, 0}, c1 = {1, 0, r, 0, 0}, c2 = {2, 0, r, 0, 0};
-                int5 c3 = {3, 0, r, 0, 0}, c4 = {4, 0, r, 0, 0};
-                const float v1 = s_f32_ld_g((__global__ float*)gen_addr(c0, part_val));
-                const int   i1 = s_i32_ld_g((__global__ int*)gen_addr(c1, part_val));
-                const float v2 = s_f32_ld_g((__global__ float*)gen_addr(c2, part_val));
-                const int   i2 = s_i32_ld_g((__global__ int*)gen_addr(c3, part_val));
-                rv1[r] = v1;
-                rz[r] = s_f32_ld_g((__global__ float*)gen_addr(c4, part_val));
-                if (v1 > gv1 || (v1 == gv1 && i1 < gi1)) {
-                    gv2 = gv1; gi2 = gi1;
-                    gv1 = v1;  gi1 = i1;
-                } else if (i1 != gi1 && (v1 > gv2 || (v1 == gv2 && i1 < gi2))) {
-                    gv2 = v1;  gi2 = i1;
-                }
-                if (i2 != gi1 && (v2 > gv2 || (v2 == gv2 && i2 < gi2))) {
-                    gv2 = v2;  gi2 = i2;
-                }
-            }
-            float z_tot = 0.0f;
-            for (int r = 0; r < nr; ++r) z_tot += rz[r] * g2m_sexp_lm(rv1[r] - gv1);
-            const float p1 = (z_tot > 0.0f) ? g2m_srecip(z_tot) : 1.0f;
-            const float p2 = g2m_sexp_lm(gv2 - gv1) * p1;
-
-            int5 oc6 = {6, 0, 0, 0, 0}, oc7 = {7, 0, 0, 0, 0}, oc8 = {8, 0, 0, 0, 0}, oc9 = {9, 0, 0, 0, 0};
-            const int allow_tree = s_i32_ld_g((__global__ int*)gen_addr(oc6, out_toks));
-            const float max_p1 = s_f32_ld_g((__global__ float*)gen_addr(oc7, out_toks));
-            const float min_p2 = s_f32_ld_g((__global__ float*)gen_addr(oc8, out_toks));
-            const float min_rat = s_f32_ld_g((__global__ float*)gen_addr(oc9, out_toks));
-            int is_tree = 0;
-            if (gi2 >= 0 && gi2 != gi1 && gi2 != 0x7fffffff) {
-                if (allow_tree == 2) {
-                    is_tree = 1;
-                } else if (allow_tree == 1) {
-                    is_tree = (p1 < max_p1) && (p2 >= min_p2) && (p2 > min_rat * p1);
-                }
-            }
-            int5 pc = {0, 0, 0, 0, 0}, oc0 = {0, 0, 0, 0, 0}, oc3 = {3, 0, 0, 0, 0}, oc5 = {5, 0, 0, 0, 0};
-            int5 fc = {63, 0, 0, 0, 0};
-            v_i32_st_tnsr_partial(pc, prev_tok, (int64)gi1, 0, 0);
-            v_i32_st_tnsr_partial(oc0, out_toks, (int64)gi1, 0, 0);
-            v_i32_st_tnsr_partial(oc3, out_toks, (int64)gi2, 0, 0);
-            v_i32_st_tnsr_partial(oc5, out_toks, (int64)is_tree, 0, 0);
-            v_i32_st_tnsr_partial(fc, part_idx, (int64)is_tree, 0, 0);
-            return;
-        }
-        int5 oc5 = {5, 0, 0, 0, 0};
-        const int is_tree = s_i32_ld_g((__global__ int*)gen_addr(oc5, out_toks));
-        if (slot_s == 4 && is_tree != 0) return;
-
-        float best_v = -1.0e30f;
-        int best_i = 0x7fffffff;
-        for (int r = 0; r < nr; ++r) {
-            int5 c0 = {0, 0, r, 0, 0}, c1 = {1, 0, r, 0, 0};
-            const float v = s_f32_ld_g((__global__ float*)gen_addr(c0, part_val));
-            const int id = s_i32_ld_g((__global__ int*)gen_addr(c1, part_val));
-            if (v > best_v || (v == best_v && id < best_i)) {
-                best_v = v;
-                best_i = id;
-            }
-        }
-        const int dst_slot = (slot_s == 3 && is_tree != 0) ? 4 : slot_s;
-        int5 oc = {dst_slot, 0, 0, 0, 0};
-        v_i32_st_tnsr_partial(oc, out_toks, (int64)best_i, 0, 0);
-        int next_prev = best_i;
-        if (slot_s == 2 && is_tree != 0) {
-            int5 oc3 = {3, 0, 0, 0, 0};
-            next_prev = s_i32_ld_g((__global__ int*)gen_addr(oc3, out_toks));
-        }
-        int5 pc = {0, 0, 0, 0, 0};
-        v_i32_st_tnsr_partial(pc, prev_tok, (int64)next_prev, 0, 0);
-        if (slot_s == 2) {
-            int5 fc = {63, 0, 0, 0, 0};
-            v_i32_st_tnsr_partial(fc, part_idx, (int64)is_tree, 0, 0);
-        }
-        return;
-    }
-
     const int K_cand = get_dim_size(cand_ids, 0);
     int loaded_b = -1;
 
     if (mode == 2) {
-        // FP8_143 (U8, uniform positive scale=32) candidate rescoring: 2x fewer HBM bytes & loads!
+        // FP8_143 (U8, uniform positive scale=32) candidate rescoring: preserved bit-for-bit.
         for (int pp = start[0]; pp < end[0]; ++pp) {
             const int b = pp / 24;
             const int p = pp - b * 24;
@@ -395,6 +425,7 @@ void main(tensor h_corr, tensor head_w, tensor cand_ids, tensor part_val, tensor
         return;
     }
 
+    // mode == 0: BF16 candidate rescoring (preserved bit-for-bit).
     for (int pp = start[0]; pp < end[0]; ++pp) {
         const int b = pp / 24;
         const int p = pp - b * 24;

@@ -18,20 +18,90 @@
 // Params: limit (10.0f), e_sub_off, par_shift:
 //   bit 8  = hilo (output W2 HiLo), bit 9 = w13_hilo (input W13 HiLo),
 //   bit 10 = flat_mode (compact exp_meta worklist), bit 11 = indirect_ge (exp_meta[320+e_sub_off+e]),
-//   bit 12 = fixed_m_plane (use get_dim_size(y_w13,1)>>1 instead of tier from cnt).
+//   bit 12 = fixed_m_plane (use get_dim_size(y_w13,1)>>1 instead of tier from cnt),
+//   bits [14:13] = rot (0=none, 1=WHT-64 [0x2000, requires F_loc%64==0], 2=WHT-32 [0x4000, F_loc%32==0], 3=fail-closed).
 #include "g2m_math_gaudi2.h"
 
+// Orthonormal EO-native WHT-32 (rot==2: H_16 x H_2 * 1/sqrt(32), 0 mov_dg!) & WHT-64 (rot==1: +DG0<->1/DG2<->3 * 1/8).
+static inline float64_pair_t wht_eo_f32_tp(float64_pair_t x, int rot) {
+    if (rot == 0) return x;
+    const uchar256 l1b = read_lane_id_1b_b();
+    const uchar256 bsh = ((l1b >> (unsigned char)2) & (unsigned char)7) |
+                         (l1b & (unsigned char)0x20) | (unsigned char)0x80;
+    const uint64 lid = read_lane_id_4b_b();
+    float64 ev = x.v1 + x.v2;
+    float64 od = x.v1 - x.v2;
+    {
+        const uchar256 sh = bsh ^ (unsigned char)1;
+        const uint64 sg = (lid & 1u) << 31;
+        const float64 pe = v_f32_shuffle_b(ev, sh, 0, ev);
+        const float64 po = v_f32_shuffle_b(od, sh, 0, od);
+        ev = pe + as_float64(as_uint64(ev) ^ sg);
+        od = po + as_float64(as_uint64(od) ^ sg);
+    }
+    {
+        const uchar256 sh = bsh ^ (unsigned char)2;
+        const uint64 sg = (lid & 2u) << 30;
+        const float64 pe = v_f32_shuffle_b(ev, sh, 0, ev);
+        const float64 po = v_f32_shuffle_b(od, sh, 0, od);
+        ev = pe + as_float64(as_uint64(ev) ^ sg);
+        od = po + as_float64(as_uint64(od) ^ sg);
+    }
+    {
+        const uchar256 sh = bsh ^ (unsigned char)4;
+        const uint64 sg = (lid & 4u) << 29;
+        const float64 pe = v_f32_shuffle_b(ev, sh, 0, ev);
+        const float64 po = v_f32_shuffle_b(od, sh, 0, od);
+        ev = pe + as_float64(as_uint64(ev) ^ sg);
+        od = po + as_float64(as_uint64(od) ^ sg);
+    }
+    {
+        const uint64 sg = (lid & 8u) << 28;
+        const float64 pe = v_f32_mov_group_b(ev, 0xffffffff, 63, ev);
+        const float64 po = v_f32_mov_group_b(od, 0xffffffff, 63, od);
+        ev = pe + as_float64(as_uint64(ev) ^ sg);
+        od = po + as_float64(as_uint64(od) ^ sg);
+    }
+    float norm = 0.17677669529663688f; // 1 / sqrt(32)
+    if (rot == 1) {
+        const uint64 sg = (lid & 16u) << 27;
+        const float64 pe = v_f32_mov_dual_group_all_b(ev, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), ev);
+        const float64 po = v_f32_mov_dual_group_all_b(od, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), od);
+        ev = pe + as_float64(as_uint64(ev) ^ sg);
+        od = po + as_float64(as_uint64(od) ^ sg);
+        norm = 0.125f; // 1 / sqrt(64)
+    }
+    float64_pair_t res;
+    res.v1 = v_f32_mul_b(ev, norm);
+    res.v2 = v_f32_mul_b(od, norm);
+    return res;
+}
+
 static inline float64 swiglu64_tp(float64 gv, float64 uv, float limit, float tw) {
-    const float64 gc = v_f32_min_b(gv, limit);
+    const float64 gc = v_f32_max_b(v_f32_min_b(gv, limit), -87.0f);
     const float64 uc = v_f32_min_b(v_f32_max_b(uv, -limit), limit);
     return ((gc * g2m_sigmoid(gc)) * uc) * tw;
+}
+
+static inline float64 sanitize_nan_tp(float64 x) {
+    return v_f32_sel_less_u32_b(as_uint64(x) & 0x7fffffffu, 0x7f800001u, x, 0.0f);
+}
+
+static inline float64_pair_t clamp_fin_pair_tp(float64_pair_t p) {
+    const float64 lo = -1.0e30f, hi = 1.0e30f;
+    const float64 c1 = v_f32_min_b(v_f32_max_b(p.v1, lo), hi);
+    const float64 c2 = v_f32_min_b(v_f32_max_b(p.v2, lo), hi);
+    float64_pair_t r;
+    r.v1 = v_f32_sel_less_u32_b(as_uint64(p.v1) & 0x7fffffffu, 0x7f800001u, c1, 0.0f);
+    r.v2 = v_f32_sel_less_u32_b(as_uint64(p.v2) & 0x7fffffffu, 0x7f800001u, c2, 0.0f);
+    return r;
 }
 
 static inline float64_pair_t eval_chunk_f32_tp(
     tensor y_w13, tensor c_scale_w13,
     int ch0, int half_tail, int F_loc, int e, int g_e,
     int row_gh, int row_uh, int row_gl, int row_ul,
-    int w13_hilo, float sx, float limit, float tw)
+    int w13_hilo, int rot, float sx, float limit, float tw)
 {
     int5 gch = {ch0, row_gh, e, 0, 0};
     int5 uch = {ch0, row_uh, e, 0, 0};
@@ -60,14 +130,14 @@ static inline float64_pair_t eval_chunk_f32_tp(
         out.v1 = v_f32_sel_less_i32_b(lanes, half_tail, out.v1, 0.0f);
         out.v2 = v_f32_sel_less_i32_b(lanes, half_tail, out.v2, 0.0f);
     }
-    return out;
+    return wht_eo_f32_tp(out, rot);
 }
 
 static inline void process_row_tp(
     tensor y_w13, tensor c_scale_w13, tensor exp_tw, tensor exp_sx,
     tensor act_exp, tensor exp_as,
     int F_loc, int m_plane, int e, int g_e, int m,
-    float limit, int hilo, int w13_hilo)
+    float limit, int hilo, int w13_hilo, int rot)
 {
     int5 tc = {m, e, 0, 0, 0};
     const float tw = s_f32_ld_g((__global__ float*)gen_addr(tc, exp_tw));
@@ -86,14 +156,18 @@ static inline void process_row_tp(
         const int ht = (rem >= 128) ? 64 : (rem >> 1);
         const float64_pair_t p = eval_chunk_f32_tp(
             y_w13, c_scale_w13, ch0, ht, F_loc, e, g_e,
-            row_gh, row_uh, row_gl, row_ul, w13_hilo, sx, limit, tw);
-        amax = v_f32_max_b(amax, v_f32_max_b(v_f32_abs_b(p.v1), v_f32_abs_b(p.v2)));
+            row_gh, row_uh, row_gl, row_ul, w13_hilo, rot, sx, limit, tw);
+        const float64 a1 = v_f32_abs_b(p.v1), a2 = v_f32_abs_b(p.v2);
+        const float64 m1 = v_f32_sel_less_u32_b(as_uint64(a1), 0x7f800001u, a1, amax);
+        const float64 m2 = v_f32_sel_less_u32_b(as_uint64(a2), 0x7f800001u, a2, amax);
+        amax = v_f32_max_b(amax, v_f32_max_b(m1, m2));
     }
 
     // Pass 2: quantize & store 256 cols per iteration (peak ~22 VRFs, strictly 0 spills!)
+    const float64 row_max = g2m_max64(g2m_finite_abs_f32(amax));
     if (hilo) {
-        const float64 row_max = g2m_max64(amax);
-        const float64 scale_raw = v_f32_max_b(row_max, 1.0e-30f) * (1.0f / 240.0f);
+        const float64 safe_m = v_f32_min_b(v_f32_max_b(row_max, 1.0e-30f), 1.0e30f);
+        const float64 scale_raw = safe_m * (1.0f / 240.0f);
         const float64 inv = v_f32_sel_leq_f32_b(row_max, 1.0e-30f, 0.0f, g2m_recip(scale_raw));
         const float64 scale = v_f32_sel_leq_f32_b(row_max, 1.0e-30f, 1.0f, scale_raw);
         int5 asc = {0, m, e, 0, 0};
@@ -105,19 +179,20 @@ static inline void process_row_tp(
             const int ht0 = (rem >= 128) ? 64 : (rem >> 1);
             const float64_pair_t f0 = eval_chunk_f32_tp(
                 y_w13, c_scale_w13, ch0, ht0, F_loc, e, g_e,
-                row_gh, row_uh, row_gl, row_ul, w13_hilo, sx, limit, tw);
+                row_gh, row_uh, row_gl, row_ul, w13_hilo, rot, sx, limit, tw);
             float64_pair_t f1;
             if (rem > 128) {
                 const int ht1 = (rem >= 256) ? 64 : ((rem - 128) >> 1);
                 f1 = eval_chunk_f32_tp(
                     y_w13, c_scale_w13, ch0 + 128, ht1, F_loc, e, g_e,
-                    row_gh, row_uh, row_gl, row_ul, w13_hilo, sx, limit, tw);
+                    row_gh, row_uh, row_gl, row_ul, w13_hilo, rot, sx, limit, tw);
             } else {
                 f1.v1 = (float64)0.0f;
                 f1.v2 = (float64)0.0f;
             }
             const g2m_u8_pair_t hl = g2m_f32_quad_to_f8_143_hilo(
-                f0.v1 * inv, f0.v2 * inv, f1.v1 * inv, f1.v2 * inv);
+                sanitize_nan_tp(f0.v1 * inv), sanitize_nan_tp(f0.v2 * inv),
+                sanitize_nan_tp(f1.v1 * inv), sanitize_nan_tp(f1.v2 * inv));
             int5 oc_hi = {ch0, m << 1, e, 0, 0};
             int5 oc_lo = {ch0, (m << 1) + 1, e, 0, 0};
             if (rem >= 256) {
@@ -129,7 +204,7 @@ static inline void process_row_tp(
             }
         }
     } else {
-        const g2m_pot_scale_t ps = g2m_exact_scale_from_amax(g2m_max64(amax));
+        const g2m_pot_scale_t ps = g2m_exact_scale_from_amax(row_max);
         int5 asc = {0, m, e, 0, 0};
         v_f32_st_tnsr(asc, exp_as, ps.scale);
 
@@ -137,17 +212,17 @@ static inline void process_row_tp(
         for (int ch0 = 0; ch0 < F_loc; ch0 += 256) {
             const int rem = F_loc - ch0;
             const int ht0 = (rem >= 128) ? 64 : (rem >> 1);
-            const bfloat128 b0 = v_convert_f32_to_bf16_all_b(eval_chunk_f32_tp(
+            const bfloat128 b0 = v_convert_f32_to_bf16_all_b(clamp_fin_pair_tp(eval_chunk_f32_tp(
                 y_w13, c_scale_w13, ch0, ht0, F_loc, e, g_e,
-                row_gh, row_uh, row_gl, row_ul, w13_hilo, sx, limit, tw)) * ps.inv_bf16;
+                row_gh, row_uh, row_gl, row_ul, w13_hilo, rot, sx, limit, tw))) * ps.inv_bf16;
             bfloat128 b1 = (bfloat128)0;
             if (rem > 128) {
                 const int ht1 = (rem >= 256) ? 64 : ((rem - 128) >> 1);
-                b1 = v_convert_f32_to_bf16_all_b(eval_chunk_f32_tp(
+                b1 = v_convert_f32_to_bf16_all_b(clamp_fin_pair_tp(eval_chunk_f32_tp(
                     y_w13, c_scale_w13, ch0 + 128, ht1, F_loc, e, g_e,
-                    row_gh, row_uh, row_gl, row_ul, w13_hilo, sx, limit, tw)) * ps.inv_bf16;
+                    row_gh, row_uh, row_gl, row_ul, w13_hilo, rot, sx, limit, tw))) * ps.inv_bf16;
             }
-            const uchar256 q = g2m_bf16_pair_to_f8_143_fast_sub(b0, b1);
+            const uchar256 q = g2m_f8_143_sanitize_e15(g2m_bf16_pair_to_f8_143_fast_sub(b0, b1));
             int5 oc = {ch0, m, e, 0, 0};
             if (rem >= 256) {
                 v_u8_st_tnsr(oc, act_exp, q);
@@ -177,6 +252,9 @@ void main(tensor y_w13, tensor c_scale_w13, tensor exp_cnt, tensor exp_tw, tenso
     const int flat_mode = (par_shift >> 10) & 1;
     const int indirect_ge = (par_shift >> 11) & 1;
     const int fixed_m_plane = (par_shift >> 12) & 1;
+    const int rot = (par_shift >> G2M_SWIGLU_WHT64_BIT) & 3;
+    if (rot == 3) return;
+    if (rot == 1 && (F_loc & 63) != 0) return;
     const int p_sh_raw = par_shift & 0xff;
     const int p_sh = (p_sh_raw > 0) ? p_sh_raw : 0;
     const int p_step = 1 << p_sh;
@@ -224,7 +302,7 @@ void main(tensor y_w13, tensor c_scale_w13, tensor exp_cnt, tensor exp_tw, tenso
             }
 
             process_row_tp(y_w13, c_scale_w13, exp_tw, exp_sx, act_exp, exp_as,
-                           F_loc, m_plane, e, g_e, m, limit, hilo, w13_hilo);
+                           F_loc, m_plane, e, g_e, m, limit, hilo, w13_hilo, rot);
 
             if (!flat_mode) m += p_step;
         }

@@ -4,19 +4,61 @@
 #pragma once
 
 #include "g2m/direct_plan_cache.hpp"
+#include "g2m/pmmu_guards.hpp"
+#include "g2m/sram_code_pool.hpp"
+#ifdef G2M_CPU_ONLY
+#include "g2m/dtype.hpp"
+#else
 #include "g2m/runtime.hpp"
+#endif
 #include "g2m/sync_audit.hpp"
 
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace g2m {
+
+// Zero-cost strongly typed device virtual address (prevents HostVA/DevVA/offset confusion).
+struct DevVA {
+    uint64_t raw = 0;
+    constexpr explicit operator bool() const noexcept { return raw != 0; }
+    constexpr bool operator==(const DevVA&) const noexcept = default;
+};
+
+// Zero-cost move-only token for asynchronous host_sob credits (debug-asserts consumption).
+class [[nodiscard]] PendingCredits {
+public:
+    constexpr PendingCredits() noexcept = default;
+    constexpr explicit PendingCredits(uint32_t count) noexcept : count_(count) {}
+    PendingCredits(const PendingCredits&) = delete;
+    PendingCredits& operator=(const PendingCredits&) = delete;
+    constexpr PendingCredits(PendingCredits&& o) noexcept : count_(std::exchange(o.count_, 0u)) {}
+    PendingCredits& operator=(PendingCredits&& o) noexcept {
+        if (this != &o) {
+            assert(count_ == 0u && "PendingCredits overwritten before consume()");
+            count_ = std::exchange(o.count_, 0u);
+        }
+        return *this;
+    }
+    ~PendingCredits() noexcept {
+        assert(count_ == 0u && "PendingCredits dropped before consume()");
+    }
+
+    [[nodiscard]] constexpr uint32_t consume() noexcept { return std::exchange(count_, 0u); }
+    [[nodiscard]] constexpr uint32_t peek() const noexcept { return count_; }
+    constexpr explicit operator bool() const noexcept { return count_ != 0u; }
+
+private:
+    uint32_t count_ = 0u;
+};
 
 // Gaudi2 MME native systolic array geometries (per MME core; 2 MME cores per card).
 enum class MmeGeometry : uint8_t {
@@ -51,6 +93,10 @@ struct GemmParams {
     // Emit only engine-0 descriptors (engine_mask = 1u), all work scheduled on
     // engine 0 — required for DirectPlan::add_mme_pair (odd/even batch pairs).
     bool single_engine0 = false;
+    // Optional explicit K-chunk size (elements; 0 = automatic SB-capacity heuristic).
+    // When non-zero, forces on-chip EU FP32 accumulation K-chunking (if valid & 128B-aligned)
+    // to reproduce Synapse partial-K accumulation order to 0-ULP bit-exactness.
+    uint32_t force_k_chunk = 0;
     std::string name;
 };
 
@@ -88,6 +134,10 @@ struct MmeTemplate {
     // output (ldc), analytic geometry selection (4w1h/2w2h/1w4h), and per-descriptor relative
     // byte offsets (off_a/off_b/off_c0/off_c1) with 128B alignment invariants.
     static MmeTemplate synthesize(const GemmParams& params);
+    // Wave 1.5 R1-3: Deterministic 2-slot FP32 Split-K synthesis across MME0 [0, K/2) and MME1 [K/2, K).
+    // Writes two disjoint FP32 outputs (slot 0 at C+0, slot 1 at C+c_slot_rows*eff_ldc*4B) with ZERO AXI RMW
+    // so the following TPC consumer (hc_pre_norm_s64 / route_gate) fuses deterministic ordered addition (<=1 ULP).
+    static MmeTemplate synthesize_split_k2(const GemmParams& params, uint32_t c_slot_rows = 0u);
     // Analytic geometry selector (resolves MmeGeometry::Auto; explicit choices pass through).
     static MmeGeometry select_geometry(const GemmParams& params);
     // Exact number of hardware MME activations emitted by synthesize(params).
@@ -143,6 +193,7 @@ struct DevMmeStageInfo {
     uint32_t total_bytes = 0;  // total_u32 * 4 (mult of 256)
 };
 
+#ifndef G2M_CPU_ONLY
 class DirectDynMmeSet {
 public:
     DirectDynMmeSet(class DirectRuntime& rt, uint32_t num_stages, uint32_t max_ecbs = 48,
@@ -196,6 +247,8 @@ struct DirectTickEvent {
     uint32_t t_end_max = 0;
     bool has_end = false;
     bool valid = false;
+    uint64_t sum_core_ticks = 0;
+    uint32_t valid_core_count = 0;
 };
 
 class DirectRuntime {
@@ -209,7 +262,7 @@ public:
         bool pdma_patches = true;
     };
 
-    explicit DirectRuntime(const Device& dev);
+    explicit DirectRuntime(const Device& dev, uint64_t sram_code_pool_bytes = 0ull);
     ~DirectRuntime();
     void set_options(const Options& o);
     const Options& options() const;
@@ -234,16 +287,28 @@ public:
     uint64_t code_pool_evictions() const;
     void set_code_pool_watermarks(CodePoolWatermarks wm);
 
-    // Tier-2 SM2 <-> SM3 LongSO hardware bridge to libhcl.so (requires scal-g2m.json SM3 pools).
+    // Tier-2 SM2 <-> SM3 LongSO hardware bridge to collectives (requires scal-g2m.json SM3 pools).
+    // Supports 2 independent hardware lanes: Lane 0 (Fence 62, default) & Lane 1 (Fence 59, Wave 3B TBO).
     bool hcl_bridge_enabled() const;
-    uint32_t hcl_out_long_so() const;
-    uint64_t hcl_out_seq() const;
+    uint32_t hcl_bridge_lanes() const;
+    uint32_t hcl_out_long_so(uint32_t comm_lane = 0u) const;
+    uint64_t hcl_out_seq(uint32_t comm_lane = 0u) const;
+    uint32_t hcl_wait_fence_id(uint32_t comm_lane = 0u) const;
 
-    // Load .text from a tpc-clang ELF .o file into SCAL hbm_binary (cached).
-    uint64_t load_tpc_elf(const std::string& obj_path);
-    // Upload raw Gaudi2 TPC .text machine code bytes into SCAL hbm_binary (cached, thread-safe).
+    // Dedicated async TPC-reduce lane (`mme_attention1`, recipe_base=5, SM3 LongSO +8): allows native
+    // comm BF16/FP32 TPC reductions to overlap `mme_attention0` MME plans (e.g. shared_dn || RS)
+    // without blocking or touching `mme_attention0` fences/SOBs.
+    bool comm_tpc_lane_enabled() const;
+    uint32_t comm_tpc_long_so() const;
+    uint64_t comm_tpc_seq() const;
+    uint64_t submit_comm_tpc_after_hcl(uint32_t comm_long_so_idx, uint64_t comm_target, DirectPlan& plan);
+
+    // Load .text from a tpc-clang ELF .o file into SCAL hbm_binary or optional SRAM code pool (cached).
+    uint64_t load_tpc_elf(const std::string& obj_path, bool pin_in_sram = false);
+    // Upload raw Gaudi2 TPC .text machine code bytes into SCAL hbm_binary or SRAM code pool (cached, thread-safe).
     uint64_t load_tpc_binary(const std::string& cache_key, std::span<const uint8_t> text_bytes,
-                             const std::string& debug_name = "");
+                             const std::string& debug_name = "", bool pin_in_sram = false);
+    SramCodePoolStats sram_code_pool_stats() const noexcept;
 
     void copy_sync(uint64_t src, uint64_t dst, uint64_t bytes) const;
     void download_sync(uint64_t src_dev_addr, void* dst_host, size_t bytes);
@@ -259,9 +324,9 @@ public:
     void pdma_h2d_devva_scatter_sync(std::span<const PdmaDevVaXfer> xfers);
     void pdma_d2h_devva_scatter_sync(std::span<const PdmaDevVaXfer> xfers);
     // Non-blocking D2H zero-copy PDMA scatter (<=512 xfers); caller collects with wait_host_credits(credits).
-    uint32_t submit_pdma_d2h_devva_scatter(std::span<const PdmaDevVaXfer> xfers);
+    [[nodiscard]] uint32_t submit_pdma_d2h_devva_scatter(std::span<const PdmaDevVaXfer> xfers);
     // Non-blocking H2D zero-copy PDMA scatter (<=512 xfers); caller collects with wait_host_credits(credits).
-    uint32_t submit_pdma_h2d_devva_scatter(std::span<const PdmaDevVaXfer> xfers);
+    [[nodiscard]] uint32_t submit_pdma_h2d_devva_scatter(std::span<const PdmaDevVaXfer> xfers);
     // Single-roundtrip combined PDMA TX: copies host_xfers + any dirty ECB shadows from dirty_plans
     // into pdma_host, appends zero-copy devva_xfers (split <=4 MiB), submits ONE batch, waits once.
     void pdma_h2d_scatter_with_devva_sync(std::span<const PdmaH2D> host_xfers,
@@ -270,6 +335,8 @@ public:
 
     // Phase P9-1 Zero-Bounce Hardware Chaining primitives (PDMA_H2D -> fence63, async commit -> fence63, chain -> PDMA_RX):
     void submit_pdma_h2d_scatter_fence63(std::span<const PdmaH2D> xfers);
+    // Phase 4A W4.8 (E5-P0): zero-copy PDMA_H2D scatter from PCIe DevVA -> HBM, fenced on chain fence63.
+    void submit_pdma_h2d_devva_scatter_fence63(std::span<const PdmaDevVaXfer> xfers);
     void submit_pdma_h2d_then_plan_fence63(std::span<const PdmaH2D> xfers, DirectPlan& plan);
     void drain_fence63_sync();
     void run_chain_then_pdma_rx_sync(std::span<DirectPlan* const> plans, uint64_t rx_src_addr,
@@ -283,73 +350,95 @@ public:
     void wait_patches();
 
     double run_chain(std::span<DirectPlan* const> plans);
-    uint32_t submit_chain(std::span<DirectPlan* const> plans, bool also_fence63 = false);
+    uint32_t submit_chain(std::span<DirectPlan* const> plans, bool also_fence63 = false,
+                          std::span<DirectPlan* const> next_flush = {});
     void wait_chain(uint32_t in_flight);
     double run_waves(std::span<const struct DirectWave> steps);
 
     // ---- Tier-2 Async Hardware Direct <-> HCL Primitives (zero host sync between stages) ----
-    // Submit `plan` on mme_attention0. On completion, SM2 monitor increments SM3 hcl_out_long_so (+1).
+    // Submit `plan` on mme_attention0. On completion, SM2 monitor increments SM3 hcl_out_long_so[comm_lane] (+1).
     // If `also_fence63` is true, also updates scheduler fence 63 and emits FENCE_WAIT(63,1) so a subsequent
-    // overlapped DirectPlan starts right after `plan` finishes while HCL runs concurrently on NIC+EDMA.
-    // Returns the new monotonic hcl_out_long_so target value for EpCommunicator::wait_long_so().
-    uint64_t submit_plan_signal_hcl(DirectPlan& plan, bool also_fence63 = false, bool also_host = false);
-    uint64_t submit_chain_signal_hcl(std::span<DirectPlan* const> plans, bool also_fence63 = false, bool also_host = false);
+    // overlapped DirectPlan starts right after `plan` finishes while comm runs concurrently on NIC+EDMA.
+    // Returns the new monotonic hcl_out_long_so[comm_lane] target value for EpCommunicator::wait_long_so().
+    // comm_lane: 0 = Lane 0 (Fence 62, default), 1 = Lane 1 (Fence 59); >= 2 throws std::invalid_argument.
+    uint64_t submit_plan_signal_hcl(DirectPlan& plan, bool also_fence63 = false, bool also_host = false,
+                                    uint32_t comm_lane = 0u);
+    uint64_t submit_chain_signal_hcl(std::span<DirectPlan* const> plans, bool also_fence63 = false,
+                                     bool also_host = false, uint32_t comm_lane = 0u);
+    // Unified dual-lane chained submission signaling SM3 hcl_out_long_so[comm_lane]++.
+    uint64_t submit_chained(std::span<DirectPlan* const> plans, uint32_t comm_lane = 0u,
+                            bool also_fence63 = false, bool also_host = false);
 
-    // Emit SM3 LongMonitor wait (with Gaudi2 SW-67146 WA) on (hcl_long_so_idx >= hcl_target) -> FENCE_WAIT(62,1),
-    // then run `plan`. Completion behavior:
-    //   - if out_hcl_seq != nullptr: signals SM3 hcl_out_long_so++ (and fence63 if also_fence63, or host if signal_host)
+    // Emit SM3 LongMonitor wait on `comm_lane` (Lane 0 -> Fence 62, Lane 1 -> Fence 59) for
+    // (hcl_long_so_idx >= hcl_target) + FENCE_WAIT(fence(comm_lane), 1), with optional host signal.
+    void wait_hcl_lane(uint32_t comm_lane, uint32_t hcl_long_so_idx, uint64_t hcl_target,
+                       bool signal_host = false);
+
+    // Emit SM3 LongMonitor wait (with Gaudi2 SW-67146 WA) on (hcl_long_so_idx >= hcl_target) ->
+    // FENCE_WAIT(fence(wait_lane), 1), then run `plan`. Completion behavior:
+    //   - if out_hcl_seq != nullptr: signals SM3 hcl_out_long_so[out_lane]++ (and fence63 if also_fence63, or host if signal_host)
     //   - else if signal_host: signals host_sob++ (caller collects with wait_host_credits)
     //   - else: signals fence63 + FENCE_WAIT(63,1) for chaining into next Direct command
     void submit_plan_after_hcl(uint32_t hcl_long_so_idx, uint64_t hcl_target, DirectPlan& plan,
                                bool signal_host = true, uint64_t* out_hcl_seq = nullptr,
-                               bool also_fence63 = false);
+                               bool also_fence63 = false,
+                               std::span<DirectPlan* const> next_flush = {},
+                               uint32_t wait_lane = 0u, uint32_t out_lane = 0u);
 
-    // Run `overlap_plan` immediately on MME/TPC CONCURRENTLY with an in-flight HCL collective,
-    // wait for BOTH `overlap_plan` (fence 63) AND HCL (SM3 LongMonitor -> fence 62), then run `post_plan`.
-    // Prerequisite: the prior plan that fed HCL was submitted with `also_fence63 = true`.
+    // Run `overlap_plan` immediately on MME/TPC CONCURRENTLY with an in-flight collective,
+    // wait for BOTH `overlap_plan` (fence 63) AND collective (SM3 LongMonitor[wait_lane] -> fence 62/59),
+    // then run `post_plan` (optionally signaling SM3 hcl_out_long_so[out_lane]++).
+    // Prerequisite: the prior plan that fed comm was submitted with `also_fence63 = true`.
     void submit_overlap_then_join_hcl(DirectPlan& overlap_plan, uint32_t hcl_long_so_idx, uint64_t hcl_target,
                                       DirectPlan& post_plan, bool signal_host = true,
                                       uint64_t* out_hcl_seq = nullptr, bool also_fence63 = false,
-                                      std::span<DirectPlan* const> next_flush = {});
+                                      std::span<DirectPlan* const> next_flush = {},
+                                      uint32_t wait_lane = 0u, uint32_t out_lane = 0u);
 
-    // Optional overlap_plan || HCL -> join SM3 LongMonitor -> run arbitrary chain of post_plans (with chunk budgeting)
-    // and optionally signal HCL / fence63 / host on the final plan.
+    // Optional overlap_plan || comm -> join SM3 LongMonitor[wait_lane] -> run arbitrary chain of post_plans
+    // (with chunk budgeting) and optionally signal SM3 hcl_out_long_so[out_lane]++ / fence63 / host on the final plan.
     void submit_overlap_chain_after_hcl(DirectPlan* overlap_plan, uint32_t hcl_long_so_idx, uint64_t hcl_target,
                                         std::span<DirectPlan* const> post_plans, bool signal_host = true,
-                                        uint64_t* out_hcl_seq = nullptr, bool also_fence63 = false);
+                                        uint64_t* out_hcl_seq = nullptr, bool also_fence63 = false,
+                                        uint32_t wait_lane = 0u, uint32_t out_lane = 0u);
 
-    // Optional overlap_plan || HCL -> join SM3 LongMonitor -> optional host signal (no post plan; used when post_moe is fused into next pre!).
+    // Optional overlap_plan || comm -> join SM3 LongMonitor[wait_lane] -> optional host signal (no post plan).
     void submit_overlap_then_join_hcl_only(DirectPlan* overlap_plan, uint32_t hcl_long_so_idx, uint64_t hcl_target,
-                                           bool signal_host = false);
+                                           bool signal_host = false, uint32_t wait_lane = 0u);
 
     // Zero-bubble DynMME pipeline:
-    //   1) overlap_plan || HCL -> route_plan (fence63) -> PDMA_RX(rx_src->pdma_rx, sig host_sob) || gather_plan(sig gather_sob)
+    //   1) overlap_plan || comm -> route_plan (fence63) -> PDMA_RX(rx_src->pdma_rx, sig host_sob) || gather_plan(sig gather_sob)
     //   2) Host reads pdma_rx_data() + builds DirectDynMmeSet in parallel with gather_plan on TPCs
-    //   3) PDMA_TX(dyn_set) || join(gather_sob >= gather_credits) -> fence63 -> exec_plan -> signal HCL!
+    //   3) PDMA_TX(dyn_set) || join(gather_sob >= gather_credits) -> fence63 -> exec_plan -> signal comm!
     void submit_overlap_then_route_rx_gather(DirectPlan& overlap_plan, uint32_t hcl_long_so_idx, uint64_t hcl_target,
                                              DirectPlan& route_plan, uint64_t rx_src_addr, uint32_t rx_bytes,
-                                             DirectPlan& gather_plan);
+                                             DirectPlan& gather_plan, uint32_t wait_lane = 0u);
     void submit_overlap_then_route_rx(DirectPlan& overlap_plan, uint32_t hcl_long_so_idx, uint64_t hcl_target,
-                                      DirectPlan& route_plan, uint64_t rx_src_addr, uint32_t rx_bytes);
+                                      DirectPlan& route_plan, uint64_t rx_src_addr, uint32_t rx_bytes,
+                                      uint32_t wait_lane = 0u);
     void submit_wait_hcl_then_route_rx_gather_sh(uint32_t hcl_long_so_idx, uint64_t hcl_target,
                                                  DirectPlan& route_plan, uint64_t rx_src_addr, uint32_t rx_bytes,
-                                                 DirectPlan& gather_plan, DirectPlan& sh_gather_plan);
+                                                 DirectPlan& gather_plan, DirectPlan& sh_gather_plan,
+                                                 uint32_t wait_lane = 0u);
     void submit_overlap_then_route_rx_gather_sh(DirectPlan& overlap_plan, uint32_t hcl_long_so_idx, uint64_t hcl_target,
                                                 DirectPlan& route_plan, uint64_t rx_src_addr, uint32_t rx_bytes,
-                                                DirectPlan& gather_plan, DirectPlan& sh_gather_plan);
+                                                DirectPlan& gather_plan, DirectPlan& sh_gather_plan,
+                                                uint32_t wait_lane = 0u);
     void submit_chain_route_rx_gather_sh(std::span<DirectPlan* const> pre_and_route,
                                          uint64_t rx_src_addr, uint32_t rx_bytes,
                                          DirectPlan& gather_plan, DirectPlan& sh_gather_plan);
     uint64_t submit_dyn_upload_join_gather_signal_hcl(DirectDynMmeSet* dyn_set, uint32_t gather_credits,
                                                       DirectPlan& exec_plan, bool also_fence63 = false,
-                                                      bool also_host = false);
+                                                      bool also_host = false, uint32_t comm_lane = 0u);
     uint64_t submit_join_gather_chain_signal_hcl(uint32_t gather_credits, std::span<DirectPlan* const> plans,
-                                                 bool also_fence63 = false, bool also_host = false);
+                                                 bool also_fence63 = false, bool also_host = false,
+                                                 uint32_t comm_lane = 0u);
     void submit_join_gather_chain_sync(uint32_t gather_credits, std::span<DirectPlan* const> plans);
     uint64_t submit_dyn_upload_join_gather_chain_signal_hcl(DirectDynMmeSet* dyn_set,
                                                             const void* meta_src, uint64_t meta_dst, uint32_t meta_bytes,
                                                             uint32_t gather_credits, std::span<DirectPlan* const> plans,
-                                                            bool also_fence63 = false, bool also_host = false);
+                                                            bool also_fence63 = false, bool also_host = false,
+                                                            uint32_t comm_lane = 0u);
     void submit_dyn_upload_join_gather_chain_sync(DirectDynMmeSet* dyn_set,
                                                   const void* meta_src, uint64_t meta_dst, uint32_t meta_bytes,
                                                   uint32_t gather_credits, std::span<DirectPlan* const> plans);
@@ -358,8 +447,9 @@ public:
     void wait_host_credits(uint64_t credits, uint64_t timeout_us = 10000000);
 
     // Map/unmap a page-aligned host buffer into this device's PCIe DMA VA space via hlthunk.
-    uint64_t map_host_pcie(void* host_ptr, size_t bytes);
+    [[nodiscard]] uint64_t map_host_pcie(void* host_ptr, size_t bytes);
     void unmap_host_pcie(uint64_t dev_va);
+    HostPcieMapStats host_pcie_map_stats() const noexcept;
 
     static std::vector<float> interleave_f32_scales(std::span<const float> src);
 
@@ -372,12 +462,74 @@ public:
     uint32_t device_tick_dropped() const;
     std::vector<DirectTickEvent> collect_device_ticks();
 
+    // Opt-in host timing stats for pdma_h2d_scatter_with_devva_sync (0 overhead when disabled).
+    struct PdmaScatterStats {
+        bool enabled = false;
+        uint64_t calls = 0;
+        uint64_t memcpy_us = 0;
+        uint64_t submit_wait_us = 0;
+        uint64_t host_bytes = 0;
+        uint64_t devva_bytes = 0;
+        uint64_t dirty_bytes = 0;
+        uint64_t max_xfers = 0;
+        int last_cpu = -1;
+    };
+    void set_pdma_scatter_stats_enabled(bool enable) noexcept;
+    void reset_pdma_scatter_stats() noexcept;
+    PdmaScatterStats pdma_scatter_stats() const noexcept;
+
     struct Impl;
     Impl& impl() { return *impl_; }
     const Impl& impl() const { return *impl_; }
 
 private:
     std::unique_ptr<Impl> impl_;
+};
+
+// Zero-overhead move-only RAII lease for DirectRuntime::map_host_pcie / unmap_host_pcie.
+class [[nodiscard]] HostPcieMapLease {
+public:
+    HostPcieMapLease() noexcept = default;
+    HostPcieMapLease(DirectRuntime* rt, DevVA va) noexcept
+        : rt_(va ? rt : nullptr), va_(va) {}
+    HostPcieMapLease(const HostPcieMapLease&) = delete;
+    HostPcieMapLease& operator=(const HostPcieMapLease&) = delete;
+    HostPcieMapLease(HostPcieMapLease&& o) noexcept
+        : rt_(std::exchange(o.rt_, nullptr)), va_(std::exchange(o.va_, DevVA{})) {}
+    HostPcieMapLease& operator=(HostPcieMapLease&& o) noexcept {
+        if (this != &o) {
+            reset();
+            rt_ = std::exchange(o.rt_, nullptr);
+            va_ = std::exchange(o.va_, DevVA{});
+        }
+        return *this;
+    }
+    ~HostPcieMapLease() noexcept { reset(); }
+
+    [[nodiscard]] static HostPcieMapLease map(DirectRuntime& rt, void* host_ptr, size_t bytes) {
+        return HostPcieMapLease(&rt, DevVA{rt.map_host_pcie(host_ptr, bytes)});
+    }
+
+    void reset() noexcept {
+        if (rt_ && va_) {
+            rt_->unmap_host_pcie(va_.raw);
+        }
+        rt_ = nullptr;
+        va_ = DevVA{};
+    }
+
+    [[nodiscard]] DevVA release() noexcept {
+        rt_ = nullptr;
+        return std::exchange(va_, DevVA{});
+    }
+
+    [[nodiscard]] DevVA va() const noexcept { return va_; }
+    [[nodiscard]] uint64_t raw() const noexcept { return va_.raw; }
+    explicit operator bool() const noexcept { return static_cast<bool>(va_); }
+
+private:
+    DirectRuntime* rt_ = nullptr;
+    DevVA va_{};
 };
 
 class DirectPlan {
@@ -412,6 +564,7 @@ public:
                  std::span<const int> srf_patch_tags = {});
 
     void set_lane(uint32_t lane);
+    void use_comm_tpc_lane();
     size_t stage_count() const;
     void set_mme_chunk_limit(uint32_t n);
     void end_mme_stage();
@@ -451,6 +604,8 @@ struct DirectWave {
     DirectPlan* b = nullptr;
     std::vector<uint16_t> order;
 };
+
+#endif  // !G2M_CPU_ONLY
 
 // Relocatable TPC object directory resolver (works identically from source build/,
 // Docker /opt/gaudirun/bin -> /opt/gaudirun/tpc, and extracted release tarballs).

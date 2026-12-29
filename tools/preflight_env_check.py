@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Phase 4A Pre-flight Host/Hardware Environment Health Gate (ICD-3 CL-6 / SE-4).
+"""Pre-flight Host/Hardware Environment Health Gate.
 
-Read-only fail-closed verifier for an 8x Intel Gaudi2 HL-225 host (2x 64-core Xeon 8375C):
+Read-only fail-closed verifier for an 8x Intel Gaudi2 HL-225 dual-socket NUMA host:
   1) Target group hl-smi idle check (4a = Modules 0..3 -> ~768 MiB, 0% util unless --allow-target-active);
   2) NUMA topology & binding audit (4a: CPUs 0-63 / node 0; 4b: CPUs 64-127 / node 1; numactl present;
      running target process Cpus_allowed_list containment check; read-only peer Cpus_allowed_list check);
@@ -446,7 +446,7 @@ out["roce"] = {
     "devices": hbl_links,
 }
 
-# 5. Port health probes (read-only GET /health)
+# 5. Generic port health probes (read-only GET /health on default group ports + configured overrides)
 def probe_health(port):
     url = f"http://127.0.0.1:{port}/health"
     try:
@@ -769,7 +769,7 @@ def evaluate_fingerprint(
         add_check(
             "cpu_governor",
             st,
-            f"cpufreq sysfs absent (fixed Xeon ACPI/BIOS), {cf.get('cpu_count')} CPUs @ "
+            f"cpufreq sysfs absent (fixed ACPI/BIOS), {cf.get('cpu_count')} CPUs @ "
             f"min/avg/max={mhz_min}/{mhz_avg}/{mhz_max} MHz",
         )
 
@@ -802,7 +802,7 @@ def evaluate_fingerprint(
             "roce_port9_autoneg",
             "WARN",
             f"PORT-9 DEVIATION ACTIVE: nic_auto_neg_mask={roce.get('nic_auto_neg_mask_hex') or hex(int(nic_an_mask))} "
-            f"(expected {roce.get('port9_expected_mask_hex', '0xfffdff')}); symmetric same-group (4a vs 4a) A/B MANDATORY",
+            f"(expected {roce.get('port9_expected_mask_hex', '0xfffdff')}); keep A/B comparisons within the same card group",
         )
     else:
         add_check(
@@ -1079,16 +1079,16 @@ def evaluate_fingerprint(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Phase 4A Pre-flight Host/Hardware Environment Gate (ICD-3 CL-6)")
+    ap = argparse.ArgumentParser(description="Pre-flight Host/Hardware Environment Health Gate")
     ap.add_argument("--group", choices=["4a", "4b"], default="4a", help="Target Gaudi2 4-card group (default: 4a)")
     ap.add_argument("--local", action="store_true", help="Run directly on the local Gaudi2 host without SSH")
     ap.add_argument("--ssh-host", default="127.0.0.1", help="SSH host when running remotely (default: 127.0.0.1)")
     ap.add_argument("--allow-target-active", action="store_true", help="Permit target group cards to be active")
     ap.add_argument("--allow-peer-idle", action="store_true",
-                    help="Explicitly permit peer group (4b:8082) to be cleanly stopped_idle (e.g. post-reboot)")
+                    help="Explicitly permit peer group (4b) to be cleanly stopped_idle (e.g. post-reboot)")
     ap.add_argument("--allow-peer-external", action="store_true", default=False,
                     help="Explicitly permit peer group (4b) to be actively used by an external non-g2m workload "
-                         "(e.g. Vidu-S3) when peer /health is unreachable and 0 peer g2m procs exist "
+                         "(e.g. another framework or container) when peer /health is unreachable and 0 peer g2m procs exist "
                          "(orthogonal to --allow-peer-idle; never permits unhealthy_degraded)")
     ap.add_argument("--require-shm-weights", action="store_true",
                     help="Fail-closed if /dev/shm/g2m weights/engram/oracle are missing")

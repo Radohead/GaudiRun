@@ -156,9 +156,10 @@ void run_l0_m5_p01_templates() {
     std::unordered_map<std::string, MmeTemplate> mme;
     g2m::m5_detail::synthesize_m5_text_mme_templates(mme);
 
-    // 432 baseline (420 manifest + 12 Wave V2.1b) + 111 Wave M5-P0.1 + 12 Wave M5-P0.2 = 555.
-    check(mme.size() == 555u,
-          "L0 P0-1: 555 Mistral 5 text MME templates synthesized (got " +
+    // 432 baseline (420 manifest + 12 Wave V2.1b) + 111 Wave M5-P0.1 + 12 Wave M5-P0.2
+    // + 5 Wave Y3 = 560.
+    check(mme.size() == 560u,
+          "L0 P0-1: 560 Mistral 5 text MME templates synthesized (got " +
               std::to_string(mme.size()) + ")");
 
     // Enumerate the 111 Wave M5-P0.1 names: 15 unsharded + 72 sharded + 24 SRAM MoE tiles.
@@ -327,18 +328,88 @@ void run_l0_m5_p02_templates() {
                         ": table row matches direct synthesize() of the same (M, K, N, F8->F32)");
     }
 
-    // The combined 555-template text table must contain all 12 P0.2 names without clobbering
-    // any pre-existing entry (555 = 432 baseline + 111 P0.1 + 12 P0.2).
+    // The combined 560-template text table must contain all 12 P0.2 names without clobbering
+    // any pre-existing entry (560 = 432 baseline + 111 P0.1 + 12 P0.2 + 5 Y3).
     std::unordered_map<std::string, MmeTemplate> all;
     g2m::m5_detail::synthesize_m5_text_mme_templates(all);
-    check(all.size() == 555u,
-          "L0 P0-2: synthesize_m5_text_mme_templates() emits 555 templates (got " +
+    check(all.size() == 560u,
+          "L0 P0-2: synthesize_m5_text_mme_templates() emits 560 templates (got " +
               std::to_string(all.size()) + ")");
     bool all_present = true;
     for (const auto& r : rows) {
         if (all.find(r.name) == all.end()) all_present = false;
     }
-    check(all_present, "L0 P0-2: all 12 P0.2 lmhead_f8 names present in the 555-template table");
+    check(all_present, "L0 P0-2: all 12 P0.2 lmhead_f8 names present in the 560-template table");
+}
+
+// ---------------------------------------------------------------------------
+// L0 CPU: Wave Y3 Commit 1 fused MoE gate+down templates (5)
+// ---------------------------------------------------------------------------
+// Host-only (zero card access): validates the 5 native BF16->F32 fused gate+down templates
+// that g2m::m5_detail::synthesize_m5_y3_gate_down_templates() appends
+// (M in {1, 2, 4, 8, 32}, K=3072, N=1280, trans_b=true, batch=1).
+void run_l0_m5_y3_templates() {
+    std::unordered_map<std::string, MmeTemplate> y3;
+    g2m::m5_detail::synthesize_m5_y3_gate_down_templates(y3);
+    check(y3.size() == 5u,
+          "L0 Y3: 5 fused gate+down templates synthesized (got " +
+              std::to_string(y3.size()) + ")");
+
+    // Idempotent: a second call must neither duplicate nor clobber existing entries.
+    g2m::m5_detail::synthesize_m5_y3_gate_down_templates(y3);
+    check(y3.size() == 5u, "L0 Y3: re-synthesis is idempotent (still 5)");
+
+    struct Y3Row {
+        const char* name;
+        uint32_t M, K, N;
+    };
+    const std::array<Y3Row, 5> rows = {{
+        {"m5_t1_moe_gate_down",   1, 3072, 1280},
+        {"m5_t2_moe_gate_down",   2, 3072, 1280},
+        {"m5_t4_moe_gate_down",   4, 3072, 1280},
+        {"m5_t8_moe_gate_down",   8, 3072, 1280},
+        {"m5_t32_moe_gate_down", 32, 3072, 1280},
+    }};
+
+    for (const auto& r : rows) {
+        const auto it = y3.find(r.name);
+        check(it != y3.end(), std::string("L0 Y3 ") + r.name + ": template present");
+        if (it == y3.end()) continue;
+        const MmeTemplate& t = it->second;
+        check(!t.descs.empty(), std::string("L0 Y3 ") + r.name + ": descs non-empty");
+        check(t.signal_count > 0u, std::string("L0 Y3 ") + r.name + ": signal_count > 0");
+        check(t.engine_mask != 0u, std::string("L0 Y3 ") + r.name + ": engine_mask != 0");
+        bool align_ok = true;
+        for (const auto& d : t.descs) {
+            if ((d.off_a & 127ull) || (d.off_b & 127ull) ||
+                (d.off_c0 & 127ull) || (d.off_c1 & 127ull)) {
+                align_ok = false;
+            }
+        }
+        check(align_ok, std::string("L0 Y3 ") + r.name + ": 128B-aligned off_a/off_b/off_c0/off_c1");
+
+        // Table entry must be byte-identical to a direct synthesize() of the same BF16->F32 shape.
+        const GemmParams gp = make_params(r.M, r.K, r.N, DType::BF16, DType::F32, true, r.name);
+        const MmeTemplate direct = MmeTemplate::synthesize(gp);
+        const bool same = t.descs.size() == direct.descs.size() &&
+                          t.signal_count == direct.signal_count &&
+                          t.engine_mask == direct.engine_mask;
+        check(same, std::string("L0 Y3 ") + r.name +
+                        ": table row matches direct synthesize() of the same (M, K, N, BF16->F32)");
+    }
+
+    // The combined 560-template text table must contain all 5 Wave Y3 names as well.
+    std::unordered_map<std::string, MmeTemplate> all;
+    g2m::m5_detail::synthesize_m5_text_mme_templates(all);
+    check(all.size() == 560u,
+          "L0 Y3: synthesize_m5_text_mme_templates() emits 560 templates (got " +
+              std::to_string(all.size()) + ")");
+    bool all_present = true;
+    for (const auto& r : rows) {
+        if (all.find(r.name) == all.end()) all_present = false;
+    }
+    check(all_present,
+          "L0 Y3: all 5 m5_t{1,2,4,8,32}_moe_gate_down names present in the 560-template table");
 }
 
 int run_l0_cpu() {
@@ -459,6 +530,68 @@ int run_l0_cpu() {
             p.stride_b = s.sb;
             p.stride_c = s.sc;
             run_structural_case(p);
+        }
+    }
+
+    // 8c. Track S O4/S4 row-interleaved V4A/V4B/V4C structural checks + negative guards.
+    {
+        for (uint32_t G : {2u, 8u}) {
+            for (uint32_t M : {1u, 16u, 128u, 256u, 512u, 1024u, 4096u}) {
+                for (const auto& [di, dout] : std::array<std::pair<DType, DType>, 3>{{
+                         {DType::BF16, DType::BF16},
+                         {DType::F8, DType::BF16},
+                         {DType::F8, DType::F8},
+                     }}) {
+                    auto mk_woa = [&](const char* v, uint32_t lda, int64_t sa, uint32_t batch, int64_t sc) {
+                        GemmParams p{};
+                        p.M = M;
+                        p.K = 4096u;
+                        p.N = 1024u;
+                        p.dtype_in = di;
+                        p.dtype_out = dout;
+                        p.trans_a = false;
+                        p.trans_b = false;
+                        p.batch = batch;
+                        p.lda = lda;
+                        p.stride_a = sa;
+                        p.stride_b = (batch > 1u) ? (4096ll * 1024ll) : -1ll;
+                        p.ldc = G * 1024u;
+                        p.stride_c = sc;
+                        if (di == DType::F8) {
+                            p.fp8_bias_a = 7;
+                            p.fp8_bias_b = 11;
+                        }
+                        p.fp8_bias_out = (dout == DType::F8) ? 7 : 0;
+                        p.name = std::string("s4_") + v + "_G" + std::to_string(G) + "_M" +
+                                 std::to_string(M) + "_" + dtype_tag(di) + "_" + dtype_tag(dout);
+                        return p;
+                    };
+                    run_structural_case(mk_woa("V4A", 0u, -1ll, G, 1024ll));
+                    run_structural_case(mk_woa("V4B", G * 4096u, 4096ll, G, 1024ll));
+                    run_structural_case(mk_woa("V4C", 0u, -1ll, 1u, -1ll));
+                }
+            }
+        }
+        // Negative guards: overlapping output batches, zero stride_c, ldc < N.
+        {
+            GemmParams p = make_params(6, 4096, 1024, DType::BF16, DType::BF16, false, "neg_overlap_ldc4096_g8");
+            p.batch = 8; p.ldc = 4096; p.stride_c = 1024;
+            run_structural_case(p, /*expect_throw=*/true);
+        }
+        {
+            GemmParams p = make_params(6, 4096, 1024, DType::BF16, DType::BF16, false, "neg_overlap_ldc1024_g2");
+            p.batch = 2; p.ldc = 1024; p.stride_c = 1024;
+            run_structural_case(p, /*expect_throw=*/true);
+        }
+        {
+            GemmParams p = make_params(6, 4096, 1024, DType::BF16, DType::BF16, false, "neg_stride_c0");
+            p.batch = 2; p.ldc = 2048; p.stride_c = 0;
+            run_structural_case(p, /*expect_throw=*/true);
+        }
+        {
+            GemmParams p = make_params(6, 4096, 1024, DType::BF16, DType::BF16, false, "neg_ldc_lt_N");
+            p.batch = 1; p.ldc = 512;
+            run_structural_case(p, /*expect_throw=*/true);
         }
     }
 
@@ -1862,13 +1995,691 @@ int run_p02_silicon(int module_id) {
     return (g_failures == 0) ? 0 : 1;
 }
 
+// ---------------------------------------------------------------------------
+// Track S O4/S4: Row-interleaved ldc=G*1024, stride_c=1024 L1 silicon matrix
+// + 50 MHz DEVICE_TICK A/B benchmark vs dsv41_woa_transpose.
+// ---------------------------------------------------------------------------
+int run_row_interleaved_silicon(int module_id, bool bench_woa) {
+    if (!g2m::DirectRuntime::ensure_scal_config()) {
+        std::fprintf(stderr, "[test_mme_synth] cannot locate scal-g2m.json\n");
+        return 1;
+    }
+    g2m::Device dev(module_id);
+    g2m::Stream stream(dev);
+    g2m::run_direct_anchor(dev, stream);
+    g2m::DirectRuntime rt(dev);
+
+    // Precompute fast dequant tables for FP8 bias 7 and bias 11.
+    std::array<float, 256> fp8_deq_b7{}, fp8_deq_b11{};
+    for (int i = 0; i < 256; ++i) {
+        fp8_deq_b7[static_cast<size_t>(i)] = fp8_143_to_float(static_cast<uint8_t>(i), 7);
+        fp8_deq_b11[static_cast<size_t>(i)] = fp8_143_to_float(static_cast<uint8_t>(i), 11);
+    }
+    auto bf16_to_f32 = [](uint16_t h) -> float {
+        const uint32_t b = static_cast<uint32_t>(h) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &b, 4);
+        return f;
+    };
+    auto f32_to_bf16_trunc = [](float x) -> uint16_t {
+        uint32_t b = 0;
+        std::memcpy(&b, &x, 4);
+        return static_cast<uint16_t>(b >> 16);
+    };
+
+    // Build reusable LUTs for deterministic pseudo-random packed A and B elements.
+    // A range: [-0.5, 0.5]; B range: [-0.03125, 0.03125] (fits F8 bias=11 & keeps K=4096 dot in [-5, 5]).
+    std::array<uint16_t, 256> bf16_lut_a{}, bf16_lut_b{};
+    std::array<uint8_t, 256> f8_lut_a{}, f8_lut_b{};
+    for (int i = 0; i < 256; ++i) {
+        const float u = (static_cast<float>(i) / 255.0f) - 0.5f;  // [-0.5, 0.5]
+        bf16_lut_a[static_cast<size_t>(i)] = f32_to_bf16_trunc(u);
+        bf16_lut_b[static_cast<size_t>(i)] = f32_to_bf16_trunc(u * 0.25f);
+        f8_lut_a[static_cast<size_t>(i)] = float_to_fp8_143(u, 7);
+        f8_lut_b[static_cast<size_t>(i)] = float_to_fp8_143(u * 0.0625f, 11);
+    }
+
+    auto run_row_interleaved_case = [&](const char* variant, uint32_t G, uint32_t M,
+                                        DType dt_in, DType dt_out) {
+        constexpr uint32_t K = 4096u;
+        constexpr uint32_t N = 1024u;
+        const bool is_v4a = (std::strcmp(variant, "V4A") == 0);
+        const bool is_v4b = (std::strcmp(variant, "V4B") == 0);
+        const bool is_v4c = (std::strcmp(variant, "V4C") == 0);
+
+        GemmParams p{};
+        p.M = M;
+        p.K = K;
+        p.N = N;
+        p.dtype_in = dt_in;
+        p.dtype_out = dt_out;
+        p.trans_a = false;
+        p.trans_b = false;
+        p.batch = is_v4c ? 1u : G;
+        p.lda = is_v4b ? (G * K) : 0u;
+        p.stride_a = is_v4b ? int64_t(K) : -1ll;
+        p.stride_b = is_v4c ? -1ll : int64_t(uint64_t(K) * N);
+        p.ldc = G * N;
+        p.stride_c = is_v4c ? -1ll : int64_t(N);
+        if (dt_in == DType::F8) {
+            p.fp8_bias_a = 7;
+            p.fp8_bias_b = 11;
+        }
+        p.fp8_bias_out = (dt_out == DType::F8) ? 7 : 0;
+        p.name = std::string(variant) + "_G" + std::to_string(G) + "_M" + std::to_string(M) +
+                 "_" + dtype_tag(dt_in) + "_" + dtype_tag(dt_out);
+
+        const MmeTemplate tmpl = MmeTemplate::synthesize(p);
+        const MmeGeometry geo = MmeTemplate::select_geometry(p);
+
+        const uint32_t active_groups = is_v4c ? 1u : G;
+        const uint32_t target_gr = is_v4c ? (G > 1u ? 1u : 0u) : 0u;
+        const size_t in_b = static_cast<size_t>(g2m::dtype_bytes(dt_in));
+        const size_t out_b = static_cast<size_t>(g2m::dtype_bytes(dt_out));
+        const size_t eff_ldc = static_cast<size_t>(G) * N;
+        const size_t a_elems = static_cast<size_t>(active_groups) * M * K;
+        const size_t b_elems = static_cast<size_t>(active_groups) * K * N;
+        // Allocate 2 extra guard rows after row M-1 to verify zero trailing overwrite.
+        const size_t guard_rows = 2u;
+        const size_t c_elems = (static_cast<size_t>(M) + guard_rows) * eff_ldc;
+        const size_t a_bytes = a_elems * in_b;
+        const size_t b_bytes = b_elems * in_b;
+        const size_t c_bytes = c_elems * out_b;
+
+        g2m::DeviceBuffer dev_a(dev, std::max<size_t>(a_bytes, 128));
+        g2m::DeviceBuffer dev_b(dev, std::max<size_t>(b_bytes, 128));
+        g2m::DeviceBuffer dev_c(dev, std::max<size_t>(c_bytes, 128));
+        g2m::HostBuffer host_a(dev, std::max<size_t>(a_bytes, 128));
+        g2m::HostBuffer host_b(dev, std::max<size_t>(b_bytes, 128));
+        g2m::HostBuffer host_c(dev, std::max<size_t>(c_bytes, 128));
+
+        // Fill A and B directly in pinned host memory with deterministic distinct per-group data.
+        uint32_t sa_seed = 0x13579u + G * 997u + M * 31u + (is_v4a ? 1u : (is_v4b ? 2u : 3u));
+        uint32_t sb_seed = 0x2468au + G * 571u + M * 19u + (dt_in == DType::F8 ? 100u : 0u);
+        if (dt_in == DType::BF16) {
+            auto* pa = static_cast<uint16_t*>(host_a.data());
+            auto* pb = static_cast<uint16_t*>(host_b.data());
+            for (size_t i = 0; i < a_elems; ++i) pa[i] = bf16_lut_a[xorshift32(sa_seed) & 0xFFu];
+            for (size_t i = 0; i < b_elems; ++i) pb[i] = bf16_lut_b[xorshift32(sb_seed) & 0xFFu];
+        } else {
+            auto* pa = static_cast<uint8_t*>(host_a.data());
+            auto* pb = static_cast<uint8_t*>(host_b.data());
+            for (size_t i = 0; i < a_elems; ++i) pa[i] = f8_lut_a[xorshift32(sa_seed) & 0xFFu];
+            for (size_t i = 0; i < b_elems; ++i) pb[i] = f8_lut_b[xorshift32(sb_seed) & 0xFFu];
+        }
+
+        // Fill C with recognizable sentinel pattern (99.0 in BF16 or 15.0 in FP8_143 bias 7).
+        const uint16_t sent_bf16 = f32_to_bf16_trunc(99.0f);
+        const uint8_t sent_f8 = float_to_fp8_143(15.0f, 7);
+        if (dt_out == DType::BF16) {
+            auto* pc = static_cast<uint16_t*>(host_c.data());
+            std::fill(pc, pc + c_elems, sent_bf16);
+        } else {
+            auto* pc = static_cast<uint8_t*>(host_c.data());
+            std::fill(pc, pc + c_elems, sent_f8);
+        }
+
+        stream.upload(host_a, 0, dev_a, 0, a_bytes);
+        stream.upload(host_b, 0, dev_b, 0, b_bytes);
+        stream.upload(host_c, 0, dev_c, 0, c_bytes);
+        stream.synchronize();
+
+        g2m::DirectPlan plan(rt);
+        const uint64_t c_base = dev_c.address() + (is_v4c ? (uint64_t(target_gr) * N * out_b) : 0ull);
+        plan.add_mme(tmpl, dev_a.address(), dev_b.address(), c_base, c_base);
+        (void)plan.run();
+
+        stream.download(dev_c, 0, host_c, 0, c_bytes);
+        stream.synchronize();
+
+        // 1. Check 100% trailing sentinel guard rows untouched + V4C non-target group slots untouched + finiteness.
+        size_t guard_stomps = 0;
+        size_t non_target_stomps = 0;
+        size_t non_finite = 0;
+        if (dt_out == DType::BF16) {
+            const auto* pc = static_cast<const uint16_t*>(host_c.data());
+            for (size_t i = static_cast<size_t>(M) * eff_ldc; i < c_elems; ++i) {
+                if (pc[i] != sent_bf16) ++guard_stomps;
+            }
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t g = 0; g < G; ++g) {
+                    const uint16_t* row = pc + static_cast<size_t>(m) * eff_ldc + static_cast<size_t>(g) * N;
+                    if (is_v4c && g != target_gr) {
+                        for (uint32_t n = 0; n < N; ++n) {
+                            if (row[n] != sent_bf16) ++non_target_stomps;
+                        }
+                    } else {
+                        for (uint32_t n = 0; n < N; ++n) {
+                            if (!std::isfinite(bf16_to_f32(row[n]))) ++non_finite;
+                        }
+                    }
+                }
+            }
+        } else {
+            const auto* pc = static_cast<const uint8_t*>(host_c.data());
+            for (size_t i = static_cast<size_t>(M) * eff_ldc; i < c_elems; ++i) {
+                if (pc[i] != sent_f8) ++guard_stomps;
+            }
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t g = 0; g < G; ++g) {
+                    const uint8_t* row = pc + static_cast<size_t>(m) * eff_ldc + static_cast<size_t>(g) * N;
+                    if (is_v4c && g != target_gr) {
+                        for (uint32_t n = 0; n < N; ++n) {
+                            if (row[n] != sent_f8) ++non_target_stomps;
+                        }
+                    } else {
+                        for (uint32_t n = 0; n < N; ++n) {
+                            if ((row[n] & 0x7Fu) == 0x7Fu) ++non_finite;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Build stratified row & column sample sets covering every MME tile boundary + edges.
+        std::vector<uint32_t> sample_rows;
+        if (M <= 16u) {
+            for (uint32_t m = 0; m < M; ++m) sample_rows.push_back(m);
+        } else {
+            const std::array<uint32_t, 22> cand = {
+                0u, 1u, 2u, 3u, 126u, 127u, 128u, 129u,
+                254u, 255u, 256u, 257u, 510u, 511u, 512u, 513u,
+                M / 2u - 1u, M / 2u, M - 4u, M - 3u, M - 2u, M - 1u,
+            };
+            for (uint32_t r : cand) {
+                if (r < M && std::find(sample_rows.begin(), sample_rows.end(), r) == sample_rows.end()) {
+                    sample_rows.push_back(r);
+                }
+            }
+        }
+        const std::array<uint32_t, 24> sample_cols = {
+            0u, 1u, 2u, 3u, 63u, 64u, 127u, 128u,
+            255u, 256u, 509u, 510u, 511u, 512u, 513u, 514u,
+            639u, 640u, 767u, 768u, 1020u, 1021u, 1022u, 1023u,
+        };
+
+        auto read_a = [&](uint32_t g_idx, uint32_t m, uint32_t k) -> float {
+            const size_t idx = is_v4b
+                                   ? (static_cast<size_t>(m) * G * K + static_cast<size_t>(g_idx) * K + k)
+                                   : (static_cast<size_t>(g_idx) * M * K + static_cast<size_t>(m) * K + k);
+            if (dt_in == DType::BF16) {
+                return bf16_to_f32(static_cast<const uint16_t*>(host_a.data())[idx]);
+            }
+            return fp8_deq_b7[static_cast<const uint8_t*>(host_a.data())[idx]];
+        };
+        auto read_b = [&](uint32_t g_idx, uint32_t k, uint32_t n) -> float {
+            const size_t idx = static_cast<size_t>(g_idx) * K * N + static_cast<size_t>(k) * N + n;
+            if (dt_in == DType::BF16) {
+                return bf16_to_f32(static_cast<const uint16_t*>(host_b.data())[idx]);
+            }
+            return fp8_deq_b11[static_cast<const uint8_t*>(host_b.data())[idx]];
+        };
+        auto read_c = [&](uint32_t g_out, uint32_t m, uint32_t n) -> float {
+            const size_t idx = static_cast<size_t>(m) * eff_ldc + static_cast<size_t>(g_out) * N + n;
+            if (dt_out == DType::BF16) {
+                return bf16_to_f32(static_cast<const uint16_t*>(host_c.data())[idx]);
+            }
+            return fp8_deq_b7[static_cast<const uint8_t*>(host_c.data())[idx]];
+        };
+
+        double min_grp_cos = 1.0;
+        double max_abs_err = 0.0;
+        uint32_t worst_g = 0u;
+        for (uint32_t gi = 0; gi < active_groups; ++gi) {
+            const uint32_t g_out = is_v4c ? target_gr : gi;
+            double dot = 0.0, nr = 0.0, ng = 0.0;
+            for (uint32_t m : sample_rows) {
+                for (uint32_t n : sample_cols) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        acc += static_cast<double>(read_a(gi, m, k)) * static_cast<double>(read_b(gi, k, n));
+                    }
+                    const double gv = static_cast<double>(read_c(g_out, m, n));
+                    dot += acc * gv;
+                    nr += acc * acc;
+                    ng += gv * gv;
+                    max_abs_err = std::max(max_abs_err, std::fabs(acc - gv));
+                }
+            }
+            const double cs = (nr > 0.0 && ng > 0.0) ? (dot / std::sqrt(nr * ng)) : 0.0;
+            if (cs < min_grp_cos) {
+                min_grp_cos = cs;
+                worst_g = g_out;
+            }
+        }
+
+        const double cos_floor = (dt_out == DType::F8) ? 0.995 : 0.9999;
+        const bool ok = (guard_stomps == 0u) && (non_target_stomps == 0u) &&
+                        (non_finite == 0u) && (min_grp_cos >= cos_floor);
+        std::printf("[S4 L1] %-28s geo=%-4s acts=%zu min_cos=%.6f (g=%u) max_abs=%.5f stomps=%zu/%zu %s\n",
+                    p.name.c_str(), g2m::mme_geometry_name(geo), tmpl.descs.size() / 2u,
+                    min_grp_cos, worst_g, max_abs_err, guard_stomps, non_target_stomps,
+                    ok ? "PASS" : "FAIL");
+        std::fflush(stdout);
+        check(guard_stomps == 0u, "S4 L1 " + p.name + ": zero trailing guard stomps");
+        check(non_target_stomps == 0u, "S4 L1 " + p.name + ": zero cross-group stomps");
+        check(non_finite == 0u, "S4 L1 " + p.name + ": all outputs finite");
+        check(min_grp_cos >= cos_floor,
+              "S4 L1 " + p.name + ": min_grp_cos " + std::to_string(min_grp_cos) +
+                  " >= " + std::to_string(cos_floor));
+    };
+
+    const std::array<uint32_t, 7> Ms = {1u, 16u, 128u, 256u, 512u, 1024u, 4096u};
+    const std::array<std::pair<DType, DType>, 3> dts = {{
+        {DType::BF16, DType::BF16},
+        {DType::F8, DType::BF16},
+        {DType::F8, DType::F8},
+    }};
+    for (uint32_t G : {2u, 8u}) {
+        for (const auto& [di, dout] : dts) {
+            for (uint32_t M : Ms) {
+                run_row_interleaved_case("V4A", G, M, di, dout);
+                run_row_interleaved_case("V4B", G, M, di, dout);
+                run_row_interleaved_case("V4C", G, M, di, dout);
+            }
+        }
+    }
+
+    if (bench_woa) {
+        const std::string tpc_dir = g2m::resolve_tpc_obj_dir("", "dsv41_woa_transpose_gaudi2.o");
+        const uint64_t k_tr = rt.load_tpc_elf(tpc_dir + "/dsv41_woa_transpose_gaudi2.o");
+        rt.enable_device_tick_profiler(16384u);
+        const double tick_mhz = rt.device_tick_mhz();
+        std::printf("\n[S4 50MHz A/B] tick_mhz=%.5f tpc_dir=%s (3 warmup + 15 timed median)\n",
+                    tick_mhz, tpc_dir.c_str());
+        std::printf("| G | dt | M | tr+GxV4C_us | V4B_us | d_V4B_40L_us | GxB1+tr_us | V4A_us | GxV4C_only_us | d_V4A_vs_GxV4C_40L_us |\n");
+        std::printf("| ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+
+        auto bench_plan_50mhz = [&](g2m::DirectPlan& pl) -> double {
+            pl.prepare();
+            for (int w = 0; w < 3; ++w) {
+                rt.reset_device_tick_buffer();
+                (void)pl.run();
+            }
+            std::vector<double> samples;
+            samples.reserve(15);
+            for (int i = 0; i < 15; ++i) {
+                rt.reset_device_tick_buffer();
+                const double wall_us = pl.run();
+                const auto evs = rt.collect_device_ticks();
+                bool any = false;
+                uint32_t t0 = 0, t1 = 0;
+                for (const auto& e : evs) {
+                    if (!e.valid || !e.has_end) continue;
+                    if (!any) {
+                        t0 = e.t_start_min;
+                        t1 = e.t_end_max;
+                        any = true;
+                    } else {
+                        if (int32_t(e.t_start_min - t0) < 0) t0 = e.t_start_min;
+                        if (int32_t(e.t_end_max - t1) > 0) t1 = e.t_end_max;
+                    }
+                }
+                const double us = any ? (static_cast<double>(uint32_t(t1 - t0)) / tick_mhz) : wall_us;
+                samples.push_back(us);
+            }
+            std::sort(samples.begin(), samples.end());
+            return samples[samples.size() / 2];
+        };
+
+        auto mk_t3 = [](uint64_t addr, DType dt, uint32_t d0, uint32_t d1, uint32_t d2) {
+            g2m::DirectTpcTensor t{};
+            t.addr = addr;
+            t.dtype = dt;
+            t.dims = 3;
+            t.sizes[0] = d0;
+            t.sizes[1] = d1;
+            t.sizes[2] = d2;
+            return t;
+        };
+
+        // Pre-allocate worst-case scratch buffers (G=8, M=1024, BF16).
+        constexpr uint32_t kMaxG = 8u, kMaxM = 1024u, K = 4096u, N = 1024u;
+        g2m::DeviceBuffer buf_o(dev, uint64_t(kMaxG) * kMaxM * K * 2ull);
+        g2m::DeviceBuffer buf_ogrp(dev, uint64_t(kMaxG) * kMaxM * K * 2ull);
+        g2m::DeviceBuffer buf_w(dev, uint64_t(kMaxG) * K * N * 2ull);
+        g2m::DeviceBuffer buf_c1(dev, uint64_t(kMaxG) * kMaxM * N * 2ull);
+        g2m::DeviceBuffer buf_c2(dev, uint64_t(kMaxG) * kMaxM * N * 2ull);
+        stream.zero(buf_o, 0, uint64_t(kMaxG) * kMaxM * K * 2ull);
+        stream.zero(buf_ogrp, 0, uint64_t(kMaxG) * kMaxM * K * 2ull);
+        stream.zero(buf_w, 0, uint64_t(kMaxG) * K * N * 2ull);
+        stream.zero(buf_c1, 0, uint64_t(kMaxG) * kMaxM * N * 2ull);
+        stream.zero(buf_c2, 0, uint64_t(kMaxG) * kMaxM * N * 2ull);
+        stream.synchronize();
+
+        const std::array<uint32_t, 12> bMs = {1u, 4u, 6u, 8u, 12u, 16u, 24u, 48u, 96u, 128u, 256u, 512u};
+        for (uint32_t G : {2u, 8u}) {
+            for (DType di : {DType::BF16, DType::F8}) {
+                const uint64_t in_b = static_cast<uint64_t>(g2m::dtype_bytes(di));
+                for (uint32_t M : bMs) {
+                    auto mk_p = [&](uint32_t batch, uint32_t lda, int64_t sa, uint32_t ldc, int64_t sc) {
+                        GemmParams p{};
+                        p.M = M; p.K = K; p.N = N;
+                        p.dtype_in = di; p.dtype_out = DType::BF16;
+                        p.trans_a = false; p.trans_b = false;
+                        p.batch = batch; p.lda = lda; p.stride_a = sa;
+                        p.stride_b = (batch > 1u) ? int64_t(uint64_t(K) * N) : -1ll;
+                        p.ldc = ldc; p.stride_c = sc;
+                        if (di == DType::F8) { p.fp8_bias_a = 7; p.fp8_bias_b = 11; }
+                        return p;
+                    };
+                    const MmeTemplate t_v4a = MmeTemplate::synthesize(mk_p(G, 0u, -1ll, G * N, int64_t(N)));
+                    const MmeTemplate t_v4b = MmeTemplate::synthesize(mk_p(G, G * K, int64_t(K), G * N, int64_t(N)));
+                    const MmeTemplate t_v4c = MmeTemplate::synthesize(mk_p(1u, 0u, -1ll, G * N, -1ll));
+                    const MmeTemplate t_b1  = MmeTemplate::synthesize(mk_p(1u, 0u, -1ll, 0u, -1ll));
+
+                    // 1. V4B (dual_io_ldc, 0 transpose)
+                    g2m::DirectPlan pl_v4b(rt);
+                    pl_v4b.set_prof_tag("v4b");
+                    pl_v4b.add_mme(t_v4b, buf_o.address(), buf_w.address(), buf_c1.address());
+                    const double us_v4b = bench_plan_50mhz(pl_v4b);
+
+                    // 2. V4A (out_ldc, 0 transpose)
+                    g2m::DirectPlan pl_v4a(rt);
+                    pl_v4a.set_prof_tag("v4a");
+                    pl_v4a.add_mme(t_v4a, buf_ogrp.address(), buf_w.address(), buf_c1.address());
+                    const double us_v4a = bench_plan_50mhz(pl_v4a);
+
+                    // 3. G x V4C only (no transpose, current Prefill pattern)
+                    g2m::DirectPlan pl_gxc(rt);
+                    pl_gxc.set_prof_tag("gxv4c");
+                    const uint64_t a_grp_b = uint64_t(M) * K * in_b;
+                    const uint64_t w_grp_b = uint64_t(K) * N * in_b;
+                    for (uint32_t gr = 0; gr < G; ++gr) {
+                        pl_gxc.add_mme(t_v4c,
+                                       buf_ogrp.address() + gr * a_grp_b,
+                                       buf_w.address() + gr * w_grp_b,
+                                       buf_c1.address() + gr * uint64_t(N) * 2ull);
+                    }
+                    const double us_gxc = bench_plan_50mhz(pl_gxc);
+
+                    double us_tr_gxc = 0.0;
+                    double us_gxb1_tr = 0.0;
+                    if (di == DType::BF16) {
+                        // 4. tr(sc_.o -> sc_.o_grp) + G x V4C (exact current Decode/Verify BF16 path!)
+                        g2m::DirectPlan pl_dec(rt);
+                        pl_dec.set_prof_tag("tr_gxv4c");
+                        g2m::DirectTpcTensor t_tr0[2] = {
+                            mk_t3(buf_o.address(), DType::BF16, K, G, M),
+                            mk_t3(buf_ogrp.address(), DType::BF16, K, M, G),
+                        };
+                        pl_dec.add_tpc(k_tr, t_tr0, {}, (K / 128u) * G * M, 24, -1, 0, 0);
+                        for (uint32_t gr = 0; gr < G; ++gr) {
+                            pl_dec.add_mme(t_v4c,
+                                           buf_ogrp.address() + gr * a_grp_b,
+                                           buf_w.address() + gr * w_grp_b,
+                                           buf_c1.address() + gr * uint64_t(N) * 2ull,
+                                           0ull, (gr == 0u) ? 0 : -1, (gr == 0u) ? 24u : 0u, -1);
+                        }
+                        us_tr_gxc = bench_plan_50mhz(pl_dec);
+
+                        // 5. G x b1(contiguous) + tr(sc_.o_proj_grp -> sc_.o_proj) (exact current DFly2 path!)
+                        g2m::DirectPlan pl_dfly(rt);
+                        pl_dfly.set_prof_tag("gxb1_tr");
+                        const uint64_t c_grp_b = uint64_t(M) * N * 2ull;
+                        for (uint32_t gr = 0; gr < G; ++gr) {
+                            pl_dfly.add_mme(t_b1,
+                                            buf_ogrp.address() + gr * a_grp_b,
+                                            buf_w.address() + gr * w_grp_b,
+                                            buf_c2.address() + gr * c_grp_b,
+                                            0ull, -1, 0u, 0);
+                        }
+                        g2m::DirectTpcTensor t_tr1[2] = {
+                            mk_t3(buf_c2.address(), DType::BF16, N, M, G),
+                            mk_t3(buf_c1.address(), DType::BF16, N, G, M),
+                        };
+                        pl_dfly.add_tpc(k_tr, t_tr1, {}, (N / 128u) * G * M, 24, 0, t_b1.signal_count * G, -1);
+                        us_gxb1_tr = bench_plan_50mhz(pl_dfly);
+                    }
+
+                    const double d_v4b_40l = (di == DType::BF16) ? ((us_v4b - us_tr_gxc) * 40.0) : 0.0;
+                    const double d_v4a_40l = (us_v4a - us_gxc) * 40.0;
+                    std::printf("| %u | %s | %u | %.2f | %.2f | %+.1f | %.2f | %.2f | %.2f | %+.1f |\n",
+                                G, dtype_tag(di), M,
+                                us_tr_gxc, us_v4b, d_v4b_40l, us_gxb1_tr, us_v4a, us_gxc, d_v4a_40l);
+                    std::fflush(stdout);
+                }
+            }
+        }
+    }
+
+    std::printf("test_mme_synth row-interleaved silicon summary: checks=%d failures=%d\n", g_checks, g_failures);
+    return (g_failures == 0) ? 0 : 1;
+}
+
+int run_e8a_silicon(int module_id, const std::string& desc_dir) {
+    if (!g2m::DirectRuntime::ensure_scal_config()) {
+        std::fprintf(stderr, "[test_mme_synth] cannot locate scal-g2m.json\n");
+        return 2;
+    }
+    g2m::Device dev(module_id);
+    g2m::Stream stream(dev);
+    g2m::run_direct_anchor(dev, stream);
+    g2m::DirectRuntime rt(dev);
+
+    const std::string dir = desc_dir.empty() ? "mme_descs" : desc_dir;
+    static const uint32_t kMs[] = {6u, 12u, 24u, 48u, 96u, 128u, 256u, 512u};
+    constexpr uint32_t K = 5120u;
+    constexpr uint32_t N_QA = 1280u;
+    constexpr uint32_t N_KV = 512u;
+    constexpr uint32_t N_ALL = N_QA + N_KV;
+
+    // Generate weights once so all M reuse identical B_wqa / B_wkv / B_merged.
+    const std::vector<float> bqa_f = gen_host_values(size_t(K) * N_QA, DType::BF16, 0xA101u);
+    const std::vector<float> bkv_f = gen_host_values(size_t(K) * N_KV, DType::BF16, 0xB202u);
+    std::vector<uint8_t> bqa_b = pack_values(bqa_f, DType::BF16);
+    std::vector<uint8_t> bkv_b = pack_values(bkv_f, DType::BF16);
+    std::vector<uint8_t> bmg_b(size_t(K) * N_ALL * 2u, 0u);
+    for (uint32_t k = 0; k < K; ++k) {
+        std::memcpy(bmg_b.data() + size_t(k) * N_ALL * 2u,
+                    bqa_b.data() + size_t(k) * N_QA * 2u, N_QA * 2u);
+        std::memcpy(bmg_b.data() + (size_t(k) * N_ALL + N_QA) * 2u,
+                    bkv_b.data() + size_t(k) * N_KV * 2u, N_KV * 2u);
+    }
+
+    g2m::DeviceBuffer dev_bqa(dev, bqa_b.size());
+    g2m::DeviceBuffer dev_bkv(dev, bkv_b.size());
+    g2m::DeviceBuffer dev_bmg1(dev, bmg_b.size());
+    g2m::DeviceBuffer dev_bmg2(dev, bmg_b.size());
+    g2m::HostBuffer host_b(dev, bmg_b.size());
+    std::memcpy(host_b.data(), bqa_b.data(), bqa_b.size());
+    stream.upload(host_b, 0, dev_bqa, 0, bqa_b.size());
+    stream.synchronize();
+    std::memcpy(host_b.data(), bkv_b.data(), bkv_b.size());
+    stream.upload(host_b, 0, dev_bkv, 0, bkv_b.size());
+    stream.synchronize();
+    std::memcpy(host_b.data(), bmg_b.data(), bmg_b.size());
+    stream.upload(host_b, 0, dev_bmg1, 0, bmg_b.size());
+    stream.upload(host_b, 0, dev_bmg2, 0, bmg_b.size());
+    stream.synchronize();
+
+    auto ulp_diff = [](uint16_t a, uint16_t b) -> int {
+        auto to_ord = [](uint16_t u) -> int32_t {
+            return (u & 0x8000u) ? -int32_t(u & 0x7fffu) : int32_t(u);
+        };
+        return std::abs(to_ord(a) - to_ord(b));
+    };
+
+    for (uint32_t M : kMs) {
+        const std::vector<float> a_f = gen_host_values(size_t(M) * K, DType::BF16, 0xC303u + M);
+        const std::vector<uint8_t> a_b = pack_values(a_f, DType::BF16);
+        const size_t cqa_sz = size_t(M) * N_QA * 2u;
+        const size_t ckv_sz = size_t(M) * N_KV * 2u;
+        const size_t cmg_sz = size_t(M) * N_ALL * 2u;
+        g2m::DeviceBuffer dev_a(dev, a_b.size());
+        g2m::DeviceBuffer dev_cqa(dev, cqa_sz);
+        g2m::DeviceBuffer dev_ckv(dev, ckv_sz);
+        g2m::DeviceBuffer dev_cmg(dev, cmg_sz);
+        g2m::DeviceBuffer dev_ckvs(dev, ckv_sz);
+        g2m::HostBuffer host_a(dev, a_b.size());
+        g2m::HostBuffer host_cqa(dev, cqa_sz);
+        g2m::HostBuffer host_ckv(dev, ckv_sz);
+        g2m::HostBuffer host_cmg(dev, cmg_sz);
+        g2m::HostBuffer host_ckvs(dev, ckv_sz);
+        std::memcpy(host_a.data(), a_b.data(), a_b.size());
+        stream.upload(host_a, 0, dev_a, 0, a_b.size());
+        stream.zero(dev_cqa, 0, cqa_sz);
+        stream.zero(dev_ckv, 0, ckv_sz);
+        stream.zero(dev_cmg, 0, cmg_sz);
+        stream.zero(dev_ckvs, 0, ckv_sz);
+        stream.synchronize();
+
+        const std::string qa_name = (M >= 128u) ? ("p_wq_a_" + std::to_string(M)) : ("d_wqa_t" + std::to_string(M));
+        const std::string kv_name = (M >= 128u) ? ("p_wkv_" + std::to_string(M)) : ("d_wkv_t" + std::to_string(M));
+        const MmeTemplate t_qa = MmeTemplate::load_dir(dir + "/" + qa_name + "/mme_debug");
+        const MmeTemplate t_kv = MmeTemplate::load_dir(dir + "/" + kv_name + "/mme_debug");
+
+        GemmParams p{};
+        p.M = M; p.K = K; p.N = N_ALL;
+        p.dtype_in = DType::BF16; p.dtype_out = DType::BF16;
+        p.trans_a = false; p.trans_b = false;
+        p.geometry = MmeGeometry::G_4w1h;
+        p.name = "w48_e8a_wqkv_m" + std::to_string(M);
+        const MmeTemplate t_mg = MmeTemplate::synthesize(p);
+
+        {
+            g2m::DirectPlan pl(rt);
+            pl.add_mme(t_qa, dev_a.address(), dev_bqa.address(), dev_cqa.address(), dev_cqa.address());
+            pl.add_mme(t_kv, dev_a.address(), dev_bkv.address(), dev_ckv.address(), dev_ckv.address());
+            (void)pl.run();
+        }
+        {
+            // Test both initial address AND patch_addr(1, dev_bmg2) to verify off_b addends!
+            g2m::DirectPlan pl(rt);
+            pl.add_mme(t_mg, dev_a.address(), dev_bmg1.address(), dev_cmg.address(), dev_cmg.address(),
+                       -1, 0u, -1, {-1, 1, -1, -1});
+            pl.prepare();
+            pl.patch_addr(1, dev_bmg2.address());
+            (void)pl.run();
+        }
+        stream.download(dev_cqa, 0, host_cqa, 0, cqa_sz);
+        stream.download(dev_ckv, 0, host_ckv, 0, ckv_sz);
+        stream.download(dev_cmg, 0, host_cmg, 0, cmg_sz);
+        stream.synchronize();
+
+        const auto* u_qa = static_cast<const uint16_t*>(host_cqa.data());
+        const auto* u_kv = static_cast<const uint16_t*>(host_ckv.data());
+        const auto* u_mg = static_cast<const uint16_t*>(host_cmg.data());
+        auto bf16_to_f32 = [](uint16_t u) -> float {
+            uint32_t bits = uint32_t(u) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &bits, 4);
+            return f;
+        };
+        size_t qa_diff = 0, kv_diff = 0;
+        int qa_max_ulp = 0, kv_max_ulp = 0;
+        float qa_max_abs = 0.0f, kv_max_abs = 0.0f;
+        std::vector<float> v_qa_syn, v_qa_mg, v_kv_syn, v_kv_mg;
+        v_qa_syn.reserve(size_t(M) * N_QA); v_qa_mg.reserve(size_t(M) * N_QA);
+        v_kv_syn.reserve(size_t(M) * N_KV); v_kv_mg.reserve(size_t(M) * N_KV);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t n = 0; n < N_QA; ++n) {
+                const uint16_t a = u_qa[size_t(m) * N_QA + n];
+                const uint16_t b = u_mg[size_t(m) * N_ALL + n];
+                const float fa = bf16_to_f32(a), fb = bf16_to_f32(b);
+                v_qa_syn.push_back(fa); v_qa_mg.push_back(fb);
+                if (a != b) {
+                    ++qa_diff;
+                    qa_max_ulp = std::max(qa_max_ulp, ulp_diff(a, b));
+                    qa_max_abs = std::max(qa_max_abs, std::fabs(fa - fb));
+                }
+            }
+            for (uint32_t n = 0; n < N_KV; ++n) {
+                const uint16_t a = u_kv[size_t(m) * N_KV + n];
+                const uint16_t b = u_mg[size_t(m) * N_ALL + N_QA + n];
+                const float fa = bf16_to_f32(a), fb = bf16_to_f32(b);
+                v_kv_syn.push_back(fa); v_kv_mg.push_back(fb);
+                if (a != b) {
+                    ++kv_diff;
+                    kv_max_ulp = std::max(kv_max_ulp, ulp_diff(a, b));
+                    kv_max_abs = std::max(kv_max_abs, std::fabs(fa - fb));
+                }
+            }
+        }
+        const double qa_cos = cosine_sim(v_qa_syn, v_qa_mg);
+        const double kv_cos = cosine_sim(v_kv_syn, v_kv_mg);
+        std::printf("[E8a-SILICON] M=%3u | wqa: diff=%zu/%zu cos=%.8f max_abs=%.3e max_ulp=%d | wkv: diff=%zu/%zu cos=%.8f max_abs=%.3e max_ulp=%d\n",
+                    M, qa_diff, size_t(M) * N_QA, qa_cos, qa_max_abs, qa_max_ulp,
+                    kv_diff, size_t(M) * N_KV, kv_cos, kv_max_abs, kv_max_ulp);
+        check(qa_cos >= 0.999999 && qa_max_abs <= 0.125f,
+              "E8a wqa M=" + std::to_string(M) + " cos=" + std::to_string(qa_cos) + " max_abs=" + std::to_string(qa_max_abs));
+        check(kv_cos >= 0.999999 && kv_max_abs <= 0.125f,
+              "E8a wkv M=" + std::to_string(M) + " cos=" + std::to_string(kv_cos) + " max_abs=" + std::to_string(kv_max_abs));
+
+        if (M == 6u || M == 12u || M == 48u || M >= 128u) {
+            const bool small_k2560 = (M < 128u);
+            GemmParams pqa{};
+            pqa.M = M; pqa.K = K; pqa.N = N_QA; pqa.ldb = N_ALL;
+            pqa.dtype_in = DType::BF16; pqa.dtype_out = DType::BF16;
+            pqa.trans_a = false; pqa.trans_b = false;
+            pqa.geometry = small_k2560 ? MmeGeometry::G_4w1h : MmeGeometry::Auto;
+            pqa.force_k_chunk = small_k2560 ? 2560u : 0u;
+            pqa.name = "w48_e8a_wqa_s1792_m" + std::to_string(M);
+            const MmeTemplate t_qa_s = MmeTemplate::synthesize(pqa);
+            g2m::DeviceBuffer dev_cqas(dev, cqa_sz);
+            g2m::HostBuffer host_cqas(dev, cqa_sz);
+            stream.zero(dev_cqas, 0, cqa_sz);
+            stream.synchronize();
+            {
+                g2m::DirectPlan pl(rt);
+                pl.add_mme(t_qa_s, dev_a.address(), dev_bmg1.address(),
+                           dev_cqas.address(), dev_cqas.address(), -1, 0u, -1, {-1, 1, -1, -1});
+                pl.prepare();
+                pl.patch_addr(1, dev_bmg2.address());
+                (void)pl.run();
+            }
+            stream.download(dev_cqas, 0, host_cqas, 0, cqa_sz);
+            stream.synchronize();
+            const auto* u_qas = static_cast<const uint16_t*>(host_cqas.data());
+            size_t qas_diff = 0;
+            int qas_max_ulp = 0;
+            for (size_t i = 0; i < size_t(M) * N_QA; ++i) {
+                if (u_qa[i] != u_qas[i]) { ++qas_diff; qas_max_ulp = std::max(qas_max_ulp, ulp_diff(u_qa[i], u_qas[i])); }
+            }
+            std::printf("[E8a-SILICON] M=%3u | wqa_s1792(%s): diff=%zu/%zu max_ulp=%d descs=%zu\n",
+                        M, small_k2560 ? "G_4w1h,k2560" : "Auto", qas_diff, size_t(M) * N_QA, qas_max_ulp, t_qa_s.descs.size());
+            check(qas_max_ulp == 0, "E8a wqa_s1792 M=" + std::to_string(M) + " max_ulp=" + std::to_string(qas_max_ulp));
+
+            GemmParams ps{};
+            ps.M = M; ps.K = K; ps.N = N_KV; ps.ldb = N_ALL;
+            ps.dtype_in = DType::BF16; ps.dtype_out = DType::BF16;
+            ps.trans_a = false; ps.trans_b = false;
+            ps.geometry = MmeGeometry::G_4w1h;
+            ps.name = "w48_e8a_wkv_s1792_m" + std::to_string(M);
+            const MmeTemplate t_s = MmeTemplate::synthesize(ps);
+            g2m::DirectPlan pl(rt);
+            pl.add_mme(t_s, dev_a.address(), dev_bmg1.address() + uint64_t(N_QA) * 2ull,
+                       dev_ckvs.address(), dev_ckvs.address(), -1, 0u, -1, {-1, 1, -1, -1});
+            pl.prepare();
+            pl.patch_addr(1, dev_bmg2.address() + uint64_t(N_QA) * 2ull);
+            (void)pl.run();
+            stream.download(dev_ckvs, 0, host_ckvs, 0, ckv_sz);
+            stream.synchronize();
+            const auto* u_ks = static_cast<const uint16_t*>(host_ckvs.data());
+            size_t ks_diff = 0;
+            int ks_max_ulp = 0;
+            for (size_t i = 0; i < size_t(M) * N_KV; ++i) {
+                if (u_kv[i] != u_ks[i]) { ++ks_diff; ks_max_ulp = std::max(ks_max_ulp, ulp_diff(u_kv[i], u_ks[i])); }
+            }
+            std::printf("[E8a-SILICON] M=%3u | wkv_s1792: diff=%zu/%zu max_ulp=%d\n",
+                        M, ks_diff, size_t(M) * N_KV, ks_max_ulp);
+            check(ks_max_ulp == 0, "E8a wkv_s1792 M=" + std::to_string(M) + " max_ulp=" + std::to_string(ks_max_ulp));
+        }
+    }
+    std::printf("test_mme_synth E8a silicon summary: checks=%d failures=%d\n", g_checks, g_failures);
+    return (g_failures == 0) ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool silicon = false;
     bool p01_silicon = false;
     bool p02_silicon = false;
+    bool row_interleaved_silicon = false;
+    bool e8a_silicon = false;
     bool bench_tb = false;
+    bool bench_woa = false;
     int module_id = 0;
     std::string compare_dir;
 
@@ -1880,8 +2691,14 @@ int main(int argc, char** argv) {
             p01_silicon = true;
         } else if (arg == "--p02-silicon") {
             p02_silicon = true;
+        } else if (arg == "--row-interleaved-silicon") {
+            row_interleaved_silicon = true;
+        } else if (arg == "--e8a-silicon") {
+            e8a_silicon = true;
         } else if (arg == "--bench-tb") {
             bench_tb = true;
+        } else if (arg == "--bench-woa") {
+            bench_woa = true;
         } else if (arg == "--module") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "[test_mme_synth] --module requires a value\n");
@@ -1904,18 +2721,84 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (e8a_silicon) {
+        return run_e8a_silicon(module_id, compare_dir);
+    }
+
     if (p01_silicon) {
         return run_p01_silicon(module_id);
     }
     if (p02_silicon) {
         return run_p02_silicon(module_id);
     }
+    if (row_interleaved_silicon) {
+        return run_row_interleaved_silicon(module_id, bench_woa);
+    }
     if (silicon) {
         return run_l1_silicon(module_id, compare_dir, bench_tb);
     }
     // Host-only Wave M5-P0.1 / M5-P0.2 template-table validation runs before the L0 CPU matrix;
     // it shares g_checks/g_failures, so run_l0_cpu() reports the combined verdict.
+    // Phase 4A W4.8 (E8-a): verify synthesized 4c BF16 merged wqkv (N=1792, G_4w1h) & strided YOCO wkv (ldb=1792).
+    {
+        static const uint32_t kWqkvM[] = {6u, 12u, 16u, 24u, 48u, 96u, 128u, 256u, 512u};
+        for (uint32_t M : kWqkvM) {
+            GemmParams p{};
+            p.M = M;
+            p.K = 5120u;
+            p.N = 1792u;
+            p.dtype_in = DType::BF16;
+            p.dtype_out = DType::BF16;
+            p.trans_a = false;
+            p.trans_b = false;
+            p.geometry = MmeGeometry::G_4w1h;
+            p.name = "w48_e8a_wqkv_m" + std::to_string(M);
+            const MmeTemplate t = MmeTemplate::synthesize(p);
+            const std::string tag = "w48_e8a_wqkv_m" + std::to_string(M);
+            check(t.signal_count > 0u, (tag + " signal_count>0").c_str());
+            check(t.engine_mask == 3u, (tag + " engine_mask==3").c_str());
+            check(!t.descs.empty() && (t.descs.size() % 2u) == 0u, (tag + " even dual-MME waves").c_str());
+        }
+        static const uint32_t kWkvM[] = {6u, 12u, 48u, 128u, 256u, 512u};
+        for (uint32_t M : kWkvM) {
+            const bool small_k2560 = (M < 128u);
+            GemmParams pqa{};
+            pqa.M = M;
+            pqa.K = 5120u;
+            pqa.N = 1280u;
+            pqa.ldb = 1792u;
+            pqa.dtype_in = DType::BF16;
+            pqa.dtype_out = DType::BF16;
+            pqa.trans_a = false;
+            pqa.trans_b = false;
+            pqa.geometry = small_k2560 ? MmeGeometry::G_4w1h : MmeGeometry::Auto;
+            pqa.force_k_chunk = small_k2560 ? 2560u : 0u;
+            pqa.name = "w48_e8a_wqa_s1792_m" + std::to_string(M);
+            const MmeTemplate tqa = MmeTemplate::synthesize(pqa);
+            const std::string tag_qa = "w48_e8a_wqa_s1792_m" + std::to_string(M);
+            check(tqa.signal_count > 0u, (tag_qa + " signal_count>0").c_str());
+            if (small_k2560) {
+                check(tqa.descs.size() == 4u, (tag_qa + " 2x2560 k-chunk acts").c_str());
+            }
+
+            GemmParams p{};
+            p.M = M;
+            p.K = 5120u;
+            p.N = 512u;
+            p.ldb = 1792u;
+            p.dtype_in = DType::BF16;
+            p.dtype_out = DType::BF16;
+            p.trans_a = false;
+            p.trans_b = false;
+            p.geometry = MmeGeometry::G_4w1h;
+            p.name = "w48_e8a_wkv_s1792_m" + std::to_string(M);
+            const MmeTemplate t = MmeTemplate::synthesize(p);
+            const std::string tag = "w48_e8a_wkv_s1792_m" + std::to_string(M);
+            check(t.signal_count > 0u, (tag + " signal_count>0").c_str());
+        }
+    }
     run_l0_m5_p01_templates();
     run_l0_m5_p02_templates();
+    run_l0_m5_y3_templates();
     return run_l0_cpu();
 }

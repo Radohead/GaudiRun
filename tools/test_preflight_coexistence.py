@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline mock unit tests for Phase 4A Wave 2 Stage 2.0 (Dual-Project Coexistence Gate).
+"""Offline mock unit tests for Multi-Group Host Coexistence Gate.
 
 Verifies:
   1. `tools/preflight_env_check.py`:
@@ -12,7 +12,7 @@ Verifies:
      - NUMA Node 0 (`mem_free_mb`), `MemAvailable`, and `/dev/shm` (`shm_free_gib`)
        exact WARN/FAIL boundaries & missing-telemetry fail-closed when `external_active`
      - Real `REMOTE_COLLECTOR_PY` `collect_accel_holders()` mapping `/sys/class/accel/accel*/device`
-       PCI BDF -> `module_id` (non-identity `.104` permutation), ignoring `accel_controlD*`,
+       PCI BDF -> `module_id` (non-identity `8x HL-225` permutation), ignoring `accel_controlD*`,
        handling `PermissionError`/`FileNotFoundError` into `fd_scan_unreadable_pids`,
        and excluding `g2m_processes` & kernel threads
      - Backward compatibility with legacy `docs/phase4a_w1_env_fingerprint.json`
@@ -50,8 +50,8 @@ if str(TOOLS_DIR) not in sys.path:
 import preflight_env_check as pf  # noqa: E402
 
 
-# Exact .104 bus_id -> module_id permutation from empirical fingerprint
-REAL_104_CARDS: list[tuple[int, int, str]] = [
+# Example 8x HL-225 bus_id -> module_id permutation from multi-card topology
+SAMPLE_8C_CARDS: list[tuple[int, int, str]] = [
     (0, 6, "0000:01:00.0"),
     (1, 4, "0000:03:00.0"),
     (2, 7, "0000:02:00.0"),
@@ -64,7 +64,7 @@ REAL_104_CARDS: list[tuple[int, int, str]] = [
 
 
 def make_base_telemetry() -> dict[str, Any]:
-    """Return a clean, all-idle baseline telemetry snapshot modeled on .104."""
+    """Return a clean, all-idle baseline telemetry snapshot modeled on 8x HL-225."""
     cards = [
         {
             "index": idx,
@@ -76,7 +76,7 @@ def make_base_telemetry() -> dict[str, Any]:
             "clocks_current_soc_mhz": 1650,
             "temperature_aip_c": 27,
         }
-        for idx, mod, bdf in REAL_104_CARDS
+        for idx, mod, bdf in SAMPLE_8C_CARDS
     ]
     hbl_devs = [
         {
@@ -88,11 +88,11 @@ def make_base_telemetry() -> dict[str, Any]:
             "down_ports": [{"port": 9, "state": "DOWN", "physical_state": "DISABLED"}],
             "port9_state": "DOWN/DISABLED",
         }
-        for idx, mod, bdf in REAL_104_CARDS
+        for idx, mod, bdf in SAMPLE_8C_CARDS
     ]
     return {
         "timestamp_utc": "2026-12-08T18:00:00Z",
-        "hostname": "uai",
+        "hostname": "gaudi2-node",
         "kernel": "6.8.0-151-generic",
         "uptime_s": 30000.0,
         "boot_time_utc": "2026-12-08T09:45:00Z",
@@ -119,7 +119,7 @@ def make_base_telemetry() -> dict[str, Any]:
             },
             "g2m_processes": [],
         },
-        "accel_to_module": {f"accel{idx}": mod for idx, mod, _ in REAL_104_CARDS},
+        "accel_to_module": {f"accel{idx}": mod for idx, mod, _ in SAMPLE_8C_CARDS},
         "external_accel_holders": [],
         "fd_scan_unreadable_pids": [],
         "cpu_freq": {
@@ -253,7 +253,7 @@ class TestPreflightPeer4StateMachine(unittest.TestCase):
                 self.assertFalse(has_check(fp, "numa_node0_shm_headroom"))
 
     def test_state3_external_active_orthogonality_and_variants(self) -> None:
-        # Variant A: Vidu-S3 occupying all 4 Group-B cards (m4..7)
+        # Variant A: external job occupying all 4 Group-B cards (m4..7)
         raw_full = make_base_telemetry()
         for m in (4, 5, 6, 7):
             set_card(raw_full, m, 45000, 78)
@@ -266,7 +266,7 @@ class TestPreflightPeer4StateMachine(unittest.TestCase):
         raw_util_only = make_base_telemetry()
         set_card(raw_util_only, 5, 768, 5)
 
-        for label, raw in [("full_vidu", raw_full), ("mem_901", raw_mem_only), ("util_5pct", raw_util_only)]:
+        for label, raw in [("full_ext", raw_full), ("mem_901", raw_mem_only), ("util_5pct", raw_util_only)]:
             cases = [
                 (False, False, "FAIL", False),
                 (True, False, "FAIL", False),  # --allow-peer-idle MUST NOT permit external_active
@@ -382,12 +382,12 @@ class TestPreflightPeer4StateMachine(unittest.TestCase):
     def test_g2m_process_attributed_by_held_modules_and_long_cmdline(self) -> None:
         # Long (>240 char) g2m_server cmdline with --port 8082 at the tail must match peer_procs
         long_cmd = (
-            "/home/uai/Guadi-dev/build/g2m_server "
+            "/opt/gaudirun-server/build/g2m_server "
             "--weights /dev/shm/g2m/dsv41_ep8 "
             "--ckpt /mnt/dsv41/DeepSeek-V4.1-Flash "
             "--engram-meta /dev/shm/g2m/engram_meta.bin "
-            "--mme-desc /home/uai/Guadi-dev/mme_descs "
-            "--scal-cfg /home/uai/Guadi-dev/tools/scal-g2m.json "
+            "--mme-desc /opt/gaudirun-server/mme_descs "
+            "--scal-cfg /opt/gaudirun-server/tools/scal-g2m.json "
             "--host 0.0.0.0 --port 8082"
         )
         self.assertGreater(len(long_cmd), 240)
@@ -419,7 +419,7 @@ class TestPreflightPeer4StateMachine(unittest.TestCase):
             {
                 "pid": 4302,
                 "ppid": 1,
-                "cmdline": "/home/uai/Guadi-dev/build/g2m_dsv41_test --smoke",
+                "cmdline": "/opt/gaudirun-server/build/g2m_dsv41_test --smoke",
                 "habana_visible_modules": "",
                 "held_modules": [0, 1, 2, 3],
                 "cpus_allowed_list": "0-63",
@@ -560,7 +560,7 @@ class TestTargetIsolationAndExternalHolders(unittest.TestCase):
         raw_clean["external_accel_holders"] = [
             {
                 "pid": 7777,
-                "comm": "vidu_s3",
+                "comm": "ext_job",
                 "modules": [4, 5, 6, 7],
                 "cpus_allowed_list": "64-127",
                 "mems_allowed_list": "1",
@@ -584,7 +584,7 @@ class TestTargetIsolationAndExternalHolders(unittest.TestCase):
                 raw_ov["external_accel_holders"] = [
                     {
                         "pid": 7778,
-                        "comm": "vidu_s3",
+                        "comm": "ext_job",
                         "modules": [4, 5, 6, 7],
                         cpus_key: cpus_val,
                     }
@@ -603,7 +603,7 @@ class TestTargetIsolationAndExternalHolders(unittest.TestCase):
                 raw["external_accel_holders"] = [
                     {
                         "pid": 7779,
-                        "comm": "vidu_s3",
+                        "comm": "ext_job",
                         "modules": [4, 5, 6, 7],
                         "cpus_allowed_list": bad_cpus,
                     }
@@ -618,7 +618,7 @@ class TestTargetIsolationAndExternalHolders(unittest.TestCase):
         raw["external_accel_holders"] = [
             {
                 "pid": 7780,
-                "comm": "vidu_init",
+                "comm": "ext_init",
                 "modules": [4, 5, 6, 7],
                 "cpus_allowed_list": "64-127",
                 "mems_allowed_list": "1",
@@ -775,17 +775,17 @@ class TestRemoteCollectorAccelHolderScan(unittest.TestCase):
         proc_pids = ["2", "100", "101", "200", "300", "400", "500", "999", "self"]
         cmdlines = {
             "2": b"",
-            "100": b"python3\x00vidu_s3.py\x00",
+            "100": b"python3\x00ext_job.py\x00",
             "101": b"python3\x00transient.py\x00",
             "200": b"/opt/g2m/build/g2m_server\x00--modules\x000,1,2,3\x00",
             "300": b"hl-smi\x00-l\x00",
-            "400": b"python3\x00vidu_worker.py\x00",
+            "400": b"python3\x00ext_worker.py\x00",
             "500": b"python3\x00rogue_4a.py\x00",
             "999": b"python3\x00collector\x00",
         }
-        comms = {"400": "vidu_worker", "500": "rogue_4a"}
+        comms = {"400": "ext_worker", "500": "rogue_4a"}
         statuses = {
-            "400": "Name:\tvidu_worker\nCpus_allowed_list:\t64-127\nMems_allowed_list:\t1\n",
+            "400": "Name:\text_worker\nCpus_allowed_list:\t64-127\nMems_allowed_list:\t1\n",
             "500": "Name:\trogue_4a\nCpus_allowed_list:\t0-63\nMems_allowed_list:\t0\n",
         }
         fd_map: dict[str, Any] = {
@@ -863,7 +863,7 @@ class TestRemoteCollectorAccelHolderScan(unittest.TestCase):
         self.assertEqual([h["pid"] for h in holders], [400, 500])
 
         h400, h500 = holders
-        self.assertEqual(h400["comm"], "vidu_worker")
+        self.assertEqual(h400["comm"], "ext_worker")
         self.assertEqual(h400["modules"], [6])
         self.assertEqual(h400["accel_devices"], ["accel0"])
         self.assertEqual(h400["cpus_allowed_list"], "64-127")
@@ -888,12 +888,12 @@ class TestRemoteCollectorAccelHolderScan(unittest.TestCase):
             "/fake/sys/accel6/device": "/sys/devices/pci0000:00/0000:07:00.0",
         }
         long_srv_cmd = (
-            b"/home/uai/Guadi-dev/build/g2m_server\x00"
+            b"/opt/gaudirun-server/build/g2m_server\x00"
             b"--weights\x00/dev/shm/g2m/dsv41_ep8\x00"
             b"--ckpt\x00/mnt/dsv41/DeepSeek-V4.1-Flash\x00"
             b"--engram-meta\x00/dev/shm/g2m/engram_meta.bin\x00"
-            b"--mme-desc\x00/home/uai/Guadi-dev/mme_descs\x00"
-            b"--scal-cfg\x00/home/uai/Guadi-dev/tools/scal-g2m.json\x00"
+            b"--mme-desc\x00/opt/gaudirun-server/mme_descs\x00"
+            b"--scal-cfg\x00/opt/gaudirun-server/tools/scal-g2m.json\x00"
             b"--host\x000.0.0.0\x00--port\x008082\x00"
         )
         # PIDs:
@@ -908,7 +908,7 @@ class TestRemoteCollectorAccelHolderScan(unittest.TestCase):
             "11": b"flock\x00-x\x00/tmp/g2m_gaudi4_a.lock\x00numactl\x00./build/g2m_dsv41_test\x00--modules\x000,1,2,3\x00",
             "12": b"python3\x00benchmark_vs_g2m_server.py\x00",
             "20": long_srv_cmd,
-            "21": b"/home/uai/Guadi-dev/build/g2m_dsv41_test\x00--smoke\x00",
+            "21": b"/opt/gaudirun-server/build/g2m_dsv41_test\x00--smoke\x00",
         }
         comms = {
             "10": "bash",

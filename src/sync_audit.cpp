@@ -27,7 +27,7 @@ SyncAuditReport audit_sync_stages(std::span<const SyncStageDesc> stages, const S
         rep.errors.push_back(msg);
     };
 
-    // 1. Monitor pool bounds (254 SOBs / 1413 SM2 monitors in chain mode)
+    // 1. Monitor pool bounds (254 SOBs / 1409 SM2 monitors in chain mode)
     if (limits.next_mme_mon > limits.mme_mon_end) {
         std::ostringstream os;
         os << "MME monitor pool overflow: next=" << limits.next_mme_mon << " > limit=" << limits.mme_mon_end;
@@ -201,9 +201,22 @@ SyncAuditReport audit_sync_stages(std::span<const SyncStageDesc> stages, const S
                     adj[2 * i + 1].push_back(2 * j + 1);
                 }
             } else {
-                // All TPC stages start on core 0 FIFO; all cores 0..mi-1 also overlap j when mi <= mj
-                adj[2 * i].push_back(2 * j);
-                if (act[i]->engine_mask <= act[j]->engine_mask) {
+                // Disjoint TPC core partitions run in hardware parallelism without serializing;
+                // only overlapping TPC core masks impose FIFO start ordering, and end_i -> end_j only
+                // holds when every active core of i is covered by j.
+                auto tpc_mask = [](const SyncStageDesc& s) -> uint32_t {
+                    if (s.tpc_core_mask != 0u) return s.tpc_core_mask;
+                    const uint32_t k = std::min(s.engine_mask, 24u);
+                    return (k == 0u) ? 0u : ((1u << k) - 1u);
+                };
+                const uint32_t mi = tpc_mask(*act[i]);
+                const uint32_t mj = tpc_mask(*act[j]);
+                // DirectPlan::add_tpc_grid emits push_fence on ALL 24 cores whenever wait_sob >= 0,
+                // so a waited TPC stage orders start_i -> start_j across every subsequent TPC stage.
+                if (act[i]->wait_sob >= 0 || (mi & mj) != 0u) {
+                    adj[2 * i].push_back(2 * j);
+                }
+                if ((mi & mj) == mi && mi != 0u) {
                     adj[2 * i + 1].push_back(2 * j + 1);
                 }
             }
@@ -281,6 +294,254 @@ SyncAuditReport audit_sync_stages(std::span<const SyncStageDesc> stages, const S
         }
     }
 
+    return rep;
+}
+
+SyncAuditReport audit_hcl_bridge_config(const HclBridgeFenceConfig& cfg) {
+    SyncAuditReport rep;
+    auto add_err = [&](const std::string& msg) {
+        rep.ok = false;
+        rep.errors.push_back(msg);
+    };
+
+    if (cfg.enabled_lanes == 0u || cfg.enabled_lanes > kMaxHclBridgeLanes) {
+        add_err("HCL bridge enabled_lanes out of range [1, " + std::to_string(kMaxHclBridgeLanes) +
+                "]: got " + std::to_string(cfg.enabled_lanes));
+        return rep;
+    }
+
+    // 1. SM2 monitor pool & reserved chain monitor headroom checks
+    if (cfg.mon_pool_size < cfg.reserved_chain_mons || cfg.reserved_chain_mons < kReservedChainMons) {
+        add_err("SM2 monitor pool reserved_chain_mons invalid: size=" + std::to_string(cfg.mon_pool_size) +
+                " reserved=" + std::to_string(cfg.reserved_chain_mons) +
+                " (require >= " + std::to_string(kReservedChainMons) + ")");
+        return rep;
+    }
+    const uint32_t usable_mons = cfg.mon_pool_size - cfg.reserved_chain_mons;
+    if (kTpcMonF2BaseDefault + 8u * 24u > usable_mons) {
+        add_err("SM2 usable monitors (" + std::to_string(usable_mons) +
+                ") collide with kTpcMonF2Base+8*24=" + std::to_string(kTpcMonF2BaseDefault + 8u * 24u));
+    }
+    if (kFg2aMaxMonitorEnd > usable_mons) {
+        add_err("SM2 usable monitors (" + std::to_string(usable_mons) +
+                ") collide with FG2-A subpool [0.." + std::to_string(kFg2aMaxMonitorEnd - 1u) + "]");
+    }
+
+    // Check all 10 reserved chain monitor spans lie inside [usable_mons .. mon_pool_size) with 0 overlap
+    // and cover all kReservedChainMons reserved tail slots without dropping any handle.
+    std::vector<uint8_t> used_slot(cfg.mon_pool_size, 0u);
+    uint32_t covered_slots = 0u;
+    for (const auto& sp : cfg.chain_mon_spans) {
+        if (sp.count == 0u) {
+            add_err(std::string("Reserved chain monitor '") + (sp.name ? sp.name : "") +
+                    "' has count == 0 (missing reserved monitor handle)");
+            continue;
+        }
+        if (sp.rel_base < usable_mons || sp.rel_base + sp.count > cfg.mon_pool_size) {
+            add_err(std::string("Reserved chain monitor '") + sp.name + "' span [" +
+                    std::to_string(sp.rel_base) + ".." + std::to_string(sp.rel_base + sp.count - 1u) +
+                    "] outside reserved tail [" + std::to_string(usable_mons) + ".." +
+                    std::to_string(cfg.mon_pool_size - 1u) + "]");
+            continue;
+        }
+        for (uint32_t k = 0u; k < sp.count; ++k) {
+            const uint32_t idx = sp.rel_base + k;
+            if (used_slot[idx]) {
+                add_err(std::string("Reserved chain monitor overlap at rel_idx=") + std::to_string(idx) +
+                        " involving '" + sp.name + "'");
+            } else {
+                used_slot[idx] = 1u;
+                ++covered_slots;
+            }
+        }
+    }
+    if (covered_slots < kReservedChainMons) {
+        add_err("Reserved chain monitors cover only " + std::to_string(covered_slots) +
+                " slots (< required " + std::to_string(kReservedChainMons) + ")");
+    }
+
+    // 2. Scheduler ARC (compute_media_scheduler) global fence counter checks:
+    //    Must lie in (kSynapseMaxReservedFence .. kSchedGlobalFenceCount), i.e. [32..63], and be pairwise distinct.
+    struct NamedFence {
+        const char* name;
+        uint32_t id;
+        bool active;
+    };
+    const std::array<NamedFence, 5> fences{{
+        {"kChainFenceId",       cfg.chain_fence_id,         true},
+        {"kHclWaitFenceId(L0)", cfg.hcl_wait_fence_id[0],   true},
+        {"kHclWaitFenceId1(L1)",cfg.hcl_wait_fence_id[1],   cfg.enabled_lanes >= 2u},
+        {"kCommTpcDoneFenceId", cfg.comm_tpc_done_fence_id, cfg.comm_tpc_enabled},
+        {"kCommTpcWaitFenceId", cfg.comm_tpc_wait_fence_id, cfg.comm_tpc_enabled},
+    }};
+    for (size_t i = 0u; i < fences.size(); ++i) {
+        if (!fences[i].active) continue;
+        if (fences[i].id >= kSchedGlobalFenceCount) {
+            add_err(std::string("Scheduler fence out of [0..63] bound: ") + fences[i].name +
+                    "=" + std::to_string(fences[i].id));
+        } else if (fences[i].id <= kSynapseMaxReservedFence) {
+            add_err(std::string("Scheduler fence collides with Synapse [0..31] allocator: ") +
+                    fences[i].name + "=" + std::to_string(fences[i].id));
+        }
+        for (size_t j = i + 1u; j < fences.size(); ++j) {
+            if (!fences[j].active) continue;
+            if (fences[i].id == fences[j].id) {
+                add_err(std::string("Scheduler fence collision: ") + fences[i].name +
+                        " and " + fences[j].name + " both use fence_id=" +
+                        std::to_string(fences[i].id));
+            }
+        }
+    }
+
+    // 3. SM3 LongSO (8-aligned, 8-SO stride) & SM3 LongMonitor (4-aligned, 4-mon stride) checks
+    struct NamedRes {
+        const char* name;
+        uint32_t base;
+        bool active;
+    };
+    const std::array<NamedRes, 3> lsos{{
+        {"hcl_out_long_so[0]", cfg.hcl_out_long_so[0], true},
+        {"hcl_out_long_so[1]", cfg.hcl_out_long_so[1], cfg.enabled_lanes >= 2u},
+        {"comm_tpc_long_so",   cfg.comm_tpc_long_so,   cfg.comm_tpc_enabled},
+    }};
+    for (size_t i = 0u; i < lsos.size(); ++i) {
+        if (!lsos[i].active) continue;
+        if (lsos[i].base == 0u || lsos[i].base + 8u > 8192u) {
+            add_err(std::string("SM3 LongSO out of valid non-zero [8..8184] range: ") + lsos[i].name +
+                    "=" + std::to_string(lsos[i].base));
+        }
+        if ((lsos[i].base % 8u) != 0u) {
+            add_err(std::string("SM3 LongSO not 8-aligned: ") + lsos[i].name + "=" +
+                    std::to_string(lsos[i].base));
+        }
+        for (size_t j = i + 1u; j < lsos.size(); ++j) {
+            if (!lsos[j].active) continue;
+            const uint32_t diff = (lsos[i].base >= lsos[j].base) ? (lsos[i].base - lsos[j].base)
+                                                                 : (lsos[j].base - lsos[i].base);
+            if (diff < 8u) {
+                add_err(std::string("SM3 LongSO overlap: ") + lsos[i].name + "=" +
+                        std::to_string(lsos[i].base) + " overlaps " + lsos[j].name + "=" +
+                        std::to_string(lsos[j].base));
+            }
+        }
+    }
+
+    const std::array<NamedRes, 3> lmons{{
+        {"hcl_wait_sm3_mon[0]", cfg.hcl_wait_sm3_mon[0], true},
+        {"hcl_wait_sm3_mon[1]", cfg.hcl_wait_sm3_mon[1], cfg.enabled_lanes >= 2u},
+        {"comm_tpc_sm3_mon",    cfg.comm_tpc_sm3_mon,    cfg.comm_tpc_enabled},
+    }};
+    for (size_t i = 0u; i < lmons.size(); ++i) {
+        if (!lmons[i].active) continue;
+        if (lmons[i].base == 0u || lmons[i].base + 4u > 2048u) {
+            add_err(std::string("SM3 LongMonitor out of valid non-zero [4..2044] range: ") + lmons[i].name +
+                    "=" + std::to_string(lmons[i].base));
+        }
+        if ((lmons[i].base % 4u) != 0u) {
+            add_err(std::string("SM3 LongMonitor not 4-aligned: ") + lmons[i].name + "=" +
+                    std::to_string(lmons[i].base));
+        }
+        for (size_t j = i + 1u; j < lmons.size(); ++j) {
+            if (!lmons[j].active) continue;
+            const uint32_t diff = (lmons[i].base >= lmons[j].base) ? (lmons[i].base - lmons[j].base)
+                                                                   : (lmons[j].base - lmons[i].base);
+            if (diff < 4u) {
+                add_err(std::string("SM3 LongMonitor overlap: ") + lmons[i].name + "=" +
+                        std::to_string(lmons[i].base) + " overlaps " + lmons[j].name + "=" +
+                        std::to_string(lmons[j].base));
+            }
+        }
+    }
+
+    return rep;
+}
+
+SyncAuditReport audit_dual_lane_bridge_trace(std::span<const DualLaneBridgeOp> ops,
+                                             uint32_t enabled_lanes) {
+    SyncAuditReport rep;
+    auto add_err = [&](const std::string& msg) {
+        rep.ok = false;
+        rep.errors.push_back(msg);
+    };
+    if (enabled_lanes == 0u || enabled_lanes > kMaxHclBridgeLanes) {
+        add_err("audit_dual_lane_bridge_trace: invalid enabled_lanes=" + std::to_string(enabled_lanes));
+        return rep;
+    }
+
+    std::array<uint64_t, kMaxHclBridgeLanes> comp_seq{0ull, 0ull};
+    std::array<uint64_t, kMaxHclBridgeLanes> comm_seq{0ull, 0ull};
+    std::array<uint32_t, kMaxHclBridgeLanes> armed_credits{0u, 0u};
+    std::array<uint64_t, kMaxHclBridgeLanes> last_arm_target{0ull, 0ull};
+
+    for (size_t idx = 0u; idx < ops.size(); ++idx) {
+        const auto& op = ops[idx];
+        if (op.lane >= kMaxHclBridgeLanes) {
+            add_err("op#" + std::to_string(idx) + ": comm lane " + std::to_string(op.lane) +
+                    " out of range [0, 1]");
+            continue;
+        }
+        if (op.lane >= enabled_lanes) {
+            add_err("op#" + std::to_string(idx) + ": comm lane " + std::to_string(op.lane) +
+                    " not enabled (enabled_lanes=" + std::to_string(enabled_lanes) + ")");
+            continue;
+        }
+        const uint32_t exp_fence = (op.lane == 0u) ? kHclWaitFenceId : kHclWaitFenceId1;
+        switch (op.kind) {
+            case DualLaneBridgeOpKind::SignalHcl:
+                ++comp_seq[op.lane];
+                break;
+            case DualLaneBridgeOpKind::CommLaunch:
+                if (op.target > comp_seq[op.lane]) {
+                    add_err("op#" + std::to_string(idx) + ": lane " + std::to_string(op.lane) +
+                            " CommLaunch waits on unproduced compute seq " + std::to_string(op.target) +
+                            " > " + std::to_string(comp_seq[op.lane]));
+                }
+                ++comm_seq[op.lane];
+                break;
+            case DualLaneBridgeOpKind::ArmWaitHcl:
+                if (op.fence_id != exp_fence) {
+                    add_err("op#" + std::to_string(idx) + ": lane " + std::to_string(op.lane) +
+                            " ArmWaitHcl wrong fence_id=" + std::to_string(op.fence_id) +
+                            " (expected " + std::to_string(exp_fence) + ")");
+                }
+                if (armed_credits[op.lane] != 0u) {
+                    add_err("op#" + std::to_string(idx) + ": lane " + std::to_string(op.lane) +
+                            " SM3 LongMonitor re-armed before previous fence credit was consumed");
+                }
+                if (op.target == 0u || op.target > comm_seq[op.lane]) {
+                    add_err("op#" + std::to_string(idx) + ": lane " + std::to_string(op.lane) +
+                            " ArmWaitHcl invalid comm target=" + std::to_string(op.target) +
+                            " (produced=" + std::to_string(comm_seq[op.lane]) + ")");
+                }
+                if (op.target < last_arm_target[op.lane]) {
+                    add_err("op#" + std::to_string(idx) + ": lane " + std::to_string(op.lane) +
+                            " non-monotonic ArmWaitHcl target=" + std::to_string(op.target) +
+                            " < prev=" + std::to_string(last_arm_target[op.lane]));
+                }
+                last_arm_target[op.lane] = op.target;
+                ++armed_credits[op.lane];
+                break;
+            case DualLaneBridgeOpKind::FenceWaitHcl:
+                if (op.fence_id != exp_fence) {
+                    add_err("op#" + std::to_string(idx) + ": lane " + std::to_string(op.lane) +
+                            " FenceWaitHcl wrong fence_id=" + std::to_string(op.fence_id) +
+                            " (expected " + std::to_string(exp_fence) + ")");
+                }
+                if (armed_credits[op.lane] == 0u) {
+                    add_err("op#" + std::to_string(idx) + ": lane " + std::to_string(op.lane) +
+                            " FenceWaitHcl without matching prior ArmWaitHcl (deadlock)");
+                } else {
+                    --armed_credits[op.lane];
+                }
+                break;
+        }
+    }
+
+    for (uint32_t l = 0u; l < enabled_lanes; ++l) {
+        if (armed_credits[l] != 0u) {
+            add_err("Dangling unconsumed SM3 LongMonitor fence credit on lane " + std::to_string(l));
+        }
+    }
     return rep;
 }
 

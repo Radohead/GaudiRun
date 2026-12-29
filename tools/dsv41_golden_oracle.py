@@ -125,13 +125,21 @@ def act_quant_fp4_sim(x_bf16: torch.Tensor, block_size: int, use_e4m3_scale: boo
 
 
 _USE_BF16_ACT = False
+_GEMM_F64 = False
+
+
+def _linear_ref(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Reference linear op honoring --gemm-f64 for rounding noise-floor calibration (Y6)."""
+    if _GEMM_F64:
+        return F.linear(x.to(torch.float64), w.to(torch.float64)).to(torch.float32)
+    return F.linear(x, w)
 
 
 def fp8_linear(x: torch.Tensor, w_u8: torch.Tensor, s_u8: torch.Tensor) -> torch.Tensor:
     # Matches model.py (FP8 act) or direct BF16-act TPC GEMV (--bf16-act)
     xq = x.float() if _USE_BF16_ACT else act_quant_fp8_block32_sim(x).float()
     wf = dequant_fp8_block32(w_u8, s_u8)
-    return F.linear(xq, wf).to(torch.bfloat16)
+    return _linear_ref(xq, wf).to(torch.bfloat16)
 
 
 def rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-20) -> torch.Tensor:
@@ -335,10 +343,12 @@ def main():
     ap.add_argument("--ppl-ids-json", default="", help="JSON file with {\"ids\": [...]} for teacher-forced PPL reference")
     ap.add_argument("--ppl-out-json", default="", help="Output JSON path for teacher-forced PPL reference")
     ap.add_argument("--skip-engram-meta", action="store_true", help="Do not write engram_meta.bin to --out-dir")
+    ap.add_argument("--gemm-f64", action="store_true", help="Accumulate reference linear/GEMM ops in float64 for noise-floor calibration (Y6)")
     args = ap.parse_args()
 
-    global _USE_BF16_ACT
+    global _USE_BF16_ACT, _GEMM_F64
     _USE_BF16_ACT = args.bf16_act
+    _GEMM_F64 = bool(args.gemm_f64)
 
     ppl_ids = None
     if args.ppl_ids_json:
@@ -694,7 +704,7 @@ def main():
             top1_lps = []
             for i0 in range(0, n_pred, 128):
                 i1 = min(n_pred, i0 + 128)
-                lg = F.linear(h_norm_all[i0:i1], head_w).double()  # [B, 129280]
+                lg = _linear_ref(h_norm_all[i0:i1], head_w).double()  # [B, 129280]
                 lse = torch.logsumexp(lg, dim=-1)
                 tgts = torch.tensor(step_ids[i0 + 1 : i1 + 1], dtype=torch.long)
                 tgt_lg = lg.gather(1, tgts.unsqueeze(1)).squeeze(1)
@@ -706,7 +716,7 @@ def main():
             return nll_list, argmax_ids, top1_lps
         h_norm = rmsnorm(h_final[:, -1], reader.get("norm.weight"), 1e-20)
         head_w = reader.get("head.weight").float()
-        logits = F.linear(h_norm.float(), head_w)[0]  # [129280]
+        logits = _linear_ref(h_norm.float(), head_w)[0]  # [129280]
         del head_w
         return logits, h_norm[0].float().numpy()
 

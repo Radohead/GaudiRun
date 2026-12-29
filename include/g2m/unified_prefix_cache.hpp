@@ -171,7 +171,7 @@ public:
     const PrefixBlockLayout& layout() const noexcept { return layout_; }
     const UnifiedPrefixCacheConfig& config() const noexcept { return cfg_; }
 
-    bool match_longest(const int32_t* tokens,
+    [[nodiscard]] bool match_longest(const int32_t* tokens,
                        size_t max_len,
                        const std::vector<VlPrefixSpan>* vl_spans,
                        UnifiedPrefixMatch& out) const;

@@ -208,6 +208,16 @@ def clamped_relu2(x: torch.Tensor, scale: float) -> torch.Tensor:
     return bf16_round(r * r)
 
 
+_GEMM_F64 = False
+
+
+def _gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Reference matmul honoring --gemm-f64 for rounding noise-floor calibration (Y6)."""
+    if _GEMM_F64:
+        return (a.to(torch.float64) @ b.to(torch.float64)).to(torch.float32)
+    return a @ b
+
+
 def run_mqa_dsa(x_attn: torch.Tensor, g2w: G2wReader, p: str, cfg: dict) -> tuple[torch.Tensor, torch.Tensor]:
     t_len = x_attn.shape[0]
     nh = int(cfg["num_attention_heads"])
@@ -217,18 +227,18 @@ def run_mqa_dsa(x_attn: torch.Tensor, g2w: G2wReader, p: str, cfg: dict) -> tupl
     idx_eps = float(cfg["indexer_norm_eps"])
 
     wqkv = g2w.get_f32(f"{p}.mqa.wqkv")
-    qkv = x_attn @ wqkv.t()
+    qkv = _gemm(x_attn, wqkv.t())
     q = qkv[:, : nh * d].view(t_len, nh, d)
     k = qkv[:, nh * d : nh * d + d]
     v = qkv[:, nh * d + d :]
 
     # Compute DSA Lightning Indexer scores (sanity/telemetry for T<=2048)
     iwkw = g2w.get_f32(f"{p}.idx.wkw")
-    ikw = x_attn @ iwkw.t()
+    ikw = _gemm(x_attn, iwkw.t())
     ik = F.layer_norm(ikw[:, :ind_d], (ind_d,), g2w.get_f32(f"{p}.idx.k_norm_w"), g2w.get_f32(f"{p}.idx.k_norm_b"), idx_eps)
     iw = ikw[:, ind_d:]
     q_in = F.layer_norm(x_attn, (x_attn.shape[-1],), g2w.get_f32(f"{p}.idx.q_norm_w"), g2w.get_f32(f"{p}.idx.q_norm_b"), idx_eps)
-    iq = (q_in @ g2w.get_f32(f"{p}.idx.wq").t()).view(t_len, ind_h, ind_d)
+    iq = _gemm(q_in, g2w.get_f32(f"{p}.idx.wq").t()).view(t_len, ind_h, ind_d)
     w_scale = 1.0 / (math.sqrt(ind_d) * math.sqrt(ind_h))
     dots = torch.einsum("thd,jd->thj", iq, ik)
     isc = torch.einsum("thj,th->tj", F.relu(dots), iw * w_scale)
@@ -238,7 +248,7 @@ def run_mqa_dsa(x_attn: torch.Tensor, g2w: G2wReader, p: str, cfg: dict) -> tupl
     causal = torch.triu(torch.full((t_len, t_len), -1e30, dtype=torch.float32), diagonal=1)
     probs = F.softmax(scores + causal.unsqueeze(0), dim=-1)
     att = torch.einsum("htj,jd->thd", probs, v).reshape(t_len, nh * d)
-    out = bf16_round(att @ g2w.get_f32(f"{p}.mqa.wo").t())
+    out = bf16_round(_gemm(att, g2w.get_f32(f"{p}.mqa.wo").t()))
     return out, isc
 
 
@@ -251,7 +261,7 @@ def run_shortcut_moe(x_sc: torch.Tensor, x_ffn: torch.Tensor, g2w: G2wReader, p:
 
     gate_w = g2w.get_f32(f"{p}.moe.gate")
     bias = g2w.get_f32(f"{p}.moe.bias")
-    logits = x_sc @ gate_w.t()
+    logits = _gemm(x_sc, gate_w.t())
     s = torch.sigmoid(logits)
     pick_score = s + bias.unsqueeze(0)
     # Match lower-index tie-break explicitly
@@ -270,7 +280,7 @@ def run_shortcut_moe(x_sc: torch.Tensor, x_ffn: torch.Tensor, g2w: G2wReader, p:
         top_idx[t] = ct
         top_rw[t] = (sw / sw.sum()) * routed_scale
 
-    lat = bf16_round(x_sc @ g2w.get_f32(f"{p}.moe.down").t())
+    lat = bf16_round(_gemm(x_sc, g2w.get_f32(f"{p}.moe.down").t()))
     comb = torch.zeros_like(lat)
     cache_w1: dict[int, torch.Tensor] = {}
     cache_w2: dict[int, torch.Tensor] = {}
@@ -281,17 +291,17 @@ def run_shortcut_moe(x_sc: torch.Tensor, x_ffn: torch.Tensor, g2w: G2wReader, p:
             if e not in cache_w1:
                 cache_w1[e] = g2w.get_expert_mxfp4_f32(f"{p}.moe", "w1", e)
                 cache_w2[e] = g2w.get_expert_mxfp4_f32(f"{p}.moe", "w2", e)
-            h1 = lat[t] @ cache_w1[e].t()
+            h1 = _gemm(lat[t], cache_w1[e].t())
             act = clamped_relu2(h1, clamp_scale)
-            ye = bf16_round(act @ cache_w2[e].t())
+            ye = bf16_round(_gemm(act, cache_w2[e].t()))
             acc = acc + top_rw[t, j] * ye
         comb[t] = bf16_round(acc)
     comb = rms_norm(comb, g2w.get_f32(f"{p}.moe.norm"), eps)
-    routed_out = bf16_round(comb @ g2w.get_f32(f"{p}.moe.up").t())
+    routed_out = bf16_round(_gemm(comb, g2w.get_f32(f"{p}.moe.up").t()))
 
-    sh_h1 = x_ffn @ g2w.get_f32(f"{p}.sh.w1").t()
+    sh_h1 = _gemm(x_ffn, g2w.get_f32(f"{p}.sh.w1").t())
     sh_act = clamped_relu2(sh_h1, clamp_scale)
-    shared_out = bf16_round(sh_act @ g2w.get_f32(f"{p}.sh.w2").t())
+    shared_out = bf16_round(_gemm(sh_act, g2w.get_f32(f"{p}.sh.w2").t()))
     return bf16_round(routed_out + shared_out)
 
 
@@ -304,7 +314,11 @@ def main() -> int:
     ap.add_argument("--ppl-ids-json", default="", help="PPL JSON mode: token-id JSON with 'ids' (skips .npz mode)")
     ap.add_argument("--out-ppl-json", default="", help="PPL JSON mode: output path for canonical PPL JSON")
     ap.add_argument("--max-tokens", type=int, default=0, help="PPL JSON mode: cap token count (0 = all)")
+    ap.add_argument("--gemm-f64", action="store_true", help="Accumulate reference GEMMs in float64 to measure FP32 rounding noise floor (Y6)")
     args = ap.parse_args()
+
+    global _GEMM_F64
+    _GEMM_F64 = bool(args.gemm_f64)
 
     t0 = time.time()
     torch.set_num_threads(max(1, torch.get_num_threads()))
@@ -373,10 +387,10 @@ def main() -> int:
             dv = int(cfg["gdp_v_dim"])
             hh = int(cfg["gdp_num_householder"])
             c_conv = nh * dk + nh * hh * dk + nh * hh * dv  # 16896
-            qkvg = x_attn @ g2w.get_f32(f"{p}.gdp.wqkvg").t()
+            qkvg = _gemm(x_attn, g2w.get_f32(f"{p}.gdp.wqkvg").t())
             qkv_raw = qkvg[:, :c_conv]
             gate = qkvg[:, c_conv:]
-            db = x_attn @ g2w.get_f32(f"{p}.gdp.wdb").t()
+            db = _gemm(x_attn, g2w.get_f32(f"{p}.gdp.wdb").t())
             conv_w = g2w.get_f32(f"{p}.gdp.conv")  # [4, 16896]
             qkv_c = torch.zeros_like(qkv_raw)
             for t in range(t_len):
@@ -413,7 +427,7 @@ def main() -> int:
             yg = bf16_round(y_all) * F.silu(gate.view(t_len, nh, dv))
             o_norm = g2w.get_f32(f"{p}.gdp.o_norm").view(1, nh, dv)
             og = rms_norm(yg, o_norm, eps).reshape(t_len, nh * dv)
-            attn_out = bf16_round(og @ g2w.get_f32(f"{p}.gdp.wo").t())
+            attn_out = bf16_round(_gemm(og, g2w.get_f32(f"{p}.gdp.wo").t()))
         else:
             attn_out, _ = run_mqa_dsa(x_attn, g2w, p, cfg)
 
@@ -422,9 +436,9 @@ def main() -> int:
         if fk != "none":
             x_ffn = wide_read_norm(streams, g2w.get_f32(f"{p}.ffn.read_logit"), g2w.get_f32(f"{p}.ffn_norm.weight"), eps)
             if fk == "dense":
-                h1 = x_ffn @ g2w.get_f32(f"{p}.ffn.w1").t()
+                h1 = _gemm(x_ffn, g2w.get_f32(f"{p}.ffn.w1").t())
                 a1 = clamped_relu2(h1, clamp_scale)
-                ffn_upd = bf16_round(a1 @ g2w.get_f32(f"{p}.ffn.w2").t())
+                ffn_upd = bf16_round(_gemm(a1, g2w.get_f32(f"{p}.ffn.w2").t()))
             else:
                 assert x_sc is not None
                 ffn_upd = run_shortcut_moe(x_sc, x_ffn, g2w, p, cfg)
@@ -446,7 +460,7 @@ def main() -> int:
         micro = 32
         for r0 in range(0, t_len - 1, micro):
             r1 = min(r0 + micro, t_len - 1)
-            logits_mb = (h_final[r0:r1] @ lm_head.t()).to(torch.float64)  # [rows, V]
+            logits_mb = _gemm(h_final[r0:r1], lm_head.t()).to(torch.float64)  # [rows, V]
             log_probs = F.log_softmax(logits_mb, dim=-1)
             targets = torch.tensor(ids[r0 + 1 : r1 + 1], dtype=torch.int64)
             rows = torch.arange(r1 - r0, dtype=torch.int64)
@@ -477,7 +491,7 @@ def main() -> int:
         return 0
 
     lm_head = g2w.get_f32("lm_head.weight")
-    logits = h_final[-1] @ lm_head.t()
+    logits = _gemm(h_final[-1], lm_head.t())
     probs = F.softmax(logits, dim=-1)
     topv, topi = torch.topk(logits, 16)
     top_ids = topi.tolist()
@@ -499,7 +513,7 @@ def main() -> int:
         e_m = rms_norm(embed_w[mtp_toks], g2w.get_f32("MTP.norm_e"), eps)
         h_m = rms_norm(h_final, g2w.get_f32("MTP.norm_h"), eps)
         eh = torch.cat([e_m, h_m], dim=-1)
-        x_m = bf16_round(eh @ g2w.get_f32("MTP.linear").t())
+        x_m = bf16_round(_gemm(eh, g2w.get_f32("MTP.linear").t()))
         xa_m = rms_norm(x_m, g2w.get_f32("MTP.L0.attn_norm.weight"), eps)
         xsc_m = rms_norm(x_m, g2w.get_f32("MTP.L0.sc_norm.weight"), eps)
         ao_m, _ = run_mqa_dsa(xa_m, g2w, "MTP.L0", cfg)
@@ -508,7 +522,7 @@ def main() -> int:
         fo_m = run_shortcut_moe(xsc_m, xf_m, g2w, "MTP.L0", cfg)
         x_out = bf16_round(x_mid + fo_m)
         mh_final = rms_norm(x_out, g2w.get_f32("MTP.norm"), eps)
-        mtp_logits = mh_final[-1] @ lm_head.t()
+        mtp_logits = _gemm(mh_final[-1], lm_head.t())
         mtp_logits_np = mtp_logits.numpy().astype(np.float32)
         mtv, mti = torch.topk(mtp_logits, 5)
         mtp_top_ids = mti.tolist()

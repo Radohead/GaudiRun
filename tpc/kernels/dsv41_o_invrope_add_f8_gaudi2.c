@@ -11,18 +11,20 @@
 //   pos_buf i32  [W or 1]                (per-token pos for current wave)
 //   act_f8  u8   [4096, hm * T_tot, 8]   (natural FP8_143 grouped by 8 heads for wo_a MME)
 //   x_scale f32  [64, T_tot, 8]          (scalar F32 scale at lane 0 of (t_off + t, grp))
+//   7: o_scale f32  [4, 16, W] or [1, 1, 1] (optional per-head scale for V1-1 FP8 PV; dim0 == 1 => scale 1.0)
 // Index space: [8 * W]. Params: T_tot, t_off (wave token offset), hilo_mode (0=dyn, 1=Hi+Lo).
 #include "g2m_math_gaudi2.h"
 
 __local__ bfloat128 og_buf[32];
 
 void main(tensor o_cmp, tensor o_win, tensor cos_tab, tensor sin_tab, tensor pos_buf,
-          tensor act_f8, tensor x_scale, int T_tot, int t_off, int hilo_mode)
+          tensor act_f8, tensor x_scale, tensor o_scale, int T_tot, int t_off, int hilo_mode)
 {
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
     const int G = get_dim_size(act_f8, 2);
     const int multi_pos = (get_dim_size(pos_buf, 0) > 1);
+    const int use_osc = (get_dim_size(o_scale, 0) >= 4);
     int5 p0c = {0, 0, 0, 0, 0};
     const int base_pos = multi_pos ? 0 : s_i32_ld_g((__global__ int*)gen_addr(p0c, pos_buf));
 
@@ -51,6 +53,11 @@ void main(tensor o_cmp, tensor o_win, tensor cos_tab, tensor sin_tab, tensor pos
         for (int h_in = 0; h_in < 8; ++h_in) {
             const int h = (grp << 3) + h_in;
             const int b = h_in << 2;
+            float rh = 1.0f;
+            if (use_osc) {
+                int5 osc = {h & 3, h >> 2, t, 0, 0};
+                rh = s_f32_ld_g((__global__ float*)gen_addr(osc, o_scale));
+            }
             int5 ic0 = {0, h, t, 0, 0}, ic1 = {128, h, t, 0, 0}, ic2 = {256, h, t, 0, 0}, ic3 = {384, h, t, 0, 0};
             {
                 const bfloat128 bc0 = v_bf16_ld_tnsr_b(ic0, o_cmp, SW_L0CS);
@@ -61,8 +68,8 @@ void main(tensor o_cmp, tensor o_win, tensor cos_tab, tensor sin_tab, tensor pos
                 const float64_pair_t w0 = v_convert_bf16_to_f32_all_b(bw0);
                 const float64_pair_t c1 = v_convert_bf16_to_f32_all_b(bc1);
                 const float64_pair_t w1 = v_convert_bf16_to_f32_all_b(bw1);
-                const float64_pair_t s0 = {c0.v1 + w0.v1, c0.v2 + w0.v2};
-                const float64_pair_t s1 = {c1.v1 + w1.v1, c1.v2 + w1.v2};
+                const float64_pair_t s0 = {(c0.v1 + w0.v1) * rh, (c0.v2 + w0.v2) * rh};
+                const float64_pair_t s1 = {(c1.v1 + w1.v1) * rh, (c1.v2 + w1.v2) * rh};
                 og_buf[b + 0] = v_convert_f32_to_bf16_all_b(s0);
                 og_buf[b + 1] = v_convert_f32_to_bf16_all_b(s1);
                 vmax0 = v_f32_max_b(vmax0, v_f32_max_b(v_f32_abs_b(s0.v1), v_f32_abs_b(s1.v1)));
@@ -77,8 +84,8 @@ void main(tensor o_cmp, tensor o_win, tensor cos_tab, tensor sin_tab, tensor pos
                 const float64_pair_t w2 = v_convert_bf16_to_f32_all_b(bw2);
                 const float64_pair_t c3 = v_convert_bf16_to_f32_all_b(bc3);
                 const float64_pair_t w3 = v_convert_bf16_to_f32_all_b(bw3);
-                const float64_pair_t s2 = {c2.v1 + w2.v1, c2.v2 + w2.v2};
-                const float64_pair_t s3 = {c3.v1 + w3.v1, c3.v2 + w3.v2};
+                const float64_pair_t s2 = {(c2.v1 + w2.v1) * rh, (c2.v2 + w2.v2) * rh};
+                const float64_pair_t s3 = {(c3.v1 + w3.v1) * rh, (c3.v2 + w3.v2) * rh};
                 float64_pair_t rot;
                 rot.v1 = v_f32_mac_b(s3.v2, s, s3.v1 * c);
                 rot.v2 = v_f32_mac_b(-s3.v1, s, s3.v2 * c);

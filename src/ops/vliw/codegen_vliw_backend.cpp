@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -1173,18 +1174,61 @@ class CodegenVliwCompiler {
   std::vector<uint32_t> scalar_slot_;
 };
 
+Error validate_codegen_spec(const CodegenKernelSpec& spec) noexcept {
+  if (spec.ir.outputs.empty()) {
+    return make_error(ErrCode::InvalidArg, "compile_codegen_vliw: spec has no outputs");
+  }
+  if (spec.num_inputs + spec.num_outputs > 16u) {
+    return make_error(ErrCode::InvalidArg, "compile_codegen_vliw: exceeds 16 Gaudi2 tensors");
+  }
+  if (spec.num_srfs > kMaxDirectVliwSrfs) {
+    return make_error(ErrCode::InvalidArg,
+                      "compile_codegen_vliw: direct VLIW backend supports at most 20 SRF args");
+  }
+  if (spec.ir.outputs.size() != spec.num_outputs) {
+    return make_error(ErrCode::InvalidArg, "compile_codegen_vliw: spec.ir is empty or out of sync");
+  }
+  return Error{};
+}
+
 }  // namespace
 
-std::vector<uint8_t> compile_codegen_vliw(const CodegenKernelSpec& spec) {
-  try {
-    CodegenVliwCompiler compiler(spec, /*use_sw_loops=*/false);
-    return compiler.compile();
-  } catch (const vliw::LoopOffsetOverflowError&) {
-    // Mega-DAG whose hardware loop body still exceeds Gaudi2's 64 KiB offset:
-    // re-emit transparently using 32-bit PC-relative software loops (up to 2 GiB).
-    CodegenVliwCompiler compiler(spec, /*use_sw_loops=*/true);
-    return compiler.compile();
+Expected<std::vector<uint8_t>, Error> try_compile_codegen_vliw(const CodegenKernelSpec& spec) {
+  if (const Error err = validate_codegen_spec(spec); err.code != ErrCode::Ok) {
+    return Unexpected(err);
   }
+  try {
+    try {
+      CodegenVliwCompiler compiler(spec, /*use_sw_loops=*/false);
+      return compiler.compile();
+    } catch (const vliw::LoopOffsetOverflowError&) {
+      // Mega-DAG whose hardware loop body still exceeds Gaudi2's 64 KiB offset:
+      // re-emit transparently using 32-bit PC-relative software loops (up to 2 GiB).
+      CodegenVliwCompiler compiler(spec, /*use_sw_loops=*/true);
+      return compiler.compile();
+    }
+  } catch (const std::bad_alloc&) {
+    return Unexpected(make_error(ErrCode::OutOfMemory, "compile_codegen_vliw: out of memory"));
+  } catch (const std::invalid_argument&) {
+    return Unexpected(make_error(ErrCode::InvalidArg, "compile_codegen_vliw: invalid spec"));
+  } catch (const std::logic_error&) {
+    return Unexpected(make_error(ErrCode::OpsCompile, "compile_codegen_vliw: emitter logic error"));
+  } catch (const std::exception&) {
+    return Unexpected(make_error(ErrCode::OpsCompile, "compile_codegen_vliw: compiler failure"));
+  }
+}
+
+std::vector<uint8_t> compile_codegen_vliw(const CodegenKernelSpec& spec) {
+  auto res = try_compile_codegen_vliw(spec);
+  if (!res) {
+    const Error e = res.error();
+    const char* msg = e.ctx ? e.ctx : "compile_codegen_vliw failed";
+    if (e.code == ErrCode::OutOfMemory) throw std::bad_alloc();
+    if (e.code == ErrCode::InvalidArg) throw std::invalid_argument(msg);
+    if (e.code == ErrCode::OpsCompile) throw std::logic_error(msg);
+    throw std::runtime_error(msg);
+  }
+  return std::move(*res);
 }
 
 }  // namespace g2m::ops

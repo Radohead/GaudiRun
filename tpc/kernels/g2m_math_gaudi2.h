@@ -291,15 +291,86 @@ static inline int64 g2m_sum128_i16(short128 value) {
     return g2m_sum64_i32(wide.v1 + wide.v2);
 }
 
-// Exact table-free OCP E8M0 uchar256 -> two float64_pair_t (even bytes -> SC1, odd bytes -> SC2).
-// Lane ordering matches v_convert_f8_to_bf16_all_b -> v_bf16_mac_acc32_b (zero shuffles!).
-#define G2M_E8M0_TO_F32_PAIR(BS_U8, SC1, SC2) do { \
-        const ushort128_pair_t su_ = v_convert_u8_to_u16_all_b((BS_U8)); \
-        const ushort128 s1u_ = su_.v1 << 7; \
-        const ushort128 s2u_ = su_.v2 << 7; \
-        (SC1) = v_convert_bf16_to_f32_all_b(*((bfloat128*)&s1u_)); \
-        (SC2) = v_convert_bf16_to_f32_all_b(*((bfloat128*)&s2u_)); \
+// DAZ-immune E8M0 uchar256 -> split normal factors P1 = 2^(a-63), P2 = 2^(b-64) where a = u>>1, b = u-a.
+// For all valid OCP E8M0 codes u in [0..254], both P1 (BF16 exp a+64 in [64..191]) and P2 (b+63 in [63..190])
+// are strictly IEEE-754 NORMAL. Apply P1 then P2 sequentially onto the block accumulator so u==0 (2^-127)
+// is never pre-flushed to 0.0 by Gaudi2 TPC VPU DAZ/FTZ (and never mis-decoded as 0<<7 == 0.0!).
+#define G2M_E8M0_TO_F32_PAIR_SPLIT(BS_U8, P1_A, P1_B, P2_A, P2_B) do { \
+        const uchar256 a8_ = (BS_U8) >> 1; \
+        const uchar256 b8_ = (BS_U8) - a8_; \
+        const ushort128_pair_t au_ = v_convert_u8_to_u16_all_b(a8_); \
+        const ushort128_pair_t bu_ = v_convert_u8_to_u16_all_b(b8_); \
+        const ushort128 p1au_ = (au_.v1 + (ushort128)64) << 7; \
+        const ushort128 p1bu_ = (au_.v2 + (ushort128)64) << 7; \
+        const ushort128 p2au_ = (bu_.v1 + (ushort128)63) << 7; \
+        const ushort128 p2bu_ = (bu_.v2 + (ushort128)63) << 7; \
+        (P1_A) = v_convert_bf16_to_f32_all_b(*((bfloat128*)&p1au_)); \
+        (P1_B) = v_convert_bf16_to_f32_all_b(*((bfloat128*)&p1bu_)); \
+        (P2_A) = v_convert_bf16_to_f32_all_b(*((bfloat128*)&p2au_)); \
+        (P2_B) = v_convert_bf16_to_f32_all_b(*((bfloat128*)&p2bu_)); \
     } while (0)
+
+#define G2M_E8M0_TO_F32_HALF_A_SPLIT(BS_U8, P1_A, P2_A) do { \
+        const uchar256 a8_ = (BS_U8) >> 1; \
+        const uchar256 b8_ = (BS_U8) - a8_; \
+        const ushort128 p1au_ = (v_convert_u8_to_u16_all_b(a8_).v1 + (ushort128)64) << 7; \
+        const ushort128 p2au_ = (v_convert_u8_to_u16_all_b(b8_).v1 + (ushort128)63) << 7; \
+        (P1_A) = v_convert_bf16_to_f32_all_b(*((bfloat128*)&p1au_)); \
+        (P2_A) = v_convert_bf16_to_f32_all_b(*((bfloat128*)&p2au_)); \
+    } while (0)
+
+#define G2M_E8M0_TO_F32_HALF_B_SPLIT(BS_U8, P1_B, P2_B) do { \
+        const uchar256 a8_ = (BS_U8) >> 1; \
+        const uchar256 b8_ = (BS_U8) - a8_; \
+        const ushort128 p1bu_ = (v_convert_u8_to_u16_all_b(a8_).v2 + (ushort128)64) << 7; \
+        const ushort128 p2bu_ = (v_convert_u8_to_u16_all_b(b8_).v2 + (ushort128)63) << 7; \
+        (P1_B) = v_convert_bf16_to_f32_all_b(*((bfloat128*)&p1bu_)); \
+        (P2_B) = v_convert_bf16_to_f32_all_b(*((bfloat128*)&p2bu_)); \
+    } while (0)
+
+// Single-factor split extractors so P1 and P2 never coexist in VRF (zero-spill BF16/MXFP8 GEMMs).
+#define G2M_E8M0_P1_A(BS_U8, P1_A) do { \
+        const uchar256 a8_ = (BS_U8) >> 1; \
+        const ushort128 p1au_ = (v_convert_u8_to_u16_all_b(a8_).v1 + (ushort128)64) << 7; \
+        (P1_A) = v_convert_bf16_to_f32_all_b(*((bfloat128*)&p1au_)); \
+    } while (0)
+
+#define G2M_E8M0_P2_A(BS_U8, P2_A) do { \
+        const uchar256 b8_ = (BS_U8) - ((BS_U8) >> 1); \
+        const ushort128 p2au_ = (v_convert_u8_to_u16_all_b(b8_).v1 + (ushort128)63) << 7; \
+        (P2_A) = v_convert_bf16_to_f32_all_b(*((bfloat128*)&p2au_)); \
+    } while (0)
+
+#define G2M_E8M0_P1_B(BS_U8, P1_B) do { \
+        const uchar256 a8_ = (BS_U8) >> 1; \
+        const ushort128 p1bu_ = (v_convert_u8_to_u16_all_b(a8_).v2 + (ushort128)64) << 7; \
+        (P1_B) = v_convert_bf16_to_f32_all_b(*((bfloat128*)&p1bu_)); \
+    } while (0)
+
+#define G2M_E8M0_P2_B(BS_U8, P2_B) do { \
+        const uchar256 b8_ = (BS_U8) - ((BS_U8) >> 1); \
+        const ushort128 p2bu_ = (v_convert_u8_to_u16_all_b(b8_).v2 + (ushort128)63) << 7; \
+        (P2_B) = v_convert_bf16_to_f32_all_b(*((bfloat128*)&p2bu_)); \
+    } while (0)
+
+#define G2M_MAC_E8M0_SPLIT(ACC, BLK, P1, P2) do { \
+        float128 b_sc_; \
+        b_sc_.v1 = (BLK).v1 * (P1).v1; \
+        b_sc_.v2 = (BLK).v2 * (P1).v2; \
+        (ACC) = v_f32_mac_x2_b(b_sc_, (P2).v1, (P2).v2, (ACC), 0); \
+    } while (0)
+
+// NaN/Inf-safe absolute value (prevents Gaudi2 v_f32_max_b(NaN, y) from silently dropping NaN!).
+// Matches host finite_max_guard: NaN -> 0.0f, +-Inf -> 1.0e30f, finite -> |x|.
+static inline float64 g2m_finite_abs_f32(float64 x) {
+    const uint64 ab = as_uint64(x) & 0x7fffffffu;
+    const uint64 inf_rep = v_u32_sel_eq_u32_b(ab, 0x7f800000u, as_uint64((float64)1.0e30f), ab);
+    return as_float64(v_u32_sel_grt_u32_b(ab, 0x7f800000u, 0u, inf_rep));
+}
+
+static inline float64 g2m_finite_max_f32(float64 acc, float64 x) {
+    return v_f32_max_b(acc, g2m_finite_abs_f32(x));
+}
 
 // Exact table-free OCP E4M3FN uchar256 -> two bfloat128 (even bytes -> V1, odd bytes -> V2).
 // Handles exp==15 finite values (256..448) without turning them into Inf/NaN under Gaudi2 fp8_143!
@@ -512,6 +583,37 @@ static inline uchar256 g2m_bf16_pair_to_f8_143_fast_sub(bfloat128 lo, bfloat128 
     return p0;
 }
 
+typedef struct {
+    float64 scale;
+    float64 inv;
+} g2m_f32_scale_t;
+
+// Exact F32 dynamic scale (239/amax) with full FP32 reciprocal (eliminates BF16 inv truncation & double rounding).
+// Sanitizes NaN/Inf via g2m_finite_abs_f32 and clamps safe_a to [1e-30, 1e30] so both inv and scale stay finite normal.
+static inline g2m_f32_scale_t g2m_exact_scale_f32_from_amax(float64 amax) {
+    const float64 clean_a = g2m_finite_abs_f32(amax);
+    const float64 safe_a = v_f32_min_b(v_f32_max_b(clean_a, 1.0e-30f), 1.0e30f);
+    const float64 inv_f = 239.0f * g2m_recip(safe_a);
+    const float64 sc_raw = g2m_recip(v_f32_max_b(inv_f, 1.0e-30f));
+    g2m_f32_scale_t res;
+    res.scale = v_f32_sel_leq_f32_b(clean_a, 1.0e-30f, 1.0f, sc_raw);
+    res.inv   = v_f32_sel_leq_f32_b(clean_a, 1.0e-30f, 0.0f, inv_f);
+    return res;
+}
+
+// Sanitize all 16 IEEE FP8_143 E=15 poison codewords ([0x78..0x7F, 0xF8..0xFF]) to 0x00 before MME consumption.
+static inline uchar256 g2m_f8_143_sanitize_e15(uchar256 raw) {
+    return v_u8_sel_eq_u8_b(raw & (uchar256)0x78, (uchar256)0x78, (uchar256)0, raw);
+}
+
+// Single-rounding F32 -> FP8_143 clamp + sanitize helper (eliminates BF16 intermediate double rounding).
+static inline float64 g2m_f32_clamp_f8_143_safe(float64 x) {
+    const float64 lo_c = -240.0f, hi_c = 240.0f;
+    const uint64 is_nan = v_u32_sel_grt_u32_b(as_uint64(x) & 0x7fffffffu, 0x7f800000u, 1u, 0u);
+    const float64 cl = v_f32_min_b(v_f32_max_b(x, lo_c), hi_c);
+    return v_f32_sel_neq_u32_b(is_nan, 0u, 0.0f, cl);
+}
+
 // Pack 128 F32 elements (even64, odd64 matching v_convert_bf16_to_f32_all_b) -> natural FP8_143[0..127] with subnormals.
 static inline uchar256 g2m_f32_pair_to_f8_143_lo128_sub(float64 ev, float64 od) {
     minifloat256 sp = v_convert_f32_to_f8_b(ev, 0, SW_RHNE | SW_CLIP_FP, (minifloat256)0);
@@ -522,10 +624,24 @@ static inline uchar256 g2m_f32_pair_to_f8_143_lo128_sub(float64 ev, float64 od) 
     return v_u8_mov_dual_group_pack_b(pk, SW_PACK21, (uchar256)0);
 }
 
+static inline uchar256 g2m_f32_pair_to_f8_143_lo128_sub_safe(float64 ev, float64 od) {
+    return g2m_f8_143_sanitize_e15(
+        g2m_f32_pair_to_f8_143_lo128_sub(g2m_f32_clamp_f8_143_safe(ev),
+                                         g2m_f32_clamp_f8_143_safe(od)));
+}
+
 // Pack 256 F32 elements (a=[0..127], b=[128..255] in even64/odd64) -> natural FP8_143[0..255] with subnormals.
 static inline uchar256 g2m_f32_quad_to_f8_143_sub(float64 a_ev, float64 a_od, float64 b_ev, float64 b_od) {
     uchar256 p0 = g2m_f32_pair_to_f8_143_lo128_sub(a_ev, a_od);
     const uchar256 p1 = g2m_f32_pair_to_f8_143_lo128_sub(b_ev, b_od);
+    p0 = v_u8_mov_dual_group_b(p1, 0xffffffff, 0, 2, MkWr(1, 1), p0);
+    p0 = v_u8_mov_dual_group_b(p1, 0xffffffff, 1, 3, MkWr(1, 1), p0);
+    return p0;
+}
+
+static inline uchar256 g2m_f32_quad_to_f8_143_sub_safe(float64 a_ev, float64 a_od, float64 b_ev, float64 b_od) {
+    uchar256 p0 = g2m_f32_pair_to_f8_143_lo128_sub_safe(a_ev, a_od);
+    const uchar256 p1 = g2m_f32_pair_to_f8_143_lo128_sub_safe(b_ev, b_od);
     p0 = v_u8_mov_dual_group_b(p1, 0xffffffff, 0, 2, MkWr(1, 1), p0);
     p0 = v_u8_mov_dual_group_b(p1, 0xffffffff, 1, 3, MkWr(1, 1), p0);
     return p0;
@@ -712,8 +828,9 @@ static inline int g2m_gen_tree_anc_pack(tensor pos_buf, int node_idx) {
 
 // Return physical node id (0..15) of the d-th ancestor (d = 0..15) from 16-bit anc_mask (0 VLM spills!).
 static inline int g2m_gen_tree_nth_anc(int vis_mask, int d) {
+    if (d < 0 || d >= 16) return 0;
     unsigned int m = (unsigned int)(vis_mask & 0xffff);
-    for (int i = 0; i < d; ++i) {
+    for (int i = 0; i < d && m != 0u; ++i) {
         m &= (m - 1u);
     }
     return (m != 0u) ? s_u32_find_first(m, SW_FIND_ONE | SW_LSB) : 0;
@@ -785,4 +902,69 @@ static inline int g2m_mtree_anc_pack(tensor pos_buf, int b, int kk) {
         cur = par;
     }
     return pk;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wave 2A (R1-4): Pure-VPU 6-stage Walsh-Hadamard Transform WHT-64 (0 LUT, 0 st_g, 0 VLM spills)
+//   - g2m_wht64_raw_f32(x): unnormalized H_64 * x, where H_64 = H_2^(x6), H_64^T * H_64 = 64 * I_64.
+//   - g2m_wht64_f32(x):     orthonormal Q_64 * x = (H_64 * x) * 0.125f (exact 2^-3 scaling, 0 ULP).
+//     Q_64^T = Q_64, Q_64^2 = I_64, ||Q_64 x||_2 == ||x||_2, dot(Q_64 x, Q_64 w) == dot(x, w).
+//   - Exact divisibility: EP8 F = 2304 = 36 * 64; TP4 F_loc = 576 = 9 * 64.
+//   - Unified opt-in flag bits (default 0 => 100% bit-identical to pre-Wave-2A kernels):
+//       G2M_SWIGLU_WHT64_BIT = 13 (par_shift & 0x2000) for moe_mme_swiglu_f8 & moe_swiglu_flat_f8
+//       G2M_DEQ_WHT64_ROT_BIT = 16 (k_splits & 0x10000) for mxfp4_deq_f8_143
+//       G2M_DEQ_WHT64_CS_BIT  = 17 (k_splits & 0x20000) optional BF16 c_scale write to tensor 3 (slot_idx < 0)
+// ---------------------------------------------------------------------------------------------
+#define G2M_SWIGLU_WHT64_BIT  13
+#define G2M_DEQ_WHT64_ROT_BIT 16
+#define G2M_DEQ_WHT64_CS_BIT  17
+
+static inline float64 g2m_wht64_raw_f32(float64 x) {
+    const uchar256 l1b = read_lane_id_1b_b();
+    const uchar256 base_sh = ((l1b >> (unsigned char)2) & (unsigned char)7) |
+                             (l1b & (unsigned char)0x20) | (unsigned char)0x80;
+    const uint64 b32 = *((const uint64*)&base_sh);
+    // Stage 1 (stride 1): intra-group shuffle + IEEE sign-bit flip
+    {
+        const float64 p = v_f32_shuffle_b(x, base_sh ^ (unsigned char)1, 0, x);
+        x = p + as_float64(as_uint64(x) ^ (b32 << 31));
+    }
+    // Stage 2 (stride 2): intra-group shuffle + IEEE sign-bit flip
+    {
+        const float64 p = v_f32_shuffle_b(x, base_sh ^ (unsigned char)2, 0, x);
+        x = p + as_float64(as_uint64(x) ^ ((b32 & 2u) << 30));
+    }
+    // Stage 3 (stride 4): intra-group shuffle + IEEE sign-bit flip
+    {
+        const float64 p = v_f32_shuffle_b(x, base_sh ^ (unsigned char)4, 0, x);
+        x = p + as_float64(as_uint64(x) ^ ((b32 & 4u) << 29));
+    }
+    // Stage 4 (stride 8): cross-group swap within each 16-lane dual-group
+    {
+        const float64 p = v_f32_mov_group_b(x, 0xffffffff, 63, x);
+        x = v_f32_mov_dual_group_all_b(p - x, 0xffffffff, 0, 1, 2, 3, MkWrA(2, 2, 2, 2), p + x);
+    }
+    // Stage 5 (stride 16): cross-dual-group (DG0<->DG1, DG2<->DG3)
+    {
+        const float64 p = v_f32_mov_dual_group_all_b(x, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), x);
+        x = v_f32_mov_dual_group_all_b(p - x, 0xffffffff, 0, 1, 2, 3, MkWrA(0, 3, 0, 3), p + x);
+    }
+    // Stage 6 (stride 32): cross-dual-group (DG0<->DG2, DG1<->DG3)
+    {
+        const float64 p = v_f32_mov_dual_group_all_b(x, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), x);
+        x = v_f32_mov_dual_group_all_b(p - x, 0xffffffff, 0, 1, 2, 3, MkWrA(0, 0, 3, 3), p + x);
+    }
+    return x;
+}
+
+static inline float64 g2m_wht64_f32(float64 x) {
+    return g2m_wht64_raw_f32(x) * 0.125f;
+}
+
+// Single-rounding F32[0..63] -> sanitized FP8_143 bytes in low 8 bits of each uint32 lane (0 E=15 poison).
+static inline uint64 g2m_f32_to_f8_143_u32_safe(float64 x) {
+    const float64 xc = g2m_f32_clamp_f8_143_safe(x);
+    const minifloat256 sp = v_convert_f32_to_f8_b(xc, 0, SW_RHNE | SW_CLIP_FP, (minifloat256)0);
+    const uint64 u = *((const uint64*)&sp);
+    return v_u32_sel_eq_u32_b(u & 0x78u, 0x78u, 0u, u);
 }

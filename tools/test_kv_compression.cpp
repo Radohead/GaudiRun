@@ -6,7 +6,7 @@
 //   4. Dsv41KvCache::estimate_kv_arena_bytes HBM savings & hbmL >= 6/40 verification for 128K+16.
 //
 // Compile & run on Windows MSVC:
-//   cl /nologo /std:c++20 /O2 /EHsc /Iinclude tools/test_a2_kv_compression.cpp /Fe:build/test_a2.exe
+//   cl /nologo /std:c++20 /O2 /EHsc /Iinclude tools/test_kv_compression.cpp /Fe:build/test_kv_compression.exe
 //   build\test_a2.exe
 #include "g2m/compact_kv_codec.hpp"
 
@@ -117,7 +117,7 @@ void test_swa_528b_and_prefix_134_ring() {
         if ((c & 0x7f) == 127) {
             assert((bf & 0x7fffu) > 0x7f80u);
         } else {
-            const float diff = std::fabs(bf16_to_f32(bf) - e4m3fn_decode_u8(uint8_t(c)));
+            [[maybe_unused]] const float diff = std::fabs(bf16_to_f32(bf) - e4m3fn_decode_u8(uint8_t(c)));
             assert(diff == 0.0f);
         }
     }
@@ -197,7 +197,7 @@ void test_4card_128k16_hbm_budget() {
     const uint64_t kv_a2_idx    = estimate_kv_arena_bytes(131072, 17, true, 16384, true, true, false);
     const uint64_t kv_a2_all    = estimate_kv_arena_bytes(131072, 17, true, 16384, true, true, true);
     const uint64_t kv_32k_nomir = estimate_kv_arena_bytes(32768, 17, true, 0, true, false, false);
-    const uint64_t kv_32k_bf16  = estimate_kv_arena_bytes(32768, 17, true, 0, false, false, false);
+    [[maybe_unused]] const uint64_t kv_32k_bf16  = estimate_kv_arena_bytes(32768, 17, true, 0, false, false, false);
 
     assert(kv_bf16_off < kv_bf16_full);
     assert(kv_a2_idx < kv_bf16_off);
@@ -207,8 +207,14 @@ void test_4card_128k16_hbm_budget() {
     // Verify win_kv savings: 40 layers * 17 slots * 256 rows * (1024 - 528) B = 86,343,680 B (~82.34 MiB)
     const uint64_t win_save = kv_a2_idx - kv_a2_all;
     assert(win_save >= 86300000ull && win_save <= 86400000ull);
-    // Verify A2 total KV arena <= 900 MiB (leaving ample headroom for hbmL >= 6/40, up to 10/40+ on 96GB HBM)
-    assert(kv_a2_all < (900ull << 20));
+    // Verify A2 total KV arena: legacy non-paged estimate includes the Phase 4A W2 transitional
+    // PrefillStage (94.50 MiB -> 964.62 MiB total, 870.12 MiB excluding PrefillStage).
+    int stg_max = 0, stg_r2 = 0, stg_r1 = 0, solo_rows = 0;
+    calc_stage_solo_caps(131072, /*offload=*/true, stg_max, stg_r2, stg_r1, solo_rows);
+    [[maybe_unused]] const uint64_t stage_bytes = uint64_t(3 * stg_r2 + stg_r1) * 288ull;
+    assert(kv_a2_all > stage_bytes);
+    assert((kv_a2_all - stage_bytes) < (900ull << 20));
+    assert(kv_a2_all < (1024ull << 20));
 
     std::printf("[PASS] 128K+16 KV Arena: full=%.1f MiB | offload+BF16idx=%.1f MiB | A2_idx=%.1f MiB | A2_idx+win=%.1f MiB (win_save=%.2f MiB) | 32K_nomir=%.1f MiB\n",
                 kv_bf16_full / double(1 << 20), kv_bf16_off / double(1 << 20),

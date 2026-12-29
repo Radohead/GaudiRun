@@ -124,6 +124,60 @@ int Dsv41ModelBackend::spec_depth() const noexcept {
     return engine_.dspark_enabled() ? 5 : 0;
 }
 
+bool Dsv41ModelBackend::supports_hybrid_step() const noexcept {
+    return engine_.supports_hybrid_step();
+}
+
+void Dsv41ModelBackend::hybrid_step(const HybridBatchDesc& desc, HybridBatchResult& out) {
+    out = HybridBatchResult{};
+    if (!engine_.supports_hybrid_step()) {
+        out.err = "Dsv41ModelBackend: hybrid_step unsupported on current topology/config";
+        return;
+    }
+    if (desc.t_budget != 128 && desc.t_budget != 256) {
+        out.err = "Dsv41ModelBackend: hybrid_step requires t_budget in {128, 256}";
+        return;
+    }
+    if (desc.dec_slots.empty() || desc.dec_positions.size() != desc.dec_slots.size()) {
+        out.err = "Dsv41ModelBackend: invalid decode slots/positions in HybridBatchDesc";
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int B = int(desc.dec_slots.size());
+    const int k_ver = (B > 0 && desc.n_dec_tokens >= B) ? (desc.n_dec_tokens / B) : 1;
+    Dsv41Engine::Dsv41HybridStepRequest req{};
+    req.t_budget = desc.t_budget;
+    req.dec_toks = desc.dec_tokens.data();
+    req.dec_start_pos = desc.dec_positions.data();
+    req.B_local = B;
+    req.dec_slot_base = desc.dec_slots[0];
+    req.k_ver_override = k_ver;
+    if (!desc.pf_slots.empty() && !desc.pf_token_ptrs.empty() && !desc.pf_token_lens.empty() &&
+        !desc.pf_start_offsets.empty()) {
+        req.pf_slot = desc.pf_slots[0];
+        req.pf_tokens = desc.pf_token_ptrs[0];
+        req.pf_start_off = desc.pf_start_offsets[0];
+        req.pf_n_tokens = desc.n_pf_tokens;
+        req.pf_total_len = int(desc.pf_token_lens[0]);
+        req.pf_reset_slot = desc.pf_reset_slot;
+        req.any_rank_yoco_tail = desc.pf_is_final || ((desc.opt_mask & (1ull << 36)) != 0ull);
+    }
+    const auto vr = engine_.dspark_hybrid_verify_prefill_step(req);
+    out.dec_next_tokens = vr.target_tokens;
+    out.n_dec_out = int(out.dec_next_tokens.size());
+    if (req.pf_slot >= 0 && req.pf_n_tokens > 0 && req.any_rank_yoco_tail) {
+        if (desc.pf_is_final) {
+            const auto pf_res = engine_.dspark_hybrid_finalize_pf_head(req.pf_slot, req.t_budget, /*copy_logits=*/false);
+            out.pf_next_tokens.push_back(pf_res.next_token);
+            out.n_pf_out = 1;
+        }
+        engine_.dspark_hybrid_seed_prefill_context(req.pf_slot, req.t_budget, req.pf_n_tokens, req.pf_start_off,
+                                                   /*release_stage=*/desc.pf_is_final);
+    }
+    out.step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    out.ok = true;
+}
+
 void Dsv41ModelBackend::prefix_capture_restore(const PrefixTransferRequest& req, PrefixTransferResult& out) {
     (void)req;
     out = PrefixTransferResult{};

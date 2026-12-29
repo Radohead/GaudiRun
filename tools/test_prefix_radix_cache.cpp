@@ -92,7 +92,7 @@ void test_swa_codec_bit_exact() {
 
 void test_layout_accounting() {
     const auto lay_hbm = PrefixKvLayout::make(true, true, true, true, false);
-    const auto lay_off = PrefixKvLayout::make(true, true, true, true, true);
+    [[maybe_unused]] const auto lay_off = PrefixKvLayout::make(true, true, true, true, true);
     assert(lay_hbm.block_bytes == 256ull * 890ull);
     assert(lay_hbm.block_bytes == 227840ull);
     assert(lay_off.block_bytes == 227840ull);
@@ -102,7 +102,7 @@ void test_layout_accounting() {
     assert(c21 == 21ull * 134ull * 528ull + 6ull * 4096ull);
     const uint64_t c40_aligned = lay_hbm.ckpt_bytes(8192, true);
     assert(c40_aligned == 40ull * 134ull * 528ull + 3ull * 256ull * 512ull * 2ull + 6ull * 4096ull);
-    const uint64_t c40_unaligned = lay_hbm.ckpt_bytes(10000, true);
+    [[maybe_unused]] const uint64_t c40_unaligned = lay_hbm.ckpt_bytes(10000, true);
     assert(c40_unaligned == c40_aligned + 16ull * 890ull);
     std::printf("[PASS] test_layout_accounting (block=%llu B = 890 B/tok, ckpt21=%llu B, ckpt40=%llu B)\n",
                 (unsigned long long)lay_hbm.block_bytes,
@@ -120,7 +120,7 @@ void fill_pattern(uint8_t* dst, size_t n, uint64_t seed) {
     }
 }
 
-bool verify_pattern(const uint8_t* src, size_t n, uint64_t seed) {
+[[maybe_unused]] bool verify_pattern(const uint8_t* src, size_t n, uint64_t seed) {
     uint64_t x = seed ^ 0x9e3779b97f4a7c15ull;
     for (size_t i = 0; i < n; ++i) {
         x ^= x >> 12;
@@ -139,7 +139,8 @@ std::vector<int32_t> make_prompt(int len, int32_t tag, const std::vector<int32_t
         std::memcpy(out.data(), prefix->data(), size_t(start) * sizeof(int32_t));
     }
     for (int i = start; i < len; ++i) {
-        out[size_t(i)] = (tag * 1000003 + i * 97 + 13) & 0x1ffff;
+        out[size_t(i)] = static_cast<int32_t>(
+            (static_cast<uint32_t>(tag) * 1000003u + static_cast<uint32_t>(i) * 97u + 13u) & 0x1ffffu);
     }
     return out;
 }
@@ -155,11 +156,16 @@ void test_shm_pool_lazy_and_sharing() {
     owner.create_owner(cfg);
     worker.attach_worker(cfg);
 
-    // Lazy sparse allocation: physical blocks in /dev/shm MUST be 0 on startup!
+    // Only compact metadata header/directory tables are pre-backed on startup (no SIGBUS overcommit);
+    // block/checkpoint data regions stay sparse until per-slot allocation.
     const std::string shm_path = "/dev/shm" + shm_name;
     struct stat st{};
     assert(::stat(shm_path.c_str(), &st) == 0);
-    assert(st.st_blocks == 0);
+    const blkcnt_t startup_blocks = st.st_blocks;
+    const uint64_t meta_bytes = std::min<uint64_t>(cfg.block_data_off, cfg.total_bytes);
+    [[maybe_unused]] const uint64_t meta_ceil = ((meta_bytes + 4095ull) & ~4095ull) + 4096ull;
+    assert(uint64_t(startup_blocks) * 512ull <= meta_ceil);
+    assert(uint64_t(startup_blocks) * 512ull < cfg.total_bytes / 4ull);
 
     // Owner writes block 5 and ckpt 2 -> worker sees identical bytes zero-copy!
     fill_pattern(owner.block_ptr(5), size_t(lay.block_bytes), 1005);
@@ -168,8 +174,8 @@ void test_shm_pool_lazy_and_sharing() {
     assert(verify_pattern(worker.ckpt_ptr_const(2), size_t(lay.ckpt_bytes(8192, false)), 2002));
 
     assert(::stat(shm_path.c_str(), &st) == 0);
-    const blkcnt_t used_blocks = st.st_blocks;
-    assert(used_blocks > 0);
+    [[maybe_unused]] const blkcnt_t used_blocks = st.st_blocks;
+    assert(used_blocks > startup_blocks);
 
     // Punch holes -> physical blocks drop back down!
     owner.release_block_slot(5);
@@ -181,7 +187,8 @@ void test_shm_pool_lazy_and_sharing() {
     owner.detach();
     // Clean unlink on detach!
     assert(::stat(shm_path.c_str(), &st) != 0);
-    std::printf("[PASS] test_shm_pool_lazy_and_sharing (startup st_blocks=0, zero-copy worker read, punch-hole, clean unlink)\n");
+    std::printf("[PASS] test_shm_pool_lazy_and_sharing (startup_meta_bytes=%llu sparse, zero-copy worker read, punch-hole, clean unlink)\n",
+                static_cast<unsigned long long>(uint64_t(startup_blocks) * 512ull));
 }
 
 void save_synthetic(PrefixRadixDir& dir, PrefixShmPool& pool, const PrefixKvLayout& lay,
@@ -199,8 +206,8 @@ void save_synthetic(PrefixRadixDir& dir, PrefixShmPool& pool, const PrefixKvLayo
     dir.commit_save(plan, prompt.data());
 }
 
-void verify_match_data(const PrefixRadixDir::MatchResult& mr, const PrefixShmPool& pool,
-                       const PrefixKvLayout& lay, const std::vector<int32_t>& prompt) {
+void verify_match_data(const PrefixRadixDir::MatchResult& mr, [[maybe_unused]] const PrefixShmPool& pool,
+                       [[maybe_unused]] const PrefixKvLayout& lay, const std::vector<int32_t>& prompt) {
     assert(mr.found);
     const int n_blocks = mr.prefix_len / PrefixKvLayout::kBlockTokens;
     assert(int(mr.block_slots.size()) == n_blocks);
@@ -208,14 +215,14 @@ void verify_match_data(const PrefixRadixDir::MatchResult& mr, const PrefixShmPoo
     for (int b = 0; b < n_blocks; ++b) {
         kh = PrefixHash128::advance(kh, prompt.data() + size_t(b) * PrefixKvLayout::kBlockTokens,
                                     PrefixKvLayout::kBlockTokens);
-        const uint64_t bseed = kh.h1 ^ kh.h2;
+        [[maybe_unused]] const uint64_t bseed = kh.h1 ^ kh.h2;
         assert(verify_pattern(pool.block_ptr_const(uint32_t(mr.block_slots[size_t(b)])),
                               size_t(lay.block_bytes), bseed));
     }
     const int tail_len = mr.prefix_len % PrefixKvLayout::kBlockTokens;
     const PrefixHash128 full_kh =
         (tail_len > 0) ? PrefixHash128::advance(kh, prompt.data() + size_t(n_blocks) * PrefixKvLayout::kBlockTokens, tail_len) : kh;
-    const uint64_t cseed = full_kh.h1 ^ (mr.full_40l ? 0x40404040ull : 0x21212121ull) ^ uint64_t(mr.prefix_len);
+    [[maybe_unused]] const uint64_t cseed = full_kh.h1 ^ (mr.full_40l ? 0x40404040ull : 0x21212121ull) ^ uint64_t(mr.prefix_len);
     assert(verify_pattern(pool.ckpt_ptr_const(uint32_t(mr.ckpt_slot)), size_t(mr.ckpt_bytes), cseed));
 }
 
@@ -250,7 +257,7 @@ void test_radix_sharing_interior_and_unaligned() {
     auto pB = make_prompt(16384, 2, &pB_pre);
     save_synthetic(dir, pool, lay, pB, 16384, 16384, false);
 
-    const auto st = dir.stats();
+    [[maybe_unused]] const auto st = dir.stats();
     // 64 blocks from A + 32 new blocks from B = 96 blocks total (0 duplication of shared 32 blocks!)
     assert(st.live_blocks == 96);
     assert(st.live_ckpts == 7);  // 2048, 4096, 6144, 8192, 16384(A), 16500(A), 16384(B)
@@ -330,7 +337,7 @@ void test_tight_budget_lru_eviction_stress() {
                 saved.push_back(p);
             }
         }
-        const auto st = dir.stats();
+        [[maybe_unused]] const auto st = dir.stats();
         assert(st.used_bytes <= budget);
         assert(st.live_blocks <= cfg.max_blocks);
         assert(st.live_ckpts <= cfg.max_ckpts);
@@ -392,7 +399,7 @@ void test_disk_l3_persistence_and_corrupt_fallback() {
         PrefixRadixDir dir;
         dir.init(lay, 64ull << 20, cfg.max_blocks, cfg.max_ckpts, &pool, &disk);
 
-        const auto st0 = dir.stats();
+        [[maybe_unused]] const auto st0 = dir.stats();
         assert(st0.live_blocks == 0 && st0.live_ckpts == 0 && st0.used_bytes == 0);
         assert(st0.disk_only_ckpts == 3);
 
@@ -402,7 +409,7 @@ void test_disk_l3_persistence_and_corrupt_fallback() {
         assert(mr.found && mr.from_disk && mr.prefix_len == 4200 && mr.full_40l && mr.replay_min_pos == 3944);
         verify_match_data(mr, pool, lay, q);
 
-        const auto st1 = dir.stats();
+        [[maybe_unused]] const auto st1 = dir.stats();
         assert(st1.disk_hits == 1);
         assert(st1.live_blocks == 16 && st1.live_ckpts == 1);
         assert(st1.disk_only_ckpts == 2);
@@ -488,12 +495,12 @@ void test_oversized_continuation_preserves_cache() {
 
         auto p12 = make_prompt(12288, 71);
         save_synthetic(dir, pool, lay, p12, 12288, 12288, false);
-        const auto st_before = dir.stats();
+        [[maybe_unused]] const auto st_before = dir.stats();
 
         auto p20 = make_prompt(20480, 72, &p12);  // total ~18.8 MiB > 16 MiB, incremental ~8.3 MiB <= 16 MiB
         auto plan = dir.prepare_save(p20.data(), 20480, 20480, false);
         assert(!plan.should_save);
-        const auto st_after = dir.stats();
+        [[maybe_unused]] const auto st_after = dir.stats();
         assert(st_after.live_blocks == st_before.live_blocks);
         assert(st_after.live_ckpts == st_before.live_ckpts);
         assert(st_after.evictions == 0);
@@ -524,10 +531,10 @@ void test_oversized_continuation_preserves_cache() {
         PrefixDiskStore disk; disk.init(disk_dir, lay);
         PrefixRadixDir dir; dir.init(lay, budget, cfg.max_blocks, cfg.max_ckpts, &pool, &disk);
         save_synthetic(dir, pool, lay, p20, 12288, 12288, false);
-        const auto st0 = dir.stats();
+        [[maybe_unused]] const auto st0 = dir.stats();
         auto q = make_prompt(21000, 82, &p20);
         auto mr = dir.find_best(q, 256);
-        const auto st1 = dir.stats();
+        [[maybe_unused]] const auto st1 = dir.stats();
         assert(mr.found && !mr.from_disk && mr.prefix_len == 12288);
         assert(st1.evictions == 0 && st1.disk_hits == 0 && st1.live_ckpts == st0.live_ckpts);
         verify_match_data(mr, pool, lay, q);

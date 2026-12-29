@@ -69,13 +69,14 @@ public:
                             const std::string& tool_choice_mode, const std::string& forced_tool_name,
                             bool parallel_tool_calls) const override {
         (void)tok;
-        (void)reasoning_effort;
         mistral_codec::ChatEncodeOptions opt;
         opt.add_bos = true;
         opt.enable_thinking = enable_thinking;
         opt.parallel_tool_calls = parallel_tool_calls;
         opt.tool_choice_mode = tool_choice_mode;
         opt.forced_tool_name = forced_tool_name;
+        opt.reasoning_effort = mistral_codec::reasoning_effort_from_int(reasoning_effort);
+        opt.emit_model_settings = true;
         return mistral_codec::encode_mistral_chat(messages, tools, response_format, opt);
     }
 
@@ -86,13 +87,14 @@ public:
                                          const std::string& forced_tool_name,
                                          bool parallel_tool_calls) const override {
         (void)tok;
-        (void)reasoning_effort;
         mistral_codec::ChatEncodeOptions opt;
         opt.add_bos = true;
         opt.enable_thinking = enable_thinking;
         opt.parallel_tool_calls = parallel_tool_calls;
         opt.tool_choice_mode = tool_choice_mode;
         opt.forced_tool_name = forced_tool_name;
+        opt.reasoning_effort = mistral_codec::reasoning_effort_from_int(reasoning_effort);
+        opt.emit_model_settings = true;
         const mistral_codec::VlEncodedChat enc =
             mistral_codec::encode_mistral_chat_vl(messages, tools, response_format, opt);
         FrontendVlEncodedChat res;
@@ -229,6 +231,10 @@ void m5_publish_hbm(M5ServerRpc* rpc, int rank, const HbmBudgetSnapshot& hb) {
     rpc->rank_hbm_kv_mib[rank] = double(hb.kv_fix_bytes) / double(1ull << 20);
     rpc->rank_hbm_free_mib[rank] = double(hb.synapse_free_bytes) / double(1ull << 20);
     rpc->rank_code_pool_mib[rank] = double(hb.code_pool_used_bytes) / double(1ull << 20);
+    rpc->rank_code_pool_cap_bytes[rank] = hb.code_pool_cap_bytes;
+    rpc->rank_code_pool_evictions[rank] = hb.code_pool_evictions;
+    rpc->rank_kv_pages_used[rank] = hb.kv_pages_used;
+    rpc->rank_kv_pages_total[rank] = hb.kv_pages_total;
     rpc->rank_hbm_valid[rank].store(1u, std::memory_order_release);
 }
 
@@ -244,11 +250,16 @@ int run_m5_worker_rank(ServerArgs& args, int rank, int world_size, int module_id
         const std::string g2w_path = m5_resolve_g2w(args);
         const uint32_t max_slots = uint32_t(std::clamp(args.max_slots, 1, 8));
         const uint32_t kv_cap = uint32_t(std::max(args.max_seq_len, 2048));
+        // Gate #1 single SSOT: rank 0 and every TP worker resolve identical CommOptions.
+        // `world_size` is this DP replica's TP group size (passed as tp_size to the SSOT).
+        const bool comm_is_native = resolve_comm_backend_is_native(
+            args.comm_backend, int(args.modules.size()), CommAutoModel::Mistral5, world_size);
         const CommOptions comm_opts = make_comm_options(
-            (args.comm_backend == "native") ? CommBackendKind::Native : CommBackendKind::Hcl,
-            args.modules);
+            comm_is_native ? CommBackendKind::Native : CommBackendKind::Hcl,
+            args.modules, resolve_native_transport_kind(args.comm_backend));
         Mistral5Engine eng(g2w_path, args.mme_desc_dir, module_id, max_slots, kv_cap,
-                           args.tpc_obj_dir, rank, world_size, &coord, comm_opts);
+                           args.tpc_obj_dir, rank, world_size, &coord, comm_opts,
+                           uint32_t(args.m5_draft_vocab_limit));
         m5_publish_hbm(rpc, rank, eng.hbm_budget());
         auto prefix_cache = m5_make_prefix_cache(args, g2w_path, eng, rank, dp_replica_id);
 
@@ -430,6 +441,7 @@ int run_m5_worker_rank(ServerArgs& args, int rank, int world_size, int module_id
                 rpc->done_workers.fetch_add(1u, std::memory_order_release);
                 return 0;
             }
+            m5_publish_hbm(rpc, rank, eng.hbm_budget());
             rpc->done_workers.fetch_add(1u, std::memory_order_release);
         }
     } catch (const std::exception& e) {
@@ -458,6 +470,7 @@ Mistral5ModelBackend::Mistral5ModelBackend(Mistral5Engine& engine) : engine_(eng
     caps_.supports_nvme_prefix_l2 = false;
     caps_.supports_guided_decoding = false;
     caps_.supports_on_device_sampling = true;
+    caps_.supports_on_device_penalties = true;
 }
 
 Mistral5ModelBackend::Mistral5ModelBackend(Mistral5Engine& engine,
@@ -495,6 +508,7 @@ Mistral5ModelBackend::Mistral5ModelBackend(Mistral5Engine& engine,
     caps_.supports_nvme_prefix_l2 = (prefix_cache_ != nullptr && !prefix_cache_->config().disk_dir.empty());
     caps_.supports_guided_decoding = guided_enabled;
     caps_.supports_on_device_sampling = true;
+    caps_.supports_on_device_penalties = true;
     m5_publish_hbm(rpc_, tp_rank_, engine_.hbm_budget());
     if (rpc_ != nullptr) {
         rpc_->rank0_pid.store(int32_t(::getpid()), std::memory_order_release);
@@ -516,10 +530,23 @@ void Mistral5ModelBackend::rpc_begin(uint32_t cmd) {
 
 void Mistral5ModelBackend::rpc_wait() {
     if (!rpc_ || tp_world_ <= 1) return;
+    constexpr auto kRpcWaitTimeout = std::chrono::seconds(300);
+    const auto deadline = std::chrono::steady_clock::now() + kRpcWaitTimeout;
+    uint32_t spins = 0u;
     while (rpc_->done_workers.load(std::memory_order_acquire) < uint32_t(tp_world_ - 1)) {
         if (rpc_->worker_error.load(std::memory_order_acquire) != 0u || (coord_ && coord_->has_error())) {
             rpc_in_flight_ = false;
             throw std::runtime_error("mistral5: TP worker error detected during collective RPC");
+        }
+        // Poll the wall clock only every 4096 spins so the hot microsecond path stays overhead-free.
+        if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) {
+            rpc_->worker_error.store(1u, std::memory_order_release);
+            rpc_->shutdown_req.store(1u, std::memory_order_release);
+            if (coord_) coord_->signal_error();
+            rpc_in_flight_ = false;
+            std::fprintf(stderr, "FATAL [mistral5 rank %d]: TP collective RPC (cmd=%u) timed out after 300s\n",
+                         tp_rank_, rpc_->cmd);
+            throw std::runtime_error("mistral5: TP collective RPC timed out after 300s");
         }
         m5_cpu_relax();
     }
@@ -542,7 +569,46 @@ bool Mistral5ModelBackend::can_admit_slot_tokens(size_t est_tokens) const noexce
     return engine_.can_admit_slot_tokens(uint32_t(est_tokens));
 }
 
+void Mistral5ModelBackend::clear_pending_junction(int slot) noexcept {
+    if (slot < 0 || slot >= 8) return;
+    pending_junction_pos_[slot] = 0u;
+    pending_junction_prompt_[slot].clear();
+    pending_junction_vl_[slot].clear();
+}
+
+void Mistral5ModelBackend::save_pending_junction(int slot) {
+    if (!prefix_cache_ || slot < 0 || slot >= 8) return;
+    const uint32_t jpos = pending_junction_pos_[slot];
+    if (jpos == 0u || pending_junction_prompt_[slot].size() != size_t(jpos)) {
+        clear_pending_junction(slot);
+        return;
+    }
+    // Move prompt & VL spans into local owning storage BEFORE clearing per-slot state so
+    // prefix_capture_restore() never dereferences pointers to cleared vectors (UB / ASan).
+    std::vector<int32_t> saved_prompt = std::move(pending_junction_prompt_[slot]);
+    std::vector<VlPrefixSpan> saved_vl = std::move(pending_junction_vl_[slot]);
+    clear_pending_junction(slot);
+
+    PrefixTransferRequest sr{};
+    sr.mode = PrefixTransferMode::Save;
+    sr.slot = slot;
+    sr.prompt_ids = saved_prompt.data();
+    sr.n_prompt_ids = size_t(jpos);
+    sr.vl_prefix_spans = saved_vl.empty() ? nullptr : saved_vl.data();
+    sr.n_vl_prefix_spans = saved_vl.size();
+    sr.prefix_len = size_t(jpos);
+    const M5PrefixKeys jkeys = compute_m5_prefix_keys(sr.prompt_ids, sr.n_prompt_ids, &saved_vl);
+    try {
+        PrefixTransferResult sres{};
+        prefix_capture_restore(sr, sres);
+        if (sres.ok) prefix_cache_->mark_junction(jkeys.full_key);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "WARN [mistral5]: Y4 junction save at %u skipped: %s\n", jpos, e.what());
+    }
+}
+
 void Mistral5ModelBackend::release_slot(int slot) {
+    clear_pending_junction(slot);
     if (slot < 0 || uint32_t(slot) >= engine_.max_slots()) return;
     if (rpc_ && tp_world_ > 1) {
         if (!rpc_in_flight_ && rpc_->worker_error.load(std::memory_order_acquire) == 0u) {
@@ -580,6 +646,87 @@ void Mistral5ModelBackend::prefill_chunk(const PrefillChunkRequest& req, Prefill
     const auto t0 = std::chrono::steady_clock::now();
     out = PrefillChunkResult{};
     if (!req.tokens || req.n_tokens == 0u) return;
+
+    // Y4: If a 64-tok grid junction lies strictly inside this prefill slice, split once at the
+    // verified junction position, commit the junction checkpoint, then execute the remainder.
+    if (!req.want_prompt_logprobs && prefix_cache_ != nullptr && req.slot >= 0 && req.slot < 8 &&
+        pending_junction_pos_[req.slot] > 0u) {
+        const uint32_t jpos = pending_junction_pos_[req.slot];
+        const uint32_t cur_pos = req.reset_slot_first ? 0u : engine_.slot_position(uint32_t(req.slot));
+        const uint64_t end_pos = uint64_t(cur_pos) + uint64_t(req.n_tokens);
+        const auto& jp = pending_junction_prompt_[req.slot];
+        if (cur_pos >= jpos || jp.size() != size_t(jpos)) {
+            clear_pending_junction(req.slot);
+        } else if (cur_pos < jpos && end_pos >= uint64_t(jpos)) {
+            // Y4 P2-1: If any VL span crosses jpos (s0 < jpos < s1), retreat jpos to s0 (fixed point)
+            // so 100% of VL spans land cleanly in either vl_head or vl_tail (zero silent image drops).
+            std::vector<M5VlSpanRange> vl_ranges;
+            if (req.vl_spans && req.n_vl_spans > 0u) {
+                vl_ranges.reserve(req.n_vl_spans);
+                for (size_t i = 0u; i < req.n_vl_spans; ++i) {
+                    vl_ranges.push_back(M5VlSpanRange{req.vl_spans[i].start_pos, req.vl_spans[i].n_tokens});
+                }
+            }
+            const M5JunctionVlSplit split = plan_m5_junction_vl_split(
+                jpos, cur_pos, vl_ranges.empty() ? nullptr : vl_ranges.data(), vl_ranges.size());
+            if (split.aligned_jpos == 0u) {
+                clear_pending_junction(req.slot);
+            } else {
+                const uint32_t eff_jpos = split.aligned_jpos;
+                if (split.retreated) {
+                    pending_junction_pos_[req.slot] = eff_jpos;
+                    pending_junction_prompt_[req.slot].resize(size_t(eff_jpos));
+                    auto& pvl = pending_junction_vl_[req.slot];
+                    pvl.erase(std::remove_if(pvl.begin(), pvl.end(), [&](const VlPrefixSpan& vs) {
+                        if (vs.start_pos < 0 || vs.n_tokens <= 0) return true;
+                        const uint64_t s1 = uint64_t(vs.start_pos) + uint64_t(vs.n_tokens);
+                        return s1 > uint64_t(eff_jpos);
+                    }), pvl.end());
+                }
+                const size_t cut = size_t(eff_jpos - cur_pos);
+                const bool slice_matches = (std::memcmp(req.tokens, jp.data() + cur_pos, cut * sizeof(int32_t)) == 0);
+                if (!slice_matches) {
+                    clear_pending_junction(req.slot);
+                } else if (cut < req.n_tokens) {
+                    std::vector<BackendVlSpan> vl_head, vl_tail;
+                    vl_head.reserve(split.head_indices.size());
+                    vl_tail.reserve(split.tail_indices.size());
+                    for (size_t idx : split.head_indices) vl_head.push_back(req.vl_spans[idx]);
+                    for (size_t idx : split.tail_indices) vl_tail.push_back(req.vl_spans[idx]);
+                    PrefillChunkRequest p1 = req;
+                    p1.n_tokens = cut;
+                    p1.vl_spans = vl_head.empty() ? nullptr : vl_head.data();
+                    p1.n_vl_spans = vl_head.size();
+                    p1.want_argmax = false;
+                    p1.want_logits = false;
+                    p1.want_prompt_logprobs = false;
+                    PrefillChunkResult r1{};
+                    // Save pending junction before recursing so the inner call runs unsplit and saves after p1.
+                    const uint32_t saved_jpos = pending_junction_pos_[req.slot];
+                    pending_junction_pos_[req.slot] = 0u;
+                    try {
+                        prefill_chunk(p1, r1);
+                    } catch (...) {
+                        clear_pending_junction(req.slot);
+                        throw;
+                    }
+                    pending_junction_pos_[req.slot] = saved_jpos;
+                    save_pending_junction(req.slot);
+
+                    PrefillChunkRequest p2 = req;
+                    p2.tokens = req.tokens + cut;
+                    p2.n_tokens = req.n_tokens - cut;
+                    p2.vl_spans = vl_tail.empty() ? nullptr : vl_tail.data();
+                    p2.n_vl_spans = vl_tail.size();
+                    p2.reset_slot_first = false;
+                    prefill_chunk(p2, out);
+                    out.prefill_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    return;
+                }
+            }
+        }
+    }
 
     std::vector<VlSpan> vl_spans;
     std::vector<RpcVlSpan> rpc_vl;
@@ -672,6 +819,11 @@ void Mistral5ModelBackend::prefill_chunk(const PrefillChunkRequest& req, Prefill
                              req.want_prompt_logprobs);
     }
     out.next_token = next_tok;
+    if (!req.want_prompt_logprobs && prefix_cache_ != nullptr && req.slot >= 0 && req.slot < 8 &&
+        pending_junction_pos_[req.slot] > 0u &&
+        engine_.slot_position(uint32_t(req.slot)) == pending_junction_pos_[req.slot]) {
+        save_pending_junction(req.slot);
+    }
     out.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -753,9 +905,10 @@ void Mistral5ModelBackend::decode_batch(const DecodeBatchRequest& req, DecodeBat
         req.sampling.size() == B) {
         const uint32_t gamma = uint32_t(req.spec_gamma);
         if (B == 1u) {
-            const M5MtpSampleConfig scfg{req.sampling[0].temperature, req.sampling[0].top_k,
-                                         req.sampling[0].top_p, req.sampling[0].seed,
-                                         req.sampling[0].min_p};
+            const auto& sc0 = req.sampling[0];
+            const M5MtpSampleConfig scfg{sc0.temperature, sc0.top_k, sc0.top_p, sc0.seed, sc0.stop_burst_tok,
+                                         sc0.min_p, sc0.repetition_penalty, sc0.presence_penalty,
+                                         sc0.frequency_penalty};
             std::vector<int32_t> mtp_toks;
             uint32_t drafted = 0, accepted = 0;
             if (rpc_ && tp_world_ > 1) {
@@ -801,9 +954,10 @@ void Mistral5ModelBackend::decode_batch(const DecodeBatchRequest& req, DecodeBat
             std::vector<M5MtpSampleConfig> scfgs;
             scfgs.reserve(B);
             for (size_t i = 0; i < B; ++i) {
-                scfgs.push_back(M5MtpSampleConfig{req.sampling[i].temperature, req.sampling[i].top_k,
-                                                  req.sampling[i].top_p, req.sampling[i].seed,
-                                                  req.sampling[i].min_p});
+                const auto& sci = req.sampling[i];
+                scfgs.push_back(M5MtpSampleConfig{sci.temperature, sci.top_k, sci.top_p, sci.seed,
+                                                  sci.stop_burst_tok, sci.min_p, sci.repetition_penalty,
+                                                  sci.presence_penalty, sci.frequency_penalty});
             }
             uint32_t drafted = 0, accepted = 0;
             if (rpc_ && tp_world_ > 1) {
@@ -854,7 +1008,9 @@ void Mistral5ModelBackend::decode_batch(const DecodeBatchRequest& req, DecodeBat
         scfgs.reserve(B);
         for (size_t i = 0; i < B; ++i) {
             const BackendSamplingConfig& sc = (i < req.sampling.size()) ? req.sampling[i] : BackendSamplingConfig{};
-            scfgs.push_back(M5MtpSampleConfig{sc.temperature, sc.top_k, sc.top_p, sc.seed, sc.min_p});
+            scfgs.push_back(M5MtpSampleConfig{sc.temperature, sc.top_k, sc.top_p, sc.seed, sc.stop_burst_tok,
+                                              sc.min_p, sc.repetition_penalty, sc.presence_penalty,
+                                              sc.frequency_penalty});
         }
         if (rpc_ && tp_world_ > 1) {
             rpc_->n_batch = uint32_t(B);
@@ -943,6 +1099,24 @@ void Mistral5ModelBackend::prefix_capture_restore(const PrefixTransferRequest& r
         } else if (req.record_telemetry) {
             prefix_cache_->record_miss();
         }
+        if (req.record_telemetry && req.slot >= 0 && req.slot < 8) {
+            const uint32_t jpos = prefix_cache_->suggest_junction(
+                req.prompt_ids, req.n_prompt_ids, &vls, uint32_t(out.matched_len));
+            if (jpos > 0u && jpos <= req.n_prompt_ids) {
+                pending_junction_pos_[req.slot] = jpos;
+                pending_junction_prompt_[req.slot].assign(req.prompt_ids, req.prompt_ids + jpos);
+                pending_junction_vl_[req.slot].clear();
+                for (const auto& vs : vls) {
+                    if (vs.start_pos >= 0 && vs.n_tokens > 0 &&
+                        uint64_t(vs.start_pos) + uint64_t(vs.n_tokens) <= uint64_t(jpos)) {
+                        pending_junction_vl_[req.slot].push_back(vs);
+                    }
+                }
+            } else {
+                clear_pending_junction(req.slot);
+            }
+            prefix_cache_->record_prompt_grid(req.prompt_ids, req.n_prompt_ids, &vls);
+        }
     } else if (req.mode == PrefixTransferMode::Restore) {
         const size_t plen = req.prefix_len;
         if (plen == 0u || plen > req.n_prompt_ids) return;
@@ -982,6 +1156,8 @@ void Mistral5ModelBackend::prefix_capture_restore(const PrefixTransferRequest& r
                         engine_.import_kv_blocks(uint32_t(req.slot), 0u, bundle.block_ptrs, &bundle.block_dev_vas);
                     }
                     engine_.import_boundary_state(uint32_t(req.slot), *bundle.snap);
+                    engine_.reset_slot_prompt_history(uint32_t(req.slot),
+                                                      std::span<const int32_t>(req.prompt_ids, plen));
                 }
             } catch (...) {
                 rpc_->worker_error.store(1u, std::memory_order_release);
@@ -1003,6 +1179,8 @@ void Mistral5ModelBackend::prefix_capture_restore(const PrefixTransferRequest& r
                     engine_.import_kv_blocks(uint32_t(req.slot), 0u, bundle.block_ptrs, &bundle.block_dev_vas);
                 }
                 engine_.import_boundary_state(uint32_t(req.slot), *bundle.snap);
+                engine_.reset_slot_prompt_history(uint32_t(req.slot),
+                                                  std::span<const int32_t>(req.prompt_ids, plen));
                 out.ok = true;
                 out.matched_len = plen;
                 prefix_cache_->record_hit(uint32_t(plen));
@@ -1012,7 +1190,8 @@ void Mistral5ModelBackend::prefix_capture_restore(const PrefixTransferRequest& r
         }
     } else if (req.mode == PrefixTransferMode::Save) {
         const size_t slen = req.prefix_len;
-        if (slen == 0u || slen >= req.n_prompt_ids) return;
+        if (slen == 0u || slen > req.n_prompt_ids) return;
+        prefix_cache_->record_prompt_grid(req.prompt_ids, slen, &vls);
         const M5PrefixKeys check_keys = compute_m5_prefix_keys(req.prompt_ids, slen, &vls);
         if (prefix_cache_->has_checkpoint(check_keys.full_key)) {
             out.ok = true;
@@ -1098,11 +1277,128 @@ bool Mistral5ModelBackend::encode_vision(const VisionEncodeRequest& req, VisionE
 }
 
 void Mistral5ModelBackend::populate_backend_health(nlohmann::ordered_json& j) const {
-    (void)j;
+    j["comm_backend"] = engine_.comm_backend_name();
+    if (tp_world_ > 1) {
+        const CommStats cs = engine_.comm_stats();
+        ojson cj;
+        cj["ag_inbox_fast_calls"] = cs.ag_inbox_fast_calls;
+        cj["ag_direct_rtr_elided"] = cs.ag_direct_rtr_elided;
+        cj["ag_direct_rtr_calls"] = cs.ag_direct_rtr_calls;
+        cj["ar_inbox_tpc_fast_calls"] = cs.ar_inbox_tpc_fast_calls;
+        cj["ar_inbox_edma_fast_calls"] = cs.ar_inbox_edma_fast_calls;
+        cj["ar_sibo_fp32_calls"] = cs.ar_sibo_fp32_calls;
+        cj["ar_tpc_pipelined_calls"] = cs.ar_tpc_pipelined_calls;
+        cj["ar_edma_pipelined_calls"] = cs.ar_edma_pipelined_calls;
+        cj["ar_edma_single_slice_calls"] = cs.ar_edma_single_slice_calls;
+        cj["rs_inbox_tpc_fast_calls"] = cs.rs_inbox_tpc_fast_calls;
+        cj["rs_inbox_edma_fast_calls"] = cs.rs_inbox_edma_fast_calls;
+        cj["rs_sibo_fp32_calls"] = cs.rs_sibo_fp32_calls;
+        cj["rs_tpc_pipelined_calls"] = cs.rs_tpc_pipelined_calls;
+        cj["rs_edma_pipelined_calls"] = cs.rs_edma_pipelined_calls;
+        cj["rs_edma_single_slice_calls"] = cs.rs_edma_single_slice_calls;
+        cj["va_reg_cache_hits"] = cs.va_reg_cache_hits;
+        cj["va_oob_fallback_calls"] = cs.va_oob_fallback_calls;
+        cj["host_credit_stalls"] = cs.host_credit_stalls;
+        cj["pdma_inbox_flushes"] = cs.pdma_inbox_flushes;
+        j["comm_stats"] = std::move(cj);
+    }
+    const HbmBudgetSnapshot hb = engine_.hbm_budget();
+    constexpr double kMib = double(1ull << 20);
+    ojson ranks_arr = ojson::array();
+    double max_cp_mib = 0.0;
+    uint64_t max_evict = 0;
+    if (rpc_ == nullptr) {
+        ojson e;
+        e["rank"] = 0;
+        e["weights_mib"] = double(hb.weights_bytes) / kMib;
+        e["kv_mib"] = double(hb.kv_fix_bytes) / kMib;
+        e["free_mib"] = double(hb.synapse_free_bytes) / kMib;
+        e["code_pool_used_mib"] = double(hb.code_pool_used_bytes) / kMib;
+        e["code_pool_cap_bytes"] = hb.code_pool_cap_bytes;
+        e["code_pool_evictions"] = hb.code_pool_evictions;
+        e["kv_pages_used"] = hb.kv_pages_used;
+        e["kv_pages_total"] = hb.kv_pages_total;
+        ranks_arr.push_back(std::move(e));
+    } else {
+        // Refresh the local (rank 0) snapshot before reading the shared per-rank table.
+        m5_publish_hbm(rpc_, tp_rank_, hb);
+        for (int r = 0; r < tp_world_ && r < 8; ++r) {
+            if (rpc_->rank_hbm_valid[r].load(std::memory_order_acquire) == 0u) continue;
+            ojson e;
+            e["rank"] = r;
+            e["weights_mib"] = rpc_->rank_hbm_weights_mib[r];
+            e["kv_mib"] = rpc_->rank_hbm_kv_mib[r];
+            e["free_mib"] = rpc_->rank_hbm_free_mib[r];
+            e["code_pool_used_mib"] = rpc_->rank_code_pool_mib[r];
+            e["code_pool_cap_bytes"] = rpc_->rank_code_pool_cap_bytes[r];
+            e["code_pool_evictions"] = rpc_->rank_code_pool_evictions[r];
+            e["kv_pages_used"] = rpc_->rank_kv_pages_used[r];
+            e["kv_pages_total"] = rpc_->rank_kv_pages_total[r];
+            max_cp_mib = std::max(max_cp_mib, rpc_->rank_code_pool_mib[r]);
+            max_evict = std::max(max_evict, rpc_->rank_code_pool_evictions[r]);
+            ranks_arr.push_back(std::move(e));
+        }
+        if (tp_world_ > 1) {
+            j["rank_max_code_pool_used_mib"] = max_cp_mib;
+            j["rank_max_code_pool_evictions"] = max_evict;
+            const auto it = j.find("code_pool_evictions");
+            if (it != j.end() && it->is_number() && max_evict > it->get<uint64_t>()) {
+                j["code_pool_evictions"] = max_evict;
+            }
+        }
+    }
+    j["per_rank_hbm"] = std::move(ranks_arr);
 }
 
 void Mistral5ModelBackend::append_backend_metrics(std::string& out) const {
-    (void)out;
+    const HbmBudgetSnapshot hb = engine_.hbm_budget();
+    constexpr double kMib = double(1ull << 20);
+    std::string cp_body;
+    std::string free_body;
+    auto add_rank = [&](int rank, uint64_t cp_used_bytes, uint64_t hbm_free_bytes) {
+        const std::string rk = std::to_string(rank);
+        cp_body += "g2m_rank_code_pool_used_bytes{rank=\"" + rk + "\"} " +
+                   std::to_string(cp_used_bytes) + "\n";
+        free_body += "g2m_rank_hbm_free_bytes{rank=\"" + rk + "\"} " +
+                     std::to_string(hbm_free_bytes) + "\n";
+    };
+    if (rpc_ == nullptr) {
+        add_rank(0, hb.code_pool_used_bytes, hb.synapse_free_bytes);
+    } else {
+        // Refresh the local (rank 0) snapshot before reading the shared per-rank table.
+        m5_publish_hbm(rpc_, tp_rank_, hb);
+        for (int r = 0; r < tp_world_ && r < 8; ++r) {
+            if (rpc_->rank_hbm_valid[r].load(std::memory_order_acquire) == 0u) continue;
+            // MiB values were derived by dividing exact byte counts by 2^20, so this round-trips exactly.
+            const uint64_t cp_bytes =
+                uint64_t(rpc_->rank_code_pool_mib[r] * kMib + 0.5);
+            const uint64_t free_bytes =
+                uint64_t(std::max(0.0, rpc_->rank_hbm_free_mib[r]) * kMib + 0.5);
+            add_rank(r, cp_bytes, free_bytes);
+        }
+    }
+    out += "# HELP g2m_comm_backend_native 1 if Native RDMA collective backend is active, 0 otherwise.\n";
+    out += "# TYPE g2m_comm_backend_native gauge\n";
+    out += std::string("g2m_comm_backend_native ") +
+           (engine_.comm_is_native() ? "1\n" : "0\n");
+    if (tp_world_ > 1) {
+        const CommStats cs = engine_.comm_stats();
+        out += "# TYPE g2m_comm_fast_calls_total counter\n";
+        out += "g2m_comm_fast_calls_total " + std::to_string(cs.total_fast_calls()) + "\n";
+        out += "# TYPE g2m_comm_va_reg_hits_total counter\n";
+        out += "g2m_comm_va_reg_hits_total " + std::to_string(cs.va_reg_cache_hits) + "\n";
+        out += "# TYPE g2m_comm_va_oob_fallbacks_total counter\n";
+        out += "g2m_comm_va_oob_fallbacks_total " + std::to_string(cs.va_oob_fallback_calls) + "\n";
+        out += "# TYPE g2m_comm_host_credit_stalls_total counter\n";
+        out += "g2m_comm_host_credit_stalls_total " + std::to_string(cs.host_credit_stalls) + "\n";
+    }
+    if (cp_body.empty()) return;
+    out += "# HELP g2m_rank_code_pool_used_bytes TPC code pool bytes in use per TP rank.\n";
+    out += "# TYPE g2m_rank_code_pool_used_bytes gauge\n";
+    out += cp_body;
+    out += "# HELP g2m_rank_hbm_free_bytes Free HBM bytes reported by each TP rank.\n";
+    out += "# TYPE g2m_rank_hbm_free_bytes gauge\n";
+    out += free_body;
 }
 
 }  // namespace g2m

@@ -72,23 +72,6 @@ const std::string& environment_salt() {
 void release(synStatus status, const char* what) noexcept {
     if (status != synSuccess) std::fprintf(stderr, "g2m: %s failed (status %d)\n", what, status);
 }
-
-struct SharedWorkspace {
-    std::mutex mu;
-    std::unique_ptr<DeviceBuffer> buf;
-    uint64_t address(const Device& dev, uint64_t bytes) {
-        std::lock_guard lock(mu);
-        if (!buf || buf->size() < bytes) {
-            buf.reset();
-            buf = std::make_unique<DeviceBuffer>(dev, std::max<uint64_t>(bytes, 1u << 20));
-        }
-        return buf->address();
-    }
-};
-SharedWorkspace& shared_workspace() {
-    static SharedWorkspace ws;
-    return ws;
-}
 }  // namespace
 
 void set_recipe_cache_dir(std::string directory) { cache_dir_storage() = std::move(directory); }
@@ -145,7 +128,7 @@ void Recipe::enqueue(const Stream& stream, std::span<const Binding> bindings) {
     }
     const bool other_stream = p.last_stream && p.last_stream != stream.handle();
     if (other_stream && p.done.recorded()) stream.wait(p.done);
-    const uint64_t ws = p.workspace_size ? shared_workspace().address(p.device, p.workspace_size) : 0;
+    const uint64_t ws = p.workspace_size ? p.device.shared_workspace(p.workspace_size) : 0;
     check(synLaunch(stream.handle(), p.launch.data(), static_cast<uint32_t>(p.launch.size()), ws,
                     p.handle, 0), ("synLaunch " + p.name).c_str());
     p.done.record(stream);

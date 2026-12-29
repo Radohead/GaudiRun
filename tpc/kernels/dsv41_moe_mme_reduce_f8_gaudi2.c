@@ -1,6 +1,10 @@
 // DSV4.1f Ultra-Fast 24-TPC Rescaled F32 Reduce + 256-Col De-Interleave for FP8_143 Direct MME MoE Down Output!
 // Index space is [TG << g_shift]: multiplies each active expert's y_w2 by (c_scale_w2 * exp_as[m, e]) in F32,
 // accumulates across active local experts, and writes natural BF16 y_out via g2m_f32_pair_to_bf16_fast.
+// Wave 4B Blade 5-1: Eliminates all blocking scalar s_f32_ld_g on exp_as (non-blocking L2-cached
+// v_f32_ld_tnsr_partial_b + single-VRF as_pack broadcast), caches per-token metadata across g-slices
+// (t != cached_t), and batches parallel idx_local loads with active-only tok_em/exp_meta loads (0/0 VLM spills,
+// 0 s_f32_ld_g, 0 leaf-loop ld_g, 100% ABI & 0-ULP bit-exact).
 //
 // Tensors (TPC dim 0 fastest):
 //   y_w2       bf16 [H, M_cap, E_loc]   (H = 5120, 256-col interleaved)
@@ -12,6 +16,16 @@
 //   exp_meta   i32  [384]               (idx 256 = fallback e_base when param e_base < 0 -> zero host patching!)
 // Index space: [TG << g_shift]. Params: g_shift, e_base (if >=0 direct; if <0 read exp_meta[256]).
 #include "g2m_math_gaudi2.h"
+
+static inline float64 mmr_bcast_lane0(float64 raw) {
+    const float64 dg = v_f32_mov_dual_group_all_b(raw, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+    return v_f32_shuffle_b(dg, (uchar256)0x80, 0, dg);
+}
+
+static inline float64 mmr_ld_exp_as_bcast(tensor exp_as, int m, int e) {
+    int5 asc = {0, m, e, 0, 0};
+    return mmr_bcast_lane0(v_f32_ld_tnsr_partial_b(asc, exp_as, 0, 0));
+}
 
 void main(tensor y_w2, tensor c_scale_w2, tensor exp_as, tensor idx_local, tensor tok_em, tensor y_out,
           tensor exp_meta, int g_shift, int e_base)
@@ -35,6 +49,14 @@ void main(tensor y_w2, tensor c_scale_w2, tensor exp_as, tensor idx_local, tenso
     const int n_gsl = 1 << g_sh;
     const int g_mask = n_gsl - 1;
     const int g_blk = (NG + n_gsl - 1) >> g_sh;
+    const int64 lane_g0 = (int64)read_lane_id_4b_b() & 7;
+
+    int cached_t = -1;
+    int e_act[6];
+    int ge_act[6];
+    int m_act[6];
+    int n_act = 0;
+    float64 as_pack = (float64)0.0f;
 
     for (int pp = start[0]; pp < end[0]; ++pp) {
         const int t = pp >> g_sh;
@@ -78,8 +100,8 @@ void main(tensor y_w2, tensor c_scale_w2, tensor exp_as, tensor idx_local, tenso
                     int5 mc = {e, 0, 0, 0, 0};
                     ge = s_i32_ld_g((__global__ int*)gen_addr(mc, exp_meta));
                 }
-                int5 asc = {0, m, e, 0, 0};
-                const float64 as0 = (float64)s_f32_ld_g((__global__ float*)gen_addr(asc, exp_as));
+                // Non-blocking L2-cached vector load for exp_as (0 s_f32_ld_g!)
+                const float64 as0 = mmr_ld_exp_as_bcast(exp_as, m, e);
                 int5 ych = {0, hilo ? (m << 1) : m, e, 0, 0};
                 int5 ycl = {0, (m << 1) + 1, e, 0, 0};
                 int5 cc  = {0, ge, 0, 0, 0};
@@ -119,31 +141,68 @@ void main(tensor y_w2, tensor c_scale_w2, tensor exp_as, tensor idx_local, tenso
             continue;
         }
 
-        int e_act[6];
-        int ge_act[6];
-        int m_act[6];
-        float as_act[6];
-        int n_act = 0;
-
-        for (int j = 0; j < JJ; ++j) {
-            int5 ic = {j, t, 0, 0, 0};
-            if (s_i32_ld_g((__global__ int*)gen_addr(ic, idx_local)) < 0) continue;
-            int5 tmc = {0, j, t, 0, 0};
-            const int em = s_i32_ld_g((__global__ int*)gen_addr(tmc, tok_em));
-            if (em < 0) continue;
-            const int e = em >> 8;
-            const int m = em & 0xff;
-            int5 asc = {0, m, e, 0, 0};
-            e_act[n_act] = e;
-            if (indirect_ge) {
-                int5 mc = {e, 0, 0, 0, 0};
-                ge_act[n_act] = s_i32_ld_g((__global__ int*)gen_addr(mc, exp_meta));
+        if (t != cached_t) {
+            cached_t = t;
+            n_act = 0;
+            if (JJ == 6) {
+                // Batch the 6 contiguous idx_local[0..5, t] loads (single 24B cacheline!), then load
+                // tok_em[0, j, t] ONLY for active slots il >= 0 (avoids up to 6 wasted 256B cacheline
+                // misses per inactive slot on EP4/EP8 & padded prefill tokens!).
+                int5 ic0 = {0, t, 0, 0, 0}, ic1 = {1, t, 0, 0, 0}, ic2 = {2, t, 0, 0, 0};
+                int5 ic3 = {3, t, 0, 0, 0}, ic4 = {4, t, 0, 0, 0}, ic5 = {5, t, 0, 0, 0};
+                int il_v[6];
+                il_v[0] = s_i32_ld_g((__global__ int*)gen_addr(ic0, idx_local));
+                il_v[1] = s_i32_ld_g((__global__ int*)gen_addr(ic1, idx_local));
+                il_v[2] = s_i32_ld_g((__global__ int*)gen_addr(ic2, idx_local));
+                il_v[3] = s_i32_ld_g((__global__ int*)gen_addr(ic3, idx_local));
+                il_v[4] = s_i32_ld_g((__global__ int*)gen_addr(ic4, idx_local));
+                il_v[5] = s_i32_ld_g((__global__ int*)gen_addr(ic5, idx_local));
+#pragma clang loop unroll(disable)
+                for (int j = 0; j < 6; ++j) {
+                    if (il_v[j] < 0) continue;
+                    int5 tmc = {0, j, t, 0, 0};
+                    const int em = s_i32_ld_g((__global__ int*)gen_addr(tmc, tok_em));
+                    if (em < 0) continue;
+                    e_act[n_act] = em >> 8;
+                    m_act[n_act] = em & 0xff;
+                    ++n_act;
+                }
             } else {
-                ge_act[n_act] = eb + e;
+#pragma loop_unroll(1)
+                for (int j = 0; j < JJ; ++j) {
+                    int5 ic = {j, t, 0, 0, 0};
+                    if (s_i32_ld_g((__global__ int*)gen_addr(ic, idx_local)) < 0) continue;
+                    int5 tmc = {0, j, t, 0, 0};
+                    const int em = s_i32_ld_g((__global__ int*)gen_addr(tmc, tok_em));
+                    if (em < 0) continue;
+                    if (n_act < 6) {
+                        e_act[n_act] = em >> 8;
+                        m_act[n_act] = em & 0xff;
+                        ++n_act;
+                    }
+                }
             }
-            m_act[n_act] = m;
-            as_act[n_act] = s_f32_ld_g((__global__ float*)gen_addr(asc, exp_as));
-            ++n_act;
+
+            // Phase 2a: Resolve global expert index ge_act[a] (pure scalar, separated from vector loads).
+            if (indirect_ge) {
+#pragma loop_unroll(1)
+                for (int a = 0; a < n_act; ++a) {
+                    int5 mc = {e_act[a], 0, 0, 0, 0};
+                    ge_act[a] = s_i32_ld_g((__global__ int*)gen_addr(mc, exp_meta));
+                }
+            } else {
+#pragma loop_unroll(1)
+                for (int a = 0; a < n_act; ++a) {
+                    ge_act[a] = eb + e_act[a];
+                }
+            }
+            // Phase 2b: Non-blocking L2-cached vector exp_as loads packed into single VRF as_pack (0 ld_g!).
+            as_pack = (float64)0.0f;
+#pragma loop_unroll(1)
+            for (int a = 0; a < n_act; ++a) {
+                const float64 as_v = mmr_ld_exp_as_bcast(exp_as, m_act[a], e_act[a]);
+                as_pack = v_f32_sel_eq_i32_b(lane_g0, a, as_v, as_pack);
+            }
         }
 
 #define G2M_RED_STORE_256(SA0, SA1, SB0, SB1) do { \
@@ -202,7 +261,7 @@ void main(tensor y_w2, tensor c_scale_w2, tensor exp_as, tensor idx_local, tenso
             int5 oc = {0, t, 0, 0, 0};
             if (n_act == 1) {
                 const int ge0 = ge_act[0];
-                const float64 as0 = (float64)as_act[0];
+                const float64 as0 = v_f32_shuffle_b(as_pack, (uchar256)0x80, 0, as_pack);
                 int5 ych = {0, m_act[0] << 1, e_act[0], 0, 0};
                 int5 ycl = {0, (m_act[0] << 1) + 1, e_act[0], 0, 0};
                 int5 cc  = {0, ge0, 0, 0, 0};
@@ -261,7 +320,8 @@ void main(tensor y_w2, tensor c_scale_w2, tensor exp_as, tensor idx_local, tenso
                             lb = v_bf16_ld_tnsr_b(nycl, y_w2, SW_L0CS);
                             cb = v_bf16_ld_tnsr_b(ncc, c_scale_w2);
                         }
-                        const float64 asa = (float64)as_act[a];
+                        const uchar256 am = (uchar256)(unsigned char)(0x80 + a);
+                        const float64 asa = v_f32_shuffle_b(as_pack, am, 0, as_pack);
                         const float64_pair_t fha = v_convert_bf16_to_f32_all_b(c_ha);
                         const float64_pair_t fla = v_convert_bf16_to_f32_all_b(c_la);
                         const float64_pair_t sa  = v_convert_bf16_to_f32_all_b(c_ca);
@@ -279,7 +339,7 @@ void main(tensor y_w2, tensor c_scale_w2, tensor exp_as, tensor idx_local, tenso
             }
         } else if (n_act == 1) {
             const int ge0 = ge_act[0];
-            const float64 as0 = (float64)as_act[0];
+            const float64 as0 = v_f32_shuffle_b(as_pack, (uchar256)0x80, 0, as_pack);
             int5 yc = {g_beg << 8, m_act[0], e_act[0], 0, 0};
             int5 cc = {g_beg << 8, ge0, 0, 0, 0};
             int5 oc = {0, t, 0, 0, 0};
@@ -313,8 +373,8 @@ void main(tensor y_w2, tensor c_scale_w2, tensor exp_as, tensor idx_local, tenso
                 ca = nca; cb = ncb;
             }
         } else if (n_act == 2) {
-            const float64 as0 = (float64)as_act[0];
-            const float64 as1 = (float64)as_act[1];
+            const float64 as0 = v_f32_shuffle_b(as_pack, (uchar256)0x80, 0, as_pack);
+            const float64 as1 = v_f32_shuffle_b(as_pack, (uchar256)0x81, 0, as_pack);
             const int g0 = g_beg << 8;
             int5 oc  = {0, t, 0, 0, 0};
             int5 yc0 = {g0, m_act[0], e_act[0], 0, 0};
@@ -398,7 +458,8 @@ void main(tensor y_w2, tensor c_scale_w2, tensor exp_as, tensor idx_local, tenso
                         pb = v_bf16_ld_tnsr_b(nyc, y_w2, SW_L0CS);
                         cb = v_bf16_ld_tnsr_b(ncc, c_scale_w2);
                     }
-                    const float64 asa = (float64)as_act[a];
+                    const uchar256 am = (uchar256)(unsigned char)(0x80 + a);
+                    const float64 asa = v_f32_shuffle_b(as_pack, am, 0, as_pack);
                     const float64_pair_t fa = v_convert_bf16_to_f32_all_b(c_pa);
                     const float64_pair_t sa = v_convert_bf16_to_f32_all_b(c_ca);
                     const float64_pair_t fb = v_convert_bf16_to_f32_all_b(c_pb);

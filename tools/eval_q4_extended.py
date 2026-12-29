@@ -482,7 +482,7 @@ def run_gpqa_stem(base_url: str, model: str, timeout: float) -> dict[str, Any]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", default="http://127.0.0.1:8081")
+    ap.add_argument("--url", default="http://127.0.0.1:18081")
     ap.add_argument("--model", default="")
     ap.add_argument("--timeout", type=float, default=240.0)
     ap.add_argument("--output", default="")

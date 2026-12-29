@@ -44,11 +44,32 @@ private:
     uint64_t total_ = 0;
 };
 
+struct RoceDeviceInfo {
+    std::string name;
+    std::string bdf;
+    int module_id = -1;
+    uint32_t ports_scanned = 0;
+};
+
+struct RocePortDelta {
+    std::string id;                    // e.g. "hbl_3:p20"
+    std::string device;                // e.g. "hbl_3"
+    int module_id = -1;
+    std::string port;                  // e.g. "20"
+    uint64_t uncorrectable_delta = 0;
+    uint64_t corrected_delta = 0;
+    uint64_t link_toggles_delta = 0;
+};
+
 struct RoceHealthSnapshot {
     bool available = false;
     bool degraded = false;
     uint32_t devices_scanned = 0;
     uint32_t ports_scanned = 0;
+    uint32_t unmapped_devices_skipped = 0;
+    std::vector<int> scoped_modules;          // sorted unique; empty = all hbl_* devices
+    std::vector<RoceDeviceInfo> devices;      // exact physical devices included in scan
+    std::vector<RocePortDelta> port_deltas;   // non-zero hard-fault deltas (unc/toggle), sorted desc
     uint64_t baseline_uncorrectable = 0;
     uint64_t current_uncorrectable = 0;
     uint64_t uncorrectable_delta = 0;
@@ -67,7 +88,8 @@ public:
     static constexpr int64_t kMinRefreshIntervalMs = 2000;
 
     explicit RoceHealthMonitor(std::string sysfs_root = "/sys/class/infiniband",
-                               int64_t min_refresh_ms = kDefaultRefreshIntervalMs);
+                               int64_t min_refresh_ms = kDefaultRefreshIntervalMs,
+                               std::vector<int> scoped_modules = {});
     ~RoceHealthMonitor();
 
     RoceHealthMonitor(const RoceHealthMonitor&) = delete;
@@ -84,26 +106,43 @@ public:
     RoceHealthSnapshot refresh_now();
 
     const std::string& sysfs_root() const noexcept { return sysfs_root_; }
+    const std::vector<int>& scoped_modules() const noexcept { return scoped_modules_; }
 
 private:
-    struct RawCounters {
-        bool available = false;
-        uint32_t devices = 0;
-        uint32_t ports = 0;
+    struct PortCounters {
+        std::string id;
+        std::string device;
+        int module_id = -1;
+        std::string port;
         uint64_t uncorrectable = 0;
         uint64_t corrected = 0;
         uint64_t link_toggles = 0;
     };
 
-    static RawCounters scan_sysfs(const std::string& root_path) noexcept;
+    struct RawCounters {
+        bool available = false;
+        uint32_t devices = 0;
+        uint32_t ports = 0;
+        uint32_t unmapped_skipped = 0;
+        std::vector<RoceDeviceInfo> device_list;
+        std::vector<PortCounters> port_list;
+        uint64_t uncorrectable = 0;
+        uint64_t corrected = 0;
+        uint64_t link_toggles = 0;
+    };
+
+    static RawCounters scan_sysfs(const std::string& root_path,
+                                  const std::vector<int>& scoped_modules) noexcept;
     void apply_scan_locked(const RawCounters& raw, uint64_t now_unix_ms) const noexcept;
 
     std::string sysfs_root_;
     int64_t min_refresh_ms_ = kDefaultRefreshIntervalMs;
+    std::vector<int> scoped_modules_;
 
     mutable std::mutex state_mu_;
     mutable std::mutex scan_mu_;
     mutable bool baseline_captured_ = false;
+    mutable std::vector<PortCounters> baseline_ports_;
     mutable RoceHealthSnapshot cached_{};
     mutable std::chrono::steady_clock::time_point last_scan_tp_{};
 

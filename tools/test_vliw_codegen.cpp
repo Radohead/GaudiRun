@@ -6,7 +6,9 @@
 //   & VliwKernelCache, checks exact/tight numerical parity vs CPU FP32 ref, and A/B benchmarks vs .o ELFs.
 
 #include "g2m/direct_mme.hpp"
+#ifndef G2M_CPU_ONLY
 #include "g2m/graph.hpp"
+#endif
 #include "g2m/ops/codegen.hpp"
 #include "g2m/ops/kernel_cache.hpp"
 #include "g2m/ops/standard_specs.hpp"
@@ -53,6 +55,7 @@ void check_throws(Fn&& fn, const char* msg) {
   check_true(threw, msg);
 }
 
+#ifndef G2M_CPU_ONLY
 uint16_t f32_to_bf16(float f) {
   uint32_t u = 0;
   std::memcpy(&u, &f, sizeof(u));
@@ -95,6 +98,7 @@ DirectTpcTensor make_t1d(uint64_t addr, DType dt, uint32_t cols) {
   t.sizes[0] = cols;
   return t;
 }
+#endif
 
 // Verify packet framing (tag bits [0..1]: 0b00=32B uncompressed, 0b01/0b11=16B compressed half-packet)
 // and confirm zero LUT/special opcodes exist in emitted stream (pure ALU math).
@@ -266,6 +270,7 @@ void run_cpu_tests() {
              "canonical_hash distinguishes different specs");
 }
 
+#ifndef G2M_CPU_ONLY
 struct ParityStats {
   float max_abs = 0.0f;
   double mean_abs = 0.0;
@@ -523,6 +528,7 @@ void run_silicon_tests(int module_id) {
   check_true(st.compiled == 5u && st.hits >= 1u && st.total_isa_bytes > 0u,
              "VliwKernelCache stats valid");
 }
+#endif  // !G2M_CPU_ONLY
 
 }  // namespace
 
@@ -541,7 +547,13 @@ int main(int argc, char** argv) {
   try {
     run_cpu_tests();
     if (silicon) {
+#ifdef G2M_CPU_ONLY
+      (void)module_id;
+      std::fprintf(stderr, "[FATAL] test_vliw_codegen built with G2M_CPU_ONLY; --silicon unavailable\n");
+      return 2;
+#else
       run_silicon_tests(module_id);
+#endif
     }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[FATAL] test_vliw_codegen exception: %s\n", e.what());

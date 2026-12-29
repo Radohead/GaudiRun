@@ -39,7 +39,6 @@ M5CachedMtpChain& Mistral5Engine::ensure_mtp_chain(uint32_t T) {
 
     const uint32_t H = cfg_.hidden;
     const uint32_t V = cfg_.vocab;
-    const uint32_t VH = V / 2u;
     const uint32_t J = cfg_.topk;
     const uint32_t mi_loc = moe_inter_loc();
     const uint32_t si_loc = shared_inter_loc();
@@ -53,6 +52,7 @@ M5CachedMtpChain& Mistral5Engine::ensure_mtp_chain(uint32_t T) {
 
     auto make_plan = [&](const std::string& tag) {
         auto pl = std::make_unique<DirectPlan>(*rt_);
+        pl->set_tpc_merge(true);
         pl->set_tpc_lean(true);
         pl->set_mme_merge(true);
         if (rt_->device_tick_enabled()) pl->set_prof_tag(tag);
@@ -82,15 +82,6 @@ M5CachedMtpChain& Mistral5Engine::ensure_mtp_chain(uint32_t T) {
         }
         const auto s_lin = pb.alloc_sob();
         pb.mme(require_mme(m5_mme_sharded(2, T, "dense_w2")), sc_.mtp_eh, mtp_.linear, sc_.mtp_x_m, s_eh, s_lin);
-        const auto s_an = pb.alloc_sob();
-        {
-            DirectTpcTensor t[3] = {
-                tpc_tensor_2d(sc_.mtp_x_m, DType::BF16, H, T),
-                tpc_tensor_1d(w.attn_norm, DType::BF16, H),
-                tpc_tensor_2d(sc_.x_attn, DType::BF16, H, T),
-            };
-            pb.tpc(k_.rmsnorm, t, s_eps, {T, 1, 1, 1, 1}, 0, std::min(T, 24u), s_lin, s_an);
-        }
         const auto s_sc = pb.alloc_sob();
         {
             DirectTpcTensor t[3] = {
@@ -98,16 +89,83 @@ M5CachedMtpChain& Mistral5Engine::ensure_mtp_chain(uint32_t T) {
                 tpc_tensor_1d(w.sc_norm, DType::BF16, H),
                 tpc_tensor_2d(sc_.x_sc, DType::BF16, H, T),
             };
-            pb.tpc(k_.rmsnorm, t, s_eps, {T, 1, 1, 1, 1}, 0, std::min(T, 24u), s_an, s_sc);
+            pb.tpc(k_.rmsnorm, t, s_eps, {T, 1, 1, 1, 1}, 0, std::min(T, 24u), s_lin, s_sc);
         }
-        const auto s_qkv = pb.alloc_sob();
-        pb.mme(require_mme(m5_mme_sharded(tp_world_, T, "mqa_qkv")), sc_.x_attn, w.mqa_wqkv, sc_.mqa_qkv, s_sc, s_qkv);
-        pb.mme(require_mme(m5_mme_name(T, "idx_wkw")), sc_.x_attn, w.idx_wkw, sc_.idx_ikw, s_qkv, SobHandle{});
+        const auto s_gd = pb.alloc_sob();
+        pb.mme(require_mme(m5_mme_name(T, "moe_gate_down")), sc_.x_sc, w.moe_gate_bf16, sc_.dec_moe_gd_f32, s_sc, s_gd);
+        const auto s_an = pb.alloc_sob();
+        {
+            const uint32_t an_start = (T <= 12u) ? T : 0u;
+            DirectTpcTensor t[3] = {
+                tpc_tensor_2d(sc_.mtp_x_m, DType::BF16, H, T),
+                tpc_tensor_1d(w.attn_norm, DType::BF16, H),
+                tpc_tensor_2d(sc_.x_attn, DType::BF16, H, T),
+            };
+            pb.tpc(k_.rmsnorm, t, s_eps, {T, 1, 1, 1, 1}, 0, std::min(T, 24u), s_lin, s_an, 0xa, {}, {}, -1, an_start);
+        }
+        pb.mme(require_mme(m5_mme_sharded(tp_world_, T, "mqa_qkv")), sc_.x_attn, w.mqa_wqkv, sc_.mqa_qkv, s_an, SobHandle{}, {}, 0u, /*override_fence=*/2);
+        pb.mme(require_mme(m5_mme_name(T, "idx_wkw")), sc_.x_attn, w.idx_wkw, sc_.idx_ikw, SobHandle{}, SobHandle{}, {}, 0u, /*override_fence=*/2);
+        const auto s_rt = pb.alloc_sob();
+        const uint32_t gd_cols = cfg_.experts + cfg_.moe_latent;
+        const uint32_t rt_tpcs = std::min(T, 24u);
+        {
+            DirectTpcTensor t[4] = {
+                tpc_tensor_strided(sc_.dec_moe_gd_f32, DType::F32, 2u,
+                                   {cfg_.experts, T, 1u, 1u, 1u}, {1u, gd_cols, 0u, 0u, 0u}),
+                tpc_tensor_1d(w.moe_bias, DType::F32, cfg_.experts),
+                tpc_tensor_2d(sc_.top_idx_i32, DType::I32, J, T),
+                tpc_tensor_2d(sc_.top_rw_f32, DType::F32, J, T),
+            };
+            pb.tpc(k_.route512, t, s_routed, {T, 1, 1, 1, 1}, 0, rt_tpcs, s_gd, s_rt);
+        }
+        {
+            const uint32_t cast_start = (rt_tpcs < 24u) ? rt_tpcs : 0u;
+            const uint32_t cast_tpcs = std::min((cfg_.moe_latent / 128u) * T, 24u - cast_start);
+            DirectTpcTensor tc[2] = {
+                tpc_tensor_strided(sc_.dec_moe_gd_f32 + uint64_t(cfg_.experts) * 4ull, DType::F32, 2u,
+                                   {cfg_.moe_latent, T, 1u, 1u, 1u}, {1u, gd_cols, 0u, 0u, 0u}),
+                tpc_tensor_2d(sc_.dec_moe_lat, DType::BF16, cfg_.moe_latent, T),
+            };
+            pb.tpc(k_.f32_to_bf16, tc, {}, {(cfg_.moe_latent / 128u) * T, 1, 1, 1, 1}, 0,
+                   cast_tpcs, s_gd, s_rt, 0xa, {}, {}, -1, cast_start);
+        }
+        if (T == 1u) {
+            DirectTpcTensor t[5] = {
+                tpc_tensor_2d(sc_.dec_moe_lat, DType::BF16, cfg_.moe_latent, T),
+                tpc_tensor_2d(sc_.top_idx_i32, DType::I32, J, T),
+                tpc_tensor_3d(w.moe_w1_wq, DType::U8, mi_loc, cfg_.moe_latent / 2u, cfg_.experts),
+                tpc_tensor_3d(w.moe_w1_bs, DType::U8, mi_loc, cfg_.moe_latent / 32u, cfg_.experts),
+                tpc_tensor_3d(sc_.dec_moe_act, DType::BF16, mi_loc, J, T),
+            };
+            const uint32_t g_up = (mi_loc / 256u) * J * T;
+            pb.tpc(k_.moe_up_mxfp4, t, s_clamp, {g_up, 1, 1, 1, 1}, 0, std::min(g_up, 24u), s_rt, SobHandle{});
+        } else {
+            const uint32_t s_e512[1] = {cfg_.experts};
+            const auto s_pl = pb.alloc_sob();
+            {
+                DirectTpcTensor t_pl[3] = {
+                    tpc_tensor_2d(sc_.top_idx_i32, DType::I32, J, T),
+                    tpc_tensor_2d(sc_.dec_moe_grp_i32, DType::I32, 512u, 4u),
+                    tpc_tensor_1d(sc_.dec_moe_meta_i32, DType::I32, 64u),
+                };
+                pb.tpc(k_.moe_plan, t_pl, s_e512, {1u, 1, 1, 1, 1}, 0, 1u, s_rt, s_pl);
+            }
+            DirectTpcTensor t_vu[6] = {
+                tpc_tensor_2d(sc_.dec_moe_lat, DType::BF16, cfg_.moe_latent, T),
+                tpc_tensor_2d(sc_.dec_moe_grp_i32, DType::I32, 512u, 4u),
+                tpc_tensor_1d(sc_.dec_moe_meta_i32, DType::I32, 64u),
+                tpc_tensor_3d(w.moe_w1_wq, DType::U8, mi_loc, cfg_.moe_latent / 2u, cfg_.experts),
+                tpc_tensor_3d(w.moe_w1_bs, DType::U8, mi_loc, cfg_.moe_latent / 32u, cfg_.experts),
+                tpc_tensor_3d(sc_.dec_moe_act, DType::BF16, mi_loc, J, T),
+            };
+            pb.tpc(k_.moe_vup_mxfp4, t_vu, s_clamp, {24u, 1, 1, 1, 1}, 0, 24u, s_pl, SobHandle{});
+        }
         pl->prepare();
         mc->pre_plan = std::move(pl);
     }
 
-    // 2. MQA wo (+ optional TP AG-reduce) + x_mid = x_m + ao + ffn_norm
+    // 2. MQA wo (overlapped with moe_dn/vdn) (+ optional TP AG-reduce) + x_mid = x_m + ao + ffn_norm
+    const uint32_t ks = (T <= 4u) ? ((tp_world_ == 1) ? 4u : 2u) : 1u;
     {
         auto pl_o = make_plan("m5_mtp_mqa_wo");
         PlanBuilder pb_o(*pl_o);
@@ -116,6 +174,29 @@ M5CachedMtpChain& Mistral5Engine::ensure_mtp_chain(uint32_t T) {
         const uint64_t mqa_wo_dst =
             is_tp ? (sc_.ag_buf + uint64_t(tp_rank_) * uint64_t(T) * uint64_t(H) * 2ull) : sc_.upd_a;
         pb_o.mme(require_mme(m5_mme_sharded(tp_world_, T, "mqa_wo")), sc_.mqa_o, w.mqa_wo, mqa_wo_dst, SobHandle{}, s_wo);
+        if (!is_tp) {
+            if (T == 1u) {
+                DirectTpcTensor t[5] = {
+                    tpc_tensor_3d(sc_.dec_moe_act, DType::BF16, mi_loc, J, T),
+                    tpc_tensor_2d(sc_.top_idx_i32, DType::I32, J, T),
+                    tpc_tensor_3d(w.moe_w2_wq, DType::U8, cfg_.moe_latent, mi_loc / 2u, cfg_.experts),
+                    tpc_tensor_3d(w.moe_w2_bs, DType::U8, cfg_.moe_latent, mi_loc / 32u, cfg_.experts),
+                    tpc_tensor_3d(sc_.dec_moe_ys, DType::BF16, cfg_.moe_latent, J * ks, T),
+                };
+                const uint32_t g_dn = (cfg_.moe_latent / 256u) * ks * J * T;
+                pb_o.tpc(k_.moe_dn_mxfp4, t, {}, {g_dn, 1, 1, 1, 1}, 0, std::min(g_dn, 24u), SobHandle{}, SobHandle{});
+            } else {
+                DirectTpcTensor t_vd[6] = {
+                    tpc_tensor_3d(sc_.dec_moe_act, DType::BF16, mi_loc, J, T),
+                    tpc_tensor_2d(sc_.dec_moe_grp_i32, DType::I32, 512u, 4u),
+                    tpc_tensor_1d(sc_.dec_moe_meta_i32, DType::I32, 64u),
+                    tpc_tensor_3d(w.moe_w2_wq, DType::U8, cfg_.moe_latent, mi_loc / 2u, cfg_.experts),
+                    tpc_tensor_3d(w.moe_w2_bs, DType::U8, cfg_.moe_latent, mi_loc / 32u, cfg_.experts),
+                    tpc_tensor_3d(sc_.dec_moe_ys, DType::BF16, cfg_.moe_latent, J * ks, T),
+                };
+                pb_o.tpc(k_.moe_vdn_mxfp4, t_vd, {}, {24u, 1, 1, 1, 1}, 0, 24u, SobHandle{}, SobHandle{});
+            }
+        }
         if (is_tp) {
             pl_o->prepare();
             mc->mqa_wo_plan = std::move(pl_o);
@@ -168,104 +249,54 @@ M5CachedMtpChain& Mistral5Engine::ensure_mtp_chain(uint32_t T) {
         }
     }
 
-    // 3. Shortcut MXFP4 MoE + Shared + x_out + rmsnorm(MTP.norm) (patch h_mh_out)
+    // 3. Shortcut MXFP4 MoE tail (moe_dn/vdn already done in mqa_wo_plan) + Shared Expert + x_out + rmsnorm(MTP.norm)
     {
         auto pf = make_plan("m5_mtp_moe");
         PlanBuilder pbf(*pf);
-        const auto s_gt = pbf.alloc_sob();
-        pbf.mme(require_mme(m5_mme_name(T, "moe_gate")), sc_.x_sc, w.moe_gate_bf16, sc_.rlogits_f32, SobHandle{}, s_gt);
-        const auto s_dn = pbf.alloc_sob();
-        pbf.mme(require_mme(m5_mme_name(T, "moe_down")), sc_.x_sc, w.moe_down, sc_.moe_lat, s_gt, s_dn);
-        const auto s_rt = pbf.alloc_sob();
-        {
-            DirectTpcTensor t[4] = {
-                tpc_tensor_2d(sc_.rlogits_f32, DType::F32, cfg_.experts, T),
-                tpc_tensor_1d(w.moe_bias, DType::F32, cfg_.experts),
-                tpc_tensor_2d(sc_.top_idx_i32, DType::I32, J, T),
-                tpc_tensor_2d(sc_.top_rw_f32, DType::F32, J, T),
-            };
-            pbf.tpc(k_.route512, t, s_routed, {T, 1, 1, 1, 1}, 0, std::min(T, 24u), s_dn, s_rt);
-        }
-        const uint32_t ks = (T <= 4u) ? ((tp_world_ == 1) ? 4u : 2u) : 1u;
-        const auto s_md = pbf.alloc_sob();
-        if (T == 1u) {
-            const auto s_mu = pbf.alloc_sob();
-            {
-                DirectTpcTensor t[5] = {
-                    tpc_tensor_2d(sc_.moe_lat, DType::BF16, cfg_.moe_latent, T),
-                    tpc_tensor_2d(sc_.top_idx_i32, DType::I32, J, T),
-                    tpc_tensor_3d(w.moe_w1_wq, DType::U8, mi_loc, cfg_.moe_latent / 2u, cfg_.experts),
-                    tpc_tensor_3d(w.moe_w1_bs, DType::U8, mi_loc, cfg_.moe_latent / 32u, cfg_.experts),
-                    tpc_tensor_3d(sc_.moe_act, DType::BF16, mi_loc, J, T),
-                };
-                const uint32_t g_up = (mi_loc / 256u) * J * T;
-                pbf.tpc(k_.moe_up_mxfp4, t, s_clamp, {g_up, 1, 1, 1, 1}, 0, std::min(g_up, 24u), s_rt, s_mu);
-            }
-            DirectTpcTensor t[5] = {
-                tpc_tensor_3d(sc_.moe_act, DType::BF16, mi_loc, J, T),
-                tpc_tensor_2d(sc_.top_idx_i32, DType::I32, J, T),
-                tpc_tensor_3d(w.moe_w2_wq, DType::U8, cfg_.moe_latent, mi_loc / 2u, cfg_.experts),
-                tpc_tensor_3d(w.moe_w2_bs, DType::U8, cfg_.moe_latent, mi_loc / 32u, cfg_.experts),
-                tpc_tensor_3d(sc_.moe_ys, DType::BF16, cfg_.moe_latent, J * ks, T),
-            };
-            const uint32_t g_dn = (cfg_.moe_latent / 256u) * ks * J * T;
-            pbf.tpc(k_.moe_dn_mxfp4, t, {}, {g_dn, 1, 1, 1, 1}, 0, std::min(g_dn, 24u), s_mu, s_md);
-        } else {
-            const uint32_t s_e512[1] = {cfg_.experts};
-            const auto s_pl = pbf.alloc_sob();
-            {
-                DirectTpcTensor t_pl[3] = {
-                    tpc_tensor_2d(sc_.top_idx_i32, DType::I32, J, T),
-                    tpc_tensor_2d(sc_.moe_grp_i32, DType::I32, 512u, 4u),
-                    tpc_tensor_1d(sc_.moe_meta_i32, DType::I32, 64u),
-                };
-                pbf.tpc(k_.moe_plan, t_pl, s_e512, {1u, 1, 1, 1, 1}, 0, 1u, s_rt, s_pl);
-            }
-            const auto s_mu = pbf.alloc_sob();
-            {
-                DirectTpcTensor t_vu[6] = {
-                    tpc_tensor_2d(sc_.moe_lat, DType::BF16, cfg_.moe_latent, T),
-                    tpc_tensor_2d(sc_.moe_grp_i32, DType::I32, 512u, 4u),
-                    tpc_tensor_1d(sc_.moe_meta_i32, DType::I32, 64u),
-                    tpc_tensor_3d(w.moe_w1_wq, DType::U8, mi_loc, cfg_.moe_latent / 2u, cfg_.experts),
-                    tpc_tensor_3d(w.moe_w1_bs, DType::U8, mi_loc, cfg_.moe_latent / 32u, cfg_.experts),
-                    tpc_tensor_3d(sc_.moe_act, DType::BF16, mi_loc, J, T),
-                };
-                pbf.tpc(k_.moe_vup_mxfp4, t_vu, s_clamp, {24u, 1, 1, 1, 1}, 0, 24u, s_pl, s_mu);
-            }
-            DirectTpcTensor t_vd[6] = {
-                tpc_tensor_3d(sc_.moe_act, DType::BF16, mi_loc, J, T),
-                tpc_tensor_2d(sc_.moe_grp_i32, DType::I32, 512u, 4u),
-                tpc_tensor_1d(sc_.moe_meta_i32, DType::I32, 64u),
-                tpc_tensor_3d(w.moe_w2_wq, DType::U8, cfg_.moe_latent, mi_loc / 2u, cfg_.experts),
-                tpc_tensor_3d(w.moe_w2_bs, DType::U8, cfg_.moe_latent, mi_loc / 32u, cfg_.experts),
-                tpc_tensor_3d(sc_.moe_ys, DType::BF16, cfg_.moe_latent, J * ks, T),
-            };
-            pbf.tpc(k_.moe_vdn_mxfp4, t_vd, {}, {24u, 1, 1, 1, 1}, 0, 24u, s_mu, s_md);
-        }
+        const auto s_sh1 = pbf.alloc_sob();
+        pbf.mme(require_mme(m5_mme_sharded(tp_world_, T, "sh_w1")), sc_.x_ffn, w.sh_w1, sc_.dec_sh_h1, SobHandle{}, s_sh1);
         if (is_tp) {
-            const auto s_sh1 = pbf.alloc_sob();
-            pbf.mme(require_mme(m5_mme_sharded(tp_world_, T, "sh_w1")), sc_.x_ffn, w.sh_w1, sc_.sh_h1, s_md, s_sh1);
+            const auto s_join = pbf.alloc_sob();
+            if (T == 1u) {
+                DirectTpcTensor t[5] = {
+                    tpc_tensor_3d(sc_.dec_moe_act, DType::BF16, mi_loc, J, T),
+                    tpc_tensor_2d(sc_.top_idx_i32, DType::I32, J, T),
+                    tpc_tensor_3d(w.moe_w2_wq, DType::U8, cfg_.moe_latent, mi_loc / 2u, cfg_.experts),
+                    tpc_tensor_3d(w.moe_w2_bs, DType::U8, cfg_.moe_latent, mi_loc / 32u, cfg_.experts),
+                    tpc_tensor_3d(sc_.dec_moe_ys, DType::BF16, cfg_.moe_latent, J * ks, T),
+                };
+                const uint32_t g_dn = (cfg_.moe_latent / 256u) * ks * J * T;
+                pbf.tpc(k_.moe_dn_mxfp4, t, {}, {g_dn, 1, 1, 1, 1}, 0, std::min(g_dn, 24u), SobHandle{}, s_join);
+            } else {
+                DirectTpcTensor t_vd[6] = {
+                    tpc_tensor_3d(sc_.dec_moe_act, DType::BF16, mi_loc, J, T),
+                    tpc_tensor_2d(sc_.dec_moe_grp_i32, DType::I32, 512u, 4u),
+                    tpc_tensor_1d(sc_.dec_moe_meta_i32, DType::I32, 64u),
+                    tpc_tensor_3d(w.moe_w2_wq, DType::U8, cfg_.moe_latent, mi_loc / 2u, cfg_.experts),
+                    tpc_tensor_3d(w.moe_w2_bs, DType::U8, cfg_.moe_latent, mi_loc / 32u, cfg_.experts),
+                    tpc_tensor_3d(sc_.dec_moe_ys, DType::BF16, cfg_.moe_latent, J * ks, T),
+                };
+                pbf.tpc(k_.moe_vdn_mxfp4, t_vd, {}, {24u, 1, 1, 1, 1}, 0, 24u, SobHandle{}, s_join);
+            }
             const auto s_sha = pbf.alloc_sob();
             {
                 DirectTpcTensor t[2] = {
-                    tpc_tensor_2d(sc_.sh_h1, DType::BF16, si_loc, T),
-                    tpc_tensor_2d(sc_.sh_a1, DType::BF16, si_loc, T),
+                    tpc_tensor_2d(sc_.dec_sh_h1, DType::BF16, si_loc, T),
+                    tpc_tensor_2d(sc_.dec_sh_a1, DType::BF16, si_loc, T),
                 };
                 pbf.tpc(k_.clamped_relu2, t, s_clamp, {si_loc / 128u, T, 1, 1, 1},
                         (T >= 24u) ? 1u : 0u, (T >= 24u) ? 24u : std::min(si_loc / 128u, 24u), s_sh1, s_sha);
             }
-            const auto s_sh2 = pbf.alloc_sob();
-            pbf.mme(require_mme(m5_mme_sharded(tp_world_, T, "sh_w2")), sc_.sh_a1, w.sh_w2, sc_.upd_b, s_sha, s_sh2);
+            pbf.mme(require_mme(m5_mme_sharded(tp_world_, T, "sh_w2")), sc_.dec_sh_a1, w.sh_w2, sc_.upd_b, s_sha, s_join);
             {
                 DirectTpcTensor t[4] = {
-                    tpc_tensor_3d(sc_.moe_ys, DType::BF16, cfg_.moe_latent, J * ks, T),
+                    tpc_tensor_3d(sc_.dec_moe_ys, DType::BF16, cfg_.moe_latent, J * ks, T),
                     tpc_tensor_2d(sc_.top_rw_f32, DType::F32, J, T),
                     tpc_tensor_2d(sc_.upd_b, DType::BF16, H, T),
                     tpc_tensor_2d(sc_.ag_buf_alt + uint64_t(tp_rank_) * uint64_t(T) * uint64_t(ar_moe_dim) * 2ull,
                                   DType::BF16, ar_moe_dim, T),
                 };
-                pbf.tpc(k_.moe_pack_ar, t, {}, {ar_moe_dim / 128u, T, 1, 1, 1}, 0, 24u, s_sh2, SobHandle{});
+                pbf.tpc(k_.moe_pack_ar, t, {}, {ar_moe_dim / 128u, T, 1, 1, 1}, 0, 24u, s_join, SobHandle{});
             }
             pf->prepare();
             mc->moe_plan = std::move(pf);
@@ -328,27 +359,26 @@ M5CachedMtpChain& Mistral5Engine::ensure_mtp_chain(uint32_t T) {
             const auto s_cb = pbf.alloc_sob();
             {
                 DirectTpcTensor t[4] = {
-                    tpc_tensor_3d(sc_.moe_ys, DType::BF16, cfg_.moe_latent, J * ks, T),
+                    tpc_tensor_3d(sc_.dec_moe_ys, DType::BF16, cfg_.moe_latent, J * ks, T),
                     tpc_tensor_2d(sc_.top_rw_f32, DType::F32, J, T),
                     tpc_tensor_1d(w.moe_norm, DType::BF16, cfg_.moe_latent),
-                    tpc_tensor_2d(sc_.moe_comb, DType::BF16, cfg_.moe_latent, T),
+                    tpc_tensor_2d(sc_.dec_moe_comb, DType::BF16, cfg_.moe_latent, T),
                 };
-                pbf.tpc(k_.moe_combine_norm, t, s_eps, {T, 1, 1, 1, 1}, 0, std::min(T, 24u), s_md, s_cb);
+                pbf.tpc(k_.moe_combine_norm, t, s_eps, {T, 1, 1, 1, 1}, 0, std::min(T, 24u), SobHandle{}, s_cb);
             }
-            const auto s_up = pbf.alloc_sob();
-            pbf.mme(require_mme(m5_mme_name(T, "moe_up")), sc_.moe_comb, w.moe_up, sc_.upd_a, s_cb, s_up);
-            const auto s_sh1 = pbf.alloc_sob();
-            pbf.mme(require_mme(m5_mme_name(T, "sh_w1")), sc_.x_ffn, w.sh_w1, sc_.sh_h1, s_up, s_sh1);
             const auto s_sha = pbf.alloc_sob();
             {
                 DirectTpcTensor t[2] = {
-                    tpc_tensor_2d(sc_.sh_h1, DType::BF16, cfg_.shared_inter, T),
-                    tpc_tensor_2d(sc_.sh_a1, DType::BF16, cfg_.shared_inter, T),
+                    tpc_tensor_2d(sc_.dec_sh_h1, DType::BF16, si_loc, T),
+                    tpc_tensor_2d(sc_.dec_sh_a1, DType::BF16, si_loc, T),
                 };
-                pbf.tpc(k_.clamped_relu2, t, s_clamp, {cfg_.shared_inter / 128u, T, 1, 1, 1}, 0, 24u, s_sh1, s_sha);
+                pbf.tpc(k_.clamped_relu2, t, s_clamp, {si_loc / 128u, T, 1, 1, 1},
+                        (T >= 24u) ? 1u : 0u, (T >= 24u) ? 24u : std::min(si_loc / 128u, 24u), s_sh1, s_sha);
             }
-            const auto s_sh2 = pbf.alloc_sob();
-            pbf.mme(require_mme(m5_mme_name(T, "sh_w2")), sc_.sh_a1, w.sh_w2, sc_.upd_b, s_sha, s_sh2);
+            const auto s_join = pbf.alloc_sob();
+            pbf.mme(require_mme(m5_mme_name(T, "moe_up")), sc_.dec_moe_comb, w.moe_up, sc_.upd_a,
+                    s_cb, s_join, {}, 0u, /*override_fence=*/2);
+            pbf.mme(require_mme(m5_mme_sharded(tp_world_, T, "sh_w2")), sc_.dec_sh_a1, w.sh_w2, sc_.upd_b, s_sha, s_join);
             const auto s_add = pbf.alloc_sob();
             {
                 DirectTpcTensor t[3] = {
@@ -356,7 +386,7 @@ M5CachedMtpChain& Mistral5Engine::ensure_mtp_chain(uint32_t T) {
                     tpc_tensor_2d(sc_.upd_b, DType::BF16, H, T),
                     tpc_tensor_2d(sc_.x_ffn, DType::BF16, H, T),
                 };
-                pbf.tpc(k_.bf16_add, t, {}, {H / 128u, T, 1, 1, 1}, 0, 24u, s_sh2, s_add);
+                pbf.tpc(k_.bf16_add, t, {}, {H / 128u, T, 1, 1, 1}, 0, 24u, s_join, s_add);
             }
             const auto s_xo = pbf.alloc_sob();
             {
@@ -382,15 +412,18 @@ M5CachedMtpChain& Mistral5Engine::ensure_mtp_chain(uint32_t T) {
         }
     }
 
-    // 4. Optional MTP-draft-only FP8 LM Head + exact 1-pass streaming Top-K/Min-P certificate.
-    // Target verify and prefill lm_head remain 100% BF16 (mathematically zero-loss for speculative decoding).
+    // 4. Optional MTP-draft-only FP8 LM Head (optional prefix-truncated draft_vocab_) + exact 1-pass Top-K/Min-P cert.
+    // Target verify and prefill lm_head remain 100% full-vocab BF16 (mathematically zero-loss for speculative decoding).
     {
         auto ph = make_plan("m5_mtp_lmhead");
         PlanBuilder pbh(*ph);
-        const uint64_t lm_f8_hi = lm_head_f8_w_ + uint64_t(VH) * H * 1ull;
+        const uint32_t Vd = draft_vocab_;
+        const uint32_t VHd = Vd / 2u;
+        const uint64_t lm_f8_hi = lm_head_f8_w_ + uint64_t(VHd) * H * 1ull;
         const std::string lm_f8_name =
-            (tp_world_ == 1) ? ("m5_t" + std::to_string(T) + "_lmhead_h_f8")
-                             : ("m5_tp" + std::to_string(tp_world_) + "_t" + std::to_string(T) + "_lmhead_f8");
+            (Vd < cfg_.vocab) ? ("m5_draft_t" + std::to_string(T) + "_lmhead_f8")
+                              : ((tp_world_ == 1) ? ("m5_t" + std::to_string(T) + "_lmhead_h_f8")
+                                                  : ("m5_tp" + std::to_string(tp_world_) + "_t" + std::to_string(T) + "_lmhead_f8"));
         SobHandle s_l_done{};
         if (is_tp) {
             s_l_done = pbh.alloc_sob();
@@ -399,14 +432,14 @@ M5CachedMtpChain& Mistral5Engine::ensure_mtp_chain(uint32_t T) {
             const auto s_l0 = pbh.alloc_sob();
             s_l_done = pbh.alloc_sob();
             pbh.mme(require_mme(lm_f8_name), sc_.mtp_h_final_f8, lm_head_f8_w_, sc_.logits_full, SobHandle{}, s_l0);
-            pbh.mme(require_mme(lm_f8_name), sc_.mtp_h_final_f8, lm_f8_hi, sc_.logits_full + uint64_t(VH) * 4ull, s_l0, s_l_done);
+            pbh.mme(require_mme(lm_f8_name), sc_.mtp_h_final_f8, lm_f8_hi, sc_.logits_full + uint64_t(VHd) * 4ull, s_l0, s_l_done);
         } else {
             const auto s_l0 = pbh.alloc_sob();
             s_l_done = pbh.alloc_sob();
             pbh.mme(require_mme(lm_f8_name), sc_.mtp_h_final_f8, lm_head_f8_w_, sc_.logits_lo, SobHandle{}, s_l0);
             pbh.mme(require_mme(lm_f8_name), sc_.mtp_h_final_f8, lm_f8_hi, sc_.logits_hi, s_l0, s_l_done);
         }
-        emit_logits_topk_stages(pbh, T, /*use_wsc=*/true, sc_.mtp_h_final_sc, s_l_done, SobHandle{});
+        emit_logits_topk_stages(pbh, T, /*use_wsc=*/true, sc_.mtp_h_final_sc, s_l_done, SobHandle{}, Vd);
         ph->prepare();
         mc->lmhead_plan = std::move(ph);
     }
@@ -415,10 +448,11 @@ M5CachedMtpChain& Mistral5Engine::ensure_mtp_chain(uint32_t T) {
     return *mtp_chains_[ci];
 }
 
-void Mistral5Engine::download_batch_logits(uint32_t T_chain, uint32_t n_real, std::vector<float>& out_logits) {
-    const uint32_t V = cfg_.vocab;
+void Mistral5Engine::download_batch_logits(uint32_t T_chain, uint32_t n_real, std::vector<float>& out_logits,
+                                           uint32_t vocab_override) {
+    const uint32_t V = (vocab_override > 0u) ? vocab_override : cfg_.vocab;
     const uint32_t VH = V / 2u;
-    const uint32_t V_loc = vocab_loc();
+    const uint32_t V_loc = V / uint32_t(tp_world_);
     if (tp_world_ > 1) {
         comm_->all_gather(sc_.logits_lo, (n_real == 1u ? sc_.logits_full : sc_.logits_gather),
                           size_t(n_real) * size_t(V_loc), hcclFloat32);
@@ -497,19 +531,9 @@ void Mistral5Engine::run_cached_mtp_batch(std::span<const uint32_t> slots_pad,
     std::vector<DirectPlan*> cur_seg;
     std::vector<TpSegment> segs;
     cur_seg.push_back(mc.pre_plan.get());
-    for (uint32_t t = 0; t < T; ++t) {
-        const uint32_t sl = slots_pad[t];
-        const uint32_t p = pos_pad[t];
-        const uint32_t avail = p + 1u;
-        if (avail <= cfg_.index_topk) {
-            auto& mp = ensure_mqa_tok_plan(mtp_mi, t, mqa_kv_bucket(avail));
-            patch_addr(*mp.plan, mp.h_k, k_slice_addr(sl, mtp_mi));
-            patch_addr(*mp.plan, mp.h_v, v_slice_addr(sl, mtp_mi));
-            patch_addr(*mp.plan, mp.h_ik, ik_slice_addr(sl, mtp_mi) + uint64_t(p) * 128ull * 2ull);
-            cur_seg.push_back(mp.plan.get());
-        } else {
-            emit_mqa_tok_dsa(sl, mtp_mi, t, p, cur_seg, segs);
-        }
+    {
+        uint32_t pair_slot = 0u;
+        emit_mqa_tok_range(mtp_mi, 0u, T, slots_pad, pos_pad, pair_slot, cur_seg, segs);
     }
     cur_seg.push_back(mc.mqa_wo_plan.get());
     if (is_tp) {
@@ -542,7 +566,7 @@ void Mistral5Engine::run_cached_mtp_batch(std::span<const uint32_t> slots_pad,
     if (out_certs != nullptr) {
         download_topk_certs(T, n_real, *out_certs);
     } else if (out_logits_vec != nullptr) {
-        download_batch_logits(T, n_real, *out_logits_vec);
+        download_batch_logits(T, n_real, *out_logits_vec, draft_vocab_);
     }
     if (want_argmax && out_argmax_vec) {
         extract_argmax_from_topk(T, n_real, *out_argmax_vec);
@@ -613,6 +637,7 @@ void Mistral5Engine::run_cached_verify_batch(std::span<const uint32_t> slots_ver
         cur_seg.push_back(cc.pre_plans[b].get());
         if (cfg_.mixer_types[b] == M5MixerKind::SparseMQA) {
             const uint32_t mi = uint32_t(mqa_idx_[b]);
+            uint32_t pair_slot = 0u;
             for (uint32_t i = 0; i * 4u < T; ++i) {
                 const uint32_t t0 = i * 4u;
                 bool can4 = (t0 + 4u <= T) && (slots_ver[t0] != dummy_slot_) &&
@@ -631,20 +656,7 @@ void Mistral5Engine::run_cached_verify_batch(std::span<const uint32_t> slots_ver
                     continue;
                 }
                 const uint32_t t_end = (t0 + 4u <= T) ? (t0 + 4u) : T;
-                for (uint32_t t = t0; t < t_end; ++t) {
-                    const uint32_t sl = slots_ver[t];
-                    const uint32_t p = pos_ver[t];
-                    const uint32_t avail = p + 1u;
-                    if (avail <= cfg_.index_topk) {
-                        auto& mp = ensure_mqa_tok_plan(mi, t, mqa_kv_bucket(avail));
-                        patch_addr(*mp.plan, mp.h_k, k_slice_addr(sl, mi));
-                        patch_addr(*mp.plan, mp.h_v, v_slice_addr(sl, mi));
-                        patch_addr(*mp.plan, mp.h_ik, ik_slice_addr(sl, mi) + uint64_t(p) * 128ull * 2ull);
-                        cur_seg.push_back(mp.plan.get());
-                    } else {
-                        emit_mqa_tok_dsa(sl, mi, t, p, cur_seg, segs);
-                    }
-                }
+                emit_mqa_tok_range(mi, t0, t_end, slots_ver, pos_ver, pair_slot, cur_seg, segs);
             }
         }
         cur_seg.push_back((cfg_.mixer_types[b] == M5MixerKind::GDP)
@@ -657,7 +669,7 @@ void Mistral5Engine::run_cached_verify_batch(std::span<const uint32_t> slots_ver
             const uint64_t mix_send = inplace_ag ? (mix_ag + uint64_t(tp_rank_) * size_t(T) * H * 2ull) : sc_.upd_a;
             segs.push_back(TpSegment{std::move(cur_seg), mix_send, sc_.ar_recv, size_t(T) * H, true, mix_ag});
             cur_seg.clear();
-            cur_seg.push_back(cc.post_mix_ar_plans[b].get());
+            if (cc.post_mix_ar_plans[b]) cur_seg.push_back(cc.post_mix_ar_plans[b].get());
         }
         if (cc.ffn_plans[b]) {
             cur_seg.push_back(cc.ffn_plans[b].get());
@@ -671,7 +683,7 @@ void Mistral5Engine::run_cached_verify_batch(std::span<const uint32_t> slots_ver
                     segs.push_back(TpSegment{std::move(cur_seg), moe_send, sc_.ar_recv, size_t(T) * ar_moe_dim, true, ffn_ag});
                 }
                 cur_seg.clear();
-                cur_seg.push_back(cc.ffn_post_ar_plans[b].get());
+                if (cc.ffn_post_ar_plans[b]) cur_seg.push_back(cc.ffn_post_ar_plans[b].get());
             }
         }
     }
@@ -761,20 +773,9 @@ void Mistral5Engine::run_cached_verify(uint32_t slot,
         cur_seg.push_back(cc.pre_plans[b].get());
         if (cfg_.mixer_types[b] == M5MixerKind::SparseMQA) {
             const uint32_t mi = uint32_t(mqa_idx_[b]);
-            for (uint32_t t = 0; t < T; ++t) {
-                const uint32_t sl = slots_pad[t];
-                const uint32_t p = pos_vals[t];
-                const uint32_t avail = p + 1u;
-                if (avail <= cfg_.index_topk) {
-                    auto& mp = ensure_mqa_tok_plan(mi, t, mqa_kv_bucket(avail));
-                    patch_addr(*mp.plan, mp.h_k, k_slice_addr(sl, mi));
-                    patch_addr(*mp.plan, mp.h_v, v_slice_addr(sl, mi));
-                    patch_addr(*mp.plan, mp.h_ik, ik_slice_addr(sl, mi) + uint64_t(p) * 128ull * 2ull);
-                    cur_seg.push_back(mp.plan.get());
-                } else {
-                    emit_mqa_tok_dsa(sl, mi, t, p, cur_seg, segs);
-                }
-            }
+            uint32_t pair_slot = 0u;
+            emit_mqa_tok_range(mi, 0u, T, std::span<const uint32_t>(slots_pad.data(), T),
+                               std::span<const uint32_t>(pos_vals.data(), T), pair_slot, cur_seg, segs);
         }
         cur_seg.push_back(cc.post_mix_plans[b].get());
         if (is_tp) {
@@ -782,7 +783,7 @@ void Mistral5Engine::run_cached_verify(uint32_t slot,
             const uint64_t mix_send = inplace_ag ? (mix_ag + uint64_t(tp_rank_) * size_t(T) * H * 2ull) : sc_.upd_a;
             segs.push_back(TpSegment{std::move(cur_seg), mix_send, sc_.ar_recv, size_t(T) * H, true, mix_ag});
             cur_seg.clear();
-            cur_seg.push_back(cc.post_mix_ar_plans[b].get());
+            if (cc.post_mix_ar_plans[b]) cur_seg.push_back(cc.post_mix_ar_plans[b].get());
         }
         if (cc.ffn_plans[b]) {
             cur_seg.push_back(cc.ffn_plans[b].get());
@@ -796,7 +797,7 @@ void Mistral5Engine::run_cached_verify(uint32_t slot,
                     segs.push_back(TpSegment{std::move(cur_seg), moe_send, sc_.ar_recv, size_t(T) * ar_moe_dim, true, ffn_ag});
                 }
                 cur_seg.clear();
-                cur_seg.push_back(cc.ffn_post_ar_plans[b].get());
+                if (cc.ffn_post_ar_plans[b]) cur_seg.push_back(cc.ffn_post_ar_plans[b].get());
             }
         }
     }
@@ -1000,40 +1001,88 @@ void Mistral5Engine::run_mtp_forward_chunk(uint32_t slot,
             pbm->tpc(k_.layernorm, t_qin, s_idx_eps, {1u, 1, 1, 1, 1}, 0, 1u, s_ik, s_qin);
             const auto s_iq = pbm->alloc_sob();
             pbm->mme(require_mme("m5_t1_idx_wq"), sc_.idx_q_in, w.idx_wq, sc_.idx_iq, s_qin, s_iq);
+            const auto pp_d1 = compute_m5_idx_sram_pingpong(rt_->sram_base(), rt_->sram_usable(), sc_.idx_raw_f32);
             const auto chunks = idx_chunks_for(avail);
+            std::vector<uint32_t> chunk_offs(chunks.size(), 0u);
             uint32_t off_k = 0;
-            uint32_t mme_in_plan = 1u;  // m5_t1_idx_wq already emitted in mp
+            for (size_t ci = 0; ci < chunks.size(); ++ci) { chunk_offs[ci] = off_k; off_k += chunks[ci]; }
+            const uint32_t kMaxD1PpChunks = 14u;
             SobHandle s_cur = s_iq;
             const float idx_ws_f = float(1.0 / (std::sqrt(double(cfg_.index_head_dim)) * std::sqrt(double(cfg_.index_heads))));
-            for (uint32_t csz : chunks) {
-                const auto s_raw = pbm->alloc_sob();
-                pbm->mme(require_mme("m5_d1_idx_sc_" + std::to_string(csz)),
-                         sc_.idx_iq, ik_slice_addr(slot, mtp_mi) + uint64_t(off_k) * 128ull * 2ull,
-                         sc_.idx_raw_f32, s_cur, s_raw);
-                ++mme_in_plan;
-                const bool split_after = (mme_in_plan >= 16u);
-                const SobHandle s_sc = split_after ? SobHandle{} : pbm->alloc_sob();
-                const uint32_t s_idx_p[2] = {f32_bits(idx_ws_f), off_k};
-                DirectTpcTensor t_is[5] = {
-                    tpc_tensor_3d(sc_.idx_raw_f32, DType::F32, csz, cfg_.index_heads, 1u),
-                    tpc_tensor_2d(sc_.idx_ikw + uint64_t(t) * 132ull * 2ull, DType::BF16, 132u, 1u),
-                    tpc_tensor_1d(p_tok_addr, DType::I32, 1u),
-                    tpc_tensor_2d(sc_.idx_sc_u16 + uint64_t(off_k) * 2ull, DType::I16, csz, 1u),
-                    tpc_tensor_2d(sc_.idx_tile_max_u16 + uint64_t(off_k / 128u) * 2ull, DType::I16, csz / 128u, 1u),
-                };
-                pbm->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 1, 1, 1, 1}, 0, 24u, s_raw, s_sc);
-                off_k += csz;
-                if (split_after) {
+            for (size_t c_begin = 0; c_begin < chunks.size(); c_begin += kMaxD1PpChunks) {
+                const uint32_t m = uint32_t(std::min<size_t>(kMaxD1PpChunks, chunks.size() - c_begin));
+                const bool is_first = (c_begin == 0u);
+                const bool is_last = (c_begin + m == chunks.size());
+                const SobHandle s_init = is_first ? s_cur : SobHandle{};
+                if (!is_first) {
                     pbm.reset();
                     mp->prepare();
                     push_plan(std::move(mp));
                     if (owned_plans.size() >= kMaxOwnedPlans) flush_tp_now();
                     mp = make_plan("pf_mtp_mqa_tok_dsa");
                     pbm = std::make_unique<PlanBuilder>(*mp);
-                    s_cur = SobHandle{};
-                    mme_in_plan = 0u;
+                }
+                if (pp_d1.enabled && m >= 2u) {
+                    const SobHandle sob_m[2] = {pbm->alloc_sob(), pbm->alloc_sob()};
+                    const SobHandle sob_r[2] = {
+                        (m > 2u) ? pbm->alloc_sob() : SobHandle{},
+                        (m > 3u) ? pbm->alloc_sob() : SobHandle{},
+                    };
+                    const SobHandle s_done = is_last ? pbm->alloc_sob() : SobHandle{};
+                    auto emit_m = [&](uint32_t w_i) {
+                        const uint32_t bi = w_i & 1u;
+                        const int fb = (bi == 0u) ? 3 : 2;
+                        const uint32_t csz = chunks[c_begin + w_i];
+                        const uint32_t ok = chunk_offs[c_begin + w_i];
+                        pbm->mme(require_mme("m5_d1_idx_sc_" + std::to_string(csz)),
+                                 sc_.idx_iq, ik_slice_addr(slot, mtp_mi) + uint64_t(ok) * 128ull * 2ull,
+                                 pp_d1.buf[bi], (w_i < 2u) ? s_init : sob_r[bi], sob_m[bi], {}, 0u, fb);
+                    };
+                    auto emit_t = [&](uint32_t w_i) {
+                        const uint32_t bi = w_i & 1u;
+                        const int fb = (bi == 0u) ? 3 : 2;
+                        const uint32_t csz = chunks[c_begin + w_i];
+                        const uint32_t ok = chunk_offs[c_begin + w_i];
+                        const uint32_t s_idx_p[2] = {f32_bits(idx_ws_f), ok};
+                        DirectTpcTensor t_is[5] = {
+                            tpc_tensor_3d(pp_d1.buf[bi], DType::F32, csz, cfg_.index_heads, 1u),
+                            tpc_tensor_2d(sc_.idx_ikw + uint64_t(t) * 132ull * 2ull, DType::BF16, 132u, 1u),
+                            tpc_tensor_1d(p_tok_addr, DType::I32, 1u),
+                            tpc_tensor_2d(sc_.idx_sc_u16 + uint64_t(ok) * 2ull, DType::I16, csz, 1u),
+                            tpc_tensor_2d(sc_.idx_tile_max_u16 + uint64_t(ok / 128u) * 2ull, DType::I16, csz / 128u, 1u),
+                        };
+                        pbm->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 1, 1, 1, 1}, 0, 24u,
+                                 sob_m[bi], (w_i + 2u < m) ? sob_r[bi] : s_done, 0xa, {}, {}, fb);
+                    };
+                    emit_m(0u);
+                    for (uint32_t w_i = 0u; w_i < m; ++w_i) {
+                        if (w_i + 1u < m) emit_m(w_i + 1u);
+                        emit_t(w_i);
+                    }
+                    s_cur = s_done;
                 } else {
-                    s_cur = s_sc;
+                    SobHandle sc_l = s_init;
+                    for (uint32_t w_i = 0u; w_i < m; ++w_i) {
+                        const uint32_t csz = chunks[c_begin + w_i];
+                        const uint32_t ok = chunk_offs[c_begin + w_i];
+                        const uint64_t raw_buf = pp_d1.enabled ? pp_d1.buf[0] : sc_.idx_raw_f32;
+                        const auto s_raw = pbm->alloc_sob();
+                        pbm->mme(require_mme("m5_d1_idx_sc_" + std::to_string(csz)),
+                                 sc_.idx_iq, ik_slice_addr(slot, mtp_mi) + uint64_t(ok) * 128ull * 2ull,
+                                 raw_buf, sc_l, s_raw);
+                        const SobHandle s_sc = (is_last || w_i + 1u < m) ? pbm->alloc_sob() : SobHandle{};
+                        const uint32_t s_idx_p[2] = {f32_bits(idx_ws_f), ok};
+                        DirectTpcTensor t_is[5] = {
+                            tpc_tensor_3d(raw_buf, DType::F32, csz, cfg_.index_heads, 1u),
+                            tpc_tensor_2d(sc_.idx_ikw + uint64_t(t) * 132ull * 2ull, DType::BF16, 132u, 1u),
+                            tpc_tensor_1d(p_tok_addr, DType::I32, 1u),
+                            tpc_tensor_2d(sc_.idx_sc_u16 + uint64_t(ok) * 2ull, DType::I16, csz, 1u),
+                            tpc_tensor_2d(sc_.idx_tile_max_u16 + uint64_t(ok / 128u) * 2ull, DType::I16, csz / 128u, 1u),
+                        };
+                        pbm->tpc(k_.idx_score, t_is, s_idx_p, {csz / 128u, 1, 1, 1, 1}, 0, 24u, s_raw, s_sc);
+                        sc_l = s_sc;
+                    }
+                    s_cur = sc_l;
                 }
             }
             // 24-TPC Decode Top-2048: 4x VPU radix (lo -> hist -> lo -> hist -> lo) -> bm -> emit
@@ -1631,15 +1680,20 @@ void Mistral5Engine::decode_mtp_step(uint32_t slot,
     const uint32_t H = cfg_.hidden;
     const uint32_t V = cfg_.vocab;
     const bool is_tp = (tp_world_ > 1);
+    if (tp_rank_ == 0) sl.history.add_gen(last_tok);
     const uint32_t eff_depth = std::min({cfg_.mtp_depth, 3u, max_draft_depth});
     const uint32_t max_k_kv = (cap > sl.pos + 2u) ? (cap - sl.pos - 2u) : 0u;
     const uint32_t k = (eff_depth == 0u) ? 0u : std::min({eff_depth, max_new_tokens - 1u, max_k_kv});
+    const SamplingPenaltyParams pen = (sample_cfg != nullptr) ? sample_cfg->penalty_params() : SamplingPenaltyParams{};
+    const bool has_pen = pen.has_penalties();
     const bool is_stoch = (sample_cfg != nullptr && sample_cfg->temperature > 1e-4f);
+    const bool need_cert_path = is_stoch || has_pen;
+    const float min_p = (sample_cfg != nullptr) ? sample_cfg->min_p : 0.0f;
 
     // Safe 1-token fallback if no draft room remains (or gamma == 0).
     if (k == 0u) {
         int32_t nxt = -1;
-        if (!is_stoch) {
+        if (!need_cert_path) {
             run_forward_chunk(std::span<const uint32_t>(&slot, 1),
                               std::span<const int32_t>(&last_tok, 1),
                               /*is_single_slot=*/true,
@@ -1653,14 +1707,24 @@ void Mistral5Engine::decode_mtp_step(uint32_t slot,
                               /*want_logits=*/true, /*want_argmax=*/false,
                               nullptr, &lg, nullptr, /*want_h_final=*/true);
             if (tp_rank_ == 0) {
-                std::vector<std::pair<float, int32_t>> probs;
-                double sum = 0.0;
-                size_t keep = 0;
-                build_filtered_dist_from_logits(lg.data(), size_t(V), sample_cfg->temperature,
-                                                int(sample_cfg->top_k), sample_cfg->top_p, probs, sum, keep,
-                                                sample_cfg->min_p);
-                std::mt19937_64 rng(splitmix64(sample_cfg->seed));
-                nxt = sample_filtered_dist(probs, sum, keep, rng);
+                if (has_pen) apply_penalties_to_span(lg.data(), size_t(V), pen, &sl.history);
+                if (!is_stoch) {
+                    float bv = -std::numeric_limits<float>::infinity();
+                    int32_t bi = 0;
+                    for (uint32_t v = 0; v < V; ++v) {
+                        if (std::isfinite(lg[v]) && lg[v] > bv) { bv = lg[v]; bi = int32_t(v); }
+                    }
+                    nxt = bi;
+                } else {
+                    std::vector<std::pair<float, int32_t>> probs;
+                    double sum = 0.0;
+                    size_t keep = 0;
+                    build_filtered_dist_from_logits(lg.data(), size_t(V), sample_cfg->temperature,
+                                                    int(sample_cfg->top_k), sample_cfg->top_p,
+                                                    probs, sum, keep, min_p);
+                    std::mt19937_64 rng(splitmix64(sample_cfg->seed));
+                    nxt = sample_filtered_dist(probs, sum, keep, rng);
+                }
             }
             if (is_tp) {
                 coord_->bcast_i32(tp_rank_, &nxt, 1u);
@@ -1692,7 +1756,7 @@ void Mistral5Engine::decode_mtp_step(uint32_t slot,
             if (coord_) coord_->barrier();
             td0 = std::chrono::steady_clock::now();
         }
-        if (!is_stoch) {
+        if (!need_cert_path) {
             run_cached_mtp_step(slot,
                                 std::span<const int32_t>(&in_tok, 1),
                                 h_in,
@@ -1707,47 +1771,61 @@ void Mistral5Engine::decode_mtp_step(uint32_t slot,
                                  std::span<const uint32_t>(&d_pos, 1),
                                  /*n_real=*/1u, h_in, /*want_argmax=*/false, nullptr, h_out,
                                  nullptr, &d_certs);
-            bool need_fb = false;
-            float row_xsc = 1.0f;
-            double sum = 0.0;
-            size_t keep = 0;
-            if (tp_rank_ == 0) {
-                row_xsc = d_certs[0].row_xsc;
-                if (!build_filtered_dist_from_cert(d_certs[0], size_t(V), sample_cfg->temperature,
-                                                   int(sample_cfg->top_k), sample_cfg->top_p,
-                                                   host_probs_buf_, sum, keep, sample_cfg->min_p)) {
-                    need_fb = true;
+            if (!is_stoch) {
+                if (tp_rank_ == 0) {
+                    if (!argmax_from_cert_with_penalties(d_certs[0], pen, &sl.history, drafts.data(), d, dt)) {
+                        dt = argmax_from_cert(d_certs[0]);
+                    }
                 }
-            }
-            if (is_tp) {
-                int32_t fb_i32 = need_fb ? 1 : 0;
-                coord_->bcast_i32(tp_rank_, &fb_i32, 1u);
-                need_fb = (fb_i32 != 0);
-            }
-            if (need_fb) {
-                download_batch_logits(1u, 1u, host_draft_logits_);
-                std::vector<float> sc_glob;
+                if (is_tp) coord_->bcast_i32(tp_rank_, &dt, 1u);
+            } else {
+                bool need_fb = false;
+                float row_xsc = 1.0f;
+                double sum = 0.0;
+                size_t keep = 0;
+                const uint32_t Vd = draft_vocab_;
+                if (tp_rank_ == 0) {
+                    row_xsc = d_certs[0].row_xsc;
+                    if (!build_filtered_dist_from_cert(d_certs[0], size_t(Vd), sample_cfg->temperature,
+                                                       int(sample_cfg->top_k), sample_cfg->top_p,
+                                                       host_probs_buf_, sum, keep, min_p,
+                                                       has_pen ? &pen : nullptr, &sl.history, drafts.data(), d)) {
+                        need_fb = true;
+                    }
+                }
                 if (is_tp) {
-                    sc_glob.resize(size_t(tp_world_) * lm_head_f8_sc_host_.size());
-                    coord_->oob_allgather(tp_rank_, lm_head_f8_sc_host_.data(), sc_glob.data(),
-                                          lm_head_f8_sc_host_.size() * sizeof(float));
+                    int32_t fb_i32 = need_fb ? 1 : 0;
+                    coord_->bcast_i32(tp_rank_, &fb_i32, 1u);
+                    need_fb = (fb_i32 != 0);
+                }
+                if (need_fb) {
+                    download_batch_logits(1u, 1u, host_draft_logits_, Vd);
+                    std::vector<float> sc_glob;
+                    if (is_tp) {
+                        sc_glob.resize(size_t(tp_world_) * lm_head_f8_sc_host_.size());
+                        coord_->oob_allgather(tp_rank_, lm_head_f8_sc_host_.data(), sc_glob.data(),
+                                              lm_head_f8_sc_host_.size() * sizeof(float));
+                    }
+                    if (tp_rank_ == 0) {
+                        const float* sc_ptr = is_tp ? sc_glob.data() : lm_head_f8_sc_host_.data();
+                        for (uint32_t v = 0; v < Vd; ++v) host_draft_logits_[v] *= sc_ptr[v] * row_xsc;
+                        if (has_pen) {
+                            apply_penalties_to_span(host_draft_logits_.data(), size_t(Vd), pen, &sl.history,
+                                                    drafts.data(), d);
+                        }
+                        build_filtered_dist_from_logits(host_draft_logits_.data(), size_t(Vd),
+                                                        sample_cfg->temperature, int(sample_cfg->top_k),
+                                                        sample_cfg->top_p, host_probs_buf_, sum, keep, min_p);
+                    }
                 }
                 if (tp_rank_ == 0) {
-                    const float* sc_ptr = is_tp ? sc_glob.data() : lm_head_f8_sc_host_.data();
-                    for (uint32_t v = 0; v < V; ++v) host_draft_logits_[v] *= sc_ptr[v] * row_xsc;
-                    build_filtered_dist_from_logits(host_draft_logits_.data(), size_t(V),
-                                                    sample_cfg->temperature, int(sample_cfg->top_k),
-                                                    sample_cfg->top_p, host_probs_buf_, sum, keep,
-                                                    sample_cfg->min_p);
+                    q_dists[d].build_from_filtered(host_probs_buf_, sum, keep);
+                    std::mt19937_64 rng(splitmix64(sample_cfg->seed + 0x9e3779b97f4a7c15ULL * uint64_t(d + 1u)));
+                    dt = sample_filtered_dist(host_probs_buf_, sum, keep, rng);
                 }
-            }
-            if (tp_rank_ == 0) {
-                q_dists[d].build_from_filtered(host_probs_buf_, sum, keep);
-                std::mt19937_64 rng(splitmix64(sample_cfg->seed + 0x9e3779b97f4a7c15ULL * uint64_t(d + 1u)));
-                dt = sample_filtered_dist(host_probs_buf_, sum, keep, rng);
-            }
-            if (is_tp) {
-                coord_->bcast_i32(tp_rank_, &dt, 1u);
+                if (is_tp) {
+                    coord_->bcast_i32(tp_rank_, &dt, 1u);
+                }
             }
         }
         if (cap_ticks) {
@@ -1776,7 +1854,7 @@ void Mistral5Engine::decode_mtp_step(uint32_t slot,
         tv0 = std::chrono::steady_clock::now();
     }
     run_cached_verify(slot, std::span<const int32_t>(ver_toks.data(), stride), n_ver, targets, stride,
-                      nullptr, is_stoch ? &ver_certs : nullptr);
+                      nullptr, need_cert_path ? &ver_certs : nullptr);
     if (cap_ticks) {
         const auto tv1 = std::chrono::steady_clock::now();
         out_ticks->verify_host_ms = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
@@ -1784,16 +1862,79 @@ void Mistral5Engine::decode_mtp_step(uint32_t slot,
         out_ticks->dropped_ticks += rt_->device_tick_dropped();
     }
 
-    // 3. Acceptance: exact greedy argmax or exact lossless Leviathan verification from Top-K certificate.
+    // 3. Acceptance: exact greedy argmax, penalized greedy, or exact lossless Leviathan verification from Top-K certificate.
     uint32_t accept = 1u;
-    if (!is_stoch) {
+    const int32_t stop_burst_tok = (sample_cfg != nullptr) ? sample_cfg->stop_burst_tok : -1;
+    auto is_burst_stop = [stop_burst_tok](int32_t t) noexcept {
+        return stop_burst_tok >= 0 && t == stop_burst_tok;
+    };
+    if (!need_cert_path) {
         out_tokens.push_back(targets[0]);
         for (uint32_t j = 0; j < k; ++j) {
+            // `[/THINK]` sentinel: stop the burst immediately so the caller can switch guided masking
+            // for the very next token without any KV/GDP desync (accept == out_tokens.size()).
+            if (is_burst_stop(out_tokens.back())) break;
             if (drafts[j] == targets[j]) {
                 out_tokens.push_back(targets[1u + j]);
                 ++accept;
             } else {
                 break;
+            }
+        }
+    } else if (!is_stoch) {
+        std::vector<uint8_t> need_fb(n_ver, 0u);
+        std::vector<int32_t> ver_targets(n_ver, 0);
+        int32_t any_fb = 0;
+        if (tp_rank_ == 0) {
+            for (uint32_t j = 0; j < n_ver; ++j) {
+                if (!argmax_from_cert_with_penalties(ver_certs[j], pen, &sl.history, drafts.data(), j, ver_targets[j])) {
+                    need_fb[j] = 1u;
+                    any_fb = 1;
+                }
+            }
+        }
+        if (is_tp) coord_->bcast_i32(tp_rank_, &any_fb, 1u);
+        if (any_fb != 0) {
+            download_batch_logits(stride, n_ver, host_ver_logits_);
+            if (tp_rank_ == 0) {
+                for (uint32_t j = 0; j < n_ver; ++j) {
+                    if (!need_fb[j]) continue;
+                    float* row = host_ver_logits_.data() + size_t(j) * size_t(V);
+                    apply_penalties_to_span(row, size_t(V), pen, &sl.history, drafts.data(), j);
+                    float bv = -std::numeric_limits<float>::infinity();
+                    int32_t bi = 0;
+                    for (uint32_t v = 0; v < V; ++v) {
+                        if (std::isfinite(row[v]) && row[v] > bv) { bv = row[v]; bi = int32_t(v); }
+                    }
+                    ver_targets[j] = bi;
+                }
+            }
+        }
+        if (tp_rank_ == 0) {
+            out_tokens.clear();
+            out_tokens.reserve(k + 1u);
+            out_tokens.push_back(ver_targets[0]);
+            for (uint32_t j = 0; j < k; ++j) {
+                if (is_burst_stop(out_tokens.back())) break;
+                if (drafts[j] == ver_targets[j]) {
+                    out_tokens.push_back(ver_targets[1u + j]);
+                } else {
+                    break;
+                }
+            }
+            accept = uint32_t(out_tokens.size());
+        }
+        if (is_tp) {
+            std::array<int32_t, 16> pack{};
+            if (tp_rank_ == 0) {
+                pack[0] = int32_t(accept);
+                for (uint32_t j = 0; j < accept && j < 15u; ++j) pack[1u + j] = out_tokens[j];
+            }
+            coord_->bcast_i32(tp_rank_, pack.data(), 1u + k + 1u);
+            if (tp_rank_ != 0) {
+                accept = uint32_t(pack[0]);
+                out_tokens.resize(accept);
+                for (uint32_t j = 0; j < accept; ++j) out_tokens[j] = pack[1u + j];
             }
         }
     } else {
@@ -1809,7 +1950,8 @@ void Mistral5Engine::decode_mtp_step(uint32_t slot,
             for (uint32_t j = 0; j < n_ver; ++j) {
                 if (!build_filtered_dist_from_cert(ver_certs[j], size_t(V), sample_cfg->temperature,
                                                    int(sample_cfg->top_k), sample_cfg->top_p,
-                                                   v_dists[j], v_sums[j], v_keeps[j], sample_cfg->min_p)) {
+                                                   v_dists[j], v_sums[j], v_keeps[j], min_p,
+                                                   has_pen ? &pen : nullptr, &sl.history, drafts.data(), j)) {
                     need_fb[j] = 1u;
                     any_fb = 1;
                 }
@@ -1823,9 +1965,11 @@ void Mistral5Engine::decode_mtp_step(uint32_t slot,
             if (tp_rank_ == 0) {
                 for (uint32_t j = 0; j < n_ver; ++j) {
                     if (!need_fb[j]) continue;
-                    build_filtered_dist_from_logits(host_ver_logits_.data() + size_t(j) * size_t(V), size_t(V),
+                    float* row = host_ver_logits_.data() + size_t(j) * size_t(V);
+                    if (has_pen) apply_penalties_to_span(row, size_t(V), pen, &sl.history, drafts.data(), j);
+                    build_filtered_dist_from_logits(row, size_t(V),
                                                     sample_cfg->temperature, int(sample_cfg->top_k), sample_cfg->top_p,
-                                                    v_dists[j], v_sums[j], v_keeps[j], sample_cfg->min_p);
+                                                    v_dists[j], v_sums[j], v_keeps[j], min_p);
                 }
             }
         }
@@ -1845,6 +1989,7 @@ void Mistral5Engine::decode_mtp_step(uint32_t slot,
                                                        drafts[j], &q_dists[j], rng_v, picked);
                 out_tokens.push_back(picked);
                 if (!acc) { all_acc = false; break; }
+                if (is_burst_stop(picked)) { all_acc = false; break; }
             }
             if (all_acc) {
                 out_tokens.push_back(sample_filtered_dist(v_dists[k], v_sums[k], v_keeps[k], rng_v));
@@ -1864,6 +2009,9 @@ void Mistral5Engine::decode_mtp_step(uint32_t slot,
                 for (uint32_t j = 0; j < accept; ++j) out_tokens[j] = pack[1u + j];
             }
         }
+    }
+    if (tp_rank_ == 0 && accept > 1u) {
+        for (uint32_t j = 0; j + 1u < accept; ++j) sl.history.add_gen(out_tokens[j]);
     }
     sl.state_bank = (b0 + int(accept)) % M5SlotState::kStateBanks;
     sl.pos = pos0 + accept;
@@ -1979,13 +2127,23 @@ void Mistral5Engine::decode_mtp_batch(std::span<const uint32_t> slots,
         const uint32_t max_k_kv = (cap > st.pos + 2u) ? (cap - st.pos - 2u) : 0u;
         k_slot[i] = std::min({gamma, max_new_tokens[i] - 1u, max_k_kv});
     }
+    if (tp_rank_ == 0) {
+        for (uint32_t i = 0; i < B; ++i) slots_[slots[i]].history.add_gen(last_toks[i]);
+    }
 
     std::array<bool, kMaxMtpBatch> slot_is_stoch{};
-    bool any_stoch = false;
+    std::array<bool, kMaxMtpBatch> slot_has_pen{};
+    bool any_cert_path = false;
     for (uint32_t i = 0; i < B; ++i) {
-        if (!sample_cfgs.empty() && sample_cfgs[i].temperature > 1e-4f) {
-            slot_is_stoch[i] = true;
-            any_stoch = true;
+        if (!sample_cfgs.empty()) {
+            if (sample_cfgs[i].temperature > 1e-4f) {
+                slot_is_stoch[i] = true;
+                any_cert_path = true;
+            }
+            if (sample_cfgs[i].has_penalties()) {
+                slot_has_pen[i] = true;
+                any_cert_path = true;
+            }
         }
     }
 
@@ -2025,7 +2183,7 @@ void Mistral5Engine::decode_mtp_batch(std::span<const uint32_t> slots,
         const uint64_t h_in = (d == 0u) ? sc_.mtp_h_in
                             : (((d - 1u) & 1u) ? sc_.mtp_h_final : sc_.mtp_draft_h);
         const uint64_t h_out = (d & 1u) ? sc_.mtp_h_final : sc_.mtp_draft_h;
-        if (!any_stoch) {
+        if (!any_cert_path) {
             std::vector<int32_t> nx;
             run_cached_mtp_batch(std::span<const uint32_t>(d_slots.data(), T_mtp),
                                  std::span<const int32_t>(d_toks.data(), T_mtp),
@@ -2044,19 +2202,26 @@ void Mistral5Engine::decode_mtp_batch(std::span<const uint32_t> slots,
             std::vector<double> d_sums;
             std::vector<size_t> d_keeps;
             int32_t any_fb = 0;
+            const uint32_t Vd = draft_vocab_;
             if (tp_rank_ == 0) {
                 d_dists.resize(B);
                 d_sums.assign(B, 0.0);
                 d_keeps.assign(B, 0u);
                 for (uint32_t i = 0; i < B; ++i) {
+                    const auto& scfg = sample_cfgs[i];
+                    const SamplingPenaltyParams pen = scfg.penalty_params();
+                    const SamplingPenaltyHistory* hist = &slots_[slots[i]].history;
                     if (!slot_is_stoch[i]) {
-                        drafts[i][d] = argmax_from_cert(d_certs[i]);
+                        if (!slot_has_pen[i] ||
+                            !argmax_from_cert_with_penalties(d_certs[i], pen, hist, drafts[i].data(), d, drafts[i][d])) {
+                            drafts[i][d] = argmax_from_cert(d_certs[i]);
+                        }
                         continue;
                     }
-                    const auto& scfg = sample_cfgs[i];
-                    if (!build_filtered_dist_from_cert(d_certs[i], size_t(V), scfg.temperature,
+                    if (!build_filtered_dist_from_cert(d_certs[i], size_t(Vd), scfg.temperature,
                                                        int(scfg.top_k), scfg.top_p,
-                                                       d_dists[i], d_sums[i], d_keeps[i], scfg.min_p)) {
+                                                       d_dists[i], d_sums[i], d_keeps[i], scfg.min_p,
+                                                       slot_has_pen[i] ? &pen : nullptr, hist, drafts[i].data(), d)) {
                         need_fb[i] = 1u;
                         any_fb = 1;
                     }
@@ -2066,7 +2231,7 @@ void Mistral5Engine::decode_mtp_batch(std::span<const uint32_t> slots,
                 coord_->bcast_i32(tp_rank_, &any_fb, 1u);
             }
             if (any_fb != 0) {
-                download_batch_logits(T_mtp, B, host_draft_logits_);
+                download_batch_logits(T_mtp, B, host_draft_logits_, Vd);
                 std::vector<float> sc_glob;
                 if (is_tp) {
                     sc_glob.resize(size_t(tp_world_) * lm_head_f8_sc_host_.size());
@@ -2078,10 +2243,15 @@ void Mistral5Engine::decode_mtp_batch(std::span<const uint32_t> slots,
                     for (uint32_t i = 0; i < B; ++i) {
                         if (!need_fb[i]) continue;
                         const auto& scfg = sample_cfgs[i];
-                        float* row = host_draft_logits_.data() + size_t(i) * size_t(V);
+                        const SamplingPenaltyParams pen = scfg.penalty_params();
+                        float* row = host_draft_logits_.data() + size_t(i) * size_t(Vd);
                         const float xsc = d_certs[i].row_xsc;
-                        for (uint32_t v = 0; v < V; ++v) row[v] *= sc_ptr[v] * xsc;
-                        build_filtered_dist_from_logits(row, size_t(V), scfg.temperature,
+                        for (uint32_t v = 0; v < Vd; ++v) row[v] *= sc_ptr[v] * xsc;
+                        if (slot_has_pen[i]) {
+                            apply_penalties_to_span(row, size_t(Vd), pen, &slots_[slots[i]].history,
+                                                    drafts[i].data(), d);
+                        }
+                        build_filtered_dist_from_logits(row, size_t(Vd), scfg.temperature,
                                                         int(scfg.top_k), scfg.top_p,
                                                         d_dists[i], d_sums[i], d_keeps[i], scfg.min_p);
                     }
@@ -2141,11 +2311,11 @@ void Mistral5Engine::decode_mtp_batch(std::span<const uint32_t> slots,
         }
     }
 
-    // 3. Per-slot acceptance (zero-download greedy or exact Leviathan) & O(1) GDP ring rollback.
+    // 3. Per-slot acceptance (zero-download greedy, penalized greedy, or exact Leviathan) & O(1) GDP rollback.
     std::array<uint32_t, kMaxMtpBatch> accept{};
     uint32_t sum_drafted = 0u;
     uint32_t sum_accepted = 0u;
-    if (!any_stoch) {
+    if (!any_cert_path) {
         std::vector<int32_t> targets;
         run_cached_verify_batch(std::span<const uint32_t>(v_slots.data(), T_ver),
                                 std::span<const int32_t>(v_toks.data(), T_ver),
@@ -2156,9 +2326,12 @@ void Mistral5Engine::decode_mtp_batch(std::span<const uint32_t> slots,
         for (uint32_t i = 0; i < B; ++i) {
             const uint32_t k = k_slot[i];
             auto& out_i = out_tokens_batch[i];
+            const int32_t stop_tok = (!sample_cfgs.empty()) ? sample_cfgs[i].stop_burst_tok : -1;
             out_i.push_back(targets[i * stride]);
             uint32_t acc = 1u;
             for (uint32_t j = 0; j < k; ++j) {
+                // Per-slot `[/THINK]` sentinel: stop this slot's burst immediately on the stop token.
+                if (stop_tok >= 0 && out_i.back() == stop_tok) break;
                 if (drafts[i][j] == targets[i * stride + j]) {
                     out_i.push_back(targets[i * stride + 1u + j]);
                     ++acc;
@@ -2167,6 +2340,9 @@ void Mistral5Engine::decode_mtp_batch(std::span<const uint32_t> slots,
                 }
             }
             accept[i] = acc;
+            if (tp_rank_ == 0 && acc > 1u) {
+                for (uint32_t j = 0; j + 1u < acc; ++j) slots_[slots[i]].history.add_gen(out_i[j]);
+            }
             slots_[slots[i]].state_bank = (b0[i] + int(acc)) % M5SlotState::kStateBanks;
             slots_[slots[i]].pos = pos0[i] + acc;
             sum_drafted += k;
@@ -2183,6 +2359,7 @@ void Mistral5Engine::decode_mtp_batch(std::span<const uint32_t> slots,
                                 std::span<const int32_t>(v_out_sb.data(), T_ver),
                                 B_ver, n_real_toks, dummy_targets, stride, nullptr, &ver_certs);
         std::vector<uint8_t> need_fb(n_real_toks, 0u);
+        std::vector<int32_t> ver_greedy_toks(n_real_toks, 0);
         std::vector<std::vector<std::pair<float, int32_t>>> v_dists;
         std::vector<double> v_sums;
         std::vector<size_t> v_keeps;
@@ -2193,13 +2370,29 @@ void Mistral5Engine::decode_mtp_batch(std::span<const uint32_t> slots,
             v_keeps.assign(n_real_toks, 0u);
             for (uint32_t i = 0; i < B; ++i) {
                 const auto& scfg = sample_cfgs[i];
+                const SamplingPenaltyParams pen = scfg.penalty_params();
+                const SamplingPenaltyHistory* hist = &slots_[slots[i]].history;
                 const uint32_t k = k_slot[i];
-                if (scfg.temperature <= 1e-4f) continue;
+                if (!slot_is_stoch[i]) {
+                    for (uint32_t j = 0; j <= k; ++j) {
+                        const uint32_t r = i * stride + j;
+                        if (!slot_has_pen[i]) {
+                            ver_greedy_toks[r] = argmax_from_cert(ver_certs[r]);
+                        } else if (!argmax_from_cert_with_penalties(ver_certs[r], pen, hist,
+                                                                    drafts[i].data(), j, ver_greedy_toks[r])) {
+                            need_fb[r] = 1u;
+                            any_fb = 1;
+                        }
+                    }
+                    continue;
+                }
                 for (uint32_t j = 0; j <= k; ++j) {
                     const uint32_t r = i * stride + j;
                     if (!build_filtered_dist_from_cert(ver_certs[r], size_t(V), scfg.temperature,
                                                        int(scfg.top_k), scfg.top_p,
-                                                       v_dists[r], v_sums[r], v_keeps[r], scfg.min_p)) {
+                                                       v_dists[r], v_sums[r], v_keeps[r], scfg.min_p,
+                                                       slot_has_pen[i] ? &pen : nullptr, hist,
+                                                       drafts[i].data(), j)) {
                         need_fb[r] = 1u;
                         any_fb = 1;
                     }
@@ -2214,14 +2407,28 @@ void Mistral5Engine::decode_mtp_batch(std::span<const uint32_t> slots,
             if (tp_rank_ == 0) {
                 for (uint32_t i = 0; i < B; ++i) {
                     const auto& scfg = sample_cfgs[i];
+                    const SamplingPenaltyParams pen = scfg.penalty_params();
+                    const SamplingPenaltyHistory* hist = &slots_[slots[i]].history;
                     const uint32_t k = k_slot[i];
-                    if (scfg.temperature <= 1e-4f) continue;
                     for (uint32_t j = 0; j <= k; ++j) {
                         const uint32_t r = i * stride + j;
                         if (!need_fb[r]) continue;
-                        build_filtered_dist_from_logits(host_ver_logits_.data() + size_t(r) * size_t(V), size_t(V),
-                                                        scfg.temperature, int(scfg.top_k), scfg.top_p,
-                                                        v_dists[r], v_sums[r], v_keeps[r], scfg.min_p);
+                        float* row = host_ver_logits_.data() + size_t(r) * size_t(V);
+                        if (slot_has_pen[i]) {
+                            apply_penalties_to_span(row, size_t(V), pen, hist, drafts[i].data(), j);
+                        }
+                        if (!slot_is_stoch[i]) {
+                            float bv = -std::numeric_limits<float>::infinity();
+                            int32_t bi = 0;
+                            for (uint32_t v = 0; v < V; ++v) {
+                                if (std::isfinite(row[v]) && row[v] > bv) { bv = row[v]; bi = int32_t(v); }
+                            }
+                            ver_greedy_toks[r] = bi;
+                        } else {
+                            build_filtered_dist_from_logits(row, size_t(V),
+                                                            scfg.temperature, int(scfg.top_k), scfg.top_p,
+                                                            v_dists[r], v_sums[r], v_keeps[r], scfg.min_p);
+                        }
                     }
                 }
             }
@@ -2230,17 +2437,19 @@ void Mistral5Engine::decode_mtp_batch(std::span<const uint32_t> slots,
             for (uint32_t i = 0; i < B; ++i) {
                 const auto& scfg = sample_cfgs[i];
                 const uint32_t k = k_slot[i];
+                const int32_t stop_tok = scfg.stop_burst_tok;
                 auto& out_i = out_tokens_batch[i];
                 out_i.clear();
                 out_i.reserve(k + 1u);
-                if (scfg.temperature <= 1e-4f) {
+                if (!slot_is_stoch[i]) {
                     bool all_acc = true;
                     for (uint32_t j = 0; j < k; ++j) {
-                        const int32_t tgt = argmax_from_cert(ver_certs[i * stride + j]);
+                        const int32_t tgt = ver_greedy_toks[i * stride + j];
                         out_i.push_back(tgt);
+                        if (stop_tok >= 0 && tgt == stop_tok) { all_acc = false; break; }
                         if (drafts[i][j] != tgt) { all_acc = false; break; }
                     }
-                    if (all_acc) out_i.push_back(argmax_from_cert(ver_certs[i * stride + k]));
+                    if (all_acc) out_i.push_back(ver_greedy_toks[i * stride + k]);
                 } else {
                     std::mt19937_64 rng_v(splitmix64(scfg.seed ^ 0xA0761D6478BD642FULL));
                     const DraftSparseDist* qd = slot_is_stoch[i] ? q_dists[i].data() : nullptr;
@@ -2257,6 +2466,7 @@ void Mistral5Engine::decode_mtp_batch(std::span<const uint32_t> slots,
                                                                drafts[i][j], qd ? &qd[j] : nullptr, rng_v, picked);
                         out_i.push_back(picked);
                         if (!acc) { all_acc = false; break; }
+                        if (stop_tok >= 0 && picked == stop_tok) { all_acc = false; break; }
                     }
                     if (all_acc) {
                         const uint32_t rk = i * stride + k;
@@ -2292,6 +2502,11 @@ void Mistral5Engine::decode_mtp_batch(std::span<const uint32_t> slots,
         }
         for (uint32_t i = 0; i < B; ++i) {
             const uint32_t k = k_slot[i];
+            if (tp_rank_ == 0 && accept[i] > 1u) {
+                for (uint32_t j = 0; j + 1u < accept[i]; ++j) {
+                    slots_[slots[i]].history.add_gen(out_tokens_batch[i][j]);
+                }
+            }
             slots_[slots[i]].state_bank = (b0[i] + int(accept[i])) % M5SlotState::kStateBanks;
             slots_[slots[i]].pos = pos0[i] + accept[i];
             sum_drafted += k;
@@ -2371,6 +2586,9 @@ void Mistral5Engine::prefill_short_batch(std::span<const uint32_t> slots,
     for (uint32_t i = 0; i < B; ++i) {
         reset_slot(slots[i]);
         ensure_slot_kv_cap(slots[i], uint32_t(tokens_batch[i].size()));
+        if (tp_rank_ == 0) {
+            slots_[slots[i]].history.add_prompt_tokens(tokens_batch[i].data(), tokens_batch[i].size());
+        }
     }
     if (out_next_batch) out_next_batch->assign(B, -1);
     if (out_logits_batch) out_logits_batch->assign(B, std::vector<float>{});
@@ -3050,14 +3268,15 @@ bool Mistral5Engine::test_p02() {
             bool fp8_ok = true;
             double fp8_max_d = 0.0;
             if (tp_rank_ == 0) {
+                const uint32_t Vd = draft_vocab_;
                 const float* sc_ptr = is_tp ? sc_glob.data() : lm_head_f8_sc_host_.data();
                 const float xsc = d_certs[0].row_xsc;
-                for (uint32_t v = 0; v < V; ++v) d_raw[v] *= sc_ptr[v] * xsc;
+                for (uint32_t v = 0; v < Vd; ++v) d_raw[v] *= sc_ptr[v] * xsc;
                 std::vector<std::pair<float, int32_t>> p_ref, p_c;
                 double s_ref = 0.0, s_c = 0.0;
                 size_t k_ref = 0, k_c = 0;
-                build_filtered_dist_from_logits(d_raw.data(), size_t(V), 0.7f, 40, 0.95f, p_ref, s_ref, k_ref);
-                const bool exact = build_filtered_dist_from_cert(d_certs[0], size_t(V), 0.7f, 40, 0.95f, p_c, s_c, k_c);
+                build_filtered_dist_from_logits(d_raw.data(), size_t(Vd), 0.7f, 40, 0.95f, p_ref, s_ref, k_ref);
+                const bool exact = build_filtered_dist_from_cert(d_certs[0], size_t(Vd), 0.7f, 40, 0.95f, p_c, s_c, k_c);
                 if (!exact || k_ref != k_c) {
                     fp8_ok = false;
                 } else {

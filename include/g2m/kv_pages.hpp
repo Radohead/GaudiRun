@@ -2,6 +2,8 @@
 // Pure C++20 core (zero SynapseAI dependency) so L0 CPU tests exercise the exact production allocator.
 #pragma once
 
+#include "g2m/expected.hpp"
+
 #include <array>
 #include <cstdint>
 #include <unordered_map>
@@ -221,13 +223,18 @@ class IdxPageAllocator {
 public:
     IdxPageAllocator() = default;
 
-    void init(int n_phys_slots, int num_frames, uint64_t pool_base_addr = 0ull, bool enforce_single_bank = true);
+    void init(int n_phys_slots, int num_frames, uint64_t pool_base_addr = 0ull,
+              bool enforce_single_bank = true, int32_t sink_frame = -1);
     void reset();
 
     static constexpr PagedKvPoolConfig config() noexcept { return PagedKvPoolConfig::compressed_default(); }
     bool initialized() const noexcept { return num_frames_ > 0 && n_phys_slots_ > 0; }
     int n_phys_slots() const noexcept { return n_phys_slots_; }
     int num_frames() const noexcept { return num_frames_; }
+    int32_t sink_frame() const noexcept { return sink_frame_; }
+    bool has_sink_frame() const noexcept { return initialized() && sink_frame_ >= num_frames_; }
+    bool is_sink_frame(int32_t phys_pg) const noexcept { return has_sink_frame() && phys_pg == sink_frame_; }
+    bool slot_has_sink_pages(int slot) const noexcept;
     uint64_t pool_base_addr() const noexcept { return pool_base_addr_; }
     uint64_t pool_bytes() const noexcept { return uint64_t(num_frames_) * uint64_t(KvGeometry::kFrameB); }
 
@@ -245,7 +252,7 @@ public:
     }
 
     // Page-table lookup & host array views (layout per src: [n_phys_slots, 129] row-major i32, dim0=129 fastest).
-    int32_t page_of(int src, int slot, int logical_pg) const noexcept;
+    [[nodiscard]] int32_t page_of(int src, int slot, int logical_pg) const noexcept;
     const int32_t* pt_host_src(int src) const noexcept {
         return pt_host_.data() + size_t(src) * size_t(n_phys_slots_) * size_t(KvGeometry::kMaxPages);
     }
@@ -257,10 +264,10 @@ public:
     }
 
     // 4b admission page reservation (accounts for logical commitment before all pages are faulted in).
-    bool can_reserve(int pages) const noexcept;
-    bool reserve_slot(int slot, int total_tokens) noexcept;
-    bool reserve(int slot, int total_tokens) noexcept { return reserve_slot(slot, total_tokens); }
-    bool reserve_pages(int slot, int pages) noexcept;
+    [[nodiscard]] bool can_reserve(int pages) const noexcept;
+    [[nodiscard]] bool reserve_slot(int slot, int total_tokens) noexcept;
+    [[nodiscard]] bool reserve(int slot, int total_tokens) noexcept { return reserve_slot(slot, total_tokens); }
+    [[nodiscard]] bool reserve_pages(int slot, int pages) noexcept;
     void release_reservation(int slot) noexcept;
     int reserved_pages_of(int slot) const noexcept;
     int total_reserved_pages() const noexcept { return total_reserved_pages_; }
@@ -275,12 +282,16 @@ public:
     // Fault in lowest-bit physical frames for (src, slot) covering logical rows [0 .. rows_hi).
     // Returns true on success; appends any newly allocated physical frame IDs to `out_new_frames`
     // and marks dirty (src, slot) pairs so device page tables can be uploaded in one scatter DMA.
-    bool ensure_mapped_src(int src, int slot, int rows_hi,
+    [[nodiscard]] bool ensure_mapped_src(int src, int slot, int rows_hi,
                            std::vector<int>* out_new_frames = nullptr,
                            std::vector<std::pair<int, int>>* out_dirty_slots = nullptr);
-    bool ensure_mapped_for_tokens(int slot, int tokens,
+    [[nodiscard]] bool ensure_mapped_for_tokens(int slot, int tokens,
                                   std::vector<int>* out_new_frames = nullptr,
                                   std::vector<std::pair<int, int>>* out_dirty_slots = nullptr);
+    // Map unmapped page-table entries for a discardable multi-DP dummy slot to the dedicated
+    // hidden sink frame (0 user frames allocated, safe even at 100% user pool utilization).
+    bool map_slot_to_sink_for_tokens(int slot, int tokens,
+                                     std::vector<std::pair<int, int>>* out_dirty_slots = nullptr);
 
     // Release all mapped idx_k frames + reservation for `slot`, poisoning its page-table rows to -1.
     // Appends freed physical frame IDs to `out_freed_frames`.
@@ -377,6 +388,14 @@ public:
     int mapped_pages_of(int slot) const noexcept;
     int free_frames() const noexcept { return free_frames_; }
     int low_watermark() const noexcept { return low_watermark_; }
+    uint32_t frame_gen(int phys_pg) const noexcept {
+        return (phys_pg >= 0 && phys_pg < num_frames_) ? frame_gen_[size_t(phys_pg)] : 0u;
+    }
+    // Single write-barrier hook (P0-8): bump frame_gen on all exclusive mapped frames overlapping
+    // token range [tok_lo, tok_hi) across all 4 idx_k sources so downstream sidecar caches
+    // (e.g. Route 1C unpacked FP8 pages) automatically invalidate on any in-place overwrite
+    // while leaving earlier immutable full pages untouched (100% cache hit on append-only decode).
+    void bump_frame_gen_for_tokens(int slot, int tok_lo, int tok_hi) noexcept;
     const FrameOwner& owner_of(int phys_pg) const noexcept { return owners_[size_t(phys_pg)]; }
 
 private:
@@ -414,6 +433,7 @@ private:
 
     int n_phys_slots_ = 0;
     int num_frames_ = 0;
+    int32_t sink_frame_ = -1;
     int n_words_ = 0;
     uint64_t pool_base_addr_ = 0;
     std::array<uint64_t, KvGeometry::kMaxBitsetWords> free_bits_{};
@@ -422,6 +442,7 @@ private:
     std::vector<SharedIdxPageKey> frame_shared_key_;
     std::unordered_map<SharedIdxPageKey, int, SharedIdxPageKeyHash> shared_key_map_;
     std::vector<uint8_t> frame_sc_dirty_;
+    std::vector<uint32_t> frame_gen_;
     std::vector<int32_t> pt_host_;
     std::vector<int> mapped_per_slot_;
     std::vector<int> reserved_per_slot_;
@@ -506,12 +527,29 @@ public:
     uint64_t slot_base_addr(uint32_t slot) const noexcept;
     uint32_t blocks_for_tokens(uint32_t tokens) const noexcept;
 
-    bool plan_ensure_slot(uint32_t slot, uint32_t min_tokens, uint32_t granularity_blocks, GrowPlan& out_plan) const;
+    [[nodiscard]] bool plan_ensure_slot(uint32_t slot, uint32_t min_tokens, uint32_t granularity_blocks, GrowPlan& out_plan) const;
+    [[nodiscard]] Expected<GrowPlan, Error> try_plan_ensure_slot(
+        uint32_t slot, uint32_t min_tokens, uint32_t granularity_blocks = 1u) const {
+        if (!initialized()) {
+            return Unexpected(make_error(ErrCode::KvState, "PagedKvBlockPool not initialized"));
+        }
+        if (slot >= num_slots_) {
+            return Unexpected(make_error(ErrCode::OutOfBounds, "PagedKvBlockPool slot out of range"));
+        }
+        if (cfg_.max_pages_per_slot > 0u && blocks_for_tokens(min_tokens) > cfg_.max_pages_per_slot) {
+            return Unexpected(make_error(ErrCode::InvalidArg, "PagedKvBlockPool min_tokens exceeds max_pages_per_slot"));
+        }
+        GrowPlan plan{};
+        if (!plan_ensure_slot(slot, min_tokens, granularity_blocks, plan)) {
+            return Unexpected(make_error(ErrCode::KvExhausted, "PagedKvBlockPool insufficient blocks"));
+        }
+        return plan;
+    }
     void commit_grow(uint32_t slot, const GrowPlan& plan);
     void release_slot(uint32_t slot);
 
-    bool can_reserve(uint32_t slot, uint32_t total_tokens) const noexcept;
-    bool reserve_slot(uint32_t slot, uint32_t total_tokens) noexcept;
+    [[nodiscard]] bool can_reserve(uint32_t slot, uint32_t total_tokens) const noexcept;
+    [[nodiscard]] bool reserve_slot(uint32_t slot, uint32_t total_tokens) noexcept;
     void release_reservation(uint32_t slot) noexcept;
 
     bool check_invariants() const noexcept;

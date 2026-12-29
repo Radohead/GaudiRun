@@ -23,7 +23,7 @@ static inline float64 swiglu64(float64 g, float64 u, float limit, float tw) {
     return (gc * g2m_sigmoid(gc)) * uct;
 }
 
-static inline void run_mme_swiglu_row(int e, int g_e, int m, int NB, int has_tail64, int w13_hilo, int hilo, float limit,
+static inline void run_mme_swiglu_row(int e, int g_e, int m, int NB, int has_tail64, int w13_hilo, int hilo, int use_wht64, float limit,
                                       tensor y_w13, tensor c_scale_w13, tensor exp_tw, tensor exp_sx,
                                       tensor act_exp, tensor exp_as) {
     int5 twc = {m, e, 0, 0, 0};
@@ -36,36 +36,44 @@ static inline void run_mme_swiglu_row(int e, int g_e, int m, int NB, int has_tai
     int5 csc = {0, g_e, 0, 0, 0};
     const float64 lo_s = 0.0625f;
 
+    const int n_sb = (NB << 1) + has_tail64;
 #pragma loop_unroll(1)
-    for (int b = 0; b < NB; ++b) {
-#pragma loop_unroll(1)
-        for (int hb = 0; hb < 2; ++hb) {
-            const int in0 = (b << 9) + (hb << 8);
-            int5 ich0 = ich; ich0[0] = in0;
+    for (int sb = 0; sb < n_sb; ++sb) {
+        const int is_tail = (sb == (NB << 1));
+        const int in0 = sb << 8;
+        int5 ich0 = ich; ich0[0] = in0;
+        int5 csc0 = csc; csc0[0] = in0;
+        const bfloat128 yh0 = v_bf16_ld_tnsr_b(ich0, y_w13, SW_L0CS);
+        const bfloat128 cs0 = v_bf16_ld_tnsr_b(csc0, c_scale_w13);
+        bfloat128 yh1 = (bfloat128)0, cs1 = (bfloat128)0;
+        if (!is_tail) {
             int5 ich1 = ich; ich1[0] = in0 + 128;
-            int5 csc0 = csc; csc0[0] = in0;
             int5 csc1 = csc; csc1[0] = in0 + 128;
-            const bfloat128 yh0 = v_bf16_ld_tnsr_b(ich0, y_w13, SW_L0CS);
-            const bfloat128 cs0 = v_bf16_ld_tnsr_b(csc0, c_scale_w13);
-            const bfloat128 yh1 = v_bf16_ld_tnsr_b(ich1, y_w13, SW_L0CS);
-            const bfloat128 cs1 = v_bf16_ld_tnsr_b(csc1, c_scale_w13);
-            bfloat128 yl0 = (bfloat128)0, yl1 = (bfloat128)0;
-            if (w13_hilo) {
-                int5 icl0 = icl; icl0[0] = in0;
+            yh1 = v_bf16_ld_tnsr_b(ich1, y_w13, SW_L0CS);
+            cs1 = v_bf16_ld_tnsr_b(csc1, c_scale_w13);
+        }
+        bfloat128 yl0 = (bfloat128)0, yl1 = (bfloat128)0;
+        if (w13_hilo) {
+            int5 icl0 = icl; icl0[0] = in0;
+            yl0 = v_bf16_ld_tnsr_b(icl0, y_w13, SW_L0CS);
+            if (!is_tail) {
                 int5 icl1 = icl; icl1[0] = in0 + 128;
-                yl0 = v_bf16_ld_tnsr_b(icl0, y_w13, SW_L0CS);
                 yl1 = v_bf16_ld_tnsr_b(icl1, y_w13, SW_L0CS);
             }
-            float64_pair_t f0 = v_convert_bf16_to_f32_all_b(yh0);
-            if (w13_hilo) {
-                const float64_pair_t fl0 = v_convert_bf16_to_f32_all_b(yl0);
-                f0.v1 = v_f32_mac_b(fl0.v1, lo_s, f0.v1);
-                f0.v2 = v_f32_mac_b(fl0.v2, lo_s, f0.v2);
-            }
-            const float64_pair_t s0 = v_convert_bf16_to_f32_all_b(cs0);
-            const float64 o0 = swiglu64(f0.v1 * s0.v1 * sx, f0.v2 * s0.v2 * sx, limit, tw);
-            amax = v_f32_max_b(amax, v_f32_abs_b(o0));
+        }
+        float64_pair_t f0 = v_convert_bf16_to_f32_all_b(yh0);
+        if (w13_hilo) {
+            const float64_pair_t fl0 = v_convert_bf16_to_f32_all_b(yl0);
+            f0.v1 = v_f32_mac_b(fl0.v1, lo_s, f0.v1);
+            f0.v2 = v_f32_mac_b(fl0.v2, lo_s, f0.v2);
+        }
+        const float64_pair_t s0 = v_convert_bf16_to_f32_all_b(cs0);
+        float64 o0 = swiglu64(f0.v1 * s0.v1 * sx, f0.v2 * s0.v2 * sx, limit, tw);
+        if (use_wht64) o0 = g2m_wht64_f32(o0);
+        amax = v_f32_max_b(amax, v_f32_abs_b(o0));
 
+        float64 o1 = (float64)0.0f;
+        if (!is_tail) {
             float64_pair_t f1 = v_convert_bf16_to_f32_all_b(yh1);
             if (w13_hilo) {
                 const float64_pair_t fl1 = v_convert_bf16_to_f32_all_b(yl1);
@@ -73,28 +81,11 @@ static inline void run_mme_swiglu_row(int e, int g_e, int m, int NB, int has_tai
                 f1.v2 = v_f32_mac_b(fl1.v2, lo_s, f1.v2);
             }
             const float64_pair_t s1 = v_convert_bf16_to_f32_all_b(cs1);
-            const float64 o1 = swiglu64(f1.v1 * s1.v1 * sx, f1.v2 * s1.v2 * sx, limit, tw);
+            o1 = swiglu64(f1.v1 * s1.v1 * sx, f1.v2 * s1.v2 * sx, limit, tw);
+            if (use_wht64) o1 = g2m_wht64_f32(o1);
             amax = v_f32_max_b(amax, v_f32_abs_b(o1));
-            sw_buf[(b << 1) + hb] = g2m_f32_pair_to_bf16_fast(o0, o1);
         }
-    }
-    if (has_tail64) {
-        const int in0 = NB << 9;
-        int5 ich0 = ich; ich0[0] = in0;
-        int5 csc0 = csc; csc0[0] = in0;
-        const bfloat128 yh0 = v_bf16_ld_tnsr_b(ich0, y_w13, SW_L0CS);
-        const bfloat128 cs0 = v_bf16_ld_tnsr_b(csc0, c_scale_w13);
-        float64_pair_t f0 = v_convert_bf16_to_f32_all_b(yh0);
-        if (w13_hilo) {
-            int5 icl0 = icl; icl0[0] = in0;
-            const float64_pair_t fl0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(icl0, y_w13, SW_L0CS));
-            f0.v1 = v_f32_mac_b(fl0.v1, lo_s, f0.v1);
-            f0.v2 = v_f32_mac_b(fl0.v2, lo_s, f0.v2);
-        }
-        const float64_pair_t s0 = v_convert_bf16_to_f32_all_b(cs0);
-        const float64 o0 = swiglu64(f0.v1 * s0.v1 * sx, f0.v2 * s0.v2 * sx, limit, tw);
-        amax = v_f32_max_b(amax, v_f32_abs_b(o0));
-        sw_buf[NB << 1] = g2m_f32_pair_to_bf16_fast(o0, (float64)0.0f);
+        sw_buf[sb] = g2m_f32_pair_to_bf16_fast(o0, o1);
     }
 
     if (hilo) {
@@ -127,22 +118,25 @@ static inline void run_mme_swiglu_row(int e, int g_e, int m, int NB, int has_tai
             v_u8_st_tnsr_partial(oc_lo, act_exp, hl.lo, 63, 0);
         }
     } else {
-        const g2m_pot_scale_t ps = g2m_exact_scale_from_amax(g2m_max64(amax));
+        const g2m_f32_scale_t ps = g2m_exact_scale_f32_from_amax(g2m_max64(amax));
         int5 asc = {0, m, e, 0, 0};
         v_f32_st_tnsr(asc, exp_as, ps.scale);
 
         int5 oc = {0, m, e, 0, 0};
-#pragma loop_unroll(3)
+#pragma loop_unroll(1)
         for (int b = 0; b < NB; ++b) {
             oc[0] = b << 8;
-            const bfloat128 p0 = sw_buf[(b << 1) + 0] * ps.inv_bf16;
-            const bfloat128 p1 = sw_buf[(b << 1) + 1] * ps.inv_bf16;
-            v_u8_st_tnsr(oc, act_exp, g2m_bf16_pair_to_f8_143_fast_sub(p0, p1));
+            const float64_pair_t f0 = v_convert_bf16_to_f32_all_b(sw_buf[(b << 1) + 0]);
+            const float64_pair_t f1 = v_convert_bf16_to_f32_all_b(sw_buf[(b << 1) + 1]);
+            v_u8_st_tnsr(oc, act_exp,
+                         g2m_f32_quad_to_f8_143_sub_safe(f0.v1 * ps.inv, f0.v2 * ps.inv,
+                                                         f1.v1 * ps.inv, f1.v2 * ps.inv));
         }
         if (has_tail64) {
             oc[0] = NB << 8;
-            const bfloat128 p0 = sw_buf[NB << 1] * ps.inv_bf16;
-            v_u8_st_tnsr_partial(oc, act_exp, g2m_bf16_pair_to_f8_143_fast_sub(p0, (bfloat128)0), 63, 0);
+            const float64_pair_t f0 = v_convert_bf16_to_f32_all_b(sw_buf[NB << 1]);
+            v_u8_st_tnsr_partial(oc, act_exp,
+                                 g2m_f32_pair_to_f8_143_lo128_sub_safe(f0.v1 * ps.inv, f0.v2 * ps.inv), 63, 0);
         }
     }
 }
@@ -165,6 +159,7 @@ void main(tensor y_w13, tensor c_scale_w13, tensor exp_cnt, tensor exp_tw, tenso
     const int w13_hilo = (par_shift >> 9) & 1;
     const int flat_mode = (par_shift >> 10) & 1;
     const int indirect_ge = (par_shift >> 11) & 1;
+    const int use_wht64 = (par_shift >> G2M_SWIGLU_WHT64_BIT) & 1;
     const int p_sh_raw = par_shift & 0xff;
     const int p_sh = (p_sh_raw > 0) ? p_sh_raw : 0;
     const int p_step = 1 << p_sh;
@@ -207,7 +202,7 @@ void main(tensor y_w13, tensor c_scale_w13, tensor exp_cnt, tensor exp_tw, tenso
             } else {
                 if (m >= cnt) break;
             }
-            run_mme_swiglu_row(e, g_e, m, NB, has_tail64, w13_hilo, hilo, limit,
+            run_mme_swiglu_row(e, g_e, m, NB, has_tail64, w13_hilo, hilo, use_wht64, limit,
                                y_w13, c_scale_w13, exp_tw, exp_sx, act_exp, exp_as);
             if (flat_mode) row += 24;
             else m += p_step;

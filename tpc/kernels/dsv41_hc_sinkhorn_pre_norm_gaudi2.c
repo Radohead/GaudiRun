@@ -1,13 +1,11 @@
 // DSV4.1f Hyper-Connections 20-iter Sinkhorn + hc_pre + RMSNorm (fused, table-free, VLM-cached, MME-hcmix ready!).
-// Computes in ONE SINGLE HBM pass over h [5120, 4, T] (keeping xb_loc[40] in VLM -> zero x_norm round-trip!):
-//   1) x_norm[0..5119] = RMSNorm(sum_{c=0..3} pre_in[c] * h[c], norm_w, eps=1e-20)
-//   2) Optional h_flat RMS normalization of MME mixes (when sinkhorn_iters has bit 8 = 0x100 set!)
-//   3) pre_out[0..3], post_out[0..3], comb_out[0..15] from mixes[0..23], hc_scale[0..2], hc_base[0..23]
+// Wave 4B Blade 5 (Route B post-processor): Eliminates all 8 blocking s_f32_ld_g (0 ld_g!), upgrades
+// skip_pre_norm h_flat^2 to dual-acc 2-tile BF16->F32 MAC, and upgrades 20-iter Sinkhorn to NR3!
 //
 // Tensors (TPC dim 0 fastest):
 //   h        bf16 [5120, 4, T]
 //   pre_in   f32  [4, T]
-//   mixes    f32  [24, T]
+//   mixes    f32  [24 or 32, T]
 //   hc_scale f32  [3]
 //   hc_base  f32  [24]
 //   norm_w   bf16 [5120]
@@ -19,6 +17,17 @@
 #include "g2m_math_gaudi2.h"
 
 __local__ bfloat128 xb_loc[40];
+
+#define HSPN_RECIP_NR3(x, r) do { \
+    float64 _r = as_float64((int64)0x7ef127ea - as_int64((x))); \
+    _r = v_f32_mac_b(_r, v_f32_mac_b(-(x), _r, 1.0f), _r); \
+    _r = v_f32_mac_b(_r, v_f32_mac_b(-(x), _r, 1.0f), _r); \
+    (r) = v_f32_mac_b(_r, v_f32_mac_b(-(x), _r, 1.0f), _r); \
+} while (0)
+
+static inline float64 hspn_bcast_lane(float64 dg0_all, unsigned char lane_idx) {
+    return v_f32_shuffle_b(dg0_all, (uchar256)(0x80u | lane_idx), 0, dg0_all);
+}
 
 void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base, tensor norm_w,
           tensor x_norm, tensor pre_out, tensor post_out, tensor comb_out,
@@ -32,6 +41,9 @@ void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base
     const float inv_4d = g2m_srecip((float)(D << 2));
     const int sinkhorn_iters = sinkhorn_cfg & 0xff;
     const int div_h_rms = (sinkhorn_cfg >> 8) & 1;
+    const int skip_pre_norm = (sinkhorn_cfg >> 9) & 1;
+    const int split_k2 = (sinkhorn_cfg >> 10) & 1;
+    const int sk_off = split_k2 ? (get_dim_size(mixes, 1) >> 1) : 0;
     const int has_rrms = (get_dim_size(mixes, 0) > 24);
     const int need_hs = div_h_rms && !has_rrms;
 
@@ -46,10 +58,12 @@ void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base
     const uchar256 sh2 = *((uchar256*)&u2);
     const uchar256 sh4 = *((uchar256*)&u4);
 
-    int5 sc0 = {0, 0, 0, 0, 0};
-    const float s0 = s_f32_ld_g((__global__ float*)gen_addr(sc0, hc_scale)); sc0[0] = 1;
-    const float s1 = s_f32_ld_g((__global__ float*)gen_addr(sc0, hc_scale)); sc0[0] = 2;
-    const float s2 = s_f32_ld_g((__global__ float*)gen_addr(sc0, hc_scale));
+    // Non-blocking vector load for hc_scale[0..2] (0 s_f32_ld_g!)
+    const float64 sc_raw = v_f32_ld_tnsr_b((int5){0, 0, 0, 0, 0}, hc_scale);
+    const float64 sc_dg = v_f32_mov_dual_group_all_b(sc_raw, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+    const float64 s0 = hspn_bcast_lane(sc_dg, 0);
+    const float64 s1 = hspn_bcast_lane(sc_dg, 1);
+    const float64 s2 = hspn_bcast_lane(sc_dg, 2);
 
     int5 bc = {0, 0, 0, 0, 0};
     const float64 bp = v_f32_ld_tnsr_b(bc, hc_base); bc[0] = 4;
@@ -57,16 +71,18 @@ void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base
     const float64 bm = v_f32_ld_tnsr_b(bc, hc_base);
 
     for (int t = start[0]; t < end[0]; ++t) {
+        float64 hs0 = 0.0f, hs1 = 0.0f;
+        if (!skip_pre_norm) {
         // 1. hc_pre + RMSNorm pass 1 (keeps xb_loc[40] in VLM AND accumulates h_flat^2 for FREE!)
-        int5 pic = {0, t, 0, 0, 0};
-        const float p0 = s_f32_ld_g((__global__ float*)gen_addr(pic, pre_in)); pic[0] = 1;
-        const float p1 = s_f32_ld_g((__global__ float*)gen_addr(pic, pre_in)); pic[0] = 2;
-        const float p2 = s_f32_ld_g((__global__ float*)gen_addr(pic, pre_in)); pic[0] = 3;
-        const float p3 = s_f32_ld_g((__global__ float*)gen_addr(pic, pre_in));
+        const float64 pi_raw = v_f32_ld_tnsr_b((int5){0, t, 0, 0, 0}, pre_in);
+        const float64 pi_dg = v_f32_mov_dual_group_all_b(pi_raw, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+        const float64 p0 = hspn_bcast_lane(pi_dg, 0);
+        const float64 p1 = hspn_bcast_lane(pi_dg, 1);
+        const float64 p2 = hspn_bcast_lane(pi_dg, 2);
+        const float64 p3 = hspn_bcast_lane(pi_dg, 3);
 
         const int NT_CH = NT >> 2;
         float64 ss_tot = 0.0f;
-        float64 hs0 = 0.0f, hs1 = 0.0f;
 #pragma loop_unroll(1)
         for (int ch = 0; ch < 4; ++ch) {
             const int tile_beg = ch * NT_CH;
@@ -111,15 +127,38 @@ void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base
             y.v2 = (xf.v2 * r) * wf.v2;
             v_bf16_st_tnsr(xc, x_norm, v_convert_f32_to_bf16_all_b(y));
         }
+        } else if (need_hs) {
+            // Wave 4B Blade 5: skip_pre_norm=1 -> 4-way dual-acc 128-wide BF16->F32 h_flat^2 (0 FMA stalls!)
+            float128 sq0 = {0}, sq1 = {0};
+            for (int c = 0; c < 4; ++c) {
+                int5 hc0 = {0, c, t, 0, 0}, hc1 = {128, c, t, 0, 0};
+#pragma loop_unroll(1)
+                for (int tile = 0; tile < NT; tile += 2) {
+                    const bfloat128 x0 = v_bf16_ld_tnsr_b(hc0, h, SW_L0CS); hc0[0] += 256;
+                    const bfloat128 x1 = v_bf16_ld_tnsr_b(hc1, h, SW_L0CS); hc1[0] += 256;
+                    sq0 = v_bf16_mac_acc32_b(x0, x0, sq0, (e_no_negation) << 1);
+                    sq1 = v_bf16_mac_acc32_b(x1, x1, sq1, (e_no_negation) << 1);
+                }
+            }
+            hs0 = sq0.v1 + sq1.v1;
+            hs1 = sq0.v2 + sq1.v2;
+        }
 
-        // 2. Split & 20-iteration 4x4 Sinkhorn in 16-lane SIMD
+        // 2. Split & 20-iteration 4x4 Sinkhorn in 16-lane SIMD (NR3 reciprocal, 0 ld_g!)
         int5 mc = {0, t, 0, 0, 0};
         float64 mp = v_f32_ld_tnsr_b(mc, mixes); mc[0] = 4;
         float64 mq = v_f32_ld_tnsr_b(mc, mixes); mc[0] = 8;
         float64 mm = v_f32_ld_tnsr_b(mc, mixes);
+        if (split_k2) {
+            int5 mc1 = {0, t + sk_off, 0, 0, 0};
+            mp += v_f32_ld_tnsr_b(mc1, mixes); mc1[0] = 4;
+            mq += v_f32_ld_tnsr_b(mc1, mixes); mc1[0] = 8;
+            mm += v_f32_ld_tnsr_b(mc1, mixes);
+        }
         if (div_h_rms && has_rrms) {
-            int5 rc = {24, t, 0, 0, 0};
-            const float h_inv = s_f32_ld_g((__global__ float*)gen_addr(rc, mixes));
+            const float64 rr_raw = v_f32_ld_tnsr_partial_b((int5){24, t, 0, 0, 0}, mixes, 0, 0);
+            const float64 rr_dg = v_f32_mov_dual_group_all_b(rr_raw, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+            const float64 h_inv = hspn_bcast_lane(rr_dg, 0);
             mp *= h_inv;
             mq *= h_inv;
             mm *= h_inv;
@@ -137,22 +176,21 @@ void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base
         float64 rmax = v_f32_max_b(comb, v_f32_shuffle_b(comb, sh1, 0, comb));
         rmax = v_f32_max_b(rmax, v_f32_shuffle_b(rmax, sh2, 0, rmax));
         comb = g2m_exp(comb - rmax);
-        float64 rsum = comb + v_f32_shuffle_b(comb, sh1, 0, comb);
-        rsum = rsum + v_f32_shuffle_b(rsum, sh2, 0, rsum);
-        comb = comb * g2m_recip(rsum) + hc_eps;
+        const int n_it = (sinkhorn_iters > 0) ? sinkhorn_iters : 1;
+#pragma loop_unroll(1)
+        for (int it = 0; it < n_it; ++it) {
+            const float add_r = (it == 0) ? 0.0f : hc_eps;
+            const float add_p = (it == 0) ? hc_eps : 0.0f;
+            float64 rsum = comb + v_f32_shuffle_b(comb, sh1, 0, comb);
+            rsum = (rsum + v_f32_shuffle_b(rsum, sh2, 0, rsum)) + add_r;
+            float64 inv;
+            HSPN_RECIP_NR3(rsum, inv);
+            comb = v_f32_mac_b(comb, inv, add_p);
 
-        float64 csum = comb + v_f32_shuffle_b(comb, sh4, 0, comb);
-        csum = csum + v_f32_mov_group_b(csum, 0xffffffff, 63, 0);
-        comb = comb * g2m_recip(csum + hc_eps);
-
-        for (int it = 1; it < sinkhorn_iters; ++it) {
-            rsum = comb + v_f32_shuffle_b(comb, sh1, 0, comb);
-            rsum = rsum + v_f32_shuffle_b(rsum, sh2, 0, rsum);
-            comb = comb * g2m_recip(rsum + hc_eps);
-
-            csum = comb + v_f32_shuffle_b(comb, sh4, 0, comb);
-            csum = csum + v_f32_mov_group_b(csum, 0xffffffff, 63, 0);
-            comb = comb * g2m_recip(csum + hc_eps);
+            float64 csum = comb + v_f32_shuffle_b(comb, sh4, 0, comb);
+            csum = (csum + v_f32_mov_group_b(csum, 0xffffffff, 63, 0)) + hc_eps;
+            HSPN_RECIP_NR3(csum, inv);
+            comb *= inv;
         }
 
         int5 oc = {0, t, 0, 0, 0};

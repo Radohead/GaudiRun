@@ -1,4 +1,6 @@
 #include "dsv41_internal.hpp"
+#include "g2m/git_commit.hpp"
+#include "g2m/prefix_radix_cache.hpp"
 #include <nlohmann/json.hpp>
 
 namespace g2m {
@@ -73,6 +75,76 @@ std::filesystem::path resolve_tools_dir(const std::string& tpc_dir) {
 
 }  // namespace
 
+MmeTemplate Dsv41Engine::synth_woa_bf16_v4(uint32_t M, uint32_t G, bool dual_io) {
+    GemmParams p{};
+    p.M = M;
+    p.K = 4096u;
+    p.N = uint32_t(kOLora);
+    p.dtype_in = DType::BF16;
+    p.dtype_out = DType::BF16;
+    p.trans_a = false;
+    p.trans_b = false;
+    p.batch = G;
+    p.lda = dual_io ? (G * 4096u) : 0u;
+    p.stride_a = dual_io ? 4096ll : -1ll;
+    p.stride_b = 4096ll * int64_t(kOLora);
+    p.ldc = G * uint32_t(kOLora);
+    p.stride_c = int64_t(kOLora);
+    p.name = std::string(dual_io ? "dsv41_woa_v4b_g" : "dsv41_woa_v4a_g") +
+             std::to_string(G) + "_m" + std::to_string(M);
+    return MmeTemplate::synthesize(p);
+}
+
+// Phase 4A W4.8 (E8-a): merged 4c BF16 wq_a (1280x5120) + wkv (512x5120) -> [K=5120, N=1792].
+// G_4w1h guarantees 4 x 512-col tiles = 2 exact dual-MME waves for ALL M (no odd 7-tile 2w2h at M>=256).
+MmeTemplate Dsv41Engine::synth_bf16_wqkv(uint32_t M) {
+    GemmParams p{};
+    p.M = M;
+    p.K = uint32_t(kDim);
+    p.N = uint32_t(kQLora + kHeadDim);
+    p.dtype_in = DType::BF16;
+    p.dtype_out = DType::BF16;
+    p.trans_a = false;
+    p.trans_b = false;
+    p.geometry = MmeGeometry::G_4w1h;
+    p.name = "dsv41_bf16_wqkv_m" + std::to_string(M);
+    return MmeTemplate::synthesize(p);
+}
+
+// Phase 4A W4.8 (E8-a): strided wq_a sub-block with ldb = 1792 (0-ULP vs Synapse: Auto->2w2h for M>=128, G_4w1h+k2560 for C1/B2/pf48).
+MmeTemplate Dsv41Engine::synth_bf16_wqa_strided(uint32_t M, MmeGeometry geo, uint32_t force_k_chunk) {
+    GemmParams p{};
+    p.M = M;
+    p.K = uint32_t(kDim);
+    p.N = uint32_t(kQLora);
+    p.ldb = uint32_t(kQLora + kHeadDim);
+    p.dtype_in = DType::BF16;
+    p.dtype_out = DType::BF16;
+    p.trans_a = false;
+    p.trans_b = false;
+    p.geometry = geo;
+    p.force_k_chunk = force_k_chunk;
+    p.name = "dsv41_bf16_wqa_s1792_m" + std::to_string(M);
+    return MmeTemplate::synthesize(p);
+}
+
+// Phase 4A W4.8 (E8-a) + Wave 1.5 R1-3: prefill M>=128 & YOCO qkv_kv_only read merged wkv with ldb = 1792.
+// MmeGeometry::Auto selects G_2w2h for narrow N=512, M<=128 (both MME engines active!).
+MmeTemplate Dsv41Engine::synth_bf16_wkv_strided(uint32_t M) {
+    GemmParams p{};
+    p.M = M;
+    p.K = uint32_t(kDim);
+    p.N = uint32_t(kHeadDim);
+    p.ldb = uint32_t(kQLora + kHeadDim);
+    p.dtype_in = DType::BF16;
+    p.dtype_out = DType::BF16;
+    p.trans_a = false;
+    p.trans_b = false;
+    p.geometry = MmeGeometry::Auto;
+    p.name = "dsv41_bf16_wkv_s1792_m" + std::to_string(M);
+    return MmeTemplate::synthesize(p);
+}
+
 Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
                          const Device& dev,
                          const Stream& syn_st,
@@ -132,14 +204,80 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
             throw std::invalid_argument("dsv41: 8-card DP2xTP4xEP8 requires valid tp_comm (W=4) and dp_comm (W=2)");
         }
     }
+    // 1) Resolve 8c DP8xEP8 Option A defaults (k=14 WHT-64 26/40L + pf_hilo_mask=63 + pf_tbo=0).
+    // 2) Resolve unified ep_size >= 8 comm_rs_fp32 SSOT across ALL 8-card topologies
+    //    (DP8xEP8, DP2xTP4xEP8, TP8xEP8, 8c DFly2), honoring explicit --comm-rs-fp32 0 escape
+    //    hatch, failing closed on --comm-rs-fp32 0 + --hcl-fp32, and keeping <=4c EP4 default false.
+    Dsv41CommRsFp32DefaultDecision rs_f32_def{};
+    {
+        const int req_comm_rs_fp32_raw = cfg_.comm_rs_fp32;
+        const Dp8DefaultTrackResolved dp8_def = resolve_dp8_default_track(
+            make_dp8_default_track_input(
+                cfg_.world_size,
+                use_tp4_dense_,
+                dfly2_enabled_,
+                cfg_.moe_fp8_143,
+                cfg_.moe_w2_wht64,
+                cfg_.moe_w2_wht64_set,
+                cfg_.moe_w2_wht32,
+                cfg_.pf_hilo_mask,
+                cfg_.pf_hilo_mask_set,
+                cfg_.comm_rs_fp32,
+                cfg_.pf_tbo,
+                cfg_.moe_w2_wht64_hilo_keep_set,
+                cfg_.moe_w2_wht64_hilo_keep,
+                cfg_.moe_w2_wht64_scope_set,
+                cfg_.moe_w2_wht64_scope));
+        cfg_.moe_fp8_143 = dp8_def.moe_fp8_143;
+        cfg_.moe_w2_wht64 = dp8_def.moe_w2_wht64;
+        cfg_.pf_hilo_mask = dp8_def.pf_hilo_mask;
+        cfg_.pf_tbo = dp8_def.pf_tbo;
+        cfg_.moe_w2_wht64_scope = dp8_def.moe_w2_wht64_scope;
+        cfg_.moe_w2_wht64_hilo_keep = dp8_def.moe_w2_wht64_hilo_keep;
+
+        rs_f32_def = resolve_dsv41_comm_rs_fp32_default({
+            cfg_.world_size,
+            dsv41_default_ep_size(cfg_.world_size),
+            use_tp4_dense_,
+            req_comm_rs_fp32_raw,
+            cfg_.hcl_fp32,
+            /*use_pf_1cat_moe=*/!use_tp4_dense_});
+        if (!rs_f32_def.valid) {
+            throw std::invalid_argument(std::string("dsv41: invalid --comm-rs-fp32/--hcl-fp32: ") + rs_f32_def.reason);
+        }
+        cfg_.comm_rs_fp32 = rs_f32_def.resolved_comm_rs_fp32;
+
+        if (dp8_def.is_dp8_ep8 && cfg_.rank == 0) {
+            std::printf("[dsv41] 8c DP8xEP8 track resolved: option_a_default=%d(untouched=%d) moe_fp8_143=%d pf_hilo_mask=%d "
+                        "moe_w2_wht64=%d(scope=%s,keep=%s) comm_rs_fp32=%d pf_tbo=%d\n",
+                        dp8_def.option_a_default_applied ? 1 : 0, dp8_def.option_a_defaults_untouched ? 1 : 0,
+                        cfg_.moe_fp8_143, cfg_.pf_hilo_mask,
+                        cfg_.moe_w2_wht64 ? 1 : 0, cfg_.moe_w2_wht64_scope.c_str(),
+                        cfg_.moe_w2_wht64_hilo_keep.empty() ? "none" : cfg_.moe_w2_wht64_hilo_keep.c_str(),
+                        cfg_.comm_rs_fp32, cfg_.pf_tbo);
+        } else if (rs_f32_def.default_promoted && cfg_.rank == 0) {
+            std::printf("[dsv41] 8c EP%d comm_rs_fp32 default promoted -> 1 (SSOT: topo=%s use_hcl_fp32=%d eff_comm_rs_fp32=%d)\n",
+                        rs_f32_def.ep_size,
+                        use_tp4_dense_ ? "DP2xTP4xEP8" : (dfly2_enabled_ ? "DFly2xEP8" : "EP8"),
+                        rs_f32_def.use_hcl_fp32 ? 1 : 0,
+                        rs_f32_def.effective_comm_rs_fp32 ? 1 : 0);
+        }
+    }
     if (use_tp4_dense_) {
+        // Fail-Closed (G2-BUG-57): TP4-Dense topologies require FP8_143_PC MoE weights;
+        // explicit --moe-fp8-143 0 is rejected instead of silently ignored.
+        const MoeFp8143PolicyResult fp8_pol = resolve_moe_fp8_143_policy(
+            /*use_tp4_dense=*/true, cfg_.world_size, use_sram_fp8_moe_, cfg_.moe_fp8_143);
+        if (!fp8_pol.valid) {
+            throw std::invalid_argument(std::string("dsv41: invalid --moe-fp8-143 override: ") + fp8_pol.reason);
+        }
         if (cfg_.world_size == 8) {
             // Phase 7 Wave 1: 8-card DP2 x TP4-Dense (BF16) x EP8 (40/40 HBM per-channel FP8_143 + w2_hilo, 48e/card).
             use_hbm_fp8_moe_ = true;
             use_sram_fp8_moe_ = false;
             use_moe_fp8_143_ = true;
             use_moe_w2_hilo_ = true;
-            use_hcl_fp32_ = false;
+            use_hcl_fp32_ = rs_f32_def.use_hcl_fp32;  // false on TP4-Dense (preserves C1 ZB / c1_wide; FP32 AR via cfg_.comm_rs_fp32==1)
             use_draft_fp8_moe_ = true;
             use_hbm_bf16_dense_ = true;
             dedup_shared_hbm_ = true;
@@ -160,7 +298,7 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
             use_sram_fp8_moe_ = true;
             use_moe_fp8_143_ = true;
             use_moe_w2_hilo_ = true;
-            use_hcl_fp32_ = false;
+            use_hcl_fp32_ = rs_f32_def.use_hcl_fp32;  // false on 4c TP4-Dense
             use_draft_fp8_moe_ = true;
             use_hbm_bf16_dense_ = true;
             dedup_shared_hbm_ = true;
@@ -179,9 +317,15 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
     } else {
         use_hbm_fp8_moe_ = (cfg_.world_size == 8);
         use_sram_fp8_moe_ = !use_hbm_fp8_moe_ && (cfg_.world_size == 4);
-        use_moe_fp8_143_ = use_sram_fp8_moe_;
+        // Fail-Closed (G2-BUG-57): invalid explicit --moe-fp8-143 overrides throw instead of silently degrading.
+        const MoeFp8143PolicyResult fp8_pol = resolve_moe_fp8_143_policy(
+            /*use_tp4_dense=*/false, cfg_.world_size, use_sram_fp8_moe_, cfg_.moe_fp8_143);
+        if (!fp8_pol.valid) {
+            throw std::invalid_argument(std::string("dsv41: invalid --moe-fp8-143 override: ") + fp8_pol.reason);
+        }
+        use_moe_fp8_143_ = fp8_pol.use_moe_fp8_143;
         use_moe_w2_hilo_ = use_moe_fp8_143_;
-        use_hcl_fp32_ = cfg_.hcl_fp32 && (cfg_.world_size > 1);
+        use_hcl_fp32_ = rs_f32_def.use_hcl_fp32;
         use_draft_fp8_moe_ = (cfg_.world_size == 8 || cfg_.world_size == 4);
         use_hbm_bf16_dense_ = (cfg_.world_size == 8 || cfg_.world_size == 4);
         dedup_shared_hbm_ = use_hbm_bf16_dense_ && !dfly2_enabled_;
@@ -197,8 +341,40 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         use_fp8_engwkv_ = false;
         use_fp8_idxqb_ = use_hbm_fp8_dense_;
     }
+    // Wave 3B-P2 Fail-Closed SSOT: resolve --pf-tbo 0|1 against live topology, comm lanes & Fence 59 bridge.
+    {
+        const uint32_t comm_lanes = comm_ ? comm_->max_concurrent_lanes() : 1u;
+        const uint32_t bridge_lanes = rt_.hcl_bridge_lanes();
+        if (cfg_.pf_tbo_test_allow_4c && cfg_.pf_tbo == 1 && cfg_.world_size == 4 && !use_tp4_dense_) {
+            if (comm_lanes < 2u || bridge_lanes < 2u) {
+                throw std::invalid_argument(
+                    "dsv41: test-only 4c --pf-tbo 1 requires dual-lane ScaleUpArc & Fence 59 bridge");
+            }
+            pf_tbo_enabled_ = true;
+            if (cfg_.rank == 0) {
+                std::printf("[dsv41] [TEST-ONLY] 4c DP4xEP4 Fence 59 2x1024 Prefill TBO ENABLED (comm_lanes=%u, bridge_lanes=%u)\n",
+                            comm_lanes, bridge_lanes);
+            }
+        } else {
+            const PfTboPolicyDecision tbo_pol = resolve_pf_tbo_policy({
+                cfg_.world_size, use_tp4_dense_, cfg_.pf_tbo, comm_lanes, bridge_lanes});
+            if (!tbo_pol.valid) {
+                throw std::invalid_argument(std::string("dsv41: invalid --pf-tbo: ") + tbo_pol.reason);
+            }
+            pf_tbo_enabled_ = tbo_pol.enabled;
+            if (pf_tbo_enabled_ && cfg_.rank == 0) {
+                std::printf("[dsv41] Wave 3B-P2 Fence 59 2x1024 Prefill TBO ENABLED (comm_lanes=%u, bridge_lanes=%u)\n",
+                            comm_lanes, bridge_lanes);
+            }
+        }
+    }
+    // Phase 4A W4.8 (E8-a): 4c/8c TP4-Dense BF16 merges attn.wq_a + attn.wkv into one [K=5120, N=1792] MME.
+    use_bf16_wqkv_ = use_hbm_bf16_dense_ && !use_hbm_fp8_dense_ && !use_fp8_wqa_ && !use_fp8_wkv_;
     use_compact_kv_ = cfg_.kv_quant_sim;
     use_compact_idx_k_ = use_compact_kv_;
+    if (!use_compact_kv_ && cfg_.world_size > 1 && cfg_.rank == 0) {
+        std::printf("[dsv41][WARN] dp_mme_idx_enabled=false: --no-kv-quant / compact_idx=0 disables MME dp_mme_idx_seg and forces ~16.8x slower TPC dsv41_indexer_score_gaudi2 (G2-BUG-57)\n");
+    }
     use_compact_win_ = false;
     use_prefix_compact_swa_ = use_compact_kv_;
     use_index_mirror_ = use_compact_idx_k_ && (cfg_.max_seq_len >= 4096);
@@ -250,20 +426,30 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
     use_sinkhorn_64lane_ = true;
     use_sp4_dev_chain_ = true;
     use_online_sram_idx_ = true;
-    use_pf_w2_1pass_ = false;
+    use_pf_w2_1pass_ = cfg_.pf_w2_1pass;
     use_pf_sp4_512_tail_ = true;
     use_pf_split_attn_ = true;
+    pf_attn_fp8_ = std::clamp(cfg_.pf_attn_fp8, 0, 2);
     use_pf_union_attn_ = false;
     pf_union_q_ = 64;
     use_pf_1cat_moe_ = true;
     use_pf_dense_1pass_ = true;
-    pf_hilo_mask_ = 63;
+    pf_hilo_mask_ = cfg_.pf_hilo_mask & 63;
     pf_dec_hilo_mode_ = 0;
     use_v41f_wqkv_ = true;
     use_pf_fp8_ag_ = true;
     use_pf_async_engram_ = true;
     use_pf_idx_bf16_out_ = true;
-    use_pf_idx_fp8_ = false;
+    use_pf_idx_fp8_ = cfg_.pf_idx_fp8;
+    use_route3b_ = cfg_.route3b && use_hbm_bf16_dense_ && use_compact_idx_k_;
+    if (cfg_.route3b && !use_route3b_ && cfg_.rank == 0) {
+        std::printf("[dsv41][WARN] route3b=1 unsupported (requires HBM BF16 dense + compact_idx_k); falling back to route3b=0\n");
+    }
+    use_route1c_ = cfg_.route1c && use_hbm_bf16_dense_ && use_compact_idx_k_ && (cfg_.kv_paged != 0) &&
+                   (rt_.sram_usable() >= (45ull << 20));
+    if (cfg_.route1c && !use_route1c_ && cfg_.rank == 0) {
+        std::printf("[dsv41][WARN] route1c=1 unsupported (requires HBM BF16 dense + compact_idx_k + paged_idx + >=45 MiB usable SRAM); falling back to route1c=0\n");
+    }
     use_pf_cand_l24_ = false;
     use_pf_cand_mme_ = true;
     pf_cand_mme_min_pos_ = 32768;
@@ -316,6 +502,20 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         mme_woa_t8_ = MmeTemplate::load_dir(cfg_.mme_desc_dir + "/d_woa_t8/mme_debug");
         mme_woa_s8_t4_ = mme_woa_t4_.with_cout_row_stride_mult(tp4_woa_grps());
         mme_woa_s8_t8_ = mme_woa_t8_.with_cout_row_stride_mult(tp4_woa_grps());
+        const uint32_t woa_g = uint32_t(tp4_woa_grps());
+        mme_woa_v4b_t1_   = synth_woa_bf16_v4(1u,   woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t4_   = synth_woa_bf16_v4(4u,   woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t5_   = synth_woa_bf16_v4(5u,   woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t6_   = synth_woa_bf16_v4(6u,   woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t8_   = synth_woa_bf16_v4(8u,   woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t12_  = synth_woa_bf16_v4(12u,  woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t16_  = synth_woa_bf16_v4(16u,  woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t24_  = synth_woa_bf16_v4(24u,  woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t40_  = synth_woa_bf16_v4(40u,  woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t48_  = synth_woa_bf16_v4(48u,  woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t80_  = synth_woa_bf16_v4(80u,  woa_g, /*dual_io=*/true);
+        mme_woa_v4b_t96_  = synth_woa_bf16_v4(96u,  woa_g, /*dual_io=*/true);
+        mme_woa_v4b_p128_ = synth_woa_bf16_v4(128u, woa_g, /*dual_io=*/true);
         mme_wob_t4_ = MmeTemplate::load_dir(cfg_.mme_desc_dir + "/d_wob_full_t4/mme_debug");
         mme_wob_t8_ = MmeTemplate::load_dir(cfg_.mme_desc_dir + "/d_wob_full_t8/mme_debug");
         mme_sh13_t4_ = MmeTemplate::load_dir(cfg_.mme_desc_dir + "/d_sh13_full_t4/mme_debug");
@@ -375,6 +575,28 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         // Phase 4B W2 (#3): Optional B=32 (K=3) and B=64 (K=2) F32 MME Indexer templates (safe fallback to score_f4 if absent)
         ld_opt("d_idx_dot_t3_8192", mme_d_idx_dot_t3_8192_);
         ld_opt("d_idx_dot_t2_8192", mme_d_idx_dot_t2_8192_);
+        if (use_route1c_) {
+            auto synth_idx_r1c = [](uint32_t tw, uint32_t tile_n, const char* name) {
+                GemmParams gp{};
+                gp.M = tw * uint32_t(kIdxHeads);
+                gp.K = uint32_t(kIdxDim);
+                gp.N = tile_n;
+                gp.dtype_in = DType::F8;
+                gp.dtype_out = DType::BF16;
+                gp.trans_b = true;
+                gp.fp8_bias_a = 7u;
+                gp.fp8_bias_b = 7u;
+                gp.name = name;
+                return MmeTemplate::synthesize(gp);
+            };
+            mme_d_idx_dot_f8_bf16_t6_4096_ = synth_idx_r1c(6u, 4096u, "d_idx_dot_f8_bf16_t6_4096");
+            mme_d_idx_dot_f8_bf16_t6_8192_ = synth_idx_r1c(6u, 8192u, "d_idx_dot_f8_bf16_t6_8192");
+            mme_d_idx_dot_f8_bf16_t3_8192_ = synth_idx_r1c(3u, 8192u, "d_idx_dot_f8_bf16_t3_8192");
+            mme_d_idx_dot_f8_bf16_t2_8192_ = synth_idx_r1c(2u, 8192u, "d_idx_dot_f8_bf16_t2_8192");
+            mme_d_idx_dot_f8_bf16_t1_8192_ = synth_idx_r1c(1u, 8192u, "d_idx_dot_f8_bf16_t1_8192");
+            mme_d_idx_dot_f8_bf16_t16_4096_ = synth_idx_r1c(16u, 4096u, "d_idx_dot_f8_bf16_t16_4096");
+            mme_d_idx_dot_f8_bf16_t16_8192_ = synth_idx_r1c(16u, 8192u, "d_idx_dot_f8_bf16_t16_8192");
+        }
         // EAT Iter 4: T=256 Direct MME Prefill templates
         mme_p_wqa_256_          = MmeTemplate::load_dir(cfg_.mme_desc_dir + "/p_wq_a_256/mme_debug");
         mme_p_wkv_256_          = MmeTemplate::load_dir(cfg_.mme_desc_dir + "/p_wkv_256/mme_debug");
@@ -437,14 +659,37 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
             ld_opt("p_idx_dot_f8_bf16_t32_4096", mme_p_idx_dot_f8_bf16_t32_4096_);
             ld_opt("p_idx_dot_f8_bf16_t16_4096", mme_p_idx_dot_f8_bf16_t16_4096_);
             ld_opt("p_idx_dot_f8_bf16_t8_4096",  mme_p_idx_dot_f8_bf16_t8_4096_);
-            if (use_pf_idx_fp8_ && (!use_compact_idx_k_ ||
-                                    (!use_pf_stream_idx_ && cfg_.max_seq_len > 65536) ||
-                                    mme_p_idx_dot_f8_bf16_t32_8192_.signal_count == 0 ||
-                                    mme_p_idx_dot_f8_bf16_t16_8192_.signal_count == 0 ||
-                                    mme_p_idx_dot_f8_bf16_t32_4096_.signal_count == 0 ||
-                                    mme_p_idx_dot_f8_bf16_t16_4096_.signal_count == 0 ||
-                                    mme_p_idx_dot_f8_bf16_t8_4096_.signal_count == 0)) {
-                use_pf_idx_fp8_ = false;
+            if (use_pf_idx_fp8_) {
+                if (!use_compact_idx_k_ || (!use_pf_stream_idx_ && cfg_.max_seq_len > 65536)) {
+                    if (cfg_.rank == 0) {
+                        std::printf("[dsv41][WARN] pf_idx_fp8=1 unsupported (requires compact_idx_k and stream idx above 64K); falling back to pf_idx_fp8=0\n");
+                    }
+                    use_pf_idx_fp8_ = false;
+                } else {
+                    auto synth_idx_f8_152 = [](uint32_t tw, uint32_t tile_n, const char* name) {
+                        GemmParams gp{};
+                        gp.M = tw * uint32_t(kIdxHeads);
+                        gp.K = uint32_t(kIdxDim);
+                        gp.N = tile_n;
+                        gp.dtype_in = DType::F8;
+                        gp.dtype_out = DType::F8_152;
+                        gp.trans_a = false;
+                        gp.trans_b = true;
+                        gp.relu = true;
+                        gp.batch = 1u;
+                        // bias_a(+4) + bias_b(+4) = +8 (1/256): worst-case dot 128*240^2/256 = 28,800 <= 57,344 (0 E5M2 overflow).
+                        gp.fp8_bias_a = 11u;
+                        gp.fp8_bias_b = 11u;
+                        gp.fp8_bias_out = 15u;
+                        gp.name = name;
+                        return MmeTemplate::synthesize(gp);
+                    };
+                    mme_p_idx_dot_f8_152_t32_8192_ = synth_idx_f8_152(32u, 8192u, "p_idx_dot_f8_152_t32_8192");
+                    mme_p_idx_dot_f8_152_t16_8192_ = synth_idx_f8_152(16u, 8192u, "p_idx_dot_f8_152_t16_8192");
+                    mme_p_idx_dot_f8_152_t32_4096_ = synth_idx_f8_152(32u, 4096u, "p_idx_dot_f8_152_t32_4096");
+                    mme_p_idx_dot_f8_152_t16_4096_ = synth_idx_f8_152(16u, 4096u, "p_idx_dot_f8_152_t16_4096");
+                    mme_p_idx_dot_f8_152_t8_4096_  = synth_idx_f8_152(8u,  4096u, "p_idx_dot_f8_152_t8_4096");
+                }
             }
             ld_opt("p_hcmix_1024",     mme_p_hcmix_1024_);
             ld_opt("p_comp_1024",      mme_p_comp_1024_);
@@ -469,6 +714,30 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         ld_opt("p_att_bgemm_pv_8_64_512",  mme_p_att_bgemm_pv_8_64_512_);
         ld_opt("p_att_bgemm_qk_4_64_512",  mme_p_att_bgemm_qk_4_64_512_);
         ld_opt("p_att_bgemm_pv_4_64_512",  mme_p_att_bgemm_pv_4_64_512_);
+        if (pf_attn_fp8_ > 0) {
+            auto synth_att_f8 = [](uint32_t M, uint32_t K, uint32_t N, uint32_t batch,
+                                   bool tb, DType dt_out, const char* name) {
+                GemmParams gp{};
+                gp.M = M; gp.K = K; gp.N = N;
+                gp.dtype_in = DType::F8; gp.dtype_out = dt_out;
+                gp.trans_a = false; gp.trans_b = tb;
+                gp.batch = batch;
+                gp.stride_a = (batch > 1u) ? int64_t(uint64_t(M) * K) : -1;
+                gp.stride_b = (batch > 1u) ? int64_t(uint64_t(K) * N) : -1;
+                gp.stride_c = (batch > 1u) ? int64_t(uint64_t(M) * N) : -1;
+                gp.fp8_bias_a = 7; gp.fp8_bias_b = 7;
+                gp.name = name;
+                return MmeTemplate::synthesize(gp);
+            };
+            mme_p_att_qk_f8_b16_ = synth_att_f8(64u, 512u, 512u, 16u, true,  DType::F32,  "p_att_qk_f8_b16");
+            mme_p_att_qk_f8_b32_ = synth_att_f8(64u, 512u, 512u, 32u, true,  DType::F32,  "p_att_qk_f8_b32");
+            mme_p_att_qk_f8_win_ = synth_att_f8(512u, 512u, 256u, 1u, true,  DType::F32,  "p_att_qk_f8_win");
+            if (pf_attn_fp8_ >= 2) {
+                mme_p_att_pv_f8_b16_ = synth_att_f8(64u, 512u, 512u, 16u, false, DType::BF16, "p_att_pv_f8_b16");
+                mme_p_att_pv_f8_b32_ = synth_att_f8(64u, 512u, 512u, 32u, false, DType::BF16, "p_att_pv_f8_b32");
+                mme_p_att_pv_f8_win_ = synth_att_f8(512u, 256u, 512u, 1u, false, DType::BF16, "p_att_pv_f8_win");
+            }
+        }
         ld_opt("p_comp_512",         mme_p_comp_512_);
         ld_opt("p_comp_bf16_512",    mme_p_comp_bf16_512_);
         ld_opt("p_idxwk_512",        mme_p_idxwk_512_);
@@ -501,6 +770,43 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         ld_opt("p_wqkv_f8_512",  f8_wqkv_.p512);
         ld_opt("p_wqkv_f8_1024", f8_wqkv_.p1024);
         ld_opt("p_wqkv_f8_2048", f8_wqkv_.p2048);
+        if (use_fp8_wqa_ && use_fp8_wkv_) {
+            // Wave 1.5 R1-2: 40L in-place merged FP8 wqkv [K=5120, N=1792] (+0 B HBM, deletes 183.75 MiB f8_wqkv_arena_!).
+            // Synthesize full Decode+Prefill f8_wqkv_ AND ldb=1792 strided f8_wqa_/f8_wkv_ (bias_a=7, bias_b=11).
+            auto synth_f8_dense = [](uint32_t M, uint32_t N, uint32_t ldb, const char* tag) {
+                GemmParams gp{};
+                gp.M = M; gp.K = uint32_t(kDim); gp.N = N; gp.ldb = ldb;
+                gp.dtype_in = DType::F8; gp.dtype_out = DType::BF16;
+                gp.trans_a = false; gp.trans_b = false;
+                gp.fp8_bias_a = 7; gp.fp8_bias_b = 11;
+                gp.geometry = MmeGeometry::Auto;
+                gp.name = std::string(tag) + "_m" + std::to_string(M);
+                return MmeTemplate::synthesize(gp);
+            };
+            auto fill_f8_group = [&](DenseF8Mmes& g, uint32_t N, uint32_t ldb, const char* tag) {
+                g.t1    = synth_f8_dense(1u,    N, ldb, tag);
+                g.t2    = synth_f8_dense(2u,    N, ldb, tag);
+                g.t4    = synth_f8_dense(4u,    N, ldb, tag);
+                g.t6    = synth_f8_dense(6u,    N, ldb, tag);
+                g.t8    = synth_f8_dense(8u,    N, ldb, tag);
+                g.t12   = synth_f8_dense(12u,   N, ldb, tag);
+                g.t16   = synth_f8_dense(16u,   N, ldb, tag);
+                g.t24   = synth_f8_dense(24u,   N, ldb, tag);
+                g.t32   = synth_f8_dense(32u,   N, ldb, tag);
+                g.t48   = synth_f8_dense(48u,   N, ldb, tag);
+                g.t96   = synth_f8_dense(96u,   N, ldb, tag);
+                g.t192  = synth_f8_dense(192u,  N, ldb, tag);
+                g.p128  = synth_f8_dense(128u,  N, ldb, tag);
+                g.p256  = synth_f8_dense(256u,  N, ldb, tag);
+                g.p512  = synth_f8_dense(512u,  N, ldb, tag);
+                g.p1024 = synth_f8_dense(1024u, N, ldb, tag);
+                g.p2048 = synth_f8_dense(2048u, N, ldb, tag);
+            };
+            constexpr uint32_t kWqkvN = uint32_t(kQLora + kHeadDim);
+            fill_f8_group(f8_wqkv_, kWqkvN, kWqkvN, "f8_wqkv_inpl");
+            fill_f8_group(f8_wqa_,  uint32_t(kQLora),   kWqkvN, "f8_wqa_s1792");
+            fill_f8_group(f8_wkv_,  uint32_t(kHeadDim), kWqkvN, "f8_wkv_s1792");
+        }
         ld_f8_group("wqb",    f8_wqb_);
         ld_f8_group("woa",    f8_woa_);
         ld_f8_group("wob",    f8_wob_);
@@ -536,6 +842,29 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         check_hilo_group(use_fp8_wkv_,    "wkv",    f8_wkv_);
         check_hilo_group(use_fp8_engwkv_, "engwkv", f8_engwkv_);
         check_hilo_group(use_fp8_idxqb_,  "idxqb",  f8_idxqb_);
+    }
+    if (use_bf16_wqkv_) {
+        // Phase 4A W4.8 (E8-a): synthesize all merged wqkv + strided wkv MME templates (keep mme_wqa_*/mme_wkv_*
+        // loading intact: MTP/DFly2 still use them on their separate MTP weights).
+        mme_wqkv_t6_          = synth_bf16_wqkv(6u);
+        mme_wqkv_t12_         = synth_bf16_wqkv(12u);
+        mme_wqkv_t16_         = synth_bf16_wqkv(16u);
+        mme_wqkv_t24_         = synth_bf16_wqkv(24u);
+        mme_wqkv_t48_         = synth_bf16_wqkv(48u);
+        mme_wqkv_t96_         = synth_bf16_wqkv(96u);
+        mme_p_wqkv_128_       = synth_bf16_wqkv(128u);
+        mme_wqa_s1792_t6_     = synth_bf16_wqa_strided(6u,  MmeGeometry::G_4w1h, 2560u);
+        mme_wqa_s1792_t12_    = synth_bf16_wqa_strided(12u, MmeGeometry::G_4w1h, 2560u);
+        mme_wqa_s1792_t48_    = synth_bf16_wqa_strided(48u, MmeGeometry::G_4w1h, 2560u);
+        mme_wkv_s1792_t6_     = synth_bf16_wkv_strided(6u);
+        mme_wkv_s1792_t12_    = synth_bf16_wkv_strided(12u);
+        mme_wkv_s1792_t48_    = synth_bf16_wkv_strided(48u);
+        mme_p_wqa_s1792_128_  = synth_bf16_wqa_strided(128u);
+        mme_p_wqa_s1792_256_  = synth_bf16_wqa_strided(256u);
+        mme_p_wqa_s1792_512_  = synth_bf16_wqa_strided(512u);
+        mme_p_wkv_s1792_128_  = synth_bf16_wkv_strided(128u);
+        mme_p_wkv_s1792_256_  = synth_bf16_wkv_strided(256u);
+        mme_p_wkv_s1792_512_  = synth_bf16_wkv_strided(512u);
     }
     if (use_tp4_dense_) {
         ld_opt("d_wqb_tp4_t4",   mme_wqb_tp4_t4_);
@@ -586,7 +915,8 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
                                  use_hbm_bf16_dense_ &&
                                  mme_p_sh13_tp4_512_.signal_count > 0 && mme_p_sh2_tp4_512_.signal_count > 0;
         const bool have_pf512 = (!use_tp4_dense_ || tp4_fsdp_ok) && use_hbm_bf16_dense_ &&
-            mme_p_wqa_512_.signal_count > 0 && mme_p_wkv_512_.signal_count > 0 &&
+            (use_bf16_wqkv_ ? (mme_p_wqa_s1792_512_.signal_count > 0 && mme_p_wkv_s1792_512_.signal_count > 0)
+                            : (mme_p_wqa_512_.signal_count > 0 && mme_p_wkv_512_.signal_count > 0)) &&
             mme_p_wqb_512_.signal_count > 0 && mme_woa_s8_p512_.signal_count > 0 &&
             mme_p_wob_512_.signal_count > 0 && mme_p_sh13_512_.signal_count > 0 &&
             mme_p_sh2_512_.signal_count > 0 && mme_p_engwkv_512_.signal_count > 0 &&
@@ -631,7 +961,7 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         }
         tp4_fsdp_sp4_enabled_ = tp4_fsdp_ok && (pf_macro_T_ >= 512);
         if (cfg_.rank == 0) {
-            std::printf("[dsv41] P7 prefill config: macro_T=%d (SP%d=%d) tp4_fsdp=%d sinkhorn64=%d sp4_dev_chain=%d paged_moe=%d r1_64k=%d stream_idx=%d topk1t=%d vpu_radix=%d red_fuse=%d idx_fp8=%d cand_mme=%d(>=%d) stream_mir=%d rope_half=%d rope_2d=%d pf_w2_1pass=%d sp_tail=%d split_attn=%d union=%d(Q=%d) 1cat=%d dense1p=%d(hm=0x%x,dec=%d) wqkv=%d fp8ag=%d aeng=%d\n",
+            std::printf("[dsv41] P7 prefill config: macro_T=%d (SP%d=%d) tp4_fsdp=%d sinkhorn64=%d sp4_dev_chain=%d paged_moe=%d r1_64k=%d stream_idx=%d topk1t=%d vpu_radix=%d red_fuse=%d idx_fp8=%d cand_mme=%d(>=%d) stream_mir=%d rope_half=%d rope_2d=%d pf_w2_1pass=%d sp_tail=%d split_attn=%d union=%d(Q=%d) 1cat=%d dense1p=%d(hm=0x%x,dec=%d) wqkv=%d fp8ag=%d aeng=%d route3b=%d route1c=%d\n",
                         pf_macro_T_, cfg_.world_size, pf_macro_T_ * cfg_.world_size,
                         tp4_fsdp_sp4_enabled_ ? 1 : 0,
                         use_sinkhorn_64lane_ ? 1 : 0, use_sp4_dev_chain_ ? 1 : 0,
@@ -648,7 +978,7 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
                         use_pf_dense_1pass_ ? (pf_hilo_mask_ & 63) : 63,
                         pf_dec_hilo_mode_,
                         use_v41f_wqkv_ ? 1 : 0, use_pf_fp8_ag_ ? 1 : 0,
-                        use_pf_async_engram_ ? 1 : 0);
+                        use_pf_async_engram_ ? 1 : 0, use_route3b_ ? 1 : 0, use_route1c_ ? 1 : 0);
         }
     }
     if (use_hbm_fp8_moe_ || use_sram_fp8_moe_ || use_draft_fp8_moe_) {
@@ -666,6 +996,16 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         mme_moe2_fp8_t256_  = MmeTemplate::load_dir(cfg_.mme_desc_dir + "/d_moe2_fp8_t256/mme_debug");
     }
     if (use_moe_fp8_143_) {
+        auto synth_moe_f8 = [](uint32_t M, uint32_t K, uint32_t N, const char* tag) {
+            GemmParams gp{};
+            gp.M = M; gp.K = K; gp.N = N;
+            gp.dtype_in = DType::F8; gp.dtype_out = DType::BF16;
+            gp.trans_a = false; gp.trans_b = false;
+            gp.fp8_bias_a = 7; gp.fp8_bias_b = 7;
+            gp.geometry = MmeGeometry::Auto;  // Wave 1.5 R1-3: exact 3-segment G_2w2h (96<M<=128 stays G_4w1h!)
+            gp.name = std::string(tag) + "_m" + std::to_string(M);
+            return MmeTemplate::synthesize(gp);
+        };
         if (use_tp8_moe_) {
             const uint32_t F_loc = uint32_t(moe_inter_dim());  // 288
             mme_moe13_f8_t8_   = MmeTemplate::make_fp8_balanced_w13_tb(8u,   uint32_t(kDim), F_loc);
@@ -680,21 +1020,26 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
             mme_moe2_f8_t64_   = MmeTemplate::make_fp8_w2_4w1h(64u,  F_loc, uint32_t(kDim));
             mme_moe2_f8_t128_  = MmeTemplate::make_fp8_w2_4w1h(128u, F_loc, uint32_t(kDim));
             mme_moe2_f8_t256_  = MmeTemplate::make_fp8_w2_4w1h(256u, F_loc, uint32_t(kDim));
+            mme_moe2_f8_t512_  = synth_moe_f8(512u, F_loc, uint32_t(kDim), "moe2_tp8_f8");
         } else if (use_tp4_moe_) {
-            const uint32_t F_loc = uint32_t(moe_inter_dim());  // 576 -> 2*F_loc = 1152 interleaved (0-transpose!)
+            const uint32_t F_loc = uint32_t(moe_inter_dim());  // 576 -> 2*F_loc = 1152 interleaved
+            // Wave 1.5 R1-3 (silicon-calibrated on m0): wide N=1152 keeps G_4w1h for M<=128 (zero regression),
+            // and switches M=256 from hardcoded G_4w1h to G_2w2h (+35% silicon-proven win)!
             mme_moe13_f8_t8_   = MmeTemplate::make_fp8_w2_4w1h(8u,   uint32_t(kDim), 2u * F_loc);
             mme_moe13_f8_t16_  = MmeTemplate::make_fp8_w2_4w1h(16u,  uint32_t(kDim), 2u * F_loc);
             mme_moe13_f8_t32_  = MmeTemplate::make_fp8_w2_4w1h(32u,  uint32_t(kDim), 2u * F_loc);
             mme_moe13_f8_t64_  = MmeTemplate::make_fp8_w2_4w1h(64u,  uint32_t(kDim), 2u * F_loc);
             mme_moe13_f8_t128_ = MmeTemplate::make_fp8_w2_4w1h(128u, uint32_t(kDim), 2u * F_loc);
-            mme_moe13_f8_t256_ = MmeTemplate::make_fp8_w2_4w1h(256u, uint32_t(kDim), 2u * F_loc);
+            mme_moe13_f8_t256_ = synth_moe_f8(256u, uint32_t(kDim), 2u * F_loc, "moe13_tp4_f8");
             mme_moe2_f8_t8_    = MmeTemplate::make_fp8_w2_4w1h(8u,   F_loc, uint32_t(kDim));
             mme_moe2_f8_t16_   = MmeTemplate::make_fp8_w2_4w1h(16u,  F_loc, uint32_t(kDim));
             mme_moe2_f8_t32_   = MmeTemplate::make_fp8_w2_4w1h(32u,  F_loc, uint32_t(kDim));
             mme_moe2_f8_t64_   = MmeTemplate::make_fp8_w2_4w1h(64u,  F_loc, uint32_t(kDim));
             mme_moe2_f8_t128_  = MmeTemplate::make_fp8_w2_4w1h(128u, F_loc, uint32_t(kDim));
             mme_moe2_f8_t256_  = MmeTemplate::make_fp8_w2_4w1h(256u, F_loc, uint32_t(kDim));
+            mme_moe2_f8_t512_  = synth_moe_f8(512u, F_loc, uint32_t(kDim), "moe2_tp4_f8");
         } else {
+            // EP8 W13 (N=4608): Synapse dumps already use G_4w1h for M<=128 and G_2w2h for M=256 (matching silicon law!).
             mme_moe13_f8_t8_   = MmeTemplate::load_dir(cfg_.mme_desc_dir + "/d_moe13_f8_t8/mme_debug");
             mme_moe13_f8_t16_  = MmeTemplate::load_dir(cfg_.mme_desc_dir + "/d_moe13_f8_t16/mme_debug");
             mme_moe13_f8_t32_  = MmeTemplate::load_dir(cfg_.mme_desc_dir + "/d_moe13_f8_t32/mme_debug");
@@ -716,6 +1061,7 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
                 MmeTemplate tmp;
                 ld_opt("d_moe2_f8_t512", tmp);
                 if (tmp.descs.size() == 6u) mme_moe2_f8_t512_ = std::move(tmp);
+                else mme_moe2_f8_t512_ = synth_moe_f8(512u, uint32_t(kInterDim), uint32_t(kDim), "moe2_ep_f8");
             }
         }
     }
@@ -793,6 +1139,95 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
     if (dspark_enabled_ || dfly2_enabled_) load_dspark_templates();
     if (dfly2_enabled_) load_dfly2_templates();
 
+    // Wave 1.5 R1-2 & R1-3: Synthesize merged comp_pair (N=1024), deterministic 2-slot FP32 Split-K2 (hcmix/gate),
+    // and narrow/odd-tile G_2w2h overrides (after load_dspark_templates() so nothing clobbers them!).
+    {
+        auto synth_bf16 = [](uint32_t M, uint32_t K, uint32_t N, bool tb, DType dt_out, const char* tag) {
+            GemmParams gp{};
+            gp.M = M; gp.K = K; gp.N = N;
+            gp.dtype_in = DType::BF16; gp.dtype_out = dt_out;
+            gp.trans_a = false; gp.trans_b = tb;
+            gp.geometry = MmeGeometry::Auto;
+            gp.name = std::string(tag) + "_m" + std::to_string(M);
+            return MmeTemplate::synthesize(gp);
+        };
+        // Legal joint GEMM: L2/L8/L14 comp.wkv + comp.wgate (N=1024, K=5120, trans_b=true, BF16->F32)
+        mme_comp_pair_t4_    = synth_bf16(4u,    uint32_t(kDim), 1024u, true, DType::F32, "comp_pair");
+        mme_comp_pair_t6_    = synth_bf16(6u,    uint32_t(kDim), 1024u, true, DType::F32, "comp_pair");
+        mme_comp_pair_t8_    = synth_bf16(8u,    uint32_t(kDim), 1024u, true, DType::F32, "comp_pair");
+        mme_comp_pair_t12_   = synth_bf16(12u,   uint32_t(kDim), 1024u, true, DType::F32, "comp_pair");
+        mme_comp_pair_t16_   = synth_bf16(16u,   uint32_t(kDim), 1024u, true, DType::F32, "comp_pair");
+        mme_comp_pair_t24_   = synth_bf16(24u,   uint32_t(kDim), 1024u, true, DType::F32, "comp_pair");
+        mme_comp_pair_t48_   = synth_bf16(48u,   uint32_t(kDim), 1024u, true, DType::F32, "comp_pair");
+        mme_comp_pair_t96_   = synth_bf16(96u,   uint32_t(kDim), 1024u, true, DType::F32, "comp_pair");
+        mme_p_comp_pair_128_ = synth_bf16(128u,  uint32_t(kDim), 1024u, true, DType::F32, "comp_pair");
+        mme_p_comp_pair_256_ = synth_bf16(256u,  uint32_t(kDim), 1024u, true, DType::F32, "comp_pair");
+        mme_p_comp_pair_512_ = synth_bf16(512u,  uint32_t(kDim), 1024u, true, DType::F32, "comp_pair");
+        mme_p_comp_pair_1024_= synth_bf16(1024u, uint32_t(kDim), 1024u, true, DType::F32, "comp_pair");
+        mme_p_comp_pair_2048_= synth_bf16(2048u, uint32_t(kDim), 1024u, true, DType::F32, "comp_pair");
+
+        // Fallback synthesis ONLY when a narrow G_2w2h template wasn't loaded from mme_descs
+        // (verified on silicon: Synapse d_gate_*, d_comp_*, d_sh13_* already carry optimal K-chunking & geometry!).
+        auto ensure_bf16 = [&](MmeTemplate& dst, uint32_t M, uint32_t K, uint32_t N, bool tb, DType dt_out, const char* tag) {
+            if (dst.signal_count == 0u) dst = synth_bf16(M, K, N, tb, dt_out, tag);
+        };
+        ensure_bf16(mme_gate_t6_,        6u,   uint32_t(kDim), uint32_t(kNumExperts), true, DType::F32,  "gate_2w2h");
+        ensure_bf16(mme_gate_t8_,        8u,   uint32_t(kDim), uint32_t(kNumExperts), true, DType::F32,  "gate_2w2h");
+        ensure_bf16(mme_gate_t16_,       16u,  uint32_t(kDim), uint32_t(kNumExperts), true, DType::F32,  "gate_2w2h");
+        ensure_bf16(mme_gate_t32_,       32u,  uint32_t(kDim), uint32_t(kNumExperts), true, DType::F32,  "gate_2w2h");
+        ensure_bf16(mme_gate_t48_,       48u,  uint32_t(kDim), uint32_t(kNumExperts), true, DType::F32,  "gate_2w2h");
+        ensure_bf16(mme_gate_t64_,       64u,  uint32_t(kDim), uint32_t(kNumExperts), true, DType::F32,  "gate_2w2h");
+        ensure_bf16(mme_gate_t96_,       96u,  uint32_t(kDim), uint32_t(kNumExperts), true, DType::F32,  "gate_2w2h");
+        ensure_bf16(mme_p_gate_128_,     128u, uint32_t(kDim), uint32_t(kNumExperts), true, DType::F32,  "gate_2w2h");
+        ensure_bf16(mme_comp_t4_,        4u,   uint32_t(kDim), uint32_t(kHeadDim),    true, DType::F32,  "comp_2w2h");
+        ensure_bf16(mme_comp_t6_,        6u,   uint32_t(kDim), uint32_t(kHeadDim),    true, DType::F32,  "comp_2w2h");
+        ensure_bf16(mme_comp_t8_,        8u,   uint32_t(kDim), uint32_t(kHeadDim),    true, DType::F32,  "comp_2w2h");
+        ensure_bf16(mme_comp_t12_,       12u,  uint32_t(kDim), uint32_t(kHeadDim),    true, DType::F32,  "comp_2w2h");
+        ensure_bf16(mme_comp_t16_,       16u,  uint32_t(kDim), uint32_t(kHeadDim),    true, DType::F32,  "comp_2w2h");
+        ensure_bf16(mme_comp_t24_,       24u,  uint32_t(kDim), uint32_t(kHeadDim),    true, DType::F32,  "comp_2w2h");
+        ensure_bf16(mme_comp_t48_,       48u,  uint32_t(kDim), uint32_t(kHeadDim),    true, DType::F32,  "comp_2w2h");
+        ensure_bf16(mme_comp_t96_,       96u,  uint32_t(kDim), uint32_t(kHeadDim),    true, DType::F32,  "comp_2w2h");
+        ensure_bf16(mme_p_comp_128_,     128u, uint32_t(kDim), uint32_t(kHeadDim),    true, DType::F32,  "comp_2w2h");
+        ensure_bf16(mme_comp_bf16_t6_,   6u,   uint32_t(kDim), uint32_t(kHeadDim),    true, DType::BF16, "compb_2w2h");
+        ensure_bf16(mme_comp_bf16_t12_,  12u,  uint32_t(kDim), uint32_t(kHeadDim),    true, DType::BF16, "compb_2w2h");
+        ensure_bf16(mme_comp_bf16_t16_,  16u,  uint32_t(kDim), uint32_t(kHeadDim),    true, DType::BF16, "compb_2w2h");
+        ensure_bf16(mme_comp_bf16_t24_,  24u,  uint32_t(kDim), uint32_t(kHeadDim),    true, DType::BF16, "compb_2w2h");
+        ensure_bf16(mme_comp_bf16_t48_,  48u,  uint32_t(kDim), uint32_t(kHeadDim),    true, DType::BF16, "compb_2w2h");
+        ensure_bf16(mme_comp_bf16_t96_,  96u,  uint32_t(kDim), uint32_t(kHeadDim),    true, DType::BF16, "compb_2w2h");
+        ensure_bf16(mme_p_comp_bf16_128_,128u, uint32_t(kDim), uint32_t(kHeadDim),    true, DType::BF16, "compb_2w2h");
+
+        // Deterministic 2-slot FP32 SRAM fused Split-K2 (ZERO AXI RMW!)
+        if (cfg_.mme_splitk) {
+            auto synth_sk2 = [](uint32_t M, uint32_t K, uint32_t N, const char* tag) {
+                GemmParams gp{};
+                gp.M = M; gp.K = K; gp.N = N;
+                gp.dtype_in = DType::BF16; gp.dtype_out = DType::F32;
+                gp.trans_a = false; gp.trans_b = true;
+                gp.name = std::string(tag) + "_sk2_m" + std::to_string(M);
+                return MmeTemplate::synthesize_split_k2(gp, dsv41_split_k2_row_stride(M, N));
+            };
+            mme_hcmix_sk2_t6_    = synth_sk2(6u,   4u * uint32_t(kDim), 24u, "hcmix");
+            mme_hcmix_sk2_t8_    = synth_sk2(8u,   4u * uint32_t(kDim), 24u, "hcmix");
+            mme_hcmix_sk2_t12_   = synth_sk2(12u,  4u * uint32_t(kDim), 24u, "hcmix");
+            mme_hcmix_sk2_t16_   = synth_sk2(16u,  4u * uint32_t(kDim), 24u, "hcmix");
+            mme_hcmix_sk2_t24_   = synth_sk2(24u,  4u * uint32_t(kDim), 24u, "hcmix");
+            mme_hcmix_sk2_t48_   = synth_sk2(48u,  4u * uint32_t(kDim), 24u, "hcmix");
+            mme_hcmix_sk2_t96_   = synth_sk2(96u,  4u * uint32_t(kDim), 24u, "hcmix");
+            mme_p_hcmix_sk2_128_ = synth_sk2(128u, 4u * uint32_t(kDim), 24u, "hcmix");
+
+            mme_gate_sk2_t6_     = synth_sk2(6u,   uint32_t(kDim), uint32_t(kNumExperts), "gate");
+            mme_gate_sk2_t8_     = synth_sk2(8u,   uint32_t(kDim), uint32_t(kNumExperts), "gate");
+            mme_gate_sk2_t12_    = synth_sk2(12u,  uint32_t(kDim), uint32_t(kNumExperts), "gate");
+            mme_gate_sk2_t16_    = synth_sk2(16u,  uint32_t(kDim), uint32_t(kNumExperts), "gate");
+            mme_gate_sk2_t24_    = synth_sk2(24u,  uint32_t(kDim), uint32_t(kNumExperts), "gate");
+            mme_gate_sk2_t32_    = synth_sk2(32u,  uint32_t(kDim), uint32_t(kNumExperts), "gate");
+            mme_gate_sk2_t48_    = synth_sk2(48u,  uint32_t(kDim), uint32_t(kNumExperts), "gate");
+            mme_gate_sk2_t64_    = synth_sk2(64u,  uint32_t(kDim), uint32_t(kNumExperts), "gate");
+            mme_gate_sk2_t96_    = synth_sk2(96u,  uint32_t(kDim), uint32_t(kNumExperts), "gate");
+            mme_p_gate_sk2_128_  = synth_sk2(128u, uint32_t(kDim), uint32_t(kNumExperts), "gate");
+        }
+    }
+
     if (use_tp4_dense_) {
         const uint64_t r_off = uint64_t(tp_rank_) * 32320ull;
         shared_w_->set_tensor_row_slice("head.weight", r_off, 32320ull);
@@ -818,6 +1253,23 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
     } else {
         st_sh = shared_w_->upload(dev_, syn_st_);
     }
+    // Wave 1.5 R1-2: Verify exact HBM adjacency of L2/L8/L14 comp.wkv + comp.wgate for zero-copy N=1024 joint GEMM.
+    {
+        bool adj = use_hbm_bf16_dense_ && (mme_comp_pair_t6_.signal_count > 0);
+        constexpr int kCompLayers[3] = {2, 8, 14};
+        constexpr uint64_t kCompWBytes = uint64_t(kHeadDim) * uint64_t(kDim) * 2ull;
+        for (int cl : kCompLayers) {
+            const std::string wk = "l" + std::to_string(cl) + ".comp.wkv";
+            const std::string wg = "l" + std::to_string(cl) + ".comp.wgate";
+            if (!shared_w_->has(wk) || !shared_w_->has(wg) ||
+                !shared_w_->is_in_hbm(wk) || !shared_w_->is_in_hbm(wg) ||
+                shared_w_->addr(wk) + kCompWBytes != shared_w_->addr(wg)) {
+                adj = false;
+                break;
+            }
+        }
+        use_comp_pair_ = adj;
+    }
     if (dspark_enabled_ && shared_w_->has("mtp2.conf.proj") && shared_w_->is_in_hbm("mtp2.conf.proj")) {
         const auto& ce = shared_w_->at("mtp2.conf.proj");
         uint64_t nelems = 1;
@@ -840,6 +1292,60 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         dfly2_expert_w_ = open_ep_pack(cfg_.dfly2_dir, "dfly2", cfg_.world_size, cfg_.rank);
     }
     expert_w_ = open_ep_pack(cfg_.weight_dir, "dsv41", cfg_.world_size, cfg_.rank);
+
+    // Wave 4A Blade 3d: Optional 3L Draft TP-MME MTP MoE (0 B extra weight HBM, 0% EP straggler skew).
+    if (cfg_.draft_tp_moe) {
+        std::vector<std::string> mtp_ep8_paths;
+        bool all_mtp_ep8 = true;
+        mtp_ep8_paths.reserve(8);
+        for (int s = 0; s < 8; ++s) {
+            const std::string sp = cfg_.weight_dir + "/dsv41_ep8_r" + std::to_string(s) + ".g2w";
+            if (!std::filesystem::exists(sp)) all_mtp_ep8 = false;
+            mtp_ep8_paths.push_back(sp);
+        }
+        DraftTpMoePolicyInput dtm_in{};
+        dtm_in.requested = cfg_.draft_tp_moe;
+        dtm_in.dspark_enabled = dspark_enabled_;
+        dtm_in.dfly2_enabled = dfly2_enabled_;
+        dtm_in.has_mtp_moe_weights = expert_w_ && expert_w_->has("mtp0.moe.w13.w");
+        dtm_in.use_moe_fp8_143 = use_moe_fp8_143_;
+        dtm_in.use_hbm_bf16_dense = use_hbm_bf16_dense_;
+        dtm_in.has_ep8_shards = all_mtp_ep8;
+        dtm_in.world_size = cfg_.world_size;
+        dtm_in.is_dp2_tp4 = is_dp2_tp4();
+        dtm_in.tp_size = tp_size_;
+        dtm_in.max_slots = (cfg_.max_live_slots > 0) ? cfg_.max_live_slots : cfg_.max_slots;
+        dtm_in.mtp_experts = kMtpExperts;
+        dtm_in.inter_dim = kInterDim;
+        draft_tp_moe_layout_ = resolve_draft_tp_moe_policy(dtm_in);
+        if (draft_tp_moe_layout_.active) {
+            if (draft_tp_moe_layout_.use_w13_tb && k_.moe_mme_swiglu_f8_tp == 0) {
+                throw std::runtime_error("dsv41: fail-closed: Blade 3d 8c w13_tb requires k_.moe_mme_swiglu_f8_tp");
+            }
+            use_draft_tp_moe_ = true;
+            expert_w_->set_mtp_tp_moe_slice(cfg_.rank, draft_tp_moe_layout_.tp_world,
+                                            std::move(mtp_ep8_paths), draft_tp_moe_layout_.pad_w13_256);
+            const uint32_t mtp_f = uint32_t(draft_tp_moe_layout_.f_loc);
+            if (draft_tp_moe_layout_.use_w13_tb) {
+                mme_mtp_moe13_f8_t16_ = MmeTemplate::make_fp8_balanced_w13_tb(16u, uint32_t(kDim), mtp_f);
+                mme_mtp_moe2_f8_t16_  = MmeTemplate::make_fp8_w2_4w1h(16u, mtp_f, uint32_t(kDim));
+            } else {
+                mme_mtp_moe13_f8_t16_ = MmeTemplate::make_fp8_w2_4w1h(16u, uint32_t(kDim), 2u * mtp_f);
+                mme_mtp_moe2_f8_t16_  = MmeTemplate::make_fp8_w2_4w1h(16u, mtp_f, uint32_t(kDim));
+            }
+            if (cfg_.rank == 0) {
+                std::printf("[dsv41] Wave 4A Blade 3d 3L Draft TP%d-MME MTP MoE active "
+                            "(128E x F_loc=%d, w13_tb=%d, extra_hbm=%lld B, reason=%s)\n",
+                            draft_tp_moe_layout_.tp_world, draft_tp_moe_layout_.f_loc,
+                            draft_tp_moe_layout_.use_w13_tb ? 1 : 0,
+                            static_cast<long long>(draft_tp_moe_layout_.extra_hbm_bytes_3l),
+                            draft_tp_moe_layout_.reason);
+            }
+        } else if (cfg_.rank == 0) {
+            std::printf("[dsv41] Wave 4A Blade 3d --draft-tp-moe=1 inactive (reason=%s)\n",
+                        draft_tp_moe_layout_.reason);
+        }
+    }
 
     // Phase 8 W3: Full TP-MoE read-only slice across all 8 EP8 shards (replaces EPLB with 0% cross-rank skew!).
     if (use_tp_moe()) {
@@ -934,8 +1440,11 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
                     ep4_eplb_decode_coalesce_max_t_ = 128;
                     ep4_eplb_decode_coalesce_min_t_ = 12;
                     expert_w_->set_ep4_permutation(cfg_.rank, std::move(ep8_paths), std::move(perm), doc_eloc, W);
-                    ep4_eplb_lut_buf_ = std::make_unique<DeviceBuffer>(dev_, uint64_t(lut_host.size()) * 4ull);
-                    rt_.pdma_h2d_sync(lut_host.data(), ep4_eplb_lut_buf_->address(), uint32_t(lut_host.size() * 4ull));
+                    ep4_eplb_lut_buf_[0] = std::make_unique<DeviceBuffer>(dev_, uint64_t(lut_host.size()) * 4ull);
+                    ep4_eplb_lut_buf_[1] = std::make_unique<DeviceBuffer>(dev_, uint64_t(lut_host.size()) * 4ull);
+                    eplb_ctrl_.init(ep4_redundant_);
+                    rt_.pdma_h2d_sync(lut_host.data(), ep4_eplb_lut_buf_[0]->address(), uint32_t(lut_host.size() * 4ull));
+                    rt_.pdma_h2d_sync(lut_host.data(), ep4_eplb_lut_buf_[1]->address(), uint32_t(lut_host.size() * 4ull));
                     if (cfg_.rank == 0) {
                         std::printf("[dsv41] DeepInfer EP%d EPLB+%d (e_loc=%d, pow2 replicas, decode_coalesce=%d..%d) applied from %s (bit-exact gate order)\n",
                                     W, ep4_redundant_, doc_eloc,
@@ -1051,6 +1560,8 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
     ecfg.direct_io = cfg_.engram_direct_io;
     ecfg.io_qd = cfg_.engram_io_qd;
     ecfg.io_world_size = cfg_.world_size;
+    ecfg.residency_locked[0] = cfg_.engram_residency_locked[0];
+    ecfg.residency_locked[1] = cfg_.engram_residency_locked[1];
     ecfg.shared_caches[0] = cfg_.engram_shared_caches[0];
     ecfg.shared_caches[1] = cfg_.engram_shared_caches[1];
     engram_ = std::make_unique<EngramTable>(cfg_.engram_meta_path, cfg_.ckpt_dir, ecfg);
@@ -1086,6 +1597,18 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
     // 5. Phase 5 Wave 1.2: AdaptiveHbmBudgetSolver (0 new G2M_* env vars, exact live HBM budget)
     {
         const auto di_pre = dev_.info();
+        uint64_t free_bytes_pre_kv = di_pre.free_bytes;
+        uint64_t total_bytes_pre_kv = di_pre.total_bytes;
+        if (comm_ != nullptr && comm_->coord() != nullptr && cfg_.world_size > 1 &&
+            cfg_.world_size <= kMaxRanks) {
+            const uint64_t local_mem[2] = {free_bytes_pre_kv, total_bytes_pre_kv};
+            uint64_t all_mem[kMaxRanks][2]{};
+            comm_->coord()->oob_allgather(cfg_.rank, local_mem, all_mem, sizeof(local_mem));
+            for (int r = 0; r < cfg_.world_size; ++r) {
+                free_bytes_pre_kv = std::min(free_bytes_pre_kv, all_mem[r][0]);
+                total_bytes_pre_kv = std::min(total_bytes_pre_kv, all_mem[r][1]);
+            }
+        }
         const uint32_t e_loc = uint32_t(ep_local_experts());
         const uint64_t F_loc = uint64_t(moe_inter_dim());
         const uint64_t w13_cols_st = use_tp8_moe_ ? align_up(2ull * F_loc) : (2ull * F_loc);
@@ -1099,7 +1622,7 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         const uint64_t mxfp4_layer_bytes = st_w13_w + st_w13_s + st_w2_w + st_w2_s;
 
         uint64_t mtp_mxfp4_bytes = 0ull;
-        if (dspark_enabled_ && !use_hbm_fp8_moe_ && !use_draft_fp8_moe_ && expert_w_) {
+        if (dspark_enabled_ && !use_hbm_fp8_moe_ && !use_draft_fp8_moe_ && !use_draft_tp_moe_ && expert_w_) {
             const uint32_t mtp_eloc = uint32_t(128 / cfg_.world_size);
             const uint64_t mtp_w13_w = align_up(uint64_t(mtp_eloc) * (2 * kInterDim) * (kDim / 2));
             const uint64_t mtp_w13_s = align_up(uint64_t(mtp_eloc) * (2 * kInterDim) * (kDim / 32));
@@ -1123,13 +1646,13 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         const uint64_t allocated_fixed =
             (shared_w_ ? shared_w_->arena().size() : 0) +
             (shared_bf16_arena_ ? shared_bf16_arena_->size() : 0) +
-            (f8_wqkv_arena_ ? f8_wqkv_arena_->size() : 0) +
             (dense_f8_scale_arena_ ? dense_f8_scale_arena_->size() : 0) +
             (moe_f8_scale_arena_ ? moe_f8_scale_arena_->size() : 0) +
             (mtp_bf16_arena_ ? mtp_bf16_arena_->size() : 0) +
             (mtp_fp8_arena_ ? mtp_fp8_arena_->size() : 0) +
+            (mtp_moe_f8_scale_arena_ ? mtp_moe_f8_scale_arena_->size() : 0) +
             (fp8_head_buf_ ? fp8_head_buf_->size() : 0) +
-            (ep4_eplb_lut_buf_ ? ep4_eplb_lut_buf_->size() : 0) +
+            (ep4_eplb_lut_buf_[0] ? (ep4_eplb_lut_buf_[0]->size() + (ep4_eplb_lut_buf_[1] ? ep4_eplb_lut_buf_[1]->size() : 0ull)) : 0ull) +
             (bias_vl_buf_ ? bias_vl_buf_->size() : 0) +
             (dfly2_enabled_ && dfly2_shared_w_ ? dfly2_shared_w_->arena().size() : 0) +
             (dfly2_enabled_ && !use_hbm_fp8_moe_ && !use_draft_fp8_moe_ && dfly2_expert_w_ ? dfly2_expert_w_->arena().size() : 0) +
@@ -1149,11 +1672,22 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
                                 ((cfg_.max_seq_len > 525312) || (cfg_.max_seq_len >= 131072 && cfg_.max_slots > 1));
         const bool sm_paged = sm_unpaged || (use_index_mirror_ && use_pf_stream_idx_ && cfg_.max_seq_len >= 131072);
 
+        uint64_t base_moe_f8_scale_bytes = 0ull;
+        if ((use_sram_fp8_moe_ || use_hbm_fp8_moe_) && use_moe_fp8_143_) {
+            const uint64_t e_all_40 = 40ull * uint64_t(e_loc);
+            const uint64_t b13_code  = (2ull * F_loc) * e_all_40;
+            const uint64_t b13_scale = (2ull * F_loc) * e_all_40 * 2ull;
+            const uint64_t b2_code   = uint64_t(kDim) * e_all_40;
+            const uint64_t b2_scale  = uint64_t(kDim) * e_all_40 * 2ull;
+            base_moe_f8_scale_bytes =
+                align_up(b13_code) + align_up(b13_scale) + align_up(b2_code) + align_up(b2_scale);
+        }
+
         AdaptiveHbmBudgetInput sin{};
-        sin.total_bytes = di_pre.total_bytes;
-        sin.free_bytes_pre_kv = di_pre.free_bytes;
+        sin.total_bytes = total_bytes_pre_kv;
+        sin.free_bytes_pre_kv = free_bytes_pre_kv;
         sin.allocated_fixed_bytes = allocated_fixed;
-        sin.future_fixed_bytes = mtp_mxfp4_bytes;
+        sin.future_fixed_bytes = mtp_mxfp4_bytes + base_moe_f8_scale_bytes;
         sin.scratch_bytes_unpaged = calc_scratch_bytes(/*paged_idx=*/false, sm_unpaged);
         sin.scratch_bytes_paged = calc_scratch_bytes(/*paged_idx=*/true, sm_paged);
         sin.mxfp4_layer_bytes = mxfp4_layer_bytes;
@@ -1173,44 +1707,61 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         sin.explicit_kv_paged = cfg_.kv_paged;
         sin.explicit_host_kv_hbm_rows = cfg_.host_kv_hbm_rows;
         sin.explicit_hbm_fp8_layers = explicit_hbm_l;
+        sin.enable_rdec_surplus = cfg_.rdec_surplus;
         if (use_tp4_moe_ && explicit_hbm_l < 0) {
             // Phase 8 W3.2: Eliminate L4..L6 MXFP4 vMoE orphans on 4c <=128K interactive serving (0 touch on 4c 1M!).
             sin.h_floor_rec = 7;
         }
 
-        const AdaptiveHbmBudgetDecision dec = solve_adaptive_hbm_budget(sin);
+        AdaptiveHbmBudgetDecision dec = solve_adaptive_hbm_budget(sin);
+        if (use_tp4_moe_ && pf_macro_T_ >= 2048 && use_sram_fp8_moe_ && use_pf_paged_moe_ && !dec.kv_paged) {
+            constexpr uint64_t kTp4FlatCands[3] = {61440ull, 32768ull, 30720ull};
+            uint64_t chosen_tp4_flat = 18432ull;
+            for (uint64_t cand_rows : kTp4FlatCands) {
+                tp4_flat_min_rows_ = cand_rows;
+                AdaptiveHbmBudgetInput sin_c = sin;
+                sin_c.scratch_bytes_unpaged = calc_scratch_bytes(/*paged_idx=*/false, sm_unpaged);
+                sin_c.scratch_bytes_paged = calc_scratch_bytes(/*paged_idx=*/true, sm_paged);
+                tp4_flat_min_rows_ = 18432ull;
+                try {
+                    const AdaptiveHbmBudgetDecision dec_c = solve_adaptive_hbm_budget(sin_c);
+                    // Account for flat_hbm_dyn_set_ +512 KiB HBM code expansion when HBM FP8 layers are active.
+                    const uint64_t extra_dyn_hbm = (dec_c.hbm_fp8_layers > 0) ? (512ull << 10) : 0ull;
+                    if (can_upgrade_tp4_flat_rows(dec, dec_c, sin_c, extra_dyn_hbm)) {
+                        dec = dec_c;
+                        chosen_tp4_flat = cand_rows;
+                        break;
+                    }
+                } catch (const std::runtime_error&) {
+                    // Candidate exceeds pinned/explicit HBM constraints; fall through to smaller candidate / base 18432.
+                }
+            }
+            tp4_flat_min_rows_ = chosen_tp4_flat;
+        }
         use_host_kv_offload_ = dec.host_offload;
         use_kv_paged_ = dec.kv_paged;
         host_kv_hbm_rows_ = dec.host_kv_hbm_rows;
         use_stream_idx_mirror_ = dec.stream_idx_mirror;
+        rdec_surplus_applied_ = dec.rdec_surplus_applied;
+        stream_mir_unbound_ = dec.stream_mir_unbound;
         hbm_fp8_layers_ = dec.hbm_fp8_layers;
         validate_dfly2_offload_compat(dfly2_enabled_, use_host_kv_offload_);
 
         // Phase 9C-3: 48+8 Identity-Primary + Online Augmenting-Path Dynamic Hot Replicas (8c Track B ONLY!).
         // Strictly disabled on 4c Track C (world_size!=8 -> +0 B exact!) and Track A (DP2xTP4).
-        if (cfg_.world_size == 8 && !use_tp4_dense_ && !use_tp_moe() && use_hbm_fp8_moe_ && !use_moe_fp8_143_ &&
-            hbm_fp8_layers_ == 40 && !ep4_eplb_active_ && comm_ != nullptr && comm_->coord() != nullptr &&
-            cfg_.ep8_dyn_replicas != 0) {
+        if (ep8_dyn_replicas_eligible(cfg_.world_size, use_tp4_dense_, use_tp_moe(), use_hbm_fp8_moe_,
+                                      use_moe_fp8_143_, hbm_fp8_layers_, ep4_eplb_active_,
+                                      comm_ != nullptr && comm_->coord() != nullptr, cfg_.ep8_dyn_replicas)) {
             const uint64_t one_rep_40l =
-                40ull * (uint64_t(2 * kInterDim) * uint64_t(kDim) + uint64_t(kDim) * uint64_t(kInterDim));
+                ep8_dyn_rep_bytes_per_slot_40l(uint64_t(kDim), uint64_t(kInterDim), use_moe_fp8_143_);
             constexpr uint64_t kSafetyReserve = 1932735283ull;  // 1.80 GiB strict safety reserve (covers 0.91 GiB init staging!)
-            int want_r = 0;
-            if (cfg_.ep8_dyn_replicas > 0) {
-                const int req_r = std::clamp(cfg_.ep8_dyn_replicas, 0, 16);
-                if (dec.est_free_bytes >= uint64_t(req_r) * one_rep_40l + kSafetyReserve) {
-                    want_r = req_r;
-                } else if (dec.est_free_bytes > kSafetyReserve) {
-                    want_r = int((dec.est_free_bytes - kSafetyReserve) / one_rep_40l);
-                }
-            } else {
-                if (dec.est_free_bytes >= 8ull * one_rep_40l + kSafetyReserve) want_r = 8;
-                else if (dec.est_free_bytes >= 4ull * one_rep_40l + kSafetyReserve) want_r = 4;
-            }
+            const int want_r = ep8_dyn_replicas_target(dec.est_free_bytes, one_rep_40l, cfg_.ep8_dyn_replicas, kSafetyReserve);
             if (want_r > 0) {
                 ep4_redundant_ = want_r;
                 ep4_eplb_active_ = true;
                 ep8_dyn_rep_active_ = true;
                 ep8_dyn_rep_slots_ = want_r;
+                eplb_ctrl_.init(want_r);
                 ep8_dyn_lut_host_.assign(40ull * kNumExperts, -1);
                 for (int r = 0; r < 8; ++r) {
                     for (int l = 0; l < 40; ++l) {
@@ -1232,15 +1783,32 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
                         }
                     }
                 }
-                ep4_eplb_lut_buf_ = std::make_unique<DeviceBuffer>(dev_, uint64_t(ep8_dyn_lut_host_.size()) * 4ull);
-                rt_.pdma_h2d_sync(ep8_dyn_lut_host_.data(), ep4_eplb_lut_buf_->address(),
+                ep8_dyn_owner_staging_ = ep8_dyn_owner_;
+                ep8_dyn_split_peer_staging_ = ep8_dyn_split_peer_;
+                ep8_dyn_slot_ge_staging_ = ep8_dyn_slot_ge_;
+                ep8_dyn_lut_prev_ = ep8_dyn_lut_host_;
+                ep8_dyn_owner_prev_ = ep8_dyn_owner_;
+                ep8_dyn_split_peer_prev_ = ep8_dyn_split_peer_;
+                ep8_dyn_has_prev_snapshot_ = true;
+                eplb_last_synced_ns_ = 0ull;
+                ep4_eplb_lut_buf_[0] = std::make_unique<DeviceBuffer>(dev_, uint64_t(ep8_dyn_lut_host_.size()) * 4ull);
+                ep4_eplb_lut_buf_[1] = std::make_unique<DeviceBuffer>(dev_, uint64_t(ep8_dyn_lut_host_.size()) * 4ull);
+                rt_.pdma_h2d_sync(ep8_dyn_lut_host_.data(), ep4_eplb_lut_buf_[0]->address(),
+                                  uint32_t(ep8_dyn_lut_host_.size() * 4ull));
+                rt_.pdma_h2d_sync(ep8_dyn_lut_host_.data(), ep4_eplb_lut_buf_[1]->address(),
                                   uint32_t(ep8_dyn_lut_host_.size() * 4ull));
                 if (cfg_.rank == 0) {
+                    const auto part = eplb_ctrl_.partition();
                     std::printf("[dsv41] Phase 9C-3 EP8 48+%d Identity-Primary Dynamic Hot Replicas enabled "
-                                "(e_loc=%d, +%.2f GiB HBM, est_post_rep_free=%.2f GiB, C<=8 strict identity freeze)\n",
-                                want_r, 48 + want_r,
+                                "(e_loc=%d, A=%d, S=%d, moe143=%d, trickle=%d, +%.2f GiB HBM, est_post_rep_free=%.2f GiB, C<=8 strict identity freeze)\n",
+                                want_r, 48 + want_r, part.active_replicas, part.staging_replicas,
+                                use_moe_fp8_143_ ? 1 : 0, eplb_trickle_enabled() ? 1 : 0,
                                 double(uint64_t(want_r) * one_rep_40l) / double(1ull << 30),
                                 double(dec.est_free_bytes - uint64_t(want_r) * one_rep_40l) / double(1ull << 30));
+                    if (cfg_.eplb_trickle && !eplb_trickle_enabled()) {
+                        std::printf("[dsv41][WARN] --eplb-trickle 1 ignored (Fail-Closed: R=%d has S=%d staging slots)\n",
+                                    want_r, part.staging_replicas);
+                    }
                 }
             }
         }
@@ -1257,15 +1825,75 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         }
         if (cfg_.rank == 0) {
             std::printf("[dsv41][AUDIT] adaptive_hbm_solver: offload=%d paged=%d R_dec=%d hbmL=%d/40 "
-                        "est_kv_gib=%.4f est_pool_frames=%d est_free_gib=%.4f driver_used=%.2f MiB "
+                        "tp4_flat=%llu est_kv_gib=%.4f est_pool_frames=%d est_free_gib=%.4f driver_used=%.2f MiB "
                         "(max_seq=%d slots=%d reason=%s)\n",
                         use_host_kv_offload_ ? 1 : 0, use_kv_paged_ ? 1 : 0, host_kv_hbm_rows_,
-                        hbm_fp8_layers_,
+                        hbm_fp8_layers_, static_cast<unsigned long long>(tp4_flat_min_rows_),
                         double(dec.est_kv_total_bytes) / double(1ull << 30),
                         dec.est_pool_frames,
                         double(dec.est_free_bytes) / double(1ull << 30),
                         double(dec.driver_used_bytes) / double(1ull << 20),
                         cfg_.max_seq_len, cfg_.max_slots, dec.reason.c_str());
+        }
+    }
+
+    // Wave 2A/3A (R1-4 & R1-5 + WHT-32): Resolve symmetric 40-layer WHT-64/32 W2 mask and 40L Dense HiLo masks via SSOT
+    // right after hbm_fp8_layers_ is finalized and BEFORE init_scratch() / init_promoted_ep_weights().
+    {
+        const WhtCliSelection wht_cli = resolve_moe_w2_wht_cli(cfg_.moe_w2_wht64, cfg_.moe_w2_wht32);
+        if (!wht_cli.valid) {
+            throw std::invalid_argument(std::string("dsv41: invalid --moe-w2-wht64/--moe-w2-wht32 configuration: ") +
+                                        wht_cli.reason);
+        }
+        const Wht64Scope wht_scope = parse_wht64_scope(cfg_.moe_w2_wht64_scope);
+        const uint64_t keep_mask = parse_layer_mask40(cfg_.moe_w2_wht64_hilo_keep);
+        const Wht64MaskResult wr = resolve_moe_w2_wht_mask(
+            wht_cli.rot, wht_scope, hbm_fp8_layers_, use_moe_fp8_143_, moe_inter_dim(), keep_mask);
+        if (!wr.valid) {
+            throw std::invalid_argument(std::string("dsv41: invalid --moe-w2-wht configuration: ") + wr.reason);
+        }
+        const bool any_wht_sram = dsv41_any_wht_sram_layers(hbm_fp8_layers_, wr.mask);
+        const Wht64RuntimeSupportResult wrt = validate_wht_flat_prefill_support(
+            wr.rot, wr.mask != 0ull, use_pf_paged_moe_, use_hbm_fp8_moe_, use_sram_fp8_moe_,
+            use_tp4_moe_, use_tp8_moe_, use_tp_w13_tb(), ep_local_experts(), any_wht_sram);
+        if (!wrt.valid) {
+            throw std::invalid_argument(std::string("dsv41: invalid --moe-w2-wht runtime topology: ") + wrt.reason);
+        }
+        layer_wht_rot_ = (wr.mask != 0ull) ? wr.rot : WhtRotBlockSize::None;
+        layer_wht64_mask_ = wr.mask;
+        pf_wht64_mask_ = wr.mask;
+        dec_wht64_mask_ = wr.mask;
+        validate_wht_pf_dec_symmetry(layer_wht_rot_, pf_wht64_mask_, layer_wht_rot_, dec_wht64_mask_);
+
+        const auto pf_dm = resolve_dense_layer_hilo_masks(pf_hilo_mask_, cfg_.dense_hilo_layers);
+        const auto dec_dm = pf_dm;
+        validate_dense_pf_dec_symmetry(pf_dm, dec_dm);
+        layer_hilo_mask_ = pf_dm;
+        use_sym_dense_hilo_ = use_hbm_fp8_dense_ && (!cfg_.dense_hilo_layers.empty() || ((pf_hilo_mask_ & 63) != 15));
+        uint8_t dm_or = 0u, dm_and = 63u;
+        for (int l = 0; l < 40; ++l) {
+            const uint8_t m = static_cast<uint8_t>(layer_hilo_mask_[size_t(l)] & 63u);
+            dm_or |= m;
+            dm_and &= m;
+        }
+        dense_hilo_union_mask_ = dm_or;
+        dense_hilo_var_bits_ = static_cast<uint8_t>(dm_or ^ dm_and);
+        if (use_fp8_sh2_ && use_sym_dense_hilo_ && ((dense_hilo_var_bits_ & kDenseHiloBitSh13) != 0u)) {
+            throw std::invalid_argument(
+                "dsv41: fail-closed (G2-BUG-16): per-layer sh13 HiLo is unsupported with FP8 shared.w2");
+        }
+
+        if (cfg_.rank == 0 && (layer_wht64_mask_ != 0ull || use_sym_dense_hilo_ || !cfg_.sq_calib_path.empty() || cfg_.epilogue_f8_fuse)) {
+            std::printf("[dsv41] Wave 2A/3A quant resolved: moe_w2_wht_rot=%d moe_w2_wht64=%d moe_w2_wht32=%d scope=%s mask=%s (%d/40L, hbm=%d sram=%d) "
+                        "dense_hilo=%s(sym=%d,union=0x%02x,var=0x%02x) pf_idx_zsurv=%d epilogue_f8_fuse=%d sq_calib=%s\n",
+                        wht_rot_block_size_int(layer_wht_rot_),
+                        cfg_.moe_w2_wht64 ? 1 : 0, cfg_.moe_w2_wht32 ? 1 : 0, wht64_scope_name(wht_scope),
+                        format_layer_mask40_hex(layer_wht64_mask_).c_str(), wr.layer_count,
+                        any_wht64_hbm() ? 1 : 0, any_wht64_sram() ? 1 : 0,
+                        summarize_dense_layer_hilo_masks(layer_hilo_mask_).c_str(),
+                        use_sym_dense_hilo_ ? 1 : 0, unsigned(dense_hilo_union_mask_), unsigned(dense_hilo_var_bits_),
+                        cfg_.pf_idx_zero_survivor ? 1 : 0, cfg_.epilogue_f8_fuse ? 1 : 0,
+                        cfg_.sq_calib_path.empty() ? "none" : cfg_.sq_calib_path.c_str());
         }
     }
 
@@ -1306,10 +1934,11 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
     }
 
     init_promoted_ep_weights(t0_predeq);
+    verify_hbm_layout_invariants();
 
     if (hbm_fp8_layers_ < 40) {
         UploadStats st_ep;
-        const bool keep_mtp_ep = dspark_enabled_ && !use_draft_fp8_moe_;
+        const bool keep_mtp_ep = dspark_enabled_ && !use_draft_fp8_moe_ && !use_draft_tp_moe_;
         const int promote_n = hbm_fp8_layers_;
         auto keep_expert = [keep_mtp_ep, promote_n](const std::string& name) {
             if (!keep_mtp_ep && name.rfind("mtp", 0) == 0) return false;
@@ -1378,6 +2007,48 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
                                 double(moe_f8_scale_arena_->size()) / double(1ull << 20), 40 - promote_n, cs_us * 1e-3);
                 }
             }
+            if (any_wht64_sram()) {
+                // Wave 2A R1-4 (all40 scope): pre-extract exact WHT-64 rotated w2_c_code + w2_c_scale
+                // for SRAM layers using reusable SRAM scratch (+0 B HBM; runtime uses KS=3 rot=1 bit17=0!).
+                const double t_sw0 = now_ms();
+                const uint64_t sb = align4k_u(rt_.sram_base());
+                const uint64_t sram_end = rt_.sram_base() + rt_.sram_usable();
+                const uint64_t sram_avail = (sb < sram_end) ? (sram_end - sb) : 0ull;
+                const uint64_t slot_b = align_up(uint64_t(kDim) * F_loc);
+                if (sram_avail < slot_b) {
+                    throw std::runtime_error("dsv41: insufficient usable SRAM for WHT-64 startup pre-extraction");
+                }
+                const uint32_t n_slots = std::max<uint32_t>(1u, std::min<uint32_t>(8u, uint32_t(sram_avail / slot_b)));
+                int n_sram_wht = 0;
+                for (int l = promote_n; l < 40; ++l) {
+                    if (!layer_uses_wht64(l)) continue;
+                    ++n_sram_wht;
+                    for (uint32_t e0 = 0; e0 < uint32_t(e_loc); e0 += n_slots) {
+                        const uint32_t e1 = std::min<uint32_t>(uint32_t(e_loc), e0 + n_slots);
+                        DirectPlan pl(rt_);
+                        for (uint32_t e = e0; e < e1; ++e) {
+                            const int32_t slot_i = -int32_t(e + 1);
+                            const uint32_t ks2 = dsv41_mxfp4_deq_wht_ksplits(
+                                1u, layer_wht_rot_, /*write_cscale=*/true, slot_i);
+                            DirectTpcTensor t2_[5] = {
+                                t3(mxfp4_w2_w_addr_[l], DType::U8, kDim, uint32_t(F_loc / 2ull), uint32_t(e_loc)),
+                                t3(mxfp4_w2_s_addr_[l], DType::U8, kDim, uint32_t(F_loc / 32ull), uint32_t(e_loc)),
+                                t2(w2_c_code_addr_[l], DType::U8, kDim, uint32_t(e_loc)),
+                                t2(w2_c_scale_addr_[l], DType::BF16, kDim, uint32_t(e_loc)),
+                                t2(sb + uint64_t(e - e0) * slot_b, DType::U8, kDim, uint32_t(F_loc)),
+                            };
+                            const uint32_t s2_[3] = {0u, uint32_t(slot_i), ks2};
+                            pl.add_tpc_grid(k_.mxfp4_deq_f8_143, t2_, s2_, {20u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+                        }
+                        pl.prepare();
+                        pl.run();
+                    }
+                }
+                if (cfg_.rank == 0) {
+                    std::printf("[dsv41] moe_w2_wht64 SRAM startup c_code/c_scale pre-extraction: %d layers (%llu e/L) in %.1f ms (+0 B HBM)\n",
+                                n_sram_wht, static_cast<unsigned long long>(e_loc), now_ms() - t_sw0);
+                }
+            }
         }
         }
         if (keep_mtp_ep && expert_w_->is_in_hbm("mtp0.moe.w13.w") &&
@@ -1436,6 +2107,12 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
 
     // Phase 4A W3: Allocate unified 544 KiB IdxPagePool from remaining HBM above 1.53 GiB floor
     // (guarantees D2 hard floor free >= 1.50 GiB and single-bank 32-bit AGU ceiling <= 3,855 frames).
+    if (use_route1c_ && !kv_.paged_idx) {
+        if (cfg_.rank == 0) {
+            std::printf("[dsv41][WARN] route1c=1 requires paged_idx=1; falling back to route1c=0\n");
+        }
+        use_route1c_ = false;
+    }
     if (kv_.paged_idx) {
         const auto di_pre_pool = dev_.info();
         constexpr uint64_t kPoolFreeFloor = 1568ull << 20;  // 1.53125 GiB (> 1.50 GiB D2 hard floor)
@@ -1444,16 +2121,49 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         const uint64_t avail = (di_pre_pool.free_bytes > kPoolFreeFloor + pt_est)
                                    ? (di_pre_pool.free_bytes - kPoolFreeFloor - pt_est)
                                    : 0ull;
-        const int num_frames = int(std::min<uint64_t>(
-            avail / KvGeometry::kFrameB, uint64_t(KvGeometry::kMaxSingleBankFrames)));
+        const bool need_dummy_sink = (dp_groups_ > 1);
+        int max_avail_frames = calc_r1c_paged_pool_frames(
+            di_pre_pool.free_bytes, pt_est, use_route1c_, /*reserve_dummy_sink=*/false, kPoolFreeFloor);
+        if (cfg_.world_size > 1 && comm_ && comm_->coord()) {
+            // Ensure identical paged idx_pool byte size across all ranks (required for symmetric SP4
+            // and collective RDMA buffer registration).
+            int32_t my_nf = static_cast<int32_t>(max_avail_frames);
+            int32_t all_nf[kMaxRanks]{};
+            comm_->coord()->oob_allgather(cfg_.rank, &my_nf, all_nf, sizeof(int32_t));
+            for (int r = 0; r < cfg_.world_size; ++r) {
+                if (all_nf[r] < max_avail_frames) max_avail_frames = all_nf[r];
+            }
+        }
+        int num_frames = max_avail_frames;
+        if (cfg_.kv_pool_max_frames > 0 && cfg_.kv_pool_max_frames < max_avail_frames) {
+            num_frames = cfg_.kv_pool_max_frames;
+        } else if (need_dummy_sink && num_frames > 1) {
+            // Reserve 1 physical frame inside `avail` so the dedicated multi-DP dummy_sink_frame
+            // never exceeds the D2 1.53 GiB free-HBM floor or 3,855 single-bank AGU ceiling.
+            --num_frames;
+        }
         const int min_frames = KvGeometry::pages_for_tokens(std::min(cfg_.max_seq_len, 16384));
         if (num_frames < min_frames) {
             throw std::runtime_error(
                 "dsv41: insufficient HBM for paged idx_k pool (avail=" +
                 std::to_string(avail >> 20) + " MiB, frames=" + std::to_string(num_frames) +
-                ", min=" + std::to_string(min_frames) + ")");
+                ", min=" + std::to_string(min_frames) + ", route1c=" + std::to_string(use_route1c_ ? 1 : 0) + ")");
         }
-        kv_.init_paged_pool(dev_, syn_st_, num_frames);
+        kv_.init_paged_pool(dev_, syn_st_, num_frames, /*reserve_dummy_sink=*/need_dummy_sink);
+        if (use_route1c_) {
+            const uint64_t r1c_bytes = uint64_t(num_frames + 1) * kR1cFrameB;
+            r1c_pool_ = std::make_unique<DeviceBuffer>(dev_, r1c_bytes);
+            r1c_pool_frames_ = num_frames;
+            r1c_dummy_page_ = r1c_pool_->address() + uint64_t(num_frames) * kR1cFrameB;
+            r1c_cache_.init(num_frames);
+            std::vector<uint8_t> zeros(size_t(kR1cFrameB), 0u);
+            rt_.pdma_h2d_sync(zeros.data(), r1c_dummy_page_, uint32_t(kR1cFrameB));
+            if (cfg_.rank == 0) {
+                std::printf("[dsv41][AUDIT] route1c_sidecar_pool: frames=%d (+1 dummy), 132 B/row (%.2f GiB), post_free=%.4f GiB\n",
+                            r1c_pool_frames_, double(r1c_bytes) / double(1ull << 30),
+                            double(dev_.info().free_bytes) / double(1ull << 30));
+            }
+        }
         if (kv_.has_prefill_stage()) {
             const int need_r2 = std::max(16384, (pf_macro_T_ * cfg_.world_size) / 2);
             const int need_r1 = std::max(16384, pf_macro_T_ * cfg_.world_size);
@@ -1490,7 +2200,6 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
             (dfly2_shared_w_ ? dfly2_shared_w_->arena_bytes() : 0ull) +
             (dfly2_expert_w_ ? dfly2_expert_w_->arena_bytes() : 0ull) +
             (shared_bf16_arena_ ? shared_bf16_arena_->size() : 0ull) +
-            (f8_wqkv_arena_ ? f8_wqkv_arena_->size() : 0ull) +
             (dense_f8_scale_arena_ ? dense_f8_scale_arena_->size() : 0ull) +
             (expert_fp8_arena_ ? expert_fp8_arena_->size() : 0ull) +
             (mtp_bf16_arena_ ? mtp_bf16_arena_->size() : 0ull) +
@@ -1498,7 +2207,8 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
             (fp8_head_buf_ ? fp8_head_buf_->size() : 0ull) +
             (moe_f8_scale_arena_ ? moe_f8_scale_arena_->size() : 0ull) +
             (mtp_moe_f8_scale_arena_ ? mtp_moe_f8_scale_arena_->size() : 0ull) +
-            (ep4_eplb_lut_buf_ ? ep4_eplb_lut_buf_->size() : 0ull) +
+            (ep4_eplb_lut_buf_[0] ? (ep4_eplb_lut_buf_[0]->size() + (ep4_eplb_lut_buf_[1] ? ep4_eplb_lut_buf_[1]->size() : 0ull)) : 0ull) +
+            (r1c_pool_ ? r1c_pool_->size() : 0ull) +
             (bias_vl_buf_ ? bias_vl_buf_->size() : 0ull) +
             rope_bytes;
         const uint64_t kv_fix_b = kv_.arena ? kv_.arena->size() : 0ull;
@@ -1550,7 +2260,7 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
     }
 
     if (cfg_.profile_device_tick) {
-        rt_.enable_device_tick_profiler(32768u);
+        rt_.enable_device_tick_profiler(pf_tbo_enabled_ ? 65536u : 32768u);
     }
 
     // Phase 9B: On 8-card >=32K configs, eagerly pre-build PF cand-block MME indexer (~0.79 MiB code_pool, +0 B HBM)
@@ -1562,15 +2272,82 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
 
     // 7. Standalone T=1 C1 decode plans are built lazily on first decode_step / profile_c1_breakdown
     //    so DSpark serving avoids spending ~7.8 MiB of code_pool on unused C1 fallback plans.
+    register_comm_buffers();
     if (cfg_.world_size > 1 && comm_) {
         comm_->all_reduce(sc_.y_moe_part, sc_.y_moe_sum, 64, hcclBfloat16, hcclSum);
         comm_->synchronize();
     }
+    if (cfg_.rank == 0) {
+        std::printf("[dsv41] comm_backend=%s tier=%d hw_chain=%d registered_bufs=%zu\n",
+                    comm_backend_name(),
+                    comm_ ? comm_->tier() : 0,
+                    (comm_ && comm_->hw_chain_supported()) ? 1 : 0,
+                    registered_comm_bufs_.size());
+    }
+}
+
+void Dsv41Engine::register_comm_buffers() {
+    // Vendor RDMA memory registration for every arena handed to a communicator (0 B HBM, no-op on HCL).
+    auto reg_one = [this](EpCommunicator* c, const DeviceBuffer* buf) {
+        if (!c || !buf) return;
+        const uint64_t addr = buf->address();
+        const uint64_t bytes = buf->size();
+        if (addr == 0 || bytes == 0) return;
+        c->register_buffer(addr, static_cast<size_t>(bytes));
+        registered_comm_bufs_.push_back({c, addr});
+    };
+    if (cfg_.world_size > 1 && bias_vl_buf_ && !vl_mask_buf_) {
+        // Pre-allocate the 96 KiB VL mask buffer symmetrically on all ranks so collective
+        // RDMA registration covers DP VL-mask all_gather without lazy OOB fallbacks.
+        vl_mask_buf_ = std::make_unique<DeviceBuffer>(dev_, 24576ull * sizeof(int32_t));
+    }
+    if (cfg_.world_size > 1 && comm_) {
+        comm_->attach_direct_runtime(&rt_);
+        reg_one(comm_, sc_.arena.get());
+        if (pf_tbo_enabled_ && tbo_arena_) {
+            // Wave 3B-P2 Zero-RTR pre-registration for dedicated union-external TBO arena
+            // (covers ag_send_f8[0/1] + MB1 x_glob/y_moe_glob/y_moe_sum across Lane 0 & Lane 1).
+            reg_one(comm_, tbo_arena_.get());
+        }
+        reg_one(comm_, kv_.arena.get());
+        if (kv_.idx_pool.active()) reg_one(comm_, &kv_.idx_pool.buffer());
+        reg_one(comm_, shared_bf16_arena_.get());
+        reg_one(comm_, expert_fp8_arena_.get());
+        reg_one(comm_, moe_f8_scale_arena_.get());
+        reg_one(comm_, vl_mask_buf_.get());
+    }
+    if (tp_comm_) {
+        tp_comm_->attach_direct_runtime(&rt_);
+        reg_one(tp_comm_, sc_.arena.get());
+        reg_one(tp_comm_, shared_bf16_arena_.get());
+    }
+    if (dp_comm_) {
+        dp_comm_->attach_direct_runtime(&rt_);
+        reg_one(dp_comm_, sc_.arena.get());
+        reg_one(dp_comm_, vl_mask_buf_.get());
+    }
 }
 
 Dsv41Engine::~Dsv41Engine() {
+    try { drain_c1_engram_prelaunch(); } catch (...) {}
     drain_pf_lookahead();
     drain_c1_commit();
+    if (comm_) {
+        try { comm_->attach_direct_runtime(nullptr); } catch (...) {}
+    }
+    if (tp_comm_) {
+        try { tp_comm_->attach_direct_runtime(nullptr); } catch (...) {}
+    }
+    if (dp_comm_) {
+        try { dp_comm_->attach_direct_runtime(nullptr); } catch (...) {}
+    }
+    for (auto it = registered_comm_bufs_.rbegin(); it != registered_comm_bufs_.rend(); ++it) {
+        try {
+            it->first->unregister_buffer(it->second);
+        } catch (...) {
+        }
+    }
+    registered_comm_bufs_.clear();
     if (kv_trace_.enabled()) {
         if (cfg_.rank == 0) {
             std::printf("[dsv41] kv_trace closing: %llu records written -> %s\n",
@@ -1827,8 +2604,114 @@ int Dsv41Engine::dp_bucket_index(int B_local) {
 
 void Dsv41Engine::load_kernels() {
     const std::string tpc_dir = g2m::resolve_tpc_obj_dir(cfg_.tpc_obj_dir, "dsv41_argmax_gaudi2.o");
+    const bool sram_pool_on = rt_.sram_code_pool_stats().enabled;
+    auto is_decode_hot_kernel = [](std::string_view name) noexcept -> bool {
+        // Active 4c C1 / TP4-EP4 Decode + Prefill unified hot set (~2.4 MiB <= 2.5 MiB SRAM code pool,
+        // 256 B aligned) to prevent mixed SRAM/HBM 32-bit HI-window I-cache flushes (Pitfall #41) in BOTH regimes.
+        // Excludes DFly2, legacy BF16/FP8-152/vmoe kernels, and unused fallback variants.
+        static constexpr std::string_view kHot[] = {
+            // --- Shared / Decode hot kernels ---
+            "dsv41_embed_init_gaudi2",
+            "dsv41_engram_gate_gaudi2",
+            "dsv41_hc_mix_proj_gaudi2",
+            "dsv41_hc_mix_proj_bf16_gaudi2",
+            "dsv41_hc_sinkhorn_pre_norm_gaudi2",
+            "dsv41_hc_sinkhorn_only_gaudi2",
+            "dsv41_hc_post_gaudi2",
+            "dsv41_mega_mhc_f8_gaudi2",
+            "dsv41_mega_mhc_s24_gaudi2",
+            "dsv41_rmsnorm_gaudi2",
+            "dsv41_final_norm_gaudi2",
+            "dsv41_final_norm_f8_gaudi2",
+            "dsv41_q_rescale_rope_gaudi2",
+            "dsv41_rope_64_gaudi2",
+            "dsv41_kv_commit_gaudi2",
+            "dsv41_kv_commit_f4_gaudi2",
+            "dsv41_kv_norm_rope_commit_gaudi2",
+            "dsv41_compressor_gaudi2",
+            "dsv41_indexer_score_f4_gaudi2",
+            "dsv41_indexer_mme_reduce_paged_gaudi2",
+            "dsv41_indexer_mme_reduce_bf16_gaudi2",
+            "dsv41_indexer_pack_cand_k_f4_gaudi2",
+            "dsv41_idx_unpack_page_sram_gaudi2",
+            "dsv41_idx_gather_iq_gaudi2",
+            "dsv41_idx_page_scatter_gaudi2",
+            "dsv41_indexer_topk_gaudi2",
+            "dsv41_indexer_bmax128_filter_gaudi2",
+            "dsv41_indexer_topk_p1_gaudi2",
+            "dsv41_mme_attn_pack_kv_f4_gaudi2",
+            "dsv41_mme_attn_pack_kv_f4_p1_gaudi2",
+            "dsv41_c1_attn_short_4k_gaudi2",
+            "dsv41_mme_attn_softmax_gaudi2",
+            "dsv41_mme_attn_softmax_split_gaudi2",
+            "dsv41_o_invrope_tr_gaudi2",
+            "dsv41_o_invrope_add_tr_gaudi2",
+            "dsv41_o_invrope_add_tr_sc_gaudi2",
+            "dsv41_wob_rescale_bf16_gaudi2",
+            "dsv41_route_gate_gaudi2",
+            "dsv41_route_gate_eplb_gaudi2",
+            "dsv41_route_pkt_f8_gaudi2",
+            "dsv41_route_pkt_f8_eplb_gaudi2",
+            "dsv41_moe_route_pack_gaudi2",
+            "dsv41_moe_gather_sram_f8_gaudi2",
+            "dsv41_c1_zb_gather_qman_gaudi2",
+            "dsv41_c1_moe_pack_gaudi2",
+            "dsv41_zb_moe_pack_gaudi2",
+            "dsv41_mxfp4_deq_f8_143_gaudi2",
+            "dsv41_mxfp4_deq2_f8_143_gaudi2",
+            "dsv41_moe_sram_swiglu_f8_gaudi2",
+            "dsv41_moe_mme_swiglu_f8_gaudi2",
+            "dsv41_moe_mme_reduce_f8_gaudi2",
+            "dsv41_moe_mme_reduce_f8_ovf_gaudi2",
+            "dsv41_sh_swiglu_f8_gaudi2",
+            "dsv41_bf16_to_f8_dyn_gaudi2",
+            "dsv41_bf16_to_f8_hilo_gaudi2",
+            "dsv41_bf16_swiglu_gaudi2",
+            "dsv41_h_mean4_gaudi2",
+            "dsv41_markov_embed_gaudi2",
+            "dsv41_markov_add_argmax_gaudi2",
+            "dsv41_markov_sample_top192_gaudi2",
+            "dsv41_conf_head_gaudi2",
+            "dsv41_tree_topk_reduce_gaudi2",
+            "dsv41_tree_build_gaudi2",
+            "dsv41_tree_build_batch_gaudi2",
+            "dsv41_lmhead_topk_cand_gaudi2",
+            "dsv41_lmhead_rescore_gaudi2",
+            "dsv41_argmax_gaudi2",
+            "dsv41_comp_rollback_gaudi2",
+            "dsv41_kv_row_copy_gaudi2",
+            // --- Prefill pf256/pf48/SP8 hot kernels (eliminates SRAM<->HBM HI flips in prefill!) ---
+            "dsv41_indexer_topk_pf0_gaudi2",
+            "dsv41_indexer_topk_pf1_gaudi2",
+            "dsv41_indexer_topk_pf2_gaudi2",
+            "dsv41_moe_gather_flat_f8_gaudi2",
+            "dsv41_moe_swiglu_flat_f8_gaudi2",
+            "dsv41_moe_reduce_flat_f8_gaudi2",
+            "dsv41_mme_attn_pack_kv_f8_gaudi2",
+            "dsv41_mme_attn_softmax_split_f8_gaudi2",
+            "dsv41_mme_attn_softmax_split_qsc_gaudi2",
+            "dsv41_idx_unpack_f4_f8_gaudi2",
+            "dsv41_idx_unpack_f4_gaudi2",
+            "dsv41_iq_to_f8_gaudi2",
+            "dsv41_indexer_mme_reduce_f8_bf16_gaudi2",
+            "dsv41_indexer_mme_reduce_f8_r1c_gaudi2",
+            "dsv41_indexer_mme_reduce_shared_gaudi2",
+            "dsv41_o_invrope_add_f8_gaudi2",
+            "dsv41_rmsnorm_rescale_f8_gaudi2",
+            "dsv41_kv_norm_rope_commit_f8_gaudi2",
+            "dsv41_engram_gate_f8_gaudi2",
+            "dsv41_iq_rescale_rope_gaudi2",
+            "dsv41_hc_pre_norm_s64_gaudi2",
+            "dsv41_sinkhorn_64lane_gaudi2",
+        };
+        for (std::string_view k : kHot) {
+            if (name == k) return true;
+        }
+        return false;
+    };
     auto ld = [&](const char* name) -> uint64_t {
-        return rt_.load_tpc_elf(tpc_dir + "/" + name + ".o");
+        return rt_.load_tpc_elf(tpc_dir + "/" + name + ".o",
+                                sram_pool_on && is_decode_hot_kernel(name));
     };
     k_.mxfp8_gemv = ld("dsv41_mxfp8_gemv_gaudi2");
     k_.mxfp8_gemv_sk = ld("dsv41_mxfp8_gemv_sk_gaudi2");
@@ -1837,6 +2720,7 @@ void Dsv41Engine::load_kernels() {
     k_.mxfp8_swiglu_b = ld("dsv41_mxfp8_swiglu_b_gaudi2");
     k_.mxfp8_deq = ld("dsv41_mxfp8_deq_bf16_gaudi2");
     k_.mxfp8_deq_f8_pc = ld("dsv41_mxfp8_deq_f8_pc_gaudi2");
+    k_.mxfp8_deq_f8_pc_sq = ld("dsv41_mxfp8_deq_f8_pc_sq_gaudi2");
     k_.bf16_to_f8 = ld("dsv41_bf16_to_f8_gaudi2");
     k_.bf16_to_f8_hilo = ld("dsv41_bf16_to_f8_hilo_gaudi2");
     k_.f8_col_gemm = ld("dsv41_f8_col_gemm_gaudi2");
@@ -1859,10 +2743,14 @@ void Dsv41Engine::load_kernels() {
     k_.moe_gather_sram_f8 = ld("dsv41_moe_gather_sram_f8_gaudi2");
     k_.c1_zb_gather_qman = ld("dsv41_c1_zb_gather_qman_gaudi2");
     k_.moe_sram_swiglu_f8 = ld("dsv41_moe_sram_swiglu_f8_gaudi2");
-    k_.moe_mme_swiglu_f8 = ld("dsv41_moe_mme_swiglu_f8_gaudi2");
-    if (use_tp_w13_tb()) {
-        k_.moe_mme_swiglu_f8 = ld("dsv41_moe_mme_swiglu_f8_tp_gaudi2");
-    }
+    k_.moe_mme_swiglu_f8 = ld(use_tp_w13_tb() ? "dsv41_moe_mme_swiglu_f8_tp_gaudi2" : "dsv41_moe_mme_swiglu_f8_gaudi2");
+    // NOTE: load_kernels() runs BEFORE resolve_draft_tp_moe_policy(), so preload the [HBM] TP SwiGLU
+    // variant whenever --draft-tp-moe 1 is requested on world_size==8 (F_loc=288 requires w13_tb!).
+    k_.moe_mme_swiglu_f8_tp = use_tp_w13_tb()
+                                  ? k_.moe_mme_swiglu_f8
+                                  : ((cfg_.draft_tp_moe && cfg_.world_size == 8)
+                                         ? ld("dsv41_moe_mme_swiglu_f8_tp_gaudi2")
+                                         : 0ull);
     k_.moe_mme_reduce_f8 = ld("dsv41_moe_mme_reduce_f8_gaudi2");
     k_.bf16_swiglu = ld("dsv41_bf16_swiglu_gaudi2");
     k_.bf16_col_gemm = ld("dsv41_bf16_col_gemm_gaudi2");
@@ -1895,7 +2783,8 @@ void Dsv41Engine::load_kernels() {
     k_.moe_sram_swiglu = ld("dsv41_moe_sram_swiglu_gaudi2");
     k_.moe_mme_reduce = ld("dsv41_moe_mme_reduce_gaudi2");
     k_.moe_mme_reduce_slice = ld("dsv41_moe_mme_reduce_slice_gaudi2");
-    k_.woa_transpose = ld("dsv41_woa_transpose_gaudi2");
+    // Phase 4A W4.8: only the FP8-dense path still uses woa_transpose (-64 KiB bin_pool when BF16 dense).
+    if (use_hbm_fp8_dense_) k_.woa_transpose = ld("dsv41_woa_transpose_gaudi2");
     k_.moe_reduce = ld("dsv41_moe_reduce_gaudi2");
     k_.c1_moe_pack = ld("dsv41_c1_moe_pack_gaudi2");
     k_.zb_moe_pack = ld("dsv41_zb_moe_pack_gaudi2");
@@ -1922,40 +2811,57 @@ void Dsv41Engine::load_kernels() {
     k_.indexer_mme_reduce = ld("dsv41_indexer_mme_reduce_gaudi2");
     k_.indexer_mme_reduce_paged = ld("dsv41_indexer_mme_reduce_paged_gaudi2");
     k_.indexer_mme_reduce_bf16 = ld("dsv41_indexer_mme_reduce_bf16_gaudi2");
-    if (use_pf_idx_fp8_) {
+    if (use_pf_idx_fp8_ || use_route1c_) {
         k_.indexer_mme_reduce_f8_bf16 = ld("dsv41_indexer_mme_reduce_f8_bf16_gaudi2");
+        if (use_route1c_) k_.indexer_mme_reduce_f8_r1c = ld("dsv41_indexer_mme_reduce_f8_r1c_gaudi2");
+        if (use_pf_idx_fp8_) k_.indexer_mme_reduce_f8_152_sqz = ld("dsv41_indexer_mme_reduce_f8_152_sqz_gaudi2");
         k_.iq_to_f8 = ld("dsv41_iq_to_f8_gaudi2");
     }
     k_.indexer_pack_cand_k = ld("dsv41_indexer_pack_cand_k_gaudi2");
     k_.indexer_pack_cand_k_f4 = ld("dsv41_indexer_pack_cand_k_f4_gaudi2");
+    if (use_route1c_) {
+        k_.indexer_pack_cand_k_f4_f8 = ld("dsv41_indexer_pack_cand_k_f4_f8_gaudi2");
+    }
     k_.idx_unpack_f4 = ld("dsv41_idx_unpack_f4_gaudi2");
-    if (use_pf_idx_fp8_) {
+    if (use_pf_idx_fp8_ || use_route1c_) {
         k_.idx_unpack_f4_f8 = ld("dsv41_idx_unpack_f4_f8_gaudi2");
     }
     k_.idx_unpack_page_sram = ld("dsv41_idx_unpack_page_sram_gaudi2");
     k_.idx_gather_iq = ld("dsv41_idx_gather_iq_gaudi2");
     k_.indexer_mme_reduce_shared = ld("dsv41_indexer_mme_reduce_shared_gaudi2");
     k_.idx_page_scatter = ld("dsv41_idx_page_scatter_gaudi2");
-    k_.win_unpack_f8 = ld("dsv41_win_unpack_f8_gaudi2");
+    if (use_compact_win_) {
+        k_.win_unpack_f8 = ld("dsv41_win_unpack_f8_gaudi2");
+    }
     k_.indexer_topk_p1 = ld("dsv41_indexer_topk_p1_gaudi2");
+    k_.indexer_bmax128_filter = ld("dsv41_indexer_bmax128_filter_gaudi2");
     k_.indexer_topk = ld("dsv41_indexer_topk_gaudi2");
     k_.indexer_topk_pf0 = ld("dsv41_indexer_topk_pf0_gaudi2");
     k_.indexer_topk_pf1 = ld("dsv41_indexer_topk_pf1_gaudi2");
     k_.indexer_topk_pf2 = ld("dsv41_indexer_topk_pf2_gaudi2");
     k_.csa2_attn = ld("dsv41_csa2_attn_gaudi2");
     k_.csa2_attn_f4 = ld("dsv41_csa2_attn_f4_gaudi2");
-    k_.csa2_attn_swa = ld("dsv41_csa2_attn_swa_gaudi2");
     k_.csa2_attn_h4 = ld("dsv41_csa2_attn_h4_gaudi2");
     k_.csa2_attn_h4_f4 = ld("dsv41_csa2_attn_h4_f4_gaudi2");
-    k_.csa2_attn_h4_swa = ld("dsv41_csa2_attn_h4_swa_gaudi2");
     k_.mme_attn_pack_kv = ld("dsv41_mme_attn_pack_kv_gaudi2");
     k_.mme_attn_pack_kv_f4 = ld("dsv41_mme_attn_pack_kv_f4_gaudi2");
     k_.mme_attn_pack_kv_f4_p1 = ld("dsv41_mme_attn_pack_kv_f4_p1_gaudi2");
-    k_.mme_attn_pack_kv_swa = ld("dsv41_mme_attn_pack_kv_swa_gaudi2");
+    k_.mme_attn_pack_kv_f8 = ld("dsv41_mme_attn_pack_kv_f8_gaudi2");
+    if (cfg_.c1_attn_short_4k) {
+        k_.c1_attn_short_4k = ld("dsv41_c1_attn_short_4k_gaudi2");
+    }
+    if (use_compact_win_) {
+        k_.csa2_attn_swa = ld("dsv41_csa2_attn_swa_gaudi2");
+        k_.csa2_attn_h4_swa = ld("dsv41_csa2_attn_h4_swa_gaudi2");
+        k_.mme_attn_pack_kv_swa = ld("dsv41_mme_attn_pack_kv_swa_gaudi2");
+    }
     k_.mme_attn_softmax = ld("dsv41_mme_attn_softmax_gaudi2");
     k_.mme_attn_softmax_split = ld("dsv41_mme_attn_softmax_split_gaudi2");
+    k_.mme_attn_softmax_split_f8 = ld("dsv41_mme_attn_softmax_split_f8_gaudi2");
+    k_.mme_attn_softmax_split_qsc = ld("dsv41_mme_attn_softmax_split_qsc_gaudi2");
     k_.o_invrope_tr = ld("dsv41_o_invrope_tr_gaudi2");
     k_.o_invrope_add_tr = ld("dsv41_o_invrope_add_tr_gaudi2");
+    k_.o_invrope_add_tr_sc = ld("dsv41_o_invrope_add_tr_sc_gaudi2");
     k_.o_invrope_add_f8 = ld("dsv41_o_invrope_add_f8_gaudi2");
     k_.h_mean4 = ld("dsv41_h_mean4_gaudi2");
     k_.dspark_attn = ld("dsv41_dspark_attn_gaudi2");
@@ -1965,7 +2871,7 @@ void Dsv41Engine::load_kernels() {
     {
         const std::string conf_p = tpc_dir + "/dsv41_conf_head_gaudi2.o";
         if (std::filesystem::exists(conf_p)) {
-            k_.conf_head = rt_.load_tpc_elf(conf_p);
+            k_.conf_head = rt_.load_tpc_elf(conf_p, sram_pool_on);
         } else if (dspark_enabled_ && (use_mtp_varlen_ || mtp_conf_debug_) && cfg_.rank == 0) {
             std::fprintf(stderr,
                          "[g2m] warning: %s absent; confidence head disabled (fallback p=1.0)\n",
@@ -1985,44 +2891,47 @@ void Dsv41Engine::load_kernels() {
     k_.rmsnorm_f8_hilo = ld("dsv41_rmsnorm_f8_hilo_gaudi2");
     k_.o_invrope_f8_hilo = ld("dsv41_o_invrope_f8_hilo_gaudi2");
     k_.kv_norm_rope_commit = ld("dsv41_kv_norm_rope_commit_gaudi2");
-    k_.kv_norm_rope_commit_swa = ld("dsv41_kv_norm_rope_commit_swa_gaudi2");
     k_.hc_sinkhorn_only = ld("dsv41_hc_sinkhorn_only_gaudi2");
     k_.sh_swiglu_f8 = ld("dsv41_sh_swiglu_f8_gaudi2");
     k_.final_norm_f8_hilo = ld("dsv41_final_norm_f8_hilo_gaudi2");
     k_.rmsnorm_rescale_f8 = ld("dsv41_rmsnorm_rescale_f8_gaudi2");
     k_.kv_norm_rope_commit_f8 = ld("dsv41_kv_norm_rope_commit_f8_gaudi2");
-    k_.kv_norm_rope_commit_f8_swa = ld("dsv41_kv_norm_rope_commit_f8_swa_gaudi2");
+    if (use_compact_win_) {
+        k_.kv_norm_rope_commit_swa = ld("dsv41_kv_norm_rope_commit_swa_gaudi2");
+        k_.kv_norm_rope_commit_f8_swa = ld("dsv41_kv_norm_rope_commit_f8_swa_gaudi2");
+    }
     k_.engram_gate_f8 = ld("dsv41_engram_gate_f8_gaudi2");
     k_.iq_rescale_rope = ld("dsv41_iq_rescale_rope_gaudi2");
     k_.hc_pre_norm_s64 = ld("dsv41_hc_pre_norm_s64_gaudi2");
     k_.sinkhorn_64lane = ld("dsv41_sinkhorn_64lane_gaudi2");
-    // Phase 5: AngelSlim DFly2-B6 Direct TPC kernels
-    k_.dfly_mtp_prep = ld("dsv41_dfly_mtp_prep_gaudi2");
-    k_.dfly_embed_fuse = ld("dsv41_dfly_embed_fuse_gaudi2");
-    k_.dfly_pack_kv = ld("dsv41_dfly_pack_kv_gaudi2");
-    k_.dfly_pack_kv_f4 = ld("dsv41_dfly_pack_kv_f4_gaudi2");
-    k_.dfly_pack_kv_swa = ld("dsv41_dfly_pack_kv_swa_gaudi2");
-    k_.dfly_softmax = ld("dsv41_dfly_softmax_gaudi2");
-    k_.dfly_embed_norm = ld("dsv41_dfly_embed_norm_gaudi2");
-    k_.dfly_hc_fuse = ld("dsv41_dfly_hc_fuse_gaudi2");
-    k_.dfly_blk_attn = ld("dsv41_dfly_blk_attn_invrope_gaudi2");
+    // Phase 5: AngelSlim DFly2-B6 Direct TPC kernels (load dfly2-only ELFs only when dfly2_enabled_)
+    if (dfly2_enabled_) {
+        k_.dfly_mtp_prep = ld("dsv41_dfly_mtp_prep_gaudi2");
+        k_.dfly_embed_fuse = ld("dsv41_dfly_embed_fuse_gaudi2");
+        k_.dfly_pack_kv = ld("dsv41_dfly_pack_kv_gaudi2");
+        k_.dfly_pack_kv_f4 = ld("dsv41_dfly_pack_kv_f4_gaudi2");
+        k_.dfly_pack_kv_swa = ld("dsv41_dfly_pack_kv_swa_gaudi2");
+        k_.dfly_softmax = ld("dsv41_dfly_softmax_gaudi2");
+        k_.dfly_embed_norm = ld("dsv41_dfly_embed_norm_gaudi2");
+        k_.dfly_hc_fuse = ld("dsv41_dfly_hc_fuse_gaudi2");
+        k_.dfly_blk_attn = ld("dsv41_dfly_blk_attn_invrope_gaudi2");
+        k_.dfly_topk_cand = ld("dsv41_dfly_topk_cand_gaudi2");
+    }
     k_.dfly_add3 = ld("dsv41_dfly_add3_gaudi2");
     k_.dfly_save_state = ld("dsv41_dfly_save_state_gaudi2");
-    k_.dfly_topk_cand = ld("dsv41_dfly_topk_cand_gaudi2");
     k_.dfly_cand_lmhead = ld("dsv41_dfly_cand_lmhead_gaudi2");
     k_.moe_gather_flat_f8 = ld("dsv41_moe_gather_flat_f8_gaudi2");
-    k_.moe_swiglu_flat_f8 = ld("dsv41_moe_swiglu_flat_f8_gaudi2");
-    if (use_tp_w13_tb()) {
-        k_.moe_swiglu_flat_f8 = ld("dsv41_moe_swiglu_flat_f8_tp_gaudi2");
-    }
+    k_.moe_swiglu_flat_f8 = ld(use_tp_w13_tb() ? "dsv41_moe_swiglu_flat_f8_tp_gaudi2" : "dsv41_moe_swiglu_flat_f8_gaudi2");
     k_.moe_reduce_flat_f8 = ld("dsv41_moe_reduce_flat_f8_gaudi2");
     k_.moe_swiglu_flat_h8 = ld("dsv41_moe_swiglu_flat_h8_gaudi2");
     k_.moe_reduce_flat_h8 = ld("dsv41_moe_reduce_flat_h8_gaudi2");
     k_.zero_u8 = ld("dsv41_zero_u8_gaudi2");
-    k_.attn_union_build = ld("dsv41_attn_union_build_gaudi2");
-    k_.attn_union_pack_kv_f4 = ld("dsv41_attn_union_pack_kv_f4_gaudi2");
-    k_.attn_union_sm = ld("dsv41_attn_union_sm_gaudi2");
-    k_.attn_union_acc = ld("dsv41_attn_union_acc_gaudi2");
+    if (use_pf_union_attn_) {
+        k_.attn_union_build = ld("dsv41_attn_union_build_gaudi2");
+        k_.attn_union_pack_kv_f4 = ld("dsv41_attn_union_pack_kv_f4_gaudi2");
+        k_.attn_union_sm = ld("dsv41_attn_union_sm_gaudi2");
+        k_.attn_union_acc = ld("dsv41_attn_union_acc_gaudi2");
+    }
 }
 
 void Dsv41Engine::init_predequant_fixed_weights() {
@@ -2057,17 +2966,8 @@ void Dsv41Engine::init_predequant_fixed_weights() {
                                    align_up(kHcFnBytes) * 2ull;
         const uint64_t total_sh_bf16 = per_layer * 40ull + align_up(kEngWkvBytes) * 2ull + align_up(kIdxQbBytes) * 8ull;
         shared_bf16_arena_ = std::make_unique<DeviceBuffer>(dev_, total_sh_bf16);
-        const bool build_v41f_wqkv = use_v41f_wqkv_ && use_fp8_wqa_ && use_fp8_wkv_ &&
-                                     (f8_wqkv_.p2048.signal_count > 0 || f8_wqkv_.p1024.signal_count > 0 || f8_wqkv_.p512.signal_count > 0);
-        constexpr int kV41fWqkvLayers = 21;
+        const bool use_f8_wqkv_inplace = use_fp8_wqa_ && use_fp8_wkv_;
         constexpr uint64_t kWqkvN = uint64_t(kQLora + kHeadDim);  // 1792
-        const uint64_t kWqkvLayerBytes = align_up(kWqkvN * kDim);
-        if (build_v41f_wqkv) {
-            f8_wqkv_arena_ = std::make_unique<DeviceBuffer>(dev_, kWqkvLayerBytes * uint64_t(kV41fWqkvLayers));
-            for (int l = 0; l < kV41fWqkvLayers; ++l) {
-                f8_wqkv_addr_[l] = f8_wqkv_arena_->address() + uint64_t(l) * kWqkvLayerBytes;
-            }
-        }
         if (use_hbm_fp8_dense_) {
             const uint64_t sc_wqb    = align_up(kWqbN * 4ull);
             const uint64_t sc_woa    = align_up(uint64_t(kOLora) * kWoaG * 4ull);
@@ -2125,6 +3025,121 @@ void Dsv41Engine::init_predequant_fixed_weights() {
             rt_.pdma_h2d_sync(hc_bf16.data(), dst_addr, uint32_t(kHcFnBytes));
         };
 
+        // Wave 2A (R1-5): Optional SmoothQuant startup static folding (--sq-calib JSON).
+        // Fail-closed validation + SHA-256 into effective_manifest.sq_calib_sha256; strictly forbids shared.w2 / W3 / moe_w2!
+        struct SqLayerScales {
+            std::vector<float> wqkv;  // 5120 -> fold 1/s into attn_norm, s into wq_a, wkv, comp.wkv, comp.wgate
+            std::vector<float> wqb;   // 1280 -> fold 1/s into attn.q_norm, s into wq_b, idx.wq_b
+            std::vector<float> wob;   // 8192 -> fold 1/s into f8_woa_scale_addr_, s into wo_b
+        };
+        std::array<SqLayerScales, 40> sq_layers{};
+        int sq_mode = 0;  // 0=PoT (lossless MXFP8 mantissa), 1=continuous
+        bool sq_active = false;
+        std::unique_ptr<DeviceBuffer> sq_dev_buf;
+        if (!cfg_.sq_calib_path.empty()) {
+            if (!use_hbm_fp8_dense_) {
+                if (cfg_.rank == 0) {
+                    std::printf("[dsv41][WARN] --sq-calib ignored on BF16 Dense topology (only applies to FP8 Dense DP4/DP8)\n");
+                }
+            } else {
+                std::ifstream sqf(cfg_.sq_calib_path, std::ios::binary);
+                if (!sqf) throw std::runtime_error("dsv41: cannot open --sq-calib file: " + cfg_.sq_calib_path);
+                const std::string raw((std::istreambuf_iterator<char>(sqf)), std::istreambuf_iterator<char>());
+                uint8_t dig[32]{};
+                radix_sha256(raw.data(), raw.size(), dig);
+                static const char kHex[] = "0123456789abcdef";
+                sq_calib_sha256_.resize(64);
+                for (int i = 0; i < 32; ++i) {
+                    sq_calib_sha256_[size_t(i * 2)]     = kHex[(dig[i] >> 4) & 0xf];
+                    sq_calib_sha256_[size_t(i * 2 + 1)] = kHex[dig[i] & 0xf];
+                }
+                const auto j = nlohmann::json::parse(raw);
+                if (j.value("format", "") != "g2m-sq-calib-1") {
+                    throw std::invalid_argument("dsv41: --sq-calib invalid format (expected g2m-sq-calib-1)");
+                }
+                const std::string mode_s = j.value("mode", "pot");
+                if (mode_s == "pot") sq_mode = 0;
+                else if (mode_s == "continuous") sq_mode = 1;
+                else throw std::invalid_argument("dsv41: --sq-calib invalid mode '" + mode_s + "' (expected pot|continuous)");
+
+                auto load_vec = [&](const nlohmann::json& arr, size_t expect_n, const std::string& label) -> std::vector<float> {
+                    if (!arr.is_array() || arr.size() != expect_n) {
+                        throw std::invalid_argument("dsv41: --sq-calib " + label + " length mismatch (expected " +
+                                                    std::to_string(expect_n) + ")");
+                    }
+                    std::vector<float> out(expect_n);
+                    for (size_t i = 0; i < expect_n; ++i) {
+                        const double v = arr[i].get<double>();
+                        if (!std::isfinite(v) || v < 1e-4 || v > 1e4) {
+                            throw std::invalid_argument("dsv41: --sq-calib " + label + "[" + std::to_string(i) +
+                                                        "] out of safe bounds [1e-4, 1e4]");
+                        }
+                        out[i] = float(v);
+                    }
+                    return out;
+                };
+                int n_folds = 0;
+                if (j.contains("layers") && j["layers"].is_object()) {
+                    for (const auto& [lkey, lobj] : j["layers"].items()) {
+                        const int li = std::stoi(lkey);
+                        if (li < 0 || li >= 40) {
+                            throw std::invalid_argument("dsv41: --sq-calib layer index out of range 0..39: " + lkey);
+                        }
+                        for (const auto& [opk, opv] : lobj.items()) {
+                            if (opk == "wqkv") {
+                                sq_layers[size_t(li)].wqkv = load_vec(opv, size_t(kDim), "l" + lkey + ".wqkv");
+                                ++n_folds;
+                            } else if (opk == "wq_b" || opk == "wqb") {
+                                sq_layers[size_t(li)].wqb = load_vec(opv, size_t(kQLora), "l" + lkey + ".wq_b");
+                                ++n_folds;
+                            } else if (opk == "wo_b" || opk == "wob") {
+                                sq_layers[size_t(li)].wob = load_vec(opv, 8192u, "l" + lkey + ".wo_b");
+                                ++n_folds;
+                            } else {
+                                throw std::invalid_argument(
+                                    "dsv41: fail-closed: --sq-calib forbids unsupported/unsafe op '" + opk +
+                                    "' (allowed: wqkv, wq_b, wo_b; shared.w2/W3/moe_w2 strictly forbidden)");
+                            }
+                        }
+                    }
+                }
+                sq_active = (n_folds > 0);
+                if (sq_active) {
+                    sq_dev_buf = std::make_unique<DeviceBuffer>(dev_, 65536ull);  // 64 KiB temp staging (freed post-init)
+                }
+                if (cfg_.rank == 0) {
+                    std::printf("[dsv41] SmoothQuant startup fold loaded: %d op-layers (mode=%s, sha256=%.16s...)\n",
+                                n_folds, mode_s.c_str(), sq_calib_sha256_.c_str());
+                }
+            }
+        }
+        auto sq_bf16_to_f32 = [](uint16_t b) noexcept -> float {
+            const uint32_t u = uint32_t(b) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &u, sizeof(f));
+            return f;
+        };
+        auto fold_bf16_1d_inv = [&](const std::string& tname, const std::vector<float>& s) {
+            std::vector<uint16_t> buf(s.size());
+            shared_w_->read_into(tname, buf.data());
+            for (size_t i = 0; i < s.size(); ++i) {
+                buf[i] = to_bf16(sq_bf16_to_f32(buf[i]) / s[i]);
+            }
+            rt_.pdma_h2d_sync(buf.data(), shared_w_->addr(tname), uint32_t(buf.size() * 2ull));
+        };
+        auto fold_bf16_2d_cols = [&](const std::string& tname, size_t rows, const std::vector<float>& s) {
+            const size_t K = s.size();
+            std::vector<uint16_t> buf(rows * K);
+            shared_w_->read_into(tname, buf.data());
+            for (size_t r = 0; r < rows; ++r) {
+                uint16_t* row = buf.data() + r * K;
+                for (size_t k = 0; k < K; ++k) {
+                    row[k] = to_bf16(sq_bf16_to_f32(row[k]) * s[k]);
+                }
+            }
+            rt_.pdma_h2d_sync(buf.data(), shared_w_->addr(tname), uint32_t(buf.size() * 2ull));
+        };
+
         // When dedup_shared_hbm_ is enabled, stream MXFP8 dense tensors through a reusable ~180 MiB staging buffer
         // so we never keep a duplicate 6.57 GiB MXFP8 dense copy resident in HBM!
         std::unique_ptr<DeviceBuffer> dense_st_dev;
@@ -2143,9 +3158,24 @@ void Dsv41Engine::init_predequant_fixed_weights() {
 
         for (int l = 0; l < 40; ++l) {
             const std::string lp = "l" + std::to_string(l);
+            const auto& sql = sq_layers[size_t(l)];
             uint64_t p = base + uint64_t(l) * per_layer;
-            bf16_wqa_addr_[l] = p;  p += align_up(kWqaBytes);
-            bf16_wkv_addr_[l] = p;  p += align_up(kWkvBytes);
+            if (use_bf16_wqkv_ || use_f8_wqkv_inplace) {
+                // Phase 4A W4.8 (E8-a) + Wave 1.5 R1-2: in-place [K=5120, N=1792] BF16 or FP8 merge (+0 B HBM;
+                // deletes 183.75 MiB f8_wqkv_arena_!). wkv offset = 1280 * elem_bytes (128B aligned in both FP8 & BF16).
+                const uint64_t elem_b = use_f8_wqkv_inplace ? 1ull : 2ull;
+                if (align_up(kWqaBytes) + align_up(kWkvBytes) != uint64_t(kQLora + kHeadDim) * kDim * elem_b ||
+                    (uint64_t(kQLora) * elem_b) % 128ull != 0ull) {
+                    throw std::runtime_error("dsv41: wqkv in-place merge layout invariant violated");
+                }
+                bf16_wqa_addr_[l] = p;
+                if (use_f8_wqkv_inplace) f8_wqkv_addr_[l] = p;
+                bf16_wkv_addr_[l] = p + uint64_t(kQLora) * elem_b;
+                p += align_up(kWqaBytes) + align_up(kWkvBytes);
+            } else {
+                bf16_wqa_addr_[l] = p;  p += align_up(kWqaBytes);
+                bf16_wkv_addr_[l] = p;  p += align_up(kWkvBytes);
+            }
             bf16_wqb_addr_[l] = p;  p += align_up(kWqbBytes);
             bf16_woa_addr_[l] = p;  p += align_up(kWoaBytes);
             bf16_wob_addr_[l] = p;  p += align_up(kWobBytes);
@@ -2168,7 +3198,8 @@ void Dsv41Engine::init_predequant_fixed_weights() {
                                       uint32_t ks, bool is_fp8,
                                       uint32_t n_off_blks = 0u, uint32_t kb_off = 0u,
                                       uint32_t valid_n_blks = 0u, uint32_t valid_kb = 0u,
-                                      uint64_t merge_dst_addr = 0ull, uint32_t merge_stride = 0u) {
+                                      uint32_t merge_stride = 0u,
+                                      const std::vector<float>* sq_vec = nullptr) {
                     const uint64_t wb = shared_w_->at(w_name).bytes;
                     const uint64_t sb = shared_w_->at(s_name).bytes;
                     const uint64_t s_off = align_up(wb);
@@ -2177,32 +3208,45 @@ void Dsv41Engine::init_predequant_fixed_weights() {
                     shared_w_->read_into(s_name, static_cast<char*>(dense_st_host->data()) + s_off);
                     syn_st_.upload(*dense_st_host, 0, *dense_st_dev, 0, s_off + sb);
                     syn_st_.synchronize();
+                    const bool use_sq = is_fp8 && sq_vec != nullptr && !sq_vec->empty();
+                    if (use_sq) {
+                        rt_.pdma_h2d_sync(sq_vec->data(), sq_dev_buf->address(), uint32_t(sq_vec->size() * 4ull));
+                    }
                     const uint64_t wa = dense_st_dev->address();
                     const uint64_t sa = wa + s_off;
                     DirectPlan pl(rt_);
                     const uint64_t grp_dst_stride = uint64_t(N_dst) * K_dst * (is_fp8 ? 1ull : 2ull);
                     for (uint32_t gr = 0; gr < G_dst; ++gr) {
                         const uint32_t w_gr = g_beg + gr;
-                        if (is_fp8) {
+                        if (use_sq) {
+                            DirectTpcTensor ts[5] = {
+                                t3(wa, DType::U8, N_src, K_src, G_src),
+                                t3(sa, DType::U8, N_src, K_src / 32, G_src),
+                                t2(dst_addr + uint64_t(gr) * grp_dst_stride, DType::U8, N_dst, K_dst),
+                                t1(sc_dst_addr + uint64_t(gr) * uint64_t(N_dst) * 4ull, DType::F32, N_dst),
+                                t1(sq_dev_buf->address(), DType::F32, K_src),
+                            };
+                            if (merge_stride != 0u) ts[2].strides[1] = merge_stride;
+                            const uint32_t srfs[7] = {w_gr, 4u, n_off_blks, kb_off, valid_n_blks, valid_kb, uint32_t(sq_mode)};
+                            pl.add_tpc_grid(k_.mxfp8_deq_f8_pc_sq, ts, srfs, {N_dst / 256u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+                        } else if (is_fp8) {
                             DirectTpcTensor ts[4] = {
                                 t3(wa, DType::U8, N_src, K_src, G_src),
                                 t3(sa, DType::U8, N_src, K_src / 32, G_src),
                                 t2(dst_addr + uint64_t(gr) * grp_dst_stride, DType::U8, N_dst, K_dst),
                                 t1(sc_dst_addr + uint64_t(gr) * uint64_t(N_dst) * 4ull, DType::F32, N_dst),
                             };
+                            if (merge_stride != 0u) ts[2].strides[1] = merge_stride;
                             const uint32_t srfs[6] = {w_gr, 4u, n_off_blks, kb_off, valid_n_blks, valid_kb};
                             pl.add_tpc_grid(k_.mxfp8_deq_f8_pc, ts, srfs, {N_dst / 256u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                            if (merge_dst_addr != 0ull && gr == 0u) {
-                                DirectTpcTensor tsm[4] = {ts[0], ts[1], t2(merge_dst_addr, DType::U8, N_dst, K_dst), ts[3]};
-                                tsm[2].strides[1] = merge_stride;
-                                pl.add_tpc_grid(k_.mxfp8_deq_f8_pc, tsm, srfs, {N_dst / 256u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                            }
                         } else {
                             DirectTpcTensor ts[3] = {
                                 t3(wa, DType::U8, N_src, K_src, G_src),
                                 t3(sa, DType::U8, N_src, K_src / 32, G_src),
                                 t2(dst_addr + uint64_t(gr) * grp_dst_stride, DType::BF16, N_dst, K_dst),
                             };
+                            // Phase 4A W4.8 (E8-a): strided in-place merge into the [K=5120, N=1792] BF16 arena.
+                            if (merge_stride != 0u) ts[2].strides[1] = merge_stride;
                             const uint32_t srfs[6] = {n_off_blks * 256u, w_gr, ks, kb_off, valid_n_blks, valid_kb};
                             pl.add_tpc_grid(k_.mxfp8_deq, ts, srfs, {(N_dst / 256u) * ks, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
                         }
@@ -2210,21 +3254,23 @@ void Dsv41Engine::init_predequant_fixed_weights() {
                     pl.prepare();
                     pl.run();
                 };
-                const uint64_t m_wqa = (build_v41f_wqkv && l < kV41fWqkvLayers) ? f8_wqkv_addr_[l] : 0ull;
-                const uint64_t m_wkv = (build_v41f_wqkv && l < kV41fWqkvLayers) ? (f8_wqkv_addr_[l] + uint64_t(kQLora)) : 0ull;
+                const uint32_t wqkv_stride = (use_f8_wqkv_inplace || use_bf16_wqkv_) ? uint32_t(kWqkvN) : 0u;
+                const auto* sq_qkv = sql.wqkv.empty() ? nullptr : &sql.wqkv;
+                const auto* sq_wqb = sql.wqb.empty()  ? nullptr : &sql.wqb;
+                const auto* sq_wob = sql.wob.empty()  ? nullptr : &sql.wob;
                 stream_deq(lp + ".attn.wq_a.w", lp + ".attn.wq_a.s", bf16_wqa_addr_[l], f8_wqa_scale_addr_[l],
-                           kQLora, kDim, 1, kQLora, kDim, 0, 1, 4, use_fp8_wqa_, 0, 0, 0, 0, m_wqa, uint32_t(kWqkvN));
+                           kQLora, kDim, 1, kQLora, kDim, 0, 1, 4, use_fp8_wqa_, 0, 0, 0, 0, wqkv_stride, sq_qkv);
                 stream_deq(lp + ".attn.wkv.w", lp + ".attn.wkv.s", bf16_wkv_addr_[l], f8_wkv_scale_addr_[l],
-                           kHeadDim, kDim, 1, kHeadDim, kDim, 0, 1, 8, use_fp8_wkv_, 0, 0, 0, 0, m_wkv, uint32_t(kWqkvN));
+                           kHeadDim, kDim, 1, kHeadDim, kDim, 0, 1, 8, use_fp8_wkv_, 0, 0, 0, 0, wqkv_stride, sq_qkv);
                 stream_deq(lp + ".attn.wq_b.w", lp + ".attn.wq_b.s", bf16_wqb_addr_[l], f8_wqb_scale_addr_[l],
                            32768, kQLora, 1, uint32_t(kWqbN), kQLora, 0, 1, 1, use_hbm_fp8_dense_,
-                           use_tp4_dense_ ? (tp4_r * 32u) : 0u);
+                           use_tp4_dense_ ? (tp4_r * 32u) : 0u, 0u, 0u, 0u, 0u, sq_wqb);
                 stream_deq(lp + ".attn.wo_a.w", lp + ".attn.wo_a.s", bf16_woa_addr_[l], f8_woa_scale_addr_[l],
                            kOLora, 4096, kOGroups, kOLora, 4096, use_tp4_dense_ ? (tp4_r * 2u) : 0u, uint32_t(kWoaG),
                            6, use_hbm_fp8_dense_);
                 stream_deq(lp + ".attn.wo_b.w", lp + ".attn.wo_b.s", bf16_wob_addr_[l], f8_wob_scale_addr_[l],
                            kDim, 8192, 1, kDim, uint32_t(kWobK), 0, 1, 2, use_hbm_fp8_dense_,
-                           0u, use_tp4_dense_ ? (tp4_r * 64u) : 0u);
+                           0u, use_tp4_dense_ ? (tp4_r * 64u) : 0u, 0u, 0u, 0u, sq_wob);
                 stream_deq(lp + ".shared.w13.w", lp + ".shared.w13.s", bf16_sh13_addr_[l], f8_sh13_scale_addr_[l],
                            2 * kInterDim, kDim, 1, uint32_t(kSh13N), kDim, 0, 1, 2, use_fp8_shared_expert_,
                            sh_beg, 0u, sh_val, 0u);
@@ -2239,9 +3285,29 @@ void Dsv41Engine::init_predequant_fixed_weights() {
                 }
                 if (bf16_idxqb_addr_[l] != 0) {
                     stream_deq(lp + ".idx.wq_b.w", lp + ".idx.wq_b.s", bf16_idxqb_addr_[l], f8_idxqb_scale_addr_[l],
-                               4096, kQLora, 1, 4096, kQLora, 0, 1, 1, use_fp8_idxqb_);
+                               4096, kQLora, 1, 4096, kQLora, 0, 1, 1, use_fp8_idxqb_, 0u, 0u, 0u, 0u, 0u, sq_wqb);
                 }
             } else {
+                auto run_single_sq = [&](uint64_t w_addr, uint64_t s_addr, uint64_t dst_addr, uint64_t sc_dst_addr,
+                                         uint32_t N_src, uint32_t K_src, uint32_t G_src,
+                                         uint32_t N_dst, uint32_t K_dst, uint32_t w_gr,
+                                         uint32_t n_off_blks, uint32_t kb_off,
+                                         uint32_t merge_stride, const std::vector<float>& sq_vec) {
+                    rt_.pdma_h2d_sync(sq_vec.data(), sq_dev_buf->address(), uint32_t(sq_vec.size() * 4ull));
+                    DirectPlan pls(rt_);
+                    DirectTpcTensor ts[5] = {
+                        t3(w_addr, DType::U8, N_src, K_src, G_src),
+                        t3(s_addr, DType::U8, N_src, K_src / 32, G_src),
+                        t2(dst_addr, DType::U8, N_dst, K_dst),
+                        t1(sc_dst_addr, DType::F32, N_dst),
+                        t1(sq_dev_buf->address(), DType::F32, K_src),
+                    };
+                    if (merge_stride != 0u) ts[2].strides[1] = merge_stride;
+                    const uint32_t srfs[7] = {w_gr, 4u, n_off_blks, kb_off, 0u, 0u, uint32_t(sq_mode)};
+                    pls.add_tpc_grid(k_.mxfp8_deq_f8_pc_sq, ts, srfs, {N_dst / 256u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+                    pls.prepare();
+                    pls.run();
+                };
                 DirectPlan pl(rt_);
                 // All outputs are completely disjoint HBM regions -> run back-to-back with zero SOB overhead!
                 auto emit_d = [&](uint64_t w_addr, uint64_t s_addr, uint64_t dst_addr, uint64_t sc_dst_addr,
@@ -2249,7 +3315,7 @@ void Dsv41Engine::init_predequant_fixed_weights() {
                                   uint32_t N_dst, uint32_t K_dst, uint32_t w_gr, uint32_t ks, bool is_fp8,
                                   uint32_t n_off_blks = 0u, uint32_t kb_off = 0u,
                                   uint32_t valid_n_blks = 0u, uint32_t valid_kb = 0u,
-                                  uint64_t merge_dst_addr = 0ull, uint32_t merge_stride = 0u) {
+                                  uint32_t merge_stride = 0u) {
                     if (is_fp8) {
                         DirectTpcTensor ts[4] = {
                             t3(w_addr, DType::U8, N_src, K_src, G_src),
@@ -2257,34 +3323,47 @@ void Dsv41Engine::init_predequant_fixed_weights() {
                             t2(dst_addr, DType::U8, N_dst, K_dst),
                             t1(sc_dst_addr, DType::F32, N_dst),
                         };
+                        if (merge_stride != 0u) ts[2].strides[1] = merge_stride;
                         const uint32_t srfs[6] = {w_gr, 4u, n_off_blks, kb_off, valid_n_blks, valid_kb};
                         pl.add_tpc_grid(k_.mxfp8_deq_f8_pc, ts, srfs, {N_dst / 256u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                        if (merge_dst_addr != 0ull && w_gr == 0u) {
-                            DirectTpcTensor tsm[4] = {ts[0], ts[1], t2(merge_dst_addr, DType::U8, N_dst, K_dst), ts[3]};
-                            tsm[2].strides[1] = merge_stride;
-                            pl.add_tpc_grid(k_.mxfp8_deq_f8_pc, tsm, srfs, {N_dst / 256u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                        }
                     } else {
                         DirectTpcTensor ts[3] = {
                             t3(w_addr, DType::U8, N_src, K_src, G_src),
                             t3(s_addr, DType::U8, N_src, K_src / 32, G_src),
                             t2(dst_addr, DType::BF16, N_dst, K_dst),
                         };
+                        // Phase 4A W4.8 (E8-a): strided in-place merge into the [K=5120, N=1792] BF16 arena.
+                        if (merge_stride != 0u) ts[2].strides[1] = merge_stride;
                         const uint32_t srfs[6] = {n_off_blks * 256u, w_gr, ks, kb_off, valid_n_blks, valid_kb};
                         pl.add_tpc_grid(k_.mxfp8_deq, ts, srfs, {(N_dst / 256u) * ks, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
                     }
                 };
-                const uint64_t m_wqa = (build_v41f_wqkv && l < kV41fWqkvLayers) ? f8_wqkv_addr_[l] : 0ull;
-                const uint64_t m_wkv = (build_v41f_wqkv && l < kV41fWqkvLayers) ? (f8_wqkv_addr_[l] + uint64_t(kQLora)) : 0ull;
-                emit_d(shared_w_->addr(lp + ".attn.wq_a.w"), shared_w_->addr(lp + ".attn.wq_a.s"),
-                       bf16_wqa_addr_[l], f8_wqa_scale_addr_[l], kQLora, kDim, 1, kQLora, kDim, 0, 4, use_fp8_wqa_,
-                       0, 0, 0, 0, m_wqa, uint32_t(kWqkvN));
-                emit_d(shared_w_->addr(lp + ".attn.wkv.w"), shared_w_->addr(lp + ".attn.wkv.s"),
-                       bf16_wkv_addr_[l], f8_wkv_scale_addr_[l], kHeadDim, kDim, 1, kHeadDim, kDim, 0, 8, use_fp8_wkv_,
-                       0, 0, 0, 0, m_wkv, uint32_t(kWqkvN));
-                emit_d(shared_w_->addr(lp + ".attn.wq_b.w"), shared_w_->addr(lp + ".attn.wq_b.s"),
-                       bf16_wqb_addr_[l], f8_wqb_scale_addr_[l], 32768, kQLora, 1, uint32_t(kWqbN), kQLora, 0, 1,
-                       use_hbm_fp8_dense_, use_tp4_dense_ ? (tp4_r * 32u) : 0u);
+                const uint32_t wqkv_stride = (use_f8_wqkv_inplace || use_bf16_wqkv_) ? uint32_t(kWqkvN) : 0u;
+                if (!sql.wqkv.empty() && use_fp8_wqa_) {
+                    run_single_sq(shared_w_->addr(lp + ".attn.wq_a.w"), shared_w_->addr(lp + ".attn.wq_a.s"),
+                                  bf16_wqa_addr_[l], f8_wqa_scale_addr_[l], kQLora, kDim, 1, kQLora, kDim, 0, 0, 0, wqkv_stride, sql.wqkv);
+                } else {
+                    emit_d(shared_w_->addr(lp + ".attn.wq_a.w"), shared_w_->addr(lp + ".attn.wq_a.s"),
+                           bf16_wqa_addr_[l], f8_wqa_scale_addr_[l], kQLora, kDim, 1, kQLora, kDim, 0, 4, use_fp8_wqa_,
+                           0, 0, 0, 0, wqkv_stride);
+                }
+                if (!sql.wqkv.empty() && use_fp8_wkv_) {
+                    run_single_sq(shared_w_->addr(lp + ".attn.wkv.w"), shared_w_->addr(lp + ".attn.wkv.s"),
+                                  bf16_wkv_addr_[l], f8_wkv_scale_addr_[l], kHeadDim, kDim, 1, kHeadDim, kDim, 0, 0, 0, wqkv_stride, sql.wqkv);
+                } else {
+                    emit_d(shared_w_->addr(lp + ".attn.wkv.w"), shared_w_->addr(lp + ".attn.wkv.s"),
+                           bf16_wkv_addr_[l], f8_wkv_scale_addr_[l], kHeadDim, kDim, 1, kHeadDim, kDim, 0, 8, use_fp8_wkv_,
+                           0, 0, 0, 0, wqkv_stride);
+                }
+                if (!sql.wqb.empty() && use_hbm_fp8_dense_) {
+                    run_single_sq(shared_w_->addr(lp + ".attn.wq_b.w"), shared_w_->addr(lp + ".attn.wq_b.s"),
+                                  bf16_wqb_addr_[l], f8_wqb_scale_addr_[l], 32768, kQLora, 1, uint32_t(kWqbN), kQLora, 0,
+                                  use_tp4_dense_ ? (tp4_r * 32u) : 0u, 0, 0, sql.wqb);
+                } else {
+                    emit_d(shared_w_->addr(lp + ".attn.wq_b.w"), shared_w_->addr(lp + ".attn.wq_b.s"),
+                           bf16_wqb_addr_[l], f8_wqb_scale_addr_[l], 32768, kQLora, 1, uint32_t(kWqbN), kQLora, 0, 1,
+                           use_hbm_fp8_dense_, use_tp4_dense_ ? (tp4_r * 32u) : 0u);
+                }
                 const uint32_t woa_g_beg = use_tp4_dense_ ? (tp4_r * 2u) : 0u;
                 for (uint32_t gr = 0; gr < uint32_t(kWoaG); ++gr) {
                     emit_d(shared_w_->addr(lp + ".attn.wo_a.w"), shared_w_->addr(lp + ".attn.wo_a.s"),
@@ -2292,9 +3371,15 @@ void Dsv41Engine::init_predequant_fixed_weights() {
                            f8_woa_scale_addr_[l] + uint64_t(gr) * uint64_t(kOLora) * 4ull,
                            kOLora, 4096, kOGroups, kOLora, 4096, woa_g_beg + gr, 6, use_hbm_fp8_dense_);
                 }
-                emit_d(shared_w_->addr(lp + ".attn.wo_b.w"), shared_w_->addr(lp + ".attn.wo_b.s"),
-                       bf16_wob_addr_[l], f8_wob_scale_addr_[l], kDim, 8192, 1, kDim, uint32_t(kWobK), 0, 2,
-                       use_hbm_fp8_dense_, 0u, use_tp4_dense_ ? (tp4_r * 64u) : 0u);
+                if (!sql.wob.empty() && use_hbm_fp8_dense_) {
+                    run_single_sq(shared_w_->addr(lp + ".attn.wo_b.w"), shared_w_->addr(lp + ".attn.wo_b.s"),
+                                  bf16_wob_addr_[l], f8_wob_scale_addr_[l], kDim, 8192, 1, kDim, uint32_t(kWobK), 0,
+                                  0u, use_tp4_dense_ ? (tp4_r * 64u) : 0u, 0, sql.wob);
+                } else {
+                    emit_d(shared_w_->addr(lp + ".attn.wo_b.w"), shared_w_->addr(lp + ".attn.wo_b.s"),
+                           bf16_wob_addr_[l], f8_wob_scale_addr_[l], kDim, 8192, 1, kDim, uint32_t(kWobK), 0, 2,
+                           use_hbm_fp8_dense_, 0u, use_tp4_dense_ ? (tp4_r * 64u) : 0u);
+                }
                 emit_d(shared_w_->addr(lp + ".shared.w13.w"), shared_w_->addr(lp + ".shared.w13.s"),
                        bf16_sh13_addr_[l], f8_sh13_scale_addr_[l], 2 * kInterDim, kDim, 1, uint32_t(kSh13N), kDim, 0, 2,
                        use_fp8_shared_expert_, sh_beg, 0u, sh_val, 0u);
@@ -2308,12 +3393,51 @@ void Dsv41Engine::init_predequant_fixed_weights() {
                            use_fp8_engwkv_);
                 }
                 if (bf16_idxqb_addr_[l] != 0) {
-                    emit_d(shared_w_->addr(lp + ".idx.wq_b.w"), shared_w_->addr(lp + ".idx.wq_b.s"),
-                           bf16_idxqb_addr_[l], f8_idxqb_scale_addr_[l], 4096, kQLora, 1, 4096, kQLora, 0, 1,
-                           use_fp8_idxqb_);
+                    if (!sql.wqb.empty() && use_fp8_idxqb_) {
+                        run_single_sq(shared_w_->addr(lp + ".idx.wq_b.w"), shared_w_->addr(lp + ".idx.wq_b.s"),
+                                      bf16_idxqb_addr_[l], f8_idxqb_scale_addr_[l], 4096, kQLora, 1, 4096, kQLora, 0,
+                                      0, 0, 0, sql.wqb);
+                    } else {
+                        emit_d(shared_w_->addr(lp + ".idx.wq_b.w"), shared_w_->addr(lp + ".idx.wq_b.s"),
+                               bf16_idxqb_addr_[l], f8_idxqb_scale_addr_[l], 4096, kQLora, 1, 4096, kQLora, 0, 1,
+                               use_fp8_idxqb_);
+                    }
                 }
                 pl.prepare();
                 pl.run();
+            }
+
+            // Apply exact paired inverse SmoothQuant folds to upstream norms / compressor / wo_a scale in HBM!
+            if (sq_active) {
+                if (!sql.wqkv.empty()) {
+                    fold_bf16_1d_inv(lp + ".attn_norm", sql.wqkv);
+                    if (shared_w_->has(lp + ".comp.wkv")) {
+                        fold_bf16_2d_cols(lp + ".comp.wkv", size_t(kHeadDim), sql.wqkv);
+                    }
+                    if (shared_w_->has(lp + ".comp.wgate")) {
+                        fold_bf16_2d_cols(lp + ".comp.wgate", size_t(kHeadDim), sql.wqkv);
+                    }
+                    if (shared_w_->has(lp + ".idx.wproj")) {
+                        fold_bf16_2d_cols(lp + ".idx.wproj", size_t(kIdxHeads), sql.wqkv);
+                    }
+                }
+                if (!sql.wqb.empty()) {
+                    fold_bf16_1d_inv(lp + ".attn.q_norm", sql.wqb);
+                }
+                if (!sql.wob.empty() && !use_tp4_dense_) {
+                    // f8_woa_scale_addr_[l] is [8 groups x 1024 cols], 128-col pre-interleaved [even 64, odd 64].
+                    std::vector<float> woa_sc(size_t(kOGroups) * size_t(kOLora));
+                    rt_.pdma_d2h_sync(f8_woa_scale_addr_[l], woa_sc.data(), uint32_t(woa_sc.size() * 4ull));
+                    for (size_t gr = 0; gr < size_t(kOGroups); ++gr) {
+                        for (size_t col = 0; col < size_t(kOLora); ++col) {
+                            const size_t blk = col >> 7;
+                            const size_t loc = col & 127u;
+                            const size_t inter = (blk << 7) + ((loc & 1u) ? 64u : 0u) + (loc >> 1);
+                            woa_sc[gr * size_t(kOLora) + inter] /= sql.wob[gr * size_t(kOLora) + col];
+                        }
+                    }
+                    rt_.pdma_h2d_sync(woa_sc.data(), f8_woa_scale_addr_[l], uint32_t(woa_sc.size() * 4ull));
+                }
             }
         }
     }
@@ -2492,7 +3616,177 @@ void Dsv41Engine::init_predequant_fixed_weights() {
     WeightPack* draft_ep_pack = dfly2_enabled_ ? dfly2_expert_w_.get()
                                                : (dspark_enabled_ ? expert_w_.get() : nullptr);
     const std::string draft_ep_pfx = dfly2_enabled_ ? "dfly" : "mtp";
-    if (draft_ep_pack && (use_hbm_fp8_moe_ || use_draft_fp8_moe_) && draft_ep_pack->has(draft_ep_pfx + "0.moe.w13.w")) {
+    if (draft_ep_pack && use_draft_tp_moe_ && draft_ep_pack->has("mtp0.moe.w13.w")) {
+        // Wave 4A Blade 3d: 3L Draft TP4/TP8-MME MTP MoE -> FP8_143 + per-channel BF16 scales (0 B extra weight HBM!).
+        const uint32_t e_all = uint32_t(kMtpExperts);  // 128
+        const uint32_t F_loc = uint32_t(draft_tp_moe_layout_.f_loc);  // 576 (4c TP4) or 288 (8c TP8/DP2xTP4)
+        const bool use_tb = draft_tp_moe_layout_.use_w13_tb;
+        const uint32_t w13_cols_st = draft_tp_moe_layout_.pad_w13_256
+                                         ? uint32_t(align_up(2ull * F_loc))
+                                         : (2u * F_loc);
+        const uint64_t w13_exp_bytes = uint64_t(2u * F_loc) * uint64_t(kDim);
+        const uint64_t w2_exp_bytes  = uint64_t(kDim) * uint64_t(F_loc);
+        const uint64_t l_w13 = uint64_t(e_all) * w13_exp_bytes;
+        const uint64_t l_w2  = uint64_t(e_all) * w2_exp_bytes;
+        const uint64_t per_m = align_up(l_w13) + align_up(l_w2);
+        mtp_fp8_arena_ = std::make_unique<DeviceBuffer>(dev_, per_m * 3ull);
+        const uint64_t base = mtp_fp8_arena_->address();
+
+        // Contiguous 3-layer per-channel scale tables matching moe_mme_swiglu_f8 / moe_mme_reduce_f8 [dim, 3*128] layout!
+        const uint64_t e_all_3 = 3ull * uint64_t(e_all);
+        const uint64_t b13_c = align_up(uint64_t(2u * F_loc) * e_all_3);
+        const uint64_t b13_s = align_up(uint64_t(2u * F_loc) * e_all_3 * 2ull);
+        const uint64_t b2_c  = align_up(uint64_t(kDim) * e_all_3);
+        const uint64_t b2_s  = align_up(uint64_t(kDim) * e_all_3 * 2ull);
+        mtp_moe_f8_scale_arena_ = std::make_unique<DeviceBuffer>(dev_, b13_c + b13_s + b2_c + b2_s);
+        const uint64_t sbase = mtp_moe_f8_scale_arena_->address();
+        const uint64_t w13_c_base = sbase;
+        const uint64_t w13_s_base = w13_c_base + b13_c;
+        const uint64_t w2_c_base  = w13_s_base + b13_s;
+        const uint64_t w2_s_base  = w2_c_base  + b2_c;
+
+        const uint64_t st_w13_w = align_up(uint64_t(e_all) * w13_cols_st * (kDim / 2));
+        const uint64_t st_w13_s = align_up(uint64_t(e_all) * w13_cols_st * (kDim / 32));
+        const uint64_t st_w2_w  = align_up(uint64_t(e_all) * kDim * (F_loc / 2));
+        const uint64_t st_w2_s  = align_up(uint64_t(e_all) * kDim * (F_loc / 32));
+        const uint64_t st_cs13_c = use_tb ? align_up(uint64_t(w13_cols_st) * e_all) : 0ull;
+        const uint64_t st_cs13_s = use_tb ? align_up(uint64_t(w13_cols_st) * e_all * 2ull) : 0ull;
+        DeviceBuffer st_dev(dev_, st_w13_w + st_w13_s + st_w2_w + st_w2_s + st_cs13_c + st_cs13_s);
+        DeviceBuffer dummy_meta(dev_, 256);
+        syn_st_.zero(dummy_meta, 0, dummy_meta.size());
+        syn_st_.synchronize();
+        HostBuffer st_host(dev_, std::max(st_w13_w, st_w2_w));
+        const uint64_t d_w13_w  = st_dev.address();
+        const uint64_t d_w13_s  = d_w13_w + st_w13_w;
+        const uint64_t d_w2_w   = d_w13_s + st_w13_s;
+        const uint64_t d_w2_s   = d_w2_w  + st_w2_w;
+        const uint64_t d_cs13_c = d_w2_s  + st_w2_s;
+        const uint64_t d_cs13_s = d_cs13_c + st_cs13_c;
+        auto upload_one = [&](const std::string& tname, uint64_t dst_off) {
+            const uint64_t n = draft_ep_pack->at(tname).bytes;
+            draft_ep_pack->read_into(tname, st_host.data());
+            syn_st_.upload(st_host, 0, st_dev, dst_off, n);
+            syn_st_.synchronize();
+        };
+        for (int m = 0; m < 3; ++m) {
+            const std::string mp = "mtp" + std::to_string(m);
+            fp8_mtp_w13_addr_[m] = base + uint64_t(m) * per_m;
+            fp8_mtp_w2_addr_[m]  = fp8_mtp_w13_addr_[m] + align_up(l_w13);
+            mtp_w13_c_code_addr_[m]  = w13_c_base + uint64_t(m) * uint64_t(e_all) * uint64_t(2u * F_loc);
+            mtp_w13_c_scale_addr_[m] = w13_s_base + uint64_t(m) * uint64_t(e_all) * uint64_t(2u * F_loc) * 2ull;
+            mtp_w2_c_code_addr_[m]   = w2_c_base  + uint64_t(m) * uint64_t(e_all) * uint64_t(kDim);
+            mtp_w2_c_scale_addr_[m]  = w2_s_base  + uint64_t(m) * uint64_t(e_all) * uint64_t(kDim) * 2ull;
+            upload_one(mp + ".moe.w13.w", 0);
+            upload_one(mp + ".moe.w13.s", st_w13_w);
+            upload_one(mp + ".moe.w2.w",  st_w13_w + st_w13_s);
+            upload_one(mp + ".moe.w2.s",  st_w13_w + st_w13_s + st_w2_w);
+
+            {
+                DirectPlan pl_cs(rt_);
+                SobTracker sob_cs;
+                DirectTpcTensor t_cs13[4] = {
+                    t3(d_w13_w, DType::U8, w13_cols_st, kDim / 2, e_all),
+                    t3(d_w13_s, DType::U8, w13_cols_st, kDim / 32, e_all),
+                    t2(use_tb ? d_cs13_c : mtp_w13_c_code_addr_[m], DType::U8, w13_cols_st, e_all),
+                    t2(use_tb ? d_cs13_s : mtp_w13_c_scale_addr_[m], DType::BF16, w13_cols_st, e_all),
+                };
+                sob_cs.add_tpc(pl_cs, k_.mxfp4_chan_scale, t_cs13, {}, ((w13_cols_st + 255u) / 256u) * e_all, /*is_final=*/false);
+                DirectTpcTensor t_cs2[4] = {
+                    t3(d_w2_w, DType::U8, kDim, F_loc / 2, e_all),
+                    t3(d_w2_s, DType::U8, kDim, F_loc / 32, e_all),
+                    t2(mtp_w2_c_code_addr_[m], DType::U8, kDim, e_all),
+                    t2(mtp_w2_c_scale_addr_[m], DType::BF16, kDim, e_all),
+                };
+                sob_cs.add_tpc(pl_cs, k_.mxfp4_chan_scale, t_cs2, {}, 20u * e_all, /*is_final=*/true);
+                pl_cs.prepare();
+                pl_cs.run();
+            }
+
+            if (use_tb) {
+                const uint64_t sb = align4k_u(rt_.sram_base());
+                const uint64_t sram_slot_b = align_up(uint64_t(w13_cols_st) * uint64_t(kDim));
+                const uint32_t n_slots = (w13_cols_st <= 768u) ? 8u : 4u;
+                const uint32_t n_blk13 = w13_cols_st / 256u;
+                const uint32_t ks13 = (n_blk13 <= 3u) ? 8u : 4u;
+                const uint32_t dt_grid = (F_loc / 32u) * (uint32_t(kDim) / 64u);
+                for (uint32_t e0 = 0; e0 < e_all; e0 += n_slots) {
+                    const uint32_t e1 = std::min(e_all, e0 + n_slots);
+                    DirectPlan pl(rt_);
+                    SobTracker sob;
+                    const int s_deq = sob.next_sob++;
+                    uint32_t c_deq = 0u;
+                    for (uint32_t e = e0; e < e1; ++e) {
+                        const uint32_t slot_arg = uint32_t(-int32_t(e + 1));
+                        const uint64_t s_addr = sb + uint64_t(e - e0) * sram_slot_b;
+                        DirectTpcTensor t13[5] = {
+                            t3(d_w13_w, DType::U8, w13_cols_st, kDim / 2, e_all),
+                            t3(d_w13_s, DType::U8, w13_cols_st, kDim / 32, e_all),
+                            t2(d_cs13_c, DType::U8, w13_cols_st, e_all),
+                            t1(dummy_meta.address(), DType::I32, 64),
+                            t2(s_addr, DType::U8, w13_cols_st, kDim),
+                        };
+                        const uint32_t s13[3] = {0u, slot_arg, ks13};
+                        c_deq += sob.add_tpc_into(pl, k_.mxfp4_deq_f8_143, t13, s13, n_blk13 * ks13, -1, 0u, s_deq);
+                    }
+                    for (uint32_t e = e0; e < e1; ++e) {
+                        const uint32_t slot_arg = uint32_t(-int32_t(e + 1));
+                        const uint64_t s_addr = sb + uint64_t(e - e0) * sram_slot_b;
+                        DirectTpcTensor t_dt[4] = {
+                            t2(s_addr, DType::U8, w13_cols_st, kDim),
+                            t2(fp8_mtp_w13_addr_[m] + uint64_t(e) * w13_exp_bytes, DType::I32, kDim / 4, 2u * F_loc),
+                            t2(d_cs13_s, DType::BF16, w13_cols_st, e_all),
+                            t2(mtp_w13_c_scale_addr_[m], DType::BF16, 2u * F_loc, e_all),
+                        };
+                        const uint32_t s_dt[2] = {F_loc, e};
+                        pl.add_tpc_grid(k_.fp8_deinterleave_t, t_dt, s_dt, {dt_grid, 1, 1, 1, 1},
+                                        0, 24, s_deq, c_deq, -1);
+
+                        DirectTpcTensor t2_[5] = {
+                            t3(d_w2_w, DType::U8, kDim, F_loc / 2, e_all),
+                            t3(d_w2_s, DType::U8, kDim, F_loc / 32, e_all),
+                            t2(mtp_w2_c_code_addr_[m], DType::U8, kDim, e_all),
+                            t1(dummy_meta.address(), DType::I32, 64),
+                            t2(fp8_mtp_w2_addr_[m] + uint64_t(e) * w2_exp_bytes, DType::U8, kDim, F_loc),
+                        };
+                        const uint32_t s2_[3] = {0u, slot_arg, 3u};
+                        pl.add_tpc_grid(k_.mxfp4_deq_f8_143, t2_, s2_, {20u * 3u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+                    }
+                    pl.prepare();
+                    pl.run();
+                }
+            } else {
+                const uint32_t n_blk13 = (2u * F_loc + 255u) / 256u;  // 5 for 1152
+                for (uint32_t e0 = 0; e0 < e_all; e0 += 16) {
+                    const uint32_t e1 = std::min(e_all, e0 + 16);
+                    DirectPlan pl(rt_);
+                    for (uint32_t e = e0; e < e1; ++e) {
+                        const uint32_t slot_arg = uint32_t(-int32_t(e + 1));
+                        DirectTpcTensor t13[5] = {
+                            t3(d_w13_w, DType::U8, 2u * F_loc, kDim / 2, e_all),
+                            t3(d_w13_s, DType::U8, 2u * F_loc, kDim / 32, e_all),
+                            t2(mtp_w13_c_code_addr_[m], DType::U8, 2u * F_loc, e_all),
+                            t1(dummy_meta.address(), DType::I32, 64),
+                            t2(fp8_mtp_w13_addr_[m] + uint64_t(e) * w13_exp_bytes, DType::U8, 2u * F_loc, kDim),
+                        };
+                        const uint32_t s13[3] = {0u, slot_arg, 4u};
+                        pl.add_tpc_grid(k_.mxfp4_deq_f8_143, t13, s13, {n_blk13 * 4u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+
+                        DirectTpcTensor t2_[5] = {
+                            t3(d_w2_w, DType::U8, kDim, F_loc / 2, e_all),
+                            t3(d_w2_s, DType::U8, kDim, F_loc / 32, e_all),
+                            t2(mtp_w2_c_code_addr_[m], DType::U8, kDim, e_all),
+                            t1(dummy_meta.address(), DType::I32, 64),
+                            t2(fp8_mtp_w2_addr_[m] + uint64_t(e) * w2_exp_bytes, DType::U8, kDim, F_loc),
+                        };
+                        const uint32_t s2_[3] = {0u, slot_arg, 3u};
+                        pl.add_tpc_grid(k_.mxfp4_deq_f8_143, t2_, s2_, {20u * 3u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+                    }
+                    pl.prepare();
+                    pl.run();
+                }
+            }
+        }
+    } else if (draft_ep_pack && (use_hbm_fp8_moe_ || use_draft_fp8_moe_) && draft_ep_pack->has(draft_ep_pfx + "0.moe.w13.w")) {
         const uint32_t mtp_eloc = uint32_t(128 / cfg_.world_size);  // 16 on EP8, 32 on EP4
         const uint64_t w13_exp_bytes = uint64_t(2 * kInterDim) * kDim;
         const uint64_t w2_exp_bytes = uint64_t(kDim) * kInterDim;
@@ -2575,14 +3869,102 @@ void Dsv41Engine::init_predequant_fixed_weights() {
         pl.add_tpc_grid(k_.dfly_add3, t_q, s_q, {V_loc, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
         pl.prepare();
         pl.run();
+        if (use_two_stage_lmhead_ && cfg_.lmhead_bounded_cert) {
+            const auto w_bf16_raw = shared_w_->read("head.weight");
+            if (w_bf16_raw.size() != nbytes * 2ull) {
+                throw std::runtime_error("dsv41: head.weight byte size mismatch in BoundedW8A8 calibration");
+            }
+            std::vector<uint8_t> w_fp8(static_cast<size_t>(nbytes));
+            constexpr uint64_t kChunk = 4ull << 20;
+            for (uint64_t off = 0; off < nbytes; off += kChunk) {
+                const uint64_t take = std::min(kChunk, nbytes - off);
+                rt_.pdma_d2h_sync(fp8_head_addr_ + off, w_fp8.data() + off, size_t(take));
+            }
+            const uint16_t* wb = reinterpret_cast<const uint16_t*>(w_bf16_raw.data());
+            double max_w_l2 = 0.0;
+            double max_e_l2 = 0.0;
+            bool bad_w = false;
+            for (uint32_t r = 0; r < V_loc && !bad_w; ++r) {
+                const uint64_t roff = uint64_t(r) * uint64_t(kDim);
+                double ws = 0.0, es = 0.0;
+                for (int d = 0; d < kDim; ++d) {
+                    const float wf = from_bf16(wb[roff + uint64_t(d)]);
+                    const uint8_t code = w_fp8[roff + uint64_t(d)];
+                    if ((code & 0x78u) == 0x78u) {
+                        bad_w = true;
+                        break;
+                    }
+                    const float wq = from_fp8_143(code) * (1.0f / 32.0f);
+                    if (!std::isfinite(wf) || !std::isfinite(wq)) {
+                        bad_w = true;
+                        break;
+                    }
+                    const double dw = double(wf) - double(wq);
+                    ws += double(wf) * double(wf);
+                    es += dw * dw;
+                }
+                if (!bad_w) {
+                    const double wl = std::sqrt(ws);
+                    const double el = std::sqrt(es);
+                    if (wl > max_w_l2) max_w_l2 = wl;
+                    if (el > max_e_l2) max_e_l2 = el;
+                }
+            }
+            if (bad_w || !std::isfinite(max_w_l2) || !std::isfinite(max_e_l2)) {
+                lmhead_w_max_l2_ = kBoundedW8A8FailClosedErr;
+                lmhead_w_err_max_l2_ = kBoundedW8A8FailClosedErr;
+            } else {
+                // Round upward slightly so F32 device accumulation cannot understate the L2 bound.
+                lmhead_w_max_l2_ = static_cast<float>(max_w_l2 * 1.0001 + 1.0e-6);
+                lmhead_w_err_max_l2_ = static_cast<float>(max_e_l2 * 1.0001 + 1.0e-6);
+            }
+            if (cfg_.rank == 0) {
+                std::printf("[dsv41] BoundedW8A8 head.weight rank0 stats: V_loc=%u w_max_l2=%.5f w_err_max_l2=%.5f bad=%d\n",
+                            V_loc, lmhead_w_max_l2_, lmhead_w_err_max_l2_, bad_w ? 1 : 0);
+            }
+        }
     }
+}
 
+void Dsv41Engine::verify_hbm_layout_invariants() const {
+    HbmMoeLayoutCheckInput in{};
+    in.num_layers = 40;
+    in.e_loc = uint32_t(ep_local_experts());
+    in.f_loc = uint64_t(moe_inter_dim());
+    in.k_dim = uint64_t(kDim);
+    in.check_scale_arena = ((use_sram_fp8_moe_ || use_hbm_fp8_moe_) && use_moe_fp8_143_);
+    if (moe_f8_scale_arena_) {
+        in.scale_arena_base = moe_f8_scale_arena_->address();
+        in.scale_arena_size = moe_f8_scale_arena_->size();
+    }
+    in.w13_c_code_base = w13_c_code_base_;
+    in.w13_c_scale_base = w13_c_scale_base_;
+    in.w2_c_code_base = w2_c_code_base_;
+    in.w2_c_scale_base = w2_c_scale_base_;
+    in.w13_c_code_addr = w13_c_code_addr_;
+    in.w13_c_scale_addr = w13_c_scale_addr_;
+    in.w2_c_code_addr = w2_c_code_addr_;
+    in.w2_c_scale_addr = w2_c_scale_addr_;
+    in.hbm_fp8_layers = hbm_fp8_layers_;
+    if (expert_fp8_arena_) {
+        in.fp8_arena_base = expert_fp8_arena_->address();
+        in.fp8_arena_size = expert_fp8_arena_->size();
+    }
+    in.fp8_w13_addr = fp8_w13_addr_;
+    in.fp8_w2_addr = fp8_w2_addr_;
+    verify_hbm_moe_layout_invariants(in);
+}
+
+void Dsv41Engine::init_promoted_ep_weights(double t0) {
+    // P0-4: Allocate moe_f8_scale_arena_ AFTER ep4_redundant_ is finalized so all 40 layers use
+    // the exact final e_loc = ep_local_experts() stride (prevents 3.125 MiB OOB read / 80 KiB OOB RDMA write!).
+    const uint32_t e_loc = uint32_t(ep_local_experts());
+    const uint32_t src_e_loc = ep8_dyn_rep_active_ ? uint32_t(kNumExperts / cfg_.world_size) : e_loc;
+    const uint32_t F_loc = uint32_t(moe_inter_dim());
     if ((use_sram_fp8_moe_ || use_hbm_fp8_moe_) && use_moe_fp8_143_) {
-        const uint32_t e_loc = uint32_t(ep_local_experts());
-        const uint64_t F_loc = uint64_t(moe_inter_dim());
-        const uint64_t e_all_40 = 40ull * e_loc;
-        const uint64_t b13_code  = (2ull * F_loc) * e_all_40;
-        const uint64_t b13_scale = (2ull * F_loc) * e_all_40 * 2ull;
+        const uint64_t e_all_40 = 40ull * uint64_t(e_loc);
+        const uint64_t b13_code  = (2ull * uint64_t(F_loc)) * e_all_40;
+        const uint64_t b13_scale = (2ull * uint64_t(F_loc)) * e_all_40 * 2ull;
         const uint64_t b2_code   = uint64_t(kDim) * e_all_40;
         const uint64_t b2_scale  = uint64_t(kDim) * e_all_40 * 2ull;
         moe_f8_scale_arena_ = std::make_unique<DeviceBuffer>(
@@ -2592,20 +3974,15 @@ void Dsv41Engine::init_predequant_fixed_weights() {
         w2_c_code_base_   = w13_c_scale_base_ + align_up(b13_scale);
         w2_c_scale_base_  = w2_c_code_base_   + align_up(b2_code);
         for (int l = 0; l < 40; ++l) {
-            const uint64_t rel_e = uint64_t(l) * e_loc;
-            w13_c_code_addr_[l]  = w13_c_code_base_  + rel_e * (2ull * F_loc);
-            w13_c_scale_addr_[l] = w13_c_scale_base_ + rel_e * (2ull * F_loc) * 2ull;
+            const uint64_t rel_e = uint64_t(l) * uint64_t(e_loc);
+            w13_c_code_addr_[l]  = w13_c_code_base_  + rel_e * (2ull * uint64_t(F_loc));
+            w13_c_scale_addr_[l] = w13_c_scale_base_ + rel_e * (2ull * uint64_t(F_loc)) * 2ull;
             w2_c_code_addr_[l]   = w2_c_code_base_   + rel_e * uint64_t(kDim);
             w2_c_scale_addr_[l]  = w2_c_scale_base_  + rel_e * uint64_t(kDim) * 2ull;
         }
     }
-}
 
-void Dsv41Engine::init_promoted_ep_weights(double t0) {
     // 5. Promote solved target layers [0..hbm_fp8_layers_-1] -> lossless FP8!
-    const uint32_t e_loc = uint32_t(ep_local_experts());
-    const uint32_t src_e_loc = ep8_dyn_rep_active_ ? uint32_t(kNumExperts / cfg_.world_size) : e_loc;
-    const uint32_t F_loc = uint32_t(moe_inter_dim());
     const uint32_t w13_cols_st = use_tp_w13_tb() ? uint32_t(align_up(2ull * F_loc)) : uint32_t(2u * F_loc);
     const uint64_t w13_exp_bytes = uint64_t(2u * F_loc) * kDim;
     const uint64_t w2_exp_bytes = uint64_t(kDim) * F_loc;
@@ -2653,22 +4030,27 @@ void Dsv41Engine::init_promoted_ep_weights(double t0) {
             upload_one(lp + ".moe.w2.s",  st_w13_w + st_w13_s + st_w2_w);
 
             if (use_moe_fp8_143_) {
+                const bool wht_l = layer_uses_wht64(l);
                 DirectPlan pl_cs(rt_);
                 SobTracker sob_cs;
+                // Staging dims + grids span only the uploaded src_e_loc experts (48 on ep8 dyn replicas:
+                // e_loc = 48+R); output tables keep e_loc stride (slots [48..48+R-1] filled via P2P later).
                 DirectTpcTensor t_cs13[4] = {
-                    t3(d_w13_w, DType::U8, w13_cols_st, kDim / 2, e_loc),
-                    t3(d_w13_s, DType::U8, w13_cols_st, kDim / 32, e_loc),
+                    t3(d_w13_w, DType::U8, w13_cols_st, kDim / 2, src_e_loc),
+                    t3(d_w13_s, DType::U8, w13_cols_st, kDim / 32, src_e_loc),
                     t2(use_tp_w13_tb() ? d_cs13_c : w13_c_code_addr_[l], DType::U8, w13_cols_st, e_loc),
                     t2(use_tp_w13_tb() ? d_cs13_s : w13_c_scale_addr_[l], DType::BF16, w13_cols_st, e_loc),
                 };
-                sob_cs.add_tpc(pl_cs, k_.mxfp4_chan_scale, t_cs13, {}, ((w13_cols_st + 255u) / 256u) * e_loc, /*is_final=*/false);
-                DirectTpcTensor t_cs2[4] = {
-                    t3(d_w2_w, DType::U8, kDim, F_loc / 2, e_loc),
-                    t3(d_w2_s, DType::U8, kDim, F_loc / 32, e_loc),
-                    t2(w2_c_code_addr_[l], DType::U8, kDim, e_loc),
-                    t2(w2_c_scale_addr_[l], DType::BF16, kDim, e_loc),
-                };
-                sob_cs.add_tpc(pl_cs, k_.mxfp4_chan_scale, t_cs2, {}, 20u * e_loc, /*is_final=*/true);
+                sob_cs.add_tpc(pl_cs, k_.mxfp4_chan_scale, t_cs13, {}, ((w13_cols_st + 255u) / 256u) * src_e_loc, /*is_final=*/wht_l);
+                if (!wht_l) {
+                    DirectTpcTensor t_cs2[4] = {
+                        t3(d_w2_w, DType::U8, kDim, F_loc / 2, src_e_loc),
+                        t3(d_w2_s, DType::U8, kDim, F_loc / 32, src_e_loc),
+                        t2(w2_c_code_addr_[l], DType::U8, kDim, e_loc),
+                        t2(w2_c_scale_addr_[l], DType::BF16, kDim, e_loc),
+                    };
+                    sob_cs.add_tpc(pl_cs, k_.mxfp4_chan_scale, t_cs2, {}, 20u * src_e_loc, /*is_final=*/true);
+                }
                 pl_cs.prepare();
                 pl_cs.run();
             }
@@ -2714,15 +4096,30 @@ void Dsv41Engine::init_promoted_ep_weights(double t0) {
                         pl.add_tpc_grid(k_.fp8_deinterleave_t, t_dt, s_dt, {dt_grid, 1, 1, 1, 1},
                                         0, 24, s_deq, c_deq, -1);
 
-                        DirectTpcTensor t2_[5] = {
-                            t3(d_w2_w, DType::U8, kDim, F_loc / 2, e_loc),
-                            t3(d_w2_s, DType::U8, kDim, F_loc / 32, e_loc),
-                            t2(w2_c_code_addr_[l], DType::U8, kDim, e_loc),
-                            t1(sc_.moe_meta, DType::I32, 64),
-                            t2(fp8_w2_addr_[l] + uint64_t(e) * w2_exp_bytes, DType::U8, kDim, F_loc),
-                        };
-                        const uint32_t s2_[3] = {0u, slot_arg, 3u};
-                        pl.add_tpc_grid(k_.mxfp4_deq_f8_143, t2_, s2_, {20u * 3u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+                        if (layer_uses_wht64(l)) {
+                            const int32_t slot_i = -int32_t(e + 1);
+                            const uint32_t ks2 = dsv41_mxfp4_deq_wht_ksplits(
+                                1u, layer_wht_rot_, /*write_cscale=*/true, slot_i);
+                            DirectTpcTensor t2_[5] = {
+                                t3(d_w2_w, DType::U8, kDim, F_loc / 2, e_loc),
+                                t3(d_w2_s, DType::U8, kDim, F_loc / 32, e_loc),
+                                t2(w2_c_code_addr_[l], DType::U8, kDim, e_loc),
+                                t2(w2_c_scale_addr_[l], DType::BF16, kDim, e_loc),
+                                t2(fp8_w2_addr_[l] + uint64_t(e) * w2_exp_bytes, DType::U8, kDim, F_loc),
+                            };
+                            const uint32_t s2_[3] = {0u, slot_arg, ks2};
+                            pl.add_tpc_grid(k_.mxfp4_deq_f8_143, t2_, s2_, {20u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+                        } else {
+                            DirectTpcTensor t2_[5] = {
+                                t3(d_w2_w, DType::U8, kDim, F_loc / 2, e_loc),
+                                t3(d_w2_s, DType::U8, kDim, F_loc / 32, e_loc),
+                                t2(w2_c_code_addr_[l], DType::U8, kDim, e_loc),
+                                t1(sc_.moe_meta, DType::I32, 64),
+                                t2(fp8_w2_addr_[l] + uint64_t(e) * w2_exp_bytes, DType::U8, kDim, F_loc),
+                            };
+                            const uint32_t s2_[3] = {0u, slot_arg, 3u};
+                            pl.add_tpc_grid(k_.mxfp4_deq_f8_143, t2_, s2_, {20u * 3u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+                        }
                     }
                     pl.prepare();
                     pl.run();
@@ -2746,15 +4143,31 @@ void Dsv41Engine::init_promoted_ep_weights(double t0) {
                         const uint32_t s13[3] = {0u, slot_arg, 4u};
                         pl.add_tpc_grid(k_.mxfp4_deq_f8_143, t13, s13, {w13_ng * 4u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
 
-                        DirectTpcTensor t2_[5] = {
-                            t3(d_w2_w, DType::U8, kDim, F_loc / 2, src_e_loc),
-                            t3(d_w2_s, DType::U8, kDim, F_loc / 32, src_e_loc),
-                            t2(w2_c_code_addr_[l], DType::U8, kDim, e_loc),
-                            t1(sc_.moe_meta, DType::I32, 64),
-                            t2(fp8_w2_addr_[l] + uint64_t(e) * w2_exp_bytes, DType::U8, kDim, F_loc),
-                        };
-                        const uint32_t s2_[3] = {0u, slot_arg, 6u};
-                        pl.add_tpc_grid(k_.mxfp4_deq_f8_143, t2_, s2_, {20u * 6u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+                        const bool wht_l = layer_uses_wht64(l);
+                        if (wht_l) {
+                            const int32_t slot_i = -int32_t(e + 1);
+                            const uint32_t ks2 = dsv41_mxfp4_deq_wht_ksplits(
+                                1u, layer_wht_rot_, /*write_cscale=*/true, slot_i);
+                            DirectTpcTensor t2_[5] = {
+                                t3(d_w2_w, DType::U8, kDim, F_loc / 2, src_e_loc),
+                                t3(d_w2_s, DType::U8, kDim, F_loc / 32, src_e_loc),
+                                t2(w2_c_code_addr_[l], DType::U8, kDim, e_loc),
+                                t2(w2_c_scale_addr_[l], DType::BF16, kDim, e_loc),
+                                t2(fp8_w2_addr_[l] + uint64_t(e) * w2_exp_bytes, DType::U8, kDim, F_loc),
+                            };
+                            const uint32_t s2_[3] = {0u, slot_arg, ks2};
+                            pl.add_tpc_grid(k_.mxfp4_deq_f8_143, t2_, s2_, {20u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+                        } else {
+                            DirectTpcTensor t2_[5] = {
+                                t3(d_w2_w, DType::U8, kDim, F_loc / 2, src_e_loc),
+                                t3(d_w2_s, DType::U8, kDim, F_loc / 32, src_e_loc),
+                                t2(w2_c_code_addr_[l], DType::U8, kDim, e_loc),
+                                t1(sc_.moe_meta, DType::I32, 64),
+                                t2(fp8_w2_addr_[l] + uint64_t(e) * w2_exp_bytes, DType::U8, kDim, F_loc),
+                            };
+                            const uint32_t s2_[3] = {0u, slot_arg, 6u};
+                            pl.add_tpc_grid(k_.mxfp4_deq_f8_143, t2_, s2_, {20u * 6u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+                        }
                     } else {
                         DirectTpcTensor t13[4] = {
                             t3(d_w13_w, DType::U8, 2 * kInterDim, kDim / 2, src_e_loc),
@@ -2838,6 +4251,23 @@ void Dsv41Engine::init_promoted_ep_weights(double t0) {
     }
 }
 
+void Dsv41Engine::set_c1_chain_commit_for_test(bool en) {
+    drain_c1_commit();
+    if (use_c1_chain_commit_ == en) return;
+    if (dspark_c1_.built) {
+        throw std::logic_error("dsv41: set_c1_chain_commit_for_test must be called before prepare_dspark_c1()");
+    }
+    use_c1_chain_commit_ = en;
+}
+
+void Dsv41Engine::pdma_h2d_for_test(uint64_t dev_addr, const void* host, uint32_t bytes) {
+    rt_.pdma_h2d_sync(host, dev_addr, bytes);
+}
+
+uint64_t Dsv41Engine::synapse_free_bytes_for_test() const {
+    return dev_.info().free_bytes;
+}
+
 uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool stream_idx_mirror) {
     const int cap_ver_t = cap_verify_tokens(cfg_.max_slots);
     const uint64_t T_macro = uint64_t(std::max<int>(kWinCap, pf_macro_T_));
@@ -2865,12 +4295,20 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
     };
 
     const uint64_t o_tok = alloc(T * 4);
-    const uint64_t o_pos = alloc(std::max<uint64_t>({1024ull, T * 4ull, S * 4ull}));
+    const uint64_t pos_bytes = std::max<uint64_t>({1024ull, T * 4ull, S * 4ull});
+    const uint64_t o_pos = alloc(pos_bytes);
+    // P0-1 zero-HBM-delta tail slice for tree_pos_buf (i32[256] = 1024 B, 256B-aligned, disjoint from pos_buf[0..255]).
+    const uint64_t o_tree_pos = (pos_bytes >= 2048ull)
+                                    ? (o_pos + ((pos_bytes - 1024ull) & ~255ull))
+                                    : alloc(1024ull);
+    if (o_tree_pos < o_pos + 1024ull || (o_tree_pos & 255ull) != 0ull) {
+        throw std::runtime_error("dsv41: init_scratch o_tree_pos alignment/isolation invariant violated");
+    }
     const uint64_t o_ptail = alloc(256);
     const uint64_t o_h = alloc(T * 4 * kDim * 2);
     const uint64_t o_pma = alloc(T * 4 * 4);
     const uint64_t o_pmb = alloc(T * 4 * 4);
-    const uint64_t o_hcm = alloc(T * 24 * 4);
+    const uint64_t o_hcm = alloc(T * 32 * 4);
     const uint64_t o_hcp = alloc(T * 4 * 4);
     const uint64_t o_hcc = alloc(T * 16 * 4);
     const uint64_t o_xn = alloc(T * kDim * 2);
@@ -2883,7 +4321,7 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
     auto T_hm = [&](uint64_t m) -> uint64_t {
         return (m > 1ull && use_pf_dense_1pass_) ? std::max<uint64_t>(T, m * uint64_t(kWinCap)) : (m * T);
     };
-    const int hm_eff = use_pf_dense_1pass_ ? (pf_hilo_mask_ & 63) : 63;
+    const int hm_eff = use_pf_dense_1pass_ ? int(dense_hilo_union_mask_ & 63u) : 63;
     const uint64_t eng_pf_hm  = (use_fp8_engwkv_ && use_hbm_fp8_dense_hilo_ && (hm_eff & 1)) ? 2ull : 1ull;
     const uint64_t wqkv_pf_hm = (use_hbm_fp8_dense_hilo_ && (hm_eff & 2)) ? 2ull : 1ull;
     const uint64_t wqb_pf_hm  = (use_hbm_fp8_dense_hilo_ && (hm_eff & 4)) ? 2ull : 1ull;
@@ -2939,7 +4377,7 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
     const uint64_t o_ymg = alloc(TG_dp * kDim * moe_out_elem);
     const uint64_t o_ymp = alloc(T_nonsp4 * kDim * moe_out_elem);
     const uint64_t o_yms = alloc(std::max<uint64_t>(T, is_dp2_tp4() ? TG : 0ull) * kDim * moe_out_elem);
-    const uint64_t ag_min_t = use_tp4_moe_ ? 128ull : 96ull;
+    const uint64_t ag_min_t = (use_tp4_dense_ && !is_dp2_tp4()) ? 128ull : 96ull;
     const uint64_t ymag_rows = uint64_t(std::max(1, cfg_.world_size)) *
                                (is_dp2_tp4() ? (3ull * std::max<uint64_t>(96ull, S)) : std::max<uint64_t>(ag_min_t, S));
     const uint64_t o_ymag = alloc(ymag_rows * kDim * (is_dp2_tp4() ? 2ull : moe_out_elem));
@@ -2960,9 +4398,9 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
                                    ? ((cfg_.max_slots > 1) ? moe_rows
                                                            : std::max<uint64_t>(std::max<uint64_t>(48ull, (E_loc + 1ull) / 2ull) * uint64_t(sram_moe_max_mcap_), E_mtp_loc * 256ull))
                                    : moe_rows);
-    const bool pf_flat_w2_hilo_alloc = use_moe_w2_hilo_ && !use_pf_w2_1pass_;
+    const bool pf_flat_w2_hilo_alloc = any_w2_hilo_any(/*is_prefill=*/true);
     if (pf_macro_T_ >= 2048 && use_sram_fp8_moe_ && use_pf_paged_moe_) {
-        const uint64_t min_flat_rows = 18432ull;
+        const uint64_t min_flat_rows = use_tp4_moe_ ? tp4_flat_min_rows_ : 18432ull;
         moe_rows = std::max<uint64_t>(moe_rows, pf_flat_w2_hilo_alloc ? (2ull * min_flat_rows) : min_flat_rows);
         y13_rows = std::max<uint64_t>(y13_rows, min_flat_rows);
     }
@@ -2971,13 +4409,18 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
         if (!use_tp_moe() && !use_moe_fp8_143_) {
             moe_rows = std::max<uint64_t>(moe_rows, 21504ull);
             y13_rows = std::max<uint64_t>(y13_rows, moe_rows);
-        } else if (use_tp8_moe_ && use_moe_fp8_143_ && pf_flat_w2_hilo_alloc) {
+        } else if (!use_tp_moe() && use_moe_fp8_143_) {
+            constexpr uint64_t kEp8F8143FlatCap = 21504ull;
+            moe_rows = std::max<uint64_t>(moe_rows, pf_flat_w2_hilo_alloc ? (2ull * kEp8F8143FlatCap) : kEp8F8143FlatCap);
+            y13_rows = std::max<uint64_t>(y13_rows, kEp8F8143FlatCap);
+        } else if (use_tp8_moe_ && use_moe_fp8_143_) {
             constexpr uint64_t kTp8FlatCap = 61440ull;  // >= SP8=8192 padded hits (0-overflow flat_moe); keep y13/in >= E_loc*256 for B8..B64 w13_hilo!
-            moe_rows = std::max<uint64_t>(moe_rows, 2ull * kTp8FlatCap);
+            moe_rows = std::max<uint64_t>(moe_rows, pf_flat_w2_hilo_alloc ? (2ull * kTp8FlatCap) : kTp8FlatCap);
             y13_rows = std::max<uint64_t>(y13_rows, kTp8FlatCap);
         }
     }
-    const bool hbm_tp8_hilo_half = (cfg_.world_size == 8 && use_hbm_fp8_moe_ && use_tp8_moe_ &&
+    const bool hbm_tp8_hilo_half = (cfg_.world_size == 8 && use_hbm_fp8_moe_ &&
+                                    (use_tp8_moe_ || !use_tp_moe()) &&
                                     use_moe_fp8_143_ && pf_flat_w2_hilo_alloc && pf_macro_T_ >= 1024);
     const uint64_t flat_in_rows = std::max<uint64_t>(
         ((use_sram_fp8_moe_ || hbm_tp8_hilo_half) && pf_flat_w2_hilo_alloc) ? (moe_rows / 2ull) : moe_rows,
@@ -3019,10 +4462,13 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
     const uint64_t bmax_stride_eff = stream_cap ? 24640ull : max_bmax;
     const uint64_t dp_t_cap = uint64_t(std::max(6, cap_ver_t));
     uint64_t u_a1 = align_up(u_a);
+    // W7.5 Route 3B: DP buckets append an 8256-float bmax128 tail to each idx_scores row (0 B when route3b=0).
+    const uint64_t max_cmp_dp_w = use_route3b_ ? (max_cmp + 8256ull) : max_cmp;
     const uint64_t o_isc_elems =
         stream_cap
-            ? std::max<uint64_t>(T_idx * isc_stride_eff, dp_t_cap * max_cmp)
-            : std::max<uint64_t>(uint64_t(kWinCap) * max_cmp, T_idx * max_cmp_r2);
+            ? std::max<uint64_t>(T_idx * isc_stride_eff, dp_t_cap * max_cmp_dp_w)
+            : std::max<uint64_t>({uint64_t(kWinCap) * max_cmp, T_idx * max_cmp_r2,
+                                  use_route3b_ ? (dp_t_cap * max_cmp_dp_w) : 0ull});
     const uint64_t o_cbm_elems =
         stream_cap
             ? std::max<uint64_t>(T_idx * bmax_stride_eff, dp_t_cap * max_bmax)
@@ -3048,8 +4494,9 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
     // Guarantee o_iq starts strictly after o_af8 so idx_prep(act_f8 -> iq) never aliases act_f8!
     u_a1 = std::max(u_a1, align_up(o_af8 + af8_bytes));
     const uint64_t o_iq  = alloc_at(u_a1, std::max<uint64_t>(T_hm(iq_hm), (use_fp8_idxqb_ ? wqb_pf_hm : 1ull) * T) * kIdxHeads * kIdxDim * 2);
-    const uint64_t o_iq_f8  = use_pf_idx_fp8_ ? alloc_at(u_a1, T * kIdxHeads * kIdxDim) : 0ull;
-    const uint64_t o_iw_eff = use_pf_idx_fp8_ ? alloc_at(u_a1, T * kIdxHeads * 4ull) : 0ull;
+    const bool need_iq_f8 = use_pf_idx_fp8_ || use_route1c_;
+    const uint64_t o_iq_f8  = need_iq_f8 ? alloc_at(u_a1, T * kIdxHeads * kIdxDim) : 0ull;
+    const uint64_t o_iw_eff = need_iq_f8 ? alloc_at(u_a1, T * kIdxHeads * 4ull) : 0ull;
     const bool will_stream_mir = use_compact_idx_k_ && use_index_mirror_ && stream_idx_mirror;
     const uint64_t o_ik_f8  = (use_pf_idx_fp8_ && !will_stream_mir)
                                   ? alloc_at(u_a1, 65536ull * kIdxDim + 65536ull * 4ull)
@@ -3069,7 +4516,13 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
     const uint64_t o_metw = alloc_at(u_b, metw_elems * 4);
     const uint64_t o_mesx = alloc_at(u_b, metw_elems * 4);
     const uint64_t o_meas = alloc_at(u_b, std::max<uint64_t>(meta_rows, use_tp4_moe_ ? (E_loc * 256ull) : 0ull) * 64ull * 4);
-    off = std::max(u_end_a, u_b);
+    const uint64_t u_union_end = std::max(u_end_a, u_b);
+    const uint64_t o_pf_kv_f8 = align_up(u_a2);
+    const uint64_t pf_kv_f8_bytes = (u_union_end > o_pf_kv_f8) ? (u_union_end - o_pf_kv_f8) : 0ull;
+    const uint64_t o_pf_kv_f8_persist = align_up(std::max(u_a2, u_b));
+    const uint64_t pf_kv_f8_persist_bytes =
+        (u_union_end > o_pf_kv_f8_persist) ? (u_union_end - o_pf_kv_f8_persist) : 0ull;
+    off = u_union_end;
 
     const uint64_t o_mec = alloc(E_loc * 64ull * 4);
     const uint64_t o_mrc = alloc(24ull * (use_tp_moe() ? 384ull : 128ull) * 4);
@@ -3093,10 +4546,11 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
     const uint64_t o_cpos = alloc(256);
     const uint64_t o_cnpos = alloc(256);
     const uint64_t o_ccnt = alloc(256);
+    const uint64_t S_comp_sv = (S <= 48ull) ? 48ull : ((S <= 96ull) ? 96ull : std::max<uint64_t>(S, 128ull));
     uint64_t o_ckv_sv[3], o_csc_sv[3];
     for (int s = 0; s < 3; ++s) {
-        o_ckv_sv[s] = alloc(S * kHeadDim * 4);
-        o_csc_sv[s] = alloc(S * kHeadDim * 4);
+        o_ckv_sv[s] = alloc(S_comp_sv * kHeadDim * 4);
+        o_csc_sv[s] = alloc(S_comp_sv * kHeadDim * 4);
     }
     // Phase 5 DFly2-B6 persistent state + correction scratch (only allocate full DFly2 buffers when enabled)
     const uint64_t o_df_ph  = dfly2_enabled_ ? alloc(MS * kDim * 2) : 0ull;
@@ -3141,9 +4595,84 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
     const uint32_t p1_ded_t = alloc_p1_dedicated ? uint32_t(std::min<int>(128, std::max<int>(6, cap_ver_t))) : 0u;
     const uint64_t o_p1_cmp = alloc_p1_dedicated ? alloc(uint64_t(p1_ded_t) * 512ull * kHeadDim * 2ull) : 0ull;
     const uint64_t o_cur_sink = (cfg_.world_size == 8) ? alloc(256ull) : 0ull;
+#ifdef DSV41_EXP_PF_KV_F8_DED_MB
+    constexpr int kPfKvF8DedCompileOverrideMb = static_cast<int>(DSV41_EXP_PF_KV_F8_DED_MB);
+    static_assert(kPfKvF8DedCompileOverrideMb >= kPfKvF8DedOverrideMinMb &&
+                      kPfKvF8DedCompileOverrideMb <= kPfKvF8DedOverrideMaxMb,
+                  "DSV41_EXP_PF_KV_F8_DED_MB must be in [16, 512] MiB");
+#else
+    constexpr int kPfKvF8DedCompileOverrideMb = -1;
+#endif
+    const PfKvF8DedDecision pf_kv_f8_ded = resolve_pf_kv_f8_ded_bytes({
+        pf_attn_fp8_,
+        use_compact_kv_,
+        cfg_.world_size,
+        cfg_.max_slots,
+        cfg_.max_seq_len,
+        kPfKvF8DedCompileOverrideMb,
+        uint64_t(kHeadDim)});
+    if (!pf_kv_f8_ded.valid) {
+        throw std::invalid_argument(std::string("dsv41: invalid pf_kv_f8_ded configuration: ") + pf_kv_f8_ded.reason);
+    }
+    const bool alloc_pf_kv_f8_ded = pf_kv_f8_ded.alloc_dedicated;
+    const uint64_t pf_kv_f8_ded_bytes = pf_kv_f8_ded.bytes;
+    const uint64_t o_pf_kv_f8_persist_ded = alloc_pf_kv_f8_ded ? alloc(pf_kv_f8_ded_bytes) : 0ull;
+
+    // Wave 3B-P2: Compute dedicated union-external TBO boundary arena size ONLY when pf_tbo_enabled_ == true
+    // (strictly +0 B when --pf-tbo 0!). Accounted in dry_run so solve_adaptive_hbm_budget() sees exact bytes.
+    uint64_t tbo_off = 0ull;
+    auto tbo_alloc = [&](uint64_t bytes) -> uint64_t {
+        tbo_off = align_up(tbo_off);
+        const uint64_t cur = tbo_off;
+        tbo_off += bytes;
+        return cur;
+    };
+    const uint64_t tbo_ag_bytes    = pf_tbo_enabled_ ? (T * 5376ull) : 0ull;
+    const uint64_t tbo_h_bytes     = pf_tbo_enabled_ ? (T * 4ull * kDim * 2ull) : 0ull;
+    const uint64_t tbo_pma_bytes   = pf_tbo_enabled_ ? (T * 4ull * 4ull) : 0ull;
+    const uint64_t tbo_xn_bytes    = pf_tbo_enabled_ ? (T * kDim * 2ull) : 0ull;
+    const uint64_t tbo_hcp_bytes   = pf_tbo_enabled_ ? (T * 4ull * 4ull) : 0ull;
+    const uint64_t tbo_hcc_bytes   = pf_tbo_enabled_ ? (T * 16ull * 4ull) : 0ull;
+    const uint64_t tbo_xf8_bytes   = pf_tbo_enabled_ ? (std::max<uint64_t>({T_hm(xq_hm), wqkv_pf_hm * T, sh_pf_hm * T}) * kDim) : 0ull;
+    const uint64_t tbo_shxs_bytes  = pf_tbo_enabled_ ? (T * 64ull * 4ull) : 0ull;
+    const uint64_t tbo_xg_bytes    = pf_tbo_enabled_ ? (flat_fp8_ag_active
+                                        ? std::max<uint64_t>({TG * kDim * 2ull,
+                                                              uint64_t(cfg_.world_size) * T_nonsp4 * kDim * 2ull,
+                                                              TG_dp * 5376ull})
+                                        : (TG_dp * kDim * 2ull)) : 0ull;
+    const uint64_t tbo_ymg_bytes   = pf_tbo_enabled_ ? (TG_dp * kDim * moe_out_elem) : 0ull;
+    const uint64_t tbo_yms_bytes   = pf_tbo_enabled_ ? (T * kDim * moe_out_elem) : 0ull;
+    const uint64_t tbo_shy_bytes   = pf_tbo_enabled_ ? (std::max<uint64_t>(T_hm(sh_hm), sh_pf_hm * T) * Sh_w13 * 2ull) : 0ull;
+    const uint64_t tbo_sha_bytes   = pf_tbo_enabled_ ? (T * Sh_in * 2ull) : 0ull;
+    const uint64_t tbo_saf8_bytes  = pf_tbo_enabled_ ? (std::max<uint64_t>(T_hm(sh_hm), sh_pf_hm * T) * Sh_in) : 0ull;
+    const uint64_t tbo_shas_bytes  = pf_tbo_enabled_ ? (T * 64ull * 4ull) : 0ull;
+    const uint64_t tbo_so_bytes    = pf_tbo_enabled_ ? (std::max<uint64_t>(T_hm(sh2_hm), sh2_pf_hm * T) * kDim * 2ull) : 0ull;
+    const uint64_t tbo_el_bytes    = pf_tbo_enabled_ ? (T * 6144ull * 2ull) : 0ull;
+    const uint64_t tbo_cidxs_bytes = pf_tbo_enabled_ ? (T * kIdxTopK * 4ull) : 0ull;
+    const uint64_t o_tbo_ag0  = pf_tbo_enabled_ ? tbo_alloc(tbo_ag_bytes) : 0ull;
+    const uint64_t o_tbo_ag1  = pf_tbo_enabled_ ? tbo_alloc(tbo_ag_bytes) : 0ull;
+    const uint64_t o_tbo_h    = pf_tbo_enabled_ ? tbo_alloc(tbo_h_bytes) : 0ull;
+    const uint64_t o_tbo_pma  = pf_tbo_enabled_ ? tbo_alloc(tbo_pma_bytes) : 0ull;
+    const uint64_t o_tbo_xn   = pf_tbo_enabled_ ? tbo_alloc(tbo_xn_bytes) : 0ull;
+    const uint64_t o_tbo_hcp  = pf_tbo_enabled_ ? tbo_alloc(tbo_hcp_bytes) : 0ull;
+    const uint64_t o_tbo_hcc  = pf_tbo_enabled_ ? tbo_alloc(tbo_hcc_bytes) : 0ull;
+    const uint64_t o_tbo_xf8  = pf_tbo_enabled_ ? tbo_alloc(tbo_xf8_bytes) : 0ull;
+    const uint64_t o_tbo_shxs = pf_tbo_enabled_ ? tbo_alloc(tbo_shxs_bytes) : 0ull;
+    const uint64_t o_tbo_xg   = pf_tbo_enabled_ ? tbo_alloc(tbo_xg_bytes) : 0ull;
+    const uint64_t o_tbo_ymg  = pf_tbo_enabled_ ? tbo_alloc(tbo_ymg_bytes) : 0ull;
+    const uint64_t o_tbo_yms  = pf_tbo_enabled_ ? tbo_alloc(tbo_yms_bytes) : 0ull;
+    const uint64_t o_tbo_shy  = pf_tbo_enabled_ ? tbo_alloc(tbo_shy_bytes) : 0ull;
+    const uint64_t o_tbo_sha  = pf_tbo_enabled_ ? tbo_alloc(tbo_sha_bytes) : 0ull;
+    const uint64_t o_tbo_saf8 = pf_tbo_enabled_ ? tbo_alloc(tbo_saf8_bytes) : 0ull;
+    const uint64_t o_tbo_shas = pf_tbo_enabled_ ? tbo_alloc(tbo_shas_bytes) : 0ull;
+    const uint64_t o_tbo_so   = pf_tbo_enabled_ ? tbo_alloc(tbo_so_bytes) : 0ull;
+    const uint64_t o_tbo_el1  = pf_tbo_enabled_ ? tbo_alloc(tbo_el_bytes) : 0ull;
+    const uint64_t o_tbo_el14 = pf_tbo_enabled_ ? tbo_alloc(tbo_el_bytes) : 0ull;
+    const uint64_t o_tbo_cidxs = pf_tbo_enabled_ ? tbo_alloc(tbo_cidxs_bytes) : 0ull;
+    tbo_off = pf_tbo_enabled_ ? align_up(tbo_off) : 0ull;
 
     off = align_up(off);
-    if (dry_run) return off;
+    if (dry_run) return off + tbo_off;
     // Phase 4A W5a/W5b (Constant-T + TP4 AllGather bounds): runtime invariants on dp_t_cap / S / o_ymag / o_ao.
     const uint64_t ag_need_rows = uint64_t(std::max(1, cfg_.world_size)) * uint64_t(tp4_ag_max_t());
     if (S < uint64_t(cap_ver_t) || dp_t_cap < uint64_t(std::max(6, cap_ver_t)) || T < S ||
@@ -3174,8 +4703,11 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
     syn_st_.zero(*sc_.arena, 0, sc_.arena->size());
     syn_st_.synchronize();
     const uint64_t B = sc_.arena->address();
+    ephemeral_union_base_ = B + u_base;
+    ephemeral_union_len_ = std::max(u_end_a, u_b) - u_base;
     sc_.tok_ids = B + o_tok;
     sc_.pos_buf = B + o_pos;
+    sc_.tree_pos_buf = B + o_tree_pos;
     sc_.pos_tail_buf = B + o_ptail;
     sc_.h = B + o_h;
     sc_.pre_mix_a = B + o_pma;
@@ -3186,6 +4718,15 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
     sc_.x_norm = B + o_xn;
     sc_.act_f8 = B + o_af8;
     sc_.x_ffn_f8 = B + o_xf8;
+    if (use_bf16_wqkv_) {
+        // Phase 4A W4.8 (E8-a): merged wqkv [1792, UT] BF16 output lives in pre_union sc_.x_ffn_f8
+        // (128B-aligned base + +2560 B wkv sub-block, and 1792*2 = 3584 B <= 5120 B = kDim per token).
+        if ((sc_.x_ffn_f8 & 127ull) != 0ull ||
+            ((sc_.x_ffn_f8 + uint64_t(kQLora) * 2ull) & 127ull) != 0ull ||
+            uint64_t(kQLora + kHeadDim) * 2ull > uint64_t(kDim)) {
+            throw std::runtime_error("dsv41: init_scratch bf16_wqkv scratch invariant violated");
+        }
+    }
     sc_.sh_act_f8 = B + o_saf8;
     sc_.x_glob = B + o_xg;
     sc_.engram_emb_l1 = B + o_el1;
@@ -3200,10 +4741,10 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
     sc_.csc_f32 = B + o_csc;
     sc_.latent = B + o_lat;
     sc_.iq = B + o_iq;
-    sc_.iq_f8 = use_pf_idx_fp8_ ? (B + o_iq_f8) : 0ull;
+    sc_.iq_f8 = (use_pf_idx_fp8_ || use_route1c_) ? (B + o_iq_f8) : 0ull;
     sc_.ik_new = B + o_ikn;
     sc_.iw = B + o_iw;
-    sc_.iw_eff = use_pf_idx_fp8_ ? (B + o_iw_eff) : 0ull;
+    sc_.iw_eff = (use_pf_idx_fp8_ || use_route1c_) ? (B + o_iw_eff) : 0ull;
     sc_.ik_f8 = (use_pf_idx_fp8_ && !will_stream_mir) ? (B + o_ik_f8) : 0ull;
     sc_.ik_kscale = (use_pf_idx_fp8_ && !will_stream_mir) ? (sc_.ik_f8 + 65536ull * kIdxDim) : 0ull;
     sc_.idx_stream_cap = stream_cap;
@@ -3211,7 +4752,7 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
     sc_.cand_bmax_elems = o_cbm_elems;
     sc_.idx_scores_stride = uint32_t(isc_stride_eff);
     sc_.cand_bmax_stride = uint32_t(bmax_stride_eff);
-    sc_.idx_scores_stride_dp = uint32_t(max_cmp);
+    sc_.idx_scores_stride_dp = uint32_t(max_cmp_dp_w);
     sc_.cand_bmax_stride_dp = uint32_t(max_bmax);
     sc_.idx_scores = B + o_isc;
     sc_.cand_blocks = B + o_cb;
@@ -3253,6 +4794,7 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
     sc_.moe_y_w13 = B + o_my13;
     sc_.moe_act_exp = B + o_mae;
     sc_.moe_y_w2 = B + o_my2;
+    sc_.moe_y_w2_rows = moe_rows;
     sc_.moe_exp_cnt = B + o_mec;
     sc_.moe_route_cnt = B + o_mrc;
     sc_.moe_exp_tw = B + o_metw;
@@ -3308,6 +4850,10 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
     sc_.dfly_prev_tok = B + o_df_pt;
     sc_.dfly_enorm = B + o_df_en;
     sc_.dfly_h_corr = B + o_df_hc;
+    // W4.9 Landmine #1 & Escape-PF: alias prefill-only per-token active masks onto dfly_h_corr (+0 B HBM!).
+    // dfly_h_corr is >= 30,720 B (even at MS=1, S=6) and is NEVER touched during prefill.
+    sc_.pf_tok_active_loc = sc_.dfly_h_corr;
+    sc_.pf_tok_active_glob = sc_.dfly_h_corr + 8192ull;
     sc_.dfly_cand_ids = B + o_df_cid;
     sc_.dfly_out_toks = B + o_df_ot;
     sc_.draft_stoch_params = B + o_dsto_p;
@@ -3318,9 +4864,10 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
     sc_.sp4_idx_send = B + o_sp4_is;
     sc_.sp4_idx_sc_send = B + o_sp4_iss;
     sc_.sp4_idx_gather = paged_idx ? (B + o_sp4_ig) : 0ull;
-    const bool pf_flat_w2_hilo = use_moe_w2_hilo_ && !use_pf_w2_1pass_;
+    const bool pf_flat_w2_hilo = any_w2_hilo_any(/*is_prefill=*/true);
     const bool flat_w2_hilo_cap = (use_sram_fp8_moe_ || (use_hbm_fp8_moe_ && use_moe_fp8_143_)) && pf_flat_w2_hilo;
     sc_.moe_flat_max_rows = uint32_t(flat_w2_hilo_cap ? (moe_rows / 2ull) : moe_rows);
+    sc_.moe_flat_max_rows_1p = uint32_t(std::min({moe_rows, y13_rows, flat_in_rows, meta_rows}));
     sc_.moe_flat_y13_rows = uint32_t(y13_rows);
     sc_.moe_y_w2_bytes = moe_rows * kDim * 2ull;
     sc_.u_keys = B + o_ukeys;
@@ -3347,13 +4894,112 @@ uint64_t Dsv41Engine::init_scratch_impl(bool dry_run, bool paged_idx, bool strea
         sc_.p1_cmp_bf16 = 0ull;
         sc_.p1_cmp_bf16_max_t = 0u;
     }
+    // Pre-unpacked FP8_143 cmp_kv scratch windows.
+    //   pf_cmp_kv_f8: +0 B dead union tail [align_up(u_a2) .. u_union_end), single-layer valid up to ~1M tokens.
+    //   pf_cmp_kv_f8_persist: dedicated 64 MiB (<=256K, 116,508 rows) or 256 MiB (>256K, 466,033 rows, survives
+    //                         Indexer+MoE -> 4 unpacks/40L!) on 8c or <=4-slot configs; +0 B dead union tail
+    //                         [align_up(max(u_a2, u_b)) .. u_union_end) on tight 4c serving (max_slots >= 5).
+    sc_.pf_cmp_kv_f8_cap_rows = pf_kv_f8_bytes / uint64_t(kHeadDim);
+    sc_.pf_cmp_kv_f8 = (sc_.pf_cmp_kv_f8_cap_rows > 0ull) ? (B + o_pf_kv_f8) : 0ull;
+    if (alloc_pf_kv_f8_ded) {
+        sc_.pf_cmp_kv_f8_persist_rows = pf_kv_f8_ded.persist_rows;
+        sc_.pf_cmp_kv_f8_persist = B + o_pf_kv_f8_persist_ded;
+        sc_.pf_cmp_kv_f8_persist_dedicated = true;
+    } else {
+        sc_.pf_cmp_kv_f8_persist_rows = pf_kv_f8_persist_bytes / uint64_t(kHeadDim);
+        sc_.pf_cmp_kv_f8_persist = (sc_.pf_cmp_kv_f8_persist_rows > 0ull) ? (B + o_pf_kv_f8_persist) : 0ull;
+        sc_.pf_cmp_kv_f8_persist_dedicated = false;
+    }
     sc_.cur_attn_sink = (cfg_.world_size == 8) ? (B + o_cur_sink) : 0ull;
 
+    if (pf_tbo_enabled_) {
+        tbo_arena_ = std::make_unique<DeviceBuffer>(dev_, tbo_off);
+        syn_st_.zero(*tbo_arena_, 0, tbo_arena_->size());
+        syn_st_.synchronize();
+        const uint64_t TB = tbo_arena_->address();
+        ag_send_f8_[0] = TB + o_tbo_ag0;
+        ag_send_f8_[1] = TB + o_tbo_ag1;
+        ag_send_f8_bytes_ = tbo_ag_bytes;
+        sc_mb1_.h             = TB + o_tbo_h;
+        sc_mb1_.pre_mix_a     = TB + o_tbo_pma;
+        sc_mb1_.x_norm        = TB + o_tbo_xn;
+        sc_mb1_.hc_post       = TB + o_tbo_hcp;
+        sc_mb1_.hc_comb       = TB + o_tbo_hcc;
+        sc_mb1_.x_ffn_f8      = TB + o_tbo_xf8;
+        sc_mb1_.sh_x_scale    = TB + o_tbo_shxs;
+        sc_mb1_.x_glob        = TB + o_tbo_xg;
+        sc_mb1_.y_moe_glob    = TB + o_tbo_ymg;
+        sc_mb1_.y_moe_sum     = TB + o_tbo_yms;
+        sc_mb1_.sh_y          = TB + o_tbo_shy;
+        sc_mb1_.sh_act        = TB + o_tbo_sha;
+        sc_mb1_.sh_act_f8     = TB + o_tbo_saf8;
+        sc_mb1_.sh_act_scale  = TB + o_tbo_shas;
+        sc_mb1_.s_out         = TB + o_tbo_so;
+        sc_mb1_.engram_emb_l1 = TB + o_tbo_el1;
+        sc_mb1_.engram_emb_l14 = TB + o_tbo_el14;
+        sc_mb1_.c_idxs         = TB + o_tbo_cidxs;
+        // Fail-Closed anti-union-aliasing & MB0/MB1 disjointness audit (G2-BUG-72 / Blueprint §3.2)
+        TboBoundaryLayout lay{};
+        lay.union_base       = ephemeral_union_base_;
+        lay.union_len        = ephemeral_union_len_;
+        lay.ag_send_f8[0]    = {"ag_send_f8[0]", ag_send_f8_[0], tbo_ag_bytes};
+        lay.ag_send_f8[1]    = {"ag_send_f8[1]", ag_send_f8_[1], tbo_ag_bytes};
+        lay.mb0_h            = {"mb0_h", sc_.h, tbo_h_bytes};
+        lay.mb1_h            = {"mb1_h", sc_mb1_.h, tbo_h_bytes};
+        lay.mb0_pre_mix_a    = {"mb0_pma", sc_.pre_mix_a, tbo_pma_bytes};
+        lay.mb1_pre_mix_a    = {"mb1_pma", sc_mb1_.pre_mix_a, tbo_pma_bytes};
+        lay.mb0_x_norm       = {"mb0_xn", sc_.x_norm, tbo_xn_bytes};
+        lay.mb1_x_norm       = {"mb1_xn", sc_mb1_.x_norm, tbo_xn_bytes};
+        lay.mb0_hc_post      = {"mb0_hcp", sc_.hc_post, tbo_hcp_bytes};
+        lay.mb1_hc_post      = {"mb1_hcp", sc_mb1_.hc_post, tbo_hcp_bytes};
+        lay.mb0_hc_comb      = {"mb0_hcc", sc_.hc_comb, tbo_hcc_bytes};
+        lay.mb1_hc_comb      = {"mb1_hcc", sc_mb1_.hc_comb, tbo_hcc_bytes};
+        lay.mb0_x_ffn_f8     = {"mb0_xf8", sc_.x_ffn_f8, tbo_xf8_bytes};
+        lay.mb1_x_ffn_f8     = {"mb1_xf8", sc_mb1_.x_ffn_f8, tbo_xf8_bytes};
+        lay.mb0_sh_x_scale   = {"mb0_shxs", sc_.sh_x_scale, tbo_shxs_bytes};
+        lay.mb1_sh_x_scale   = {"mb1_shxs", sc_mb1_.sh_x_scale, tbo_shxs_bytes};
+        lay.mb0_x_glob       = {"mb0_xg", sc_.x_glob, tbo_xg_bytes};
+        lay.mb1_x_glob       = {"mb1_xg", sc_mb1_.x_glob, tbo_xg_bytes};
+        lay.mb0_y_moe_glob   = {"mb0_ymg", sc_.y_moe_glob, tbo_ymg_bytes};
+        lay.mb1_y_moe_glob   = {"mb1_ymg", sc_mb1_.y_moe_glob, tbo_ymg_bytes};
+        lay.mb0_y_moe_sum    = {"mb0_yms", sc_.y_moe_sum, tbo_yms_bytes};
+        lay.mb1_y_moe_sum    = {"mb1_yms", sc_mb1_.y_moe_sum, tbo_yms_bytes};
+        lay.mb0_sh_y         = {"mb0_shy", sc_.sh_y, tbo_shy_bytes};
+        lay.mb1_sh_y         = {"mb1_shy", sc_mb1_.sh_y, tbo_shy_bytes};
+        lay.mb0_sh_act       = {"mb0_sha", sc_.sh_act, tbo_sha_bytes};
+        lay.mb1_sh_act       = {"mb1_sha", sc_mb1_.sh_act, tbo_sha_bytes};
+        lay.mb0_sh_act_f8    = {"mb0_saf8", sc_.sh_act_f8, tbo_saf8_bytes};
+        lay.mb1_sh_act_f8    = {"mb1_saf8", sc_mb1_.sh_act_f8, tbo_saf8_bytes};
+        lay.mb0_sh_act_scale = {"mb0_shas", sc_.sh_act_scale, tbo_shas_bytes};
+        lay.mb1_sh_act_scale = {"mb1_shas", sc_mb1_.sh_act_scale, tbo_shas_bytes};
+        lay.mb0_s_out        = {"mb0_so", sc_.s_out, tbo_so_bytes};
+        lay.mb1_s_out        = {"mb1_so", sc_mb1_.s_out, tbo_so_bytes};
+        lay.mb0_c_idxs       = {"mb0_cidxs", sc_.c_idxs, tbo_cidxs_bytes};
+        lay.mb1_c_idxs       = {"mb1_cidxs", sc_mb1_.c_idxs, tbo_cidxs_bytes};
+        const TboBoundaryAuditResult audit = validate_tbo_boundary_layout(lay);
+        if (!audit.ok) {
+            throw std::logic_error(std::string("dsv41: TBO boundary layout audit failed: ") + audit.reason);
+        }
+        h_engram_l1_mb1_ = std::make_unique<HostBuffer>(dev_, T * 6144 * 2);
+        h_engram_l14_mb1_ = std::make_unique<HostBuffer>(dev_, T * 6144 * 2);
+        if (cfg_.rank == 0) {
+            std::printf("[dsv41][AUDIT] init_scratch TBO arena: %.2f MiB (ag_send_f8[0/1] + sc_mb1_, union-external audit PASS)\n",
+                        double(tbo_off) / double(1ull << 20));
+        }
+    } else {
+        tbo_arena_.reset();
+        sc_mb1_ = TboMbBoundaryBufs{};
+        ag_send_f8_[0] = 0;
+        ag_send_f8_[1] = 0;
+        ag_send_f8_bytes_ = 0;
+    }
+
+    drain_c1_engram_prelaunch();
     h_engram_l1_ = std::make_unique<HostBuffer>(dev_, T * 6144 * 2);
     h_engram_l1_next_ = std::make_unique<HostBuffer>(dev_, T * 6144 * 2);
     h_engram_l14_ = std::make_unique<HostBuffer>(dev_, T * 6144 * 2);
     h_small_ = std::make_unique<HostBuffer>(dev_, uint64_t(kVocab) * 4 + 4096);
-    return off;
+    return off + tbo_off;
 }
 
 void Dsv41Engine::drain_c1_commit() {
@@ -3379,6 +5025,7 @@ void Dsv41Engine::drain_pf_lookahead() {
 }
 
 void Dsv41Engine::reset() {
+    drain_c1_engram_prelaunch();
     drain_c1_commit();
     drain_pf_lookahead();
     c1_deferred_ingest_pending_ = false;
@@ -3394,6 +5041,7 @@ void Dsv41Engine::reset() {
 }
 
 void Dsv41Engine::reset_slot(int slot) {
+    if (slot == 0) drain_c1_engram_prelaunch();
     drain_c1_commit();
     drain_pf_lookahead();
     if (slot == 0) c1_deferred_ingest_pending_ = false;
@@ -3413,10 +5061,12 @@ void Dsv41Engine::reset_slot(int slot) {
 }
 
 void Dsv41Engine::truncate_slot_for_resume(int slot, int start_off) {
+    if (slot == 0) drain_c1_engram_prelaunch();
     drain_c1_commit();
     drain_pf_lookahead();
     if (slot < 0 || slot >= int(comp_hist_.size())) return;
     const int clamped = std::max(0, start_off);
+    const int old_len = std::max(slot_kv_seq_len(slot), int(comp_hist_[size_t(slot)].size()));
     if (slot == 0) c1_deferred_ingest_pending_ = false;
     if (c6_journal_.active && c6_journal_.slot == slot) {
         c6_journal_.active = false;
@@ -3424,6 +5074,11 @@ void Dsv41Engine::truncate_slot_for_resume(int slot, int start_off) {
     }
     if (kv_.index_mirror && idx_mirror_slot_ == slot) {
         idx_mirror_slot_ = -1;
+    }
+    // P0-8: Invalidate Route 1C sidecar pages [start_off/ratio .. old_len/ratio) so LazyPark
+    // partial-prefix reuse never serves stale FP8 index keys from the previous request.
+    if (use_route1c_ && r1c_pool_ && kv_.paged_idx) {
+        r1c_cache_.invalidate_from_token_truncate(kv_.idx_pool.allocator(), slot, clamped, old_len);
     }
     if (host_kv_.enabled()) {
         host_kv_.truncate_slot_valid_len(slot, clamped);
@@ -3441,6 +5096,9 @@ bool Dsv41Engine::kv_reserve(int slot, int total_tokens) {
 
 bool Dsv41Engine::ensure_idx_mapped(int slot, int exact_tokens, int lookahead) {
     if (!kv_.paged_idx || exact_tokens <= 0) return true;
+    if (slot >= 0 && slot == dummy_sink_slot_ && kv_.idx_pool.has_sink_frame()) {
+        return kv_.idx_pool.map_slot_to_sink_for_tokens(rt_, slot, exact_tokens);
+    }
     const int la = (lookahead > 0) ? lookahead : 0;
     if (kv_.idx_pool.try_ensure_mapped_for_tokens(rt_, syn_st_, slot, exact_tokens + la)) {
         return true;
@@ -3475,7 +5133,11 @@ void Dsv41Engine::kv_release(int slot) {
     }
     if (slot < 0 || slot >= kv_.max_slots) return;
     if (slot < int(comp_hist_.size())) {
-        comp_hist_[size_t(slot)].clear();
+        auto& ch = comp_hist_[size_t(slot)];
+        ch.clear();
+        if (ch.capacity() > 65536u) {
+            ch.shrink_to_fit();
+        }
     }
     if (slot < int(slot_kv_seq_len_.size())) {
         slot_kv_seq_len_[size_t(slot)] = 0;
@@ -3853,9 +5515,21 @@ void Dsv41Engine::ensure_pf_cand_mme_plans() {
 }
 
 bool Dsv41Engine::dp_mme_idx_supported(int B_local) const {
-    if (B_local < 2 || !use_hbm_bf16_dense_ || rt_.sram_usable() < (45ull << 20) ||
-        !kv_.compact_idx || mme_d_idx_dot_t1_8192_.signal_count == 0) {
+    if (B_local < 2 ||
+        !resolve_dp_mme_idx_enabled(use_hbm_bf16_dense_, rt_.sram_usable(), kv_.compact_idx,
+                                    use_route1c_
+                                        ? (mme_d_idx_dot_f8_bf16_t1_8192_.signal_count != 0 &&
+                                           k_.indexer_mme_reduce_f8_r1c != 0 && r1c_pool_ != nullptr)
+                                        : (mme_d_idx_dot_t1_8192_.signal_count != 0))) {
         return false;
+    }
+    if (use_route1c_) {
+        if (B_local == 64) return mme_d_idx_dot_f8_bf16_t2_8192_.signal_count > 0;
+        if (B_local == 16 || B_local == 32) {
+            return mme_d_idx_dot_f8_bf16_t6_8192_.signal_count > 0 &&
+                   mme_d_idx_dot_f8_bf16_t3_8192_.signal_count > 0;
+        }
+        return mme_d_idx_dot_f8_bf16_t6_8192_.signal_count > 0;
     }
     if (B_local == 64) {
         return mme_d_idx_dot_t2_8192_.signal_count > 0;
@@ -3919,7 +5593,7 @@ void Dsv41Engine::ensure_dp_shared_idx_plans(int keep_bi) {
                 t1(sc_.pos_buf, DType::I32, dp_pos_dim),
                 t_idx_pt(kv_, 3, sc_.pos_buf),
             };
-            const int ttu[5] = {-1, -1, -1, -1, 8};
+            const int ttu[5] = {-1, -1, -1, kTagPosBuf, 8};
             const uint32_t su[4] = {uint32_t(ti * 8192), 0u, 1u /*k_cnt=0, ratio=1*/, 1u /*force_full_page*/};
             const int stu[4] = {ti, 8 + ti, 16, -1};
             sob.add_tpc_into(pl, k_.idx_unpack_page_sram, tu, su, 24u, -1, 0u, s_m_in[ti], 24, ttu, stu);
@@ -3950,7 +5624,7 @@ void Dsv41Engine::ensure_dp_shared_idx_plans(int keep_bi) {
                 t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride_dp, dp_t_dim),
                 t_idx_pt(kv_, 3, sc_.pos_buf),
             };
-            const int ttr[5] = {-1, -1, -1, -1, 8};
+            const int ttr[5] = {-1, -1, kTagPosBuf, -1, 8};
             const uint32_t sr[7] = {
                 uint32_t(ti * 8192), 1u, 0u,
                 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu
@@ -3979,6 +5653,7 @@ void Dsv41Engine::ensure_dp_shared_idx_plans(int keep_bi) {
         emit_reduce(kSegTiles - 2);
         emit_reduce(kSegTiles - 1);
         pl.set_opt_id(-1);
+        if (rt_.device_tick_enabled()) pl.set_prof_tag("dp_idx_sh_multi");
         pl.prepare();
     }
 
@@ -4005,7 +5680,7 @@ void Dsv41Engine::ensure_dp_shared_idx_plans(int keep_bi) {
                 t1(sc_.pos_buf, DType::I32, dp_pos_dim),
                 t_idx_pt(kv_, 3, sc_.pos_buf),
             };
-            const int ttu[5] = {-1, -1, -1, -1, 8};
+            const int ttu[5] = {-1, -1, -1, kTagPosBuf, 8};
             const uint32_t su[4] = {0u, 0u, 1u /*k_cnt=0, ratio=1*/, 1u /*force_full_page*/};
             const int stu[4] = {0, 1, 2, -1};
             sob.add_tpc_into(pl, k_.idx_unpack_page_sram, tu, su, 24u, -1, 0u, s_m_in[0], 24, ttu, stu);
@@ -4041,7 +5716,7 @@ void Dsv41Engine::ensure_dp_shared_idx_plans(int keep_bi) {
                 t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride_dp, dp_t_dim),
                 t_idx_pt(kv_, 3, sc_.pos_buf),
             };
-            const int ttr[5] = {-1, -1, -1, -1, 8};
+            const int ttr[5] = {-1, -1, kTagPosBuf, -1, 8};
             const uint32_t sr[7] = {
                 0u, 1u, 0u,
                 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu
@@ -4070,6 +5745,7 @@ void Dsv41Engine::ensure_dp_shared_idx_plans(int keep_bi) {
         emit_reduce(kSegTiles - 2);
         emit_reduce(kSegTiles - 1);
         pl.set_opt_id(-1);
+        if (rt_.device_tick_enabled()) pl.set_prof_tag("dp_idx_sh_reuse");
         pl.prepare();
     }
 
@@ -4083,11 +5759,16 @@ void Dsv41Engine::ensure_dp_shared_idx_plans(int keep_bi) {
 void Dsv41Engine::ensure_dp_mme_idx_plans(int k_ver, int keep_bi) {
     const int k_idx = dp_mme_idx_k_index(k_ver);
     if (k_idx < 0 || idx_mme_dp_seg_[k_idx][0]) return;
-    // K=4 reuses mme_d_idx_dot_t6_8192_ into 6-slice s_d and reduces only the first 4 slices (sc_.iq >= 128 rows).
-    const MmeTemplate* tmpl = (k_idx == 0 || k_idx == 4) ? &mme_d_idx_dot_t6_8192_
-                            : ((k_idx == 1) ? &mme_d_idx_dot_t3_8192_
-                            : ((k_idx == 2) ? &mme_d_idx_dot_t2_8192_ : &mme_d_idx_dot_t1_8192_));
+    // K=4 reuses t6_8192 into 6-slice s_d and reduces only the first 4 slices (sc_.iq/iq_f8 >= 128 rows).
+    const MmeTemplate* tmpl = use_route1c_
+                                  ? ((k_idx == 0 || k_idx == 4) ? &mme_d_idx_dot_f8_bf16_t6_8192_
+                                     : ((k_idx == 1) ? &mme_d_idx_dot_f8_bf16_t3_8192_
+                                     : ((k_idx == 2) ? &mme_d_idx_dot_f8_bf16_t2_8192_ : &mme_d_idx_dot_f8_bf16_t1_8192_)))
+                                  : ((k_idx == 0 || k_idx == 4) ? &mme_d_idx_dot_t6_8192_
+                                     : ((k_idx == 1) ? &mme_d_idx_dot_t3_8192_
+                                     : ((k_idx == 2) ? &mme_d_idx_dot_t2_8192_ : &mme_d_idx_dot_t1_8192_)));
     if (tmpl->signal_count == 0 || !kv_.compact_idx || rt_.sram_usable() < (45ull << 20)) return;
+    if (use_route1c_ && (k_.indexer_mme_reduce_f8_r1c == 0 || !r1c_pool_)) return;
 
     // Keep wide 80-tile (3.03 MiB) double-buffered plans only for baseline K=6 on 8c Track B;
     // dynamic lower-K segments (K in {3,2,1,4}) use compact 16-tile (660 KiB) 2-plan ping-pong (-2.35 MiB/K!).
@@ -4102,23 +5783,24 @@ void Dsv41Engine::ensure_dp_mme_idx_plans(int k_ver, int keep_bi) {
                               /*keep_k_idx=*/k_idx);
     const uint64_t cp_before = rt_.code_pool_used_bytes();
 
-    // 3-Stage Ping-Pong SRAM layout (<=16.00 MiB << 45.50 MiB):
-    //   s_k[0..1]: 2x 2.00 MiB BF16 [128, 8192]
-    //   s_d[0..1]: 2x (6.00 / 3.00 / 2.00 / 1.00 MiB) F32 [8192, 32, K_mme]
+    // 3-Stage Ping-Pong SRAM layout (MXFP4) or 2-Stage BF16-dots SRAM layout (Route 1C, zero unpack!).
     const int k_mme = (k_ver == 4) ? 6 : k_ver;
-    const uint64_t k_sz = align_up(8192ull * kIdxDim * 2ull);
-    const uint64_t d_sz = align_up(uint64_t(k_mme) * kIdxHeads * 8192ull * 4ull);
+    const uint64_t k_sz = use_route1c_ ? 0ull : align_up(8192ull * kIdxDim * 2ull);
+    const uint64_t d_elem = use_route1c_ ? 2ull : 4ull;
+    const uint64_t d_sz = align_up(uint64_t(k_mme) * kIdxHeads * 8192ull * d_elem);
     const uint64_t s_k[2] = {align_up(rt_.sram_base()), align_up(align_up(rt_.sram_base()) + k_sz)};
-    const uint64_t s_d[2] = {align_up(s_k[1] + k_sz), align_up(align_up(s_k[1] + k_sz) + d_sz)};
+    const uint64_t s_d_base = use_route1c_ ? align_up(rt_.sram_base()) : align_up(s_k[1] + k_sz);
+    const uint64_t s_d[2] = {s_d_base, align_up(s_d_base + d_sz)};
     const uint32_t dp_t_dim = uint32_t(std::max<int>(12, cap_verify_tokens(cfg_.max_slots)));
     const uint32_t dp_pos_dim = std::max<uint32_t>((cfg_.world_size == 8 && !use_tp4_dense_) ? 256u : 64u, dp_t_dim);
     const uint32_t cm = tmpl->signal_count;
-    const uint32_t red_grid = 128u * uint32_t(k_ver);
+    // W7.5 Route 3B / Route 1C: reduce_f8_r1c always uses 64*TW (128 keys/item); reduce_paged uses 64*TW iff r3b_dp.
+    const bool r3b_dp = use_route3b_ && (sc_.idx_scores_stride_dp > 8256u);
+    const uint32_t red_grid = (use_route1c_ || r3b_dp ? 64u : 128u) * uint32_t(k_ver);
 
-    // buf=0: flexible 1..kFlexTiles via opt_mask (0..F-1 = U/M/R[F-2..F-1], F..2F-3 = R_cont[0..F-3], 2F..3F-3 = R_term[0..F-3])
-    // buf=1[,2]: always-full kFullTiles (32 tiles x2 double-buffered on 8c Track B -> 64 SOB, 64 MME mon, 768 TPC mon << 1280!)
     // Patch tags:
-    //   addr 0..31 = M[ti] A; addr 32..63 = ik_f4[ti], addr 64..95 = ik_sc[ti] (unpaged); addr 96 = idx_pt (paged);
+    //   MXFP4: addr 0..31 = M[ti] A; addr 32..63 = ik_f4[ti], addr 64..95 = ik_sc[ti] (unpaged); addr 96 = idx_pt (paged);
+    //   Route 1C: addr 0..31 = M[ti] A (iq_f8); addr 32..63 = r1c_f8[phys]; addr 64..95 = r1c_ksc[phys]; addr 96 = idx_pt;
     //   srf 0..31 = k_base[ti]; srf 32..63 = slot_tok[ti]=(slot_b<<16)|t_base;
     //   srf 64 = ratio_k=(K<<8)|ratio; srf 65 = ratio; srf 66 = flags.
     for (int bi = 0; bi < kNumPlans; ++bi) {
@@ -4127,12 +5809,49 @@ void Dsv41Engine::ensure_dp_mme_idx_plans(int k_ver, int keep_bi) {
         idx_mme_dp_seg_[k_idx][bi] = std::make_unique<DirectPlan>(rt_);
         auto& pl = *idx_mme_dp_seg_[k_idx][bi];
         SobTracker sob;
-        int s_m_in[32], s_m_out[32];
+        int s_m_in[32], s_m_out[32], s_r_done[32];
         for (int ti = 0; ti < n_tiles; ++ti) {
             s_m_in[ti] = sob.next_sob++;
             s_m_out[ti] = sob.next_sob++;
+            s_r_done[ti] = use_route1c_ ? sob.next_sob++ : -1;
         }
 
+        if (use_route1c_) {
+            for (int ti = 0; ti < n_tiles; ++ti) {
+                const int buf = ti & 1;
+                const int b_fence = (buf == 0) ? 3 : 2;
+                if (flex) pl.set_opt_id(ti);
+                const int wait_s = (ti < 2) ? -1 : s_r_done[ti - 2];
+                const uint32_t wait_c = (ti < 2) ? 0u : 24u;
+                pl.add_mme(*tmpl, sc_.iq_f8, r1c_dummy_page_, s_d[buf], 0,
+                           wait_s, wait_c, s_m_out[ti], {ti, 32 + ti, -1, -1}, b_fence);
+                DirectTpcTensor tr[6] = {
+                    t3(s_d[buf], DType::BF16, 8192u, kIdxHeads, uint32_t(k_ver)),
+                    t2(sc_.iw_eff, DType::F32, kIdxHeads, dp_t_dim),
+                    t1(sc_.pos_buf, DType::I32, dp_pos_dim),
+                    t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride_dp, dp_t_dim),
+                    t1(r1c_dummy_page_ + kR1cDataB, DType::F32, 8192u),
+                    t_idx_pt(kv_, 3, sc_.pos_buf),
+                };
+                const int ttr[6] = {-1, -1, kTagPosBuf, -1, 64 + ti, kv_.paged_idx ? 96 : -1};
+                const uint32_t sr[4] = {0u, uint32_t(ti * 8192), 1u, r3b_dp ? 0x200u : 0u};
+                const int str[4] = {32 + ti, ti, 65, 66};
+                if (ti < n_tiles - 2) {
+                    if (flex) pl.set_opt_id(n_tiles + ti);
+                    sob.add_tpc_into(pl, k_.indexer_mme_reduce_f8_r1c, tr, sr, red_grid,
+                                     s_m_out[ti], cm, s_r_done[ti], 24, ttr, str, b_fence);
+                    if (flex) {
+                        pl.set_opt_id(2 * n_tiles + ti);
+                        sob.add_tpc_into(pl, k_.indexer_mme_reduce_f8_r1c, tr, sr, red_grid,
+                                         s_m_out[ti], cm, -1, 24, ttr, str, b_fence);
+                    }
+                } else {
+                    if (flex) pl.set_opt_id(ti);
+                    sob.add_tpc_into(pl, k_.indexer_mme_reduce_f8_r1c, tr, sr, red_grid,
+                                     s_m_out[ti], cm, -1, 24, ttr, str, b_fence);
+                }
+            }
+        } else {
         auto emit_unpack = [&](int ti) {
             const int buf = ti & 1;
             if (flex) pl.set_opt_id(ti);
@@ -4147,7 +5866,7 @@ void Dsv41Engine::ensure_dp_mme_idx_plans(int k_ver, int keep_bi) {
                 kv_.paged_idx ? -1 : (32 + ti),
                 kv_.paged_idx ? -1 : (64 + ti),
                 -1,
-                -1,
+                kTagPosBuf,
                 kv_.paged_idx ? 96 : -1,
             };
             const uint32_t su[4] = {uint32_t(ti * 8192), 0u, (uint32_t(k_ver) << 8) | 1u, 0u};
@@ -4173,8 +5892,8 @@ void Dsv41Engine::ensure_dp_mme_idx_plans(int k_ver, int keep_bi) {
                 t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride_dp, dp_t_dim),
                 t_idx_pt(kv_, 3, sc_.pos_buf),
             };
-            const int ttr[5] = {-1, -1, -1, -1, kv_.paged_idx ? 96 : -1};
-            const uint32_t sr[4] = {0u, uint32_t(ti * 8192), 1u, 0u};
+            const int ttr[5] = {-1, -1, kTagPosBuf, -1, kv_.paged_idx ? 96 : -1};
+            const uint32_t sr[4] = {0u, uint32_t(ti * 8192), 1u, r3b_dp ? 0x200u : 0u};
             const int str[4] = {32 + ti, ti, 65, 66};
             if (ti < n_tiles - 2) {
                 if (flex) pl.set_opt_id(n_tiles + ti);
@@ -4203,15 +5922,254 @@ void Dsv41Engine::ensure_dp_mme_idx_plans(int k_ver, int keep_bi) {
         }
         emit_reduce(n_tiles - 2);
         emit_reduce(n_tiles - 1);
+        }
         if (flex) pl.set_opt_id(-1);
+        if (rt_.device_tick_enabled()) pl.set_prof_tag(use_route1c_ ? "dp_idx_seg_r1c" : "dp_idx_seg");
         pl.prepare();
     }
     if (cfg_.rank == 0) {
         const uint64_t cp_after = rt_.code_pool_used_bytes();
-        std::printf("[dsv41][CODE_POOL] dp_mme_idx_seg K=%d (flex=%d, full=%d x%d) delta=+%.1f KiB (total=%.2f MiB / 85.00 MiB)\n",
-                    k_ver, kFlexTiles, kFullTiles, kNumPlans - 1, double(cp_after - cp_before) / 1024.0,
-                    double(cp_after) / double(1ull << 20));
+        std::printf("[dsv41][CODE_POOL] dp_mme_idx_seg%s K=%d (flex=%d, full=%d x%d) delta=+%.1f KiB (total=%.2f MiB / 85.00 MiB)\n",
+                    use_route1c_ ? "_r1c" : "", k_ver, kFlexTiles, kFullTiles, kNumPlans - 1,
+                    double(cp_after - cp_before) / 1024.0, double(cp_after) / double(1ull << 20));
     }
+}
+
+void Dsv41Engine::r1c_invalidate_slot_pages(int kv_owner, int slot, int row0, int row1) noexcept {
+    if (!use_route1c_ || !r1c_pool_ || !kv_.paged_idx || row1 <= row0) return;
+    r1c_cache_.invalidate_range(kv_.idx_pool.allocator(), kv_owner, slot, row0, row1);
+}
+
+DirectPlan* Dsv41Engine::r1c_ensure_iq_plan(int T_iq) {
+    if (!use_route1c_ || k_.iq_to_f8 == 0) return nullptr;
+    if (T_iq == 6) {
+        if (r1c_iq_c1_pl_) return r1c_iq_c1_pl_.get();
+    } else if (r1c_iq_pl_ && r1c_iq_pl_t_ == T_iq) {
+        return r1c_iq_pl_.get();
+    }
+    // P2-4: Ensure code_pool headroom before allocating/rebuilding r1c_iq_to_f8 plan.
+    ensure_code_pool_headroom(64ull << 10);
+    auto pl = std::make_unique<DirectPlan>(rt_);
+    const IqToF8OutDims iq_out = dsv41_iq_to_f8_out_dims(uint32_t(kIdxDim), uint32_t(kIdxHeads));
+    validate_iq_to_f8_out_shape(iq_out.dim0, iq_out.dim1, uint32_t(kIdxDim), uint32_t(kIdxHeads));
+    DirectTpcTensor tq[4] = {
+        t3(sc_.iq, DType::BF16, kIdxDim, kIdxHeads, uint32_t(T_iq)),
+        t2(sc_.iw, DType::F32, kIdxHeads, uint32_t(T_iq)),
+        t3(sc_.iq_f8, DType::U8, iq_out.dim0, iq_out.dim1, uint32_t(T_iq)),
+        t2(sc_.iw_eff, DType::F32, kIdxHeads, uint32_t(T_iq)),
+    };
+    pl->add_tpc_grid(k_.iq_to_f8, tq, {}, {uint32_t(T_iq), 1u, 1u, 1u, 1u}, 0u, 24u);
+    if (rt_.device_tick_enabled()) pl->set_prof_tag("r1c_iq_to_f8");
+    pl->prepare();
+    if (T_iq == 6) {
+        r1c_iq_c1_pl_ = std::move(pl);
+        return r1c_iq_c1_pl_.get();
+    }
+    r1c_iq_pl_ = std::move(pl);
+    r1c_iq_pl_t_ = T_iq;
+    return r1c_iq_pl_.get();
+}
+
+void Dsv41Engine::patch_dp_mme_seg_plan(int dp_k_idx, int bi, int k_ver, int kv_owner, int ratio,
+                                        uint64_t active_pos_buf, const DpIdxPageJob* jobs, int n_tiles,
+                                        int layer_l) {
+    auto& pl = *idx_mme_dp_seg_[dp_k_idx][bi];
+    patch_plan_pos_buf(&pl, active_pos_buf);
+    const uint64_t iq_tok_bytes = uint64_t(kIdxHeads) * kIdxDim * (use_route1c_ ? 1ull : 2ull);
+    if (bi == 0) {
+        const int max_tiles = dp_idx_seg_flex_tiles_[dp_k_idx];
+        uint64_t mask = (n_tiles >= 64) ? ~0ull : ((1ull << n_tiles) - 1ull);
+        const int lim = std::min(n_tiles, max_tiles - 2);
+        for (int ti = 0; ti < lim; ++ti) {
+            if (ti + 2 < n_tiles) mask |= (1ull << (max_tiles + ti));
+            else                  mask |= (1ull << (2 * max_tiles + ti));
+        }
+        pl.set_opt_mask(mask);
+    }
+    if (kv_.paged_idx) {
+        pl.patch_addr(96, kv_.idx_pool.pt_dev_addr(kv_owner));
+    }
+    pl.patch_srf(64, (uint32_t(k_ver) << 8) | uint32_t(ratio));
+    pl.patch_srf(65, uint32_t(ratio));
+    // G2-BUG-58: Must stay paired with idx_mme_dp_seg_ build-time grid red_grid = (use_route1c_ || r3b_dp ? 64 : 128) * k_ver.
+    pl.patch_srf(66, dsv41_route3b_reduce_flags(use_route3b_, use_route1c_, cfg_.route3b_l20_only,
+                                                sc_.idx_scores_stride_dp, layer_l));
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        const auto& jb = jobs[ti];
+        pl.patch_addr(ti, (use_route1c_ ? sc_.iq_f8 : sc_.iq) + uint64_t(jb.t_base) * iq_tok_bytes);
+        if (use_route1c_) {
+            const int phys = kv_.idx_pool.phys_frame(kv_owner, jb.slot_b, int(jb.k_base >> 13));
+            pl.patch_addr(32 + ti, r1c_f8_addr(phys));
+            pl.patch_addr(64 + ti, r1c_ksc_addr(phys));
+        } else if (!kv_.paged_idx) {
+            pl.patch_addr(32 + ti, kv_.idx_addr(kv_owner, jb.slot_b));
+            pl.patch_addr(64 + ti, kv_.idx_sc_addr(kv_owner, jb.slot_b));
+        }
+        pl.patch_srf(ti, jb.k_base);
+        pl.patch_srf(32 + ti, (uint32_t(jb.slot_b & 0xffff) << 16) | uint32_t(jb.t_base & 0xffff));
+    }
+    if (rt_.device_tick_enabled() && layer_l >= 0) {
+        pl.rebind_tick_slots((use_route1c_ ? "dp_idx_seg_r1c_L" : "dp_idx_seg_L") + std::to_string(layer_l));
+    }
+}
+
+void Dsv41Engine::patch_dp_cand_mme_plan(DirectPlan& pl, int k_ver, int slot_base, uint64_t active_pos_buf,
+                                         int t_off, int n_tok, int layer_l) {
+    patch_plan_pos_buf(&pl, active_pos_buf);
+    const uint64_t iq_tok_bytes = uint64_t(kIdxHeads) * kIdxDim * 2ull;
+    pl.patch_srf(0, uint32_t(t_off) << 8);
+    for (int k = 0; k < n_tok; ++k) {
+        const int t_cur = t_off + k;
+        const int kv_b = std::min(slot_base + (t_cur / k_ver), std::max(0, kv_.max_slots - 1));
+        pl.patch_addr(k, sc_.iq + uint64_t(t_cur) * iq_tok_bytes);
+        pl.patch_srf(1 + k, slot_fold_const(kv_b));
+    }
+    if (rt_.device_tick_enabled() && layer_l >= 0) {
+        pl.rebind_tick_slots("dp_idx_cand_L" + std::to_string(layer_l));
+    }
+}
+
+void Dsv41Engine::r1c_run_unpack_job(int kv_owner, int slot, uint32_t k_base, int n_rows, int phys, int ratio) {
+    if (!use_route1c_ || !r1c_pool_ || k_.idx_unpack_f4_f8 == 0 || phys < 0 || phys >= r1c_pool_frames_) return;
+    const int n_aligned = std::min(8192, std::max(4, (n_rows + 3) & ~3));
+    if (!r1c_unpack_pl_) {
+        r1c_unpack_pl_ = std::make_unique<DirectPlan>(rt_);
+        DirectTpcTensor tu[6] = {
+            t_idx_data_quad(kv_, kv_owner, 0, 1u),
+            t_idx_sc_quad(kv_, kv_owner, 0, 1u),
+            t2(r1c_dummy_page_, DType::U8, 256u, 4096u),
+            t1(r1c_dummy_page_ + kR1cDataB, DType::F32, 8192u),
+            t1(sc_.pos_buf, DType::I32, 1u),
+            t_idx_pt(kv_, kv_owner, sc_.pos_buf),
+        };
+        const int ttu[6] = {-1, -1, 0, 1, kTagPosBuf, 2};
+        const uint32_t su[4] = {0u, 8192u, 0x301u, 0u};
+        const int stu[4] = {0, 1, 2, 3};
+        r1c_unpack_pl_->add_tpc_grid(k_.idx_unpack_f4_f8, tu, su, {24u, 1u, 1u, 1u, 1u},
+                                     0u, 24u, -1, 0, -1, 0xa, ttu, 0, stu);
+        if (rt_.device_tick_enabled()) r1c_unpack_pl_->set_prof_tag("r1c_unpack");
+        r1c_unpack_pl_->prepare();
+    }
+    r1c_unpack_pl_->patch_addr(0, r1c_f8_addr(phys));
+    r1c_unpack_pl_->patch_addr(1, r1c_ksc_addr(phys));
+    r1c_unpack_pl_->patch_addr(2, kv_.idx_pool.pt_dev_addr(kv_owner));
+    r1c_unpack_pl_->patch_srf(0, k_base >> 2);
+    r1c_unpack_pl_->patch_srf(1, uint32_t(n_aligned));
+    r1c_unpack_pl_->patch_srf(2, 0x300u | uint32_t(ratio & 0xff));
+    r1c_unpack_pl_->patch_srf(3, uint32_t(slot));
+    DirectPlan* p_arr[1] = {r1c_unpack_pl_.get()};
+    rt_.flush_patches(p_arr);
+    r1c_unpack_pl_->run();
+}
+
+DirectPlan* Dsv41Engine::r1c_prepare_unpack_c1_plan(int kv_owner, int slot, uint32_t k_base,
+                                                    int n_rows, int phys, int ratio, uint64_t active_pos_buf) {
+    if (!use_route1c_ || !r1c_pool_ || k_.idx_unpack_f4_f8 == 0 ||
+        kv_owner < 0 || kv_owner >= 4 || phys < 0 || phys >= r1c_pool_frames_) {
+        return nullptr;
+    }
+    const int n_aligned = std::min(8192, std::max(4, (n_rows + 3) & ~3));
+    auto& pl = r1c_unpack_c1_pl_[kv_owner];
+    if (!pl) {
+        ensure_code_pool_headroom(64ull << 10);
+        pl = std::make_unique<DirectPlan>(rt_);
+        DirectTpcTensor tu[6] = {
+            t_idx_data_quad(kv_, kv_owner, 0, 1u),
+            t_idx_sc_quad(kv_, kv_owner, 0, 1u),
+            t2(r1c_dummy_page_, DType::U8, 256u, 4096u),
+            t1(r1c_dummy_page_ + kR1cDataB, DType::F32, 8192u),
+            t1(sc_.pos_buf, DType::I32, 1u),
+            t_idx_pt(kv_, kv_owner, sc_.pos_buf),
+        };
+        const int ttu[6] = {-1, -1, 0, 1, kTagPosBuf, 2};
+        const uint32_t su[4] = {0u, 8192u, 0x301u, 0u};
+        const int stu[4] = {0, 1, 2, 3};
+        pl->add_tpc_grid(k_.idx_unpack_f4_f8, tu, su, {24u, 1u, 1u, 1u, 1u},
+                         0u, 24u, -1, 0, -1, 0xa, ttu, 0, stu);
+        if (rt_.device_tick_enabled()) pl->set_prof_tag("r1c_unpack_c1_o" + std::to_string(kv_owner));
+        pl->prepare();
+    }
+    patch_plan_pos_buf(pl.get(), active_pos_buf);
+    pl->patch_addr(0, r1c_f8_addr(phys));
+    pl->patch_addr(1, r1c_ksc_addr(phys));
+    pl->patch_addr(2, kv_.idx_pool.pt_dev_addr(kv_owner));
+    pl->patch_srf(0, k_base >> 2);
+    pl->patch_srf(1, uint32_t(n_aligned));
+    pl->patch_srf(2, 0x300u | uint32_t(ratio & 0xff));
+    pl->patch_srf(3, uint32_t(slot));
+    return pl.get();
+}
+
+void Dsv41Engine::r1c_ensure_pages(int kv_owner, const int* slots, const uint32_t* k_bases,
+                                   const int* p_lo_per_job, const int* clen_per_job, int n_jobs,
+                                   std::vector<int>& out_tail_idx) {
+    out_tail_idx.clear();
+    if (!use_route1c_ || !r1c_pool_ || !kv_.paged_idx) return;
+    const auto& alloc = kv_.idx_pool.allocator();
+    const int ratio = (kv_owner < 3) ? 2 : 1;
+    for (int i = 0; i < n_jobs; ++i) {
+        const int phys = kv_.idx_pool.phys_frame(kv_owner, slots[i], int(k_bases[i] >> 13));
+        if (phys < 0 || phys >= r1c_pool_frames_) continue;
+        const bool hit = r1c_cache_.is_full_hit(alloc, phys);
+        const bool is_immutable_full = (int(k_bases[i]) + 8192 <= p_lo_per_job[i] - 1) &&
+                                       (int(k_bases[i]) + 8192 <= clen_per_job[i]);
+        if (is_immutable_full) {
+            if (hit) {
+                ++r1c_hits_;
+            } else {
+                r1c_run_unpack_job(kv_owner, slots[i], k_bases[i], 8192, phys, ratio);
+                r1c_cache_.mark_full_valid(alloc, phys);
+                ++r1c_full_unpacks_;
+            }
+        } else {
+            r1c_cache_.mark_invalid(phys);
+            out_tail_idx.push_back(i);
+        }
+    }
+}
+
+void Dsv41Engine::r1c_run_c1_prepare(int kv_owner, int slot, uint32_t k_base, uint32_t n_tiles,
+                                     int clen, int ratio, bool run_iq, int T_iq) {
+    if (!use_route1c_ || !r1c_pool_ || !kv_.paged_idx) return;
+    if (run_iq) {
+        if (DirectPlan* iq_p = r1c_ensure_iq_plan(T_iq)) iq_p->run();
+    }
+    const auto& alloc = kv_.idx_pool.allocator();
+    for (uint32_t ti = 0u; ti < n_tiles; ++ti) {
+        const uint32_t kb = k_base + ti * 8192u;
+        const int phys = kv_.idx_pool.phys_frame(kv_owner, slot, int(kb >> 13));
+        if (phys < 0 || phys >= r1c_pool_frames_) continue;
+        const bool hit = r1c_cache_.is_full_hit(alloc, phys);
+        const int n_rows = std::min(8192, std::max(0, clen - int(kb)));
+        if (n_rows <= 0) continue;
+        if (n_rows == 8192 && int(kb) + 8192 <= clen - 64 && hit) {
+            ++r1c_hits_;
+        } else {
+            r1c_run_unpack_job(kv_owner, slot, kb, n_rows, phys, ratio);
+            if (n_rows == 8192 && int(kb) + 8192 <= clen - 64) {
+                r1c_cache_.mark_full_valid(alloc, phys);
+                ++r1c_full_unpacks_;
+            } else {
+                r1c_cache_.mark_invalid(phys);
+                ++r1c_tail_unpacks_;
+            }
+        }
+    }
+    ++r1c_c1_calls_;
+    if (r1c_c1_calls_ == 1 || r1c_c1_calls_ == 8 || r1c_c1_calls_ == 64 || (r1c_c1_calls_ % 256) == 0) {
+        print_r1c_stats();
+    }
+}
+
+void Dsv41Engine::print_r1c_stats() const {
+    if (!use_route1c_ || cfg_.rank != 0) return;
+    std::printf("[dsv41][R1C_STATS] frames=%d bytes=%.2fGiB hits=%llu full_unpacks=%llu tail_unpacks=%llu dp_calls=%llu c1_calls=%llu\n",
+                r1c_pool_frames_, r1c_pool_ ? double(r1c_pool_->size()) / double(1ull << 30) : 0.0,
+                static_cast<unsigned long long>(r1c_hits_),
+                static_cast<unsigned long long>(r1c_full_unpacks_),
+                static_cast<unsigned long long>(r1c_tail_unpacks_),
+                static_cast<unsigned long long>(r1c_dp_calls_),
+                static_cast<unsigned long long>(r1c_c1_calls_));
 }
 
 void Dsv41Engine::ensure_dp_cand_mme_plans(int keep_bi) {
@@ -4265,8 +6223,9 @@ void Dsv41Engine::ensure_dp_cand_mme_plans(int keep_bi) {
                 t2(s_k[b], DType::BF16, kIdxDim, 16384u),
                 t_idx_pt(kv_, 3, sc_.pos_buf),
             };
+            const int tt_pk_v2[7] = {-1, -1, -1, -1, kTagPosBuf, -1, -1};
             const uint32_t c_pk = sob.add_tpc_into(pl, k_.indexer_pack_cand_k_f4, tpk, spk_v2, 24u, w_pk, wt_pk,
-                                                   s_pk[b], 24, {}, st_pk_v2, (w_pk >= 0) ? b_fence : -1);
+                                                   s_pk[b], 24, tt_pk_v2, st_pk_v2, (w_pk >= 0) ? b_fence : -1);
             acc_pk[b] += c_pk;
 
             const uint64_t iq_t = sc_.iq + uint64_t(t) * iq_tok_bytes;
@@ -4289,8 +6248,10 @@ void Dsv41Engine::ensure_dp_cand_mme_plans(int keep_bi) {
         };
         const uint32_t sr[5] = {0u, 0u, 1u, 0u /*(t_off<<8)|0*/, 2u /*is_pruned=2 fused launch*/};
         const int st_r[5] = {-1, -1, -1, 0, -1};
+        const int tt_r[5] = {-1, -1, kTagPosBuf, -1, -1};
         sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, 128u * uint32_t(2 * n_tok),
-                         s_md[1], acc_md[1], -1, 24, {}, st_r, 2);
+                         s_md[1], acc_md[1], -1, 24, tt_r, st_r, 2);
+        if (rt_.device_tick_enabled()) pl.set_prof_tag("dp_idx_cand");
         pl.prepare();
     };
 
@@ -4367,15 +6328,158 @@ bool Dsv41Engine::all_ranks_agree_and(bool local_val) const {
 void Dsv41Engine::maybe_rebalance_ep8_dyn_replicas(int B_local, int TG_ver) {
     // Hard C<=8 (B_local<=1, TG<=48) freeze: NEVER swap or mutate LUT at low concurrency!
     if (!ep8_dyn_rep_active_ || B_local <= 1 || TG_ver <= 48 || !comm_ || !comm_->coord()) return;
+    const int my_r = cfg_.rank;
+    ShmCoord& coord = *comm_->coord();
+    auto sample_synced_now_ns = [&]() -> uint64_t {
+        const uint64_t local_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        return sync_eplb_clock_ns(local_ns, eplb_last_synced_ns_,
+                                  [&](uint64_t loc, std::array<uint64_t, 8>& all_ns) {
+                                      coord.oob_allgather(my_r, &loc, all_ns.data(), sizeof(uint64_t));
+                                  });
+    };
+    const uint64_t w13_exp_bytes = uint64_t(2 * kInterDim) * uint64_t(kDim);
+    const uint64_t w2_exp_bytes  = uint64_t(kDim) * uint64_t(kInterDim);
+    const uint64_t F_loc = uint64_t(moe_inter_dim());
+    const uint64_t w13_pc_code_bytes  = uint64_t(2u * F_loc);
+    const uint64_t w13_pc_scale_bytes = uint64_t(2u * F_loc) * 2ull;
+    const uint64_t w2_pc_code_bytes   = uint64_t(kDim);
+    const uint64_t w2_pc_scale_bytes  = uint64_t(kDim) * 2ull;
+    const uint32_t ops_per_copy = use_moe_fp8_143_ ? 6u : 2u;
+    const int R = ep8_dyn_rep_slots_;
+    const EplbPartition part = eplb_ctrl_.partition();
+    // P0-2: Unify physical A+S isolation across BOTH STW and Trickle whenever R >= 2 (S > 0).
+    const bool enforce_as = eplb_can_enforce_as_staging(part);
+    const bool use_trickle = eplb_trickle_enabled();
+
+    auto build_rank_p2p_ops = [&](const std::vector<EplbCopyOp>& chunk) -> std::vector<EpCommunicator::P2pOp> {
+        std::vector<EpCommunicator::P2pOp> ops;
+        ops.reserve(64);
+        for (const auto& c : chunk) {
+            if (my_r == c.src_r) {
+                ops.push_back({true, c.dst_r, fp8_w13_addr_[c.l] + uint64_t(c.src_le) * w13_exp_bytes, w13_exp_bytes});
+                ops.push_back({true, c.dst_r, fp8_w2_addr_[c.l]  + uint64_t(c.src_le) * w2_exp_bytes,  w2_exp_bytes});
+                if (use_moe_fp8_143_) {
+                    ops.push_back({true, c.dst_r, w13_c_code_addr_[c.l]  + uint64_t(c.src_le) * w13_pc_code_bytes,  w13_pc_code_bytes});
+                    ops.push_back({true, c.dst_r, w13_c_scale_addr_[c.l] + uint64_t(c.src_le) * w13_pc_scale_bytes, w13_pc_scale_bytes});
+                    ops.push_back({true, c.dst_r, w2_c_code_addr_[c.l]   + uint64_t(c.src_le) * w2_pc_code_bytes,   w2_pc_code_bytes});
+                    ops.push_back({true, c.dst_r, w2_c_scale_addr_[c.l]  + uint64_t(c.src_le) * w2_pc_scale_bytes,  w2_pc_scale_bytes});
+                }
+            }
+            if (my_r == c.dst_r) {
+                ops.push_back({false, c.src_r, fp8_w13_addr_[c.l] + uint64_t(c.dst_le) * w13_exp_bytes, w13_exp_bytes});
+                ops.push_back({false, c.src_r, fp8_w2_addr_[c.l]  + uint64_t(c.dst_le) * w2_exp_bytes,  w2_exp_bytes});
+                if (use_moe_fp8_143_) {
+                    ops.push_back({false, c.src_r, w13_c_code_addr_[c.l]  + uint64_t(c.dst_le) * w13_pc_code_bytes,  w13_pc_code_bytes});
+                    ops.push_back({false, c.src_r, w13_c_scale_addr_[c.l] + uint64_t(c.dst_le) * w13_pc_scale_bytes, w13_pc_scale_bytes});
+                    ops.push_back({false, c.src_r, w2_c_code_addr_[c.l]   + uint64_t(c.dst_le) * w2_pc_code_bytes,   w2_pc_code_bytes});
+                    ops.push_back({false, c.src_r, w2_c_scale_addr_[c.l]  + uint64_t(c.dst_le) * w2_pc_scale_bytes,  w2_pc_scale_bytes});
+                }
+            }
+        }
+        return ops;
+    };
+
+    auto clear_win_counts = [&]() {
+        for (auto& row : ep8_dyn_win_cnt_) row.fill(0u);
+        ep8_dyn_rep_steps_ = 0;
+    };
+
+    // P0-2: Snapshot prev routing shadow tables before committing staged routing;
+    // P1-2: Zero ep8_dyn_win_cnt_ after flip so stale pre-flip counts never pollute next window.
+    auto commit_staged_eplb = [&]() {
+        ep8_dyn_lut_prev_ = ep8_dyn_lut_host_;
+        ep8_dyn_owner_prev_ = ep8_dyn_owner_;
+        ep8_dyn_split_peer_prev_ = ep8_dyn_split_peer_;
+        ep8_dyn_has_prev_snapshot_ = enforce_as;
+        ep8_dyn_lut_host_ = ep8_dyn_lut_staging_;
+        ep8_dyn_owner_ = ep8_dyn_owner_staging_;
+        ep8_dyn_split_peer_ = ep8_dyn_split_peer_staging_;
+        ep8_dyn_slot_ge_ = ep8_dyn_slot_ge_staging_;
+        clear_win_counts();
+    };
+
+    // P0-2: Restore routing shadow tables on post-flip rollback WITHOUT rewinding ep8_dyn_slot_ge_,
+    // which must remain strictly faithful to what currently resides in physical HBM slots!
+    auto restore_prev_routing_eplb = [&]() {
+        if (!ep8_dyn_has_prev_snapshot_) return;
+        ep8_dyn_lut_host_ = ep8_dyn_lut_prev_;
+        ep8_dyn_owner_ = ep8_dyn_owner_prev_;
+        ep8_dyn_split_peer_ = ep8_dyn_split_peer_prev_;
+        ep8_dyn_has_prev_snapshot_ = false;
+    };
+
+    // E7b Mode S1: step-boundary micro-drip P2P (1..2 layers/step), opt-in via --eplb-trickle 1.
+    // Synchronizes Rank-0 clock & barriers unconditionally across all 8 ranks, with bilateral send/recv <= 32.
+    if (eplb_trickle_active_) {
+        const uint64_t synced_now_ns = sample_synced_now_ns();
+        EplbTrickleSlice sl{};
+        std::vector<int> batch_l;
+        if (eplb_ctrl_.next_trickle_slice(sl, batch_l)) {
+            std::vector<EplbCopyOp> slice_copies;
+            slice_copies.reserve(64);
+            for (int l_id : batch_l) {
+                for (const auto& c : eplb_pending_copies_) {
+                    if (c.l == l_id) slice_copies.push_back(c);
+                }
+            }
+            const bool all_ok = execute_eplb_trickle_chunks_tracked(
+                slice_copies, ops_per_copy, kEplbMaxP2pOpsPerRank,
+                [&]() { comm_->synchronize(); },
+                [&](const std::vector<EplbCopyOp>& chunk) { comm_->send_recv_batch(build_rank_p2p_ops(chunk)); },
+                [&]() { coord.barrier(); },
+                [&](bool ok) { return all_ranks_agree_and(ok); },
+                [&](const std::vector<EplbCopyOp>& chunk, bool ok) {
+                    apply_eplb_chunk_slot_ge_update(ep8_dyn_slot_ge_, chunk, ok);
+                });
+            eplb_ctrl_.finish_trickle_slice(sl.layer_count, all_ok, synced_now_ns);
+            eplb_layer_copy_cursor_ += size_t(sl.layer_count);
+            if (!all_ok) {
+                eplb_trickle_active_ = false;
+                eplb_dirty_layers_.clear();
+                eplb_pending_copies_.clear();
+                ep8_dyn_lut_staging_.clear();
+                eplb_layer_copy_cursor_ = 0;
+                clear_win_counts();
+                if (my_r == 0) {
+                    std::printf("[dsv41][EP8_EPLB_ROLLBACK] reason=P2pError mode=trickle buf=%d (active untouched)\n",
+                                eplb_ctrl_.active_buf());
+                    std::fflush(stdout);
+                }
+                return;
+            }
+        }
+        if (eplb_ctrl_.state() == EplbBufState::ReadyToFlip) {
+            const int stg = eplb_ctrl_.staging_buf();
+            if (ep4_eplb_lut_buf_[stg] && ep8_dyn_lut_staging_.size() == ep8_dyn_lut_host_.size()) {
+                rt_.pdma_h2d_sync(ep8_dyn_lut_staging_.data(), ep4_eplb_lut_buf_[stg]->address(),
+                                  uint32_t(ep8_dyn_lut_staging_.size() * 4ull));
+                eplb_ctrl_.flip_if_ready(synced_now_ns, /*allow_guard_rollback=*/enforce_as);
+                commit_staged_eplb();
+                if (my_r == 0) {
+                    std::printf("[dsv41][EP8_EPLB_FLIP] epoch=%llu active_buf=%d layers=%zu copies=%zu\n",
+                                static_cast<unsigned long long>(eplb_ctrl_.epoch()),
+                                eplb_ctrl_.active_buf(),
+                                eplb_dirty_layers_.size(),
+                                eplb_pending_copies_.size());
+                    std::fflush(stdout);
+                }
+            }
+            eplb_trickle_active_ = false;
+            eplb_dirty_layers_.clear();
+            eplb_pending_copies_.clear();
+            eplb_layer_copy_cursor_ = 0;
+        }
+        return;
+    }
+
     ++ep8_dyn_rep_steps_;
     const int target_win = (ep8_dyn_rep_rebalances_ == 0) ? 4 : 32;
     if (ep8_dyn_rep_steps_ < target_win) return;
 
     const double t0 = now_ms();
-    const int R = ep8_dyn_rep_slots_;
+    const int max_rep = enforce_as ? part.active_replicas : R;
     const int e_loc = 48 + R;
-    const int my_r = cfg_.rank;
-    ShmCoord& coord = *comm_->coord();
     auto& board = coord.board();
     auto* dyn_moe_cnt = reinterpret_cast<uint32_t (*)[40][64]>(board.model_scratch);
     for (int l = 0; l < 40; ++l) {
@@ -4387,9 +6491,11 @@ void Dsv41Engine::maybe_rebalance_ep8_dyn_replicas(int B_local, int TG_ver) {
     const int n_steps = ep8_dyn_rep_steps_;
     ep8_dyn_rep_steps_ = 0;
     coord.barrier();
+    // P0-1: Broadcast authoritative Rank-0 timestamp across all 8 ranks right after barrier.
+    const uint64_t synced_now_ns = sample_synced_now_ns();
 
     // Gaudi2 FP8_152 Active-Only DynMoE Poisson expected cost model (us/expert/step):
-    //   P(active) = 1 - exp(-lambda) * 16.5 us weight-load + 0.20 us/tok compute/tier slope.
+    //   P(active) = 1 - exp(-lambda) * 16.5 us weight-load + 0.22 us/tok compute/tier slope.
     // Smooth, monotonic, and naturally prioritizes persistent high-lambda experts over 1-hit noise!
     auto mme_cost = [](float c) -> float {
         if (c < 0.02f) return 0.0f;
@@ -4397,17 +6503,11 @@ void Dsv41Engine::maybe_rebalance_ep8_dyn_replicas(int B_local, int TG_ver) {
         return p_act * 16.5f + 0.22f * c;
     };
 
-    const uint64_t w13_exp_bytes = uint64_t(2 * kInterDim) * uint64_t(kDim);
-    const uint64_t w2_exp_bytes  = uint64_t(kDim) * uint64_t(kInterDim);
-    const int max_p2p_experts = (ep8_dyn_rep_rebalances_ == 0) ? 640 : 48;
-    int total_p2p_experts = 0;
-    int layers_updated = 0;
-    double sum_old_max = 0.0, sum_old_mean = 0.0, sum_new_max = 0.0;
-    struct GlobalCopy { int l, src_r, src_le, dst_r, dst_le; };
-    std::vector<GlobalCopy> all_copies;
-    all_copies.reserve(128);
-    bool lut_dirty = false;
-
+    // Pass 1: Update EMA and measure exact skew under CURRENT active routing on all 40 layers,
+    // then run post-flip guard/rollback BEFORE planning the next epoch so rollback immediately
+    // restores routing shadow tables before any staging snapshot is taken!
+    double sum_old_max = 0.0, sum_old_mean = 0.0;
+    std::array<float, 40> layer_old_max{};
     for (int l = 0; l < 40; ++l) {
         std::array<float, 384> step_cnt{};
         for (int r = 0; r < 8; ++r) {
@@ -4425,6 +6525,65 @@ void Dsv41Engine::maybe_rebalance_ep8_dyn_replicas(int B_local, int TG_ver) {
                                   ? step_cnt[size_t(ge)]
                                   : (0.4f * ema[size_t(ge)] + 0.6f * step_cnt[size_t(ge)]);
         }
+        std::array<float, 8> load{};
+        const auto& cur_owner = ep8_dyn_owner_[size_t(l)];
+        const auto& cur_peer = ep8_dyn_split_peer_[size_t(l)];
+        for (int ge = 0; ge < 384; ++ge) {
+            const float c = ema[size_t(ge)];
+            if (c < 0.02f) continue;
+            const int o = int(cur_owner[size_t(ge)]);
+            const int p = int(cur_peer[size_t(ge)]);
+            if (p >= 0 && c > 28.0f) {
+                const float hc = mme_cost(c * 0.5f);
+                load[size_t(o)] += hc;
+                load[size_t(p)] += hc;
+            } else {
+                load[size_t(o)] += mme_cost(c);
+            }
+        }
+        float old_max = 0.0f, old_sum = 0.0f;
+        for (int r = 0; r < 8; ++r) {
+            if (load[size_t(r)] > old_max) old_max = load[size_t(r)];
+            old_sum += load[size_t(r)];
+        }
+        layer_old_max[size_t(l)] = old_max;
+        sum_old_max += old_max;
+        sum_old_mean += old_sum / 8.0;
+    }
+
+    const double old_sk = (sum_old_mean > 1.0) ? (sum_old_max / sum_old_mean) : 1.0;
+    if (eplb_ctrl_.observe_post_flip(synced_now_ns, old_sk)) {
+        restore_prev_routing_eplb();
+        if (my_r == 0) {
+            std::printf("[dsv41][EP8_EPLB_ROLLBACK] reason=%d buf=%d meas_sk=%.3f (shadow restored, physical slot_ge preserved)\n",
+                        int(eplb_ctrl_.last_rollback_reason()), eplb_ctrl_.active_buf(), old_sk);
+            std::fflush(stdout);
+        }
+    }
+
+    // P0-1 Fail-Closed consensus: verify all 8 ranks agree on rebalance eligibility before planning/P2P.
+    const bool local_can_begin = eplb_ctrl_.can_begin_rebalance(synced_now_ns);
+    if (!all_ranks_agree_and(local_can_begin)) {
+        ++ep8_dyn_rep_rebalances_;
+        return;
+    }
+
+    const int max_p2p_experts = (ep8_dyn_rep_rebalances_ == 0) ? 640 : 48;
+    int total_p2p_experts = 0;
+    int layers_updated = 0;
+    double sum_new_max = 0.0;
+    std::vector<EplbCopyOp> all_copies;
+    std::vector<int> dirty_layers;
+    all_copies.reserve(128);
+    dirty_layers.reserve(40);
+    ep8_dyn_owner_staging_ = ep8_dyn_owner_;
+    ep8_dyn_split_peer_staging_ = ep8_dyn_split_peer_;
+    ep8_dyn_slot_ge_staging_ = ep8_dyn_slot_ge_;
+    ep8_dyn_lut_staging_ = ep8_dyn_lut_host_;
+    bool lut_dirty = false;
+
+    for (int l = 0; l < 40; ++l) {
+        const auto& ema = ep8_dyn_ema_[size_t(l)];
 
         auto is_resident = [&](int r, int ge) -> bool {
             if (ge / 48 == r) return true;
@@ -4465,13 +6624,7 @@ void Dsv41Engine::maybe_rebalance_ep8_dyn_replicas(int B_local, int TG_ver) {
             }
         }
 
-        float old_max = 0.0f, old_sum = 0.0f;
-        for (int r = 0; r < 8; ++r) {
-            if (load[size_t(r)] > old_max) old_max = load[size_t(r)];
-            old_sum += load[size_t(r)];
-        }
-        sum_old_max += old_max;
-        sum_old_mean += old_sum / 8.0;
+        const float old_max = layer_old_max[size_t(l)];
 
         // Pass A: Super-hot n_rep=2 split (ONLY when ema > 48 tokens/step -> avoids t64/t128 MME stall without inflating mean!)
         for (int ge = 0; ge < 384; ++ge) {
@@ -4484,7 +6637,7 @@ void Dsv41Engine::maybe_rebalance_ep8_dyn_replicas(int B_local, int TG_ver) {
             float best_pair = std::max(load[size_t(o)], 0.0f);
             for (int r = 0; r < 8; ++r) {
                 if (r == o) continue;
-                if (r != ge / 48 && rep_used[size_t(r)] >= R) continue;
+                if (r != ge / 48 && rep_used[size_t(r)] >= max_rep) continue;
                 const float n_pair = std::max(load[size_t(o)] - full_w + half_w, load[size_t(r)] + half_w);
                 if (n_pair + 2.0f < best_pair) {
                     best_pair = n_pair;
@@ -4518,7 +6671,7 @@ void Dsv41Engine::maybe_rebalance_ep8_dyn_replicas(int B_local, int TG_ver) {
                 const int hr = ge / 48;
                 for (int rd = 0; rd < 8; ++rd) {
                     if (rd == r_max) continue;
-                    if (rd != hr && (rep_used[size_t(rd)] >= R || c < 1.0f)) continue;
+                    if (rd != hr && (rep_used[size_t(rd)] >= max_rep || c < 1.0f)) continue;
                     const float new_pair = std::max(L_max - w, load[size_t(rd)] + w);
                     const float gain = (L_max - new_pair) + (is_resident(rd, ge) ? 0.25f : 0.0f);
                     if (gain > best_gain) {
@@ -4543,7 +6696,7 @@ void Dsv41Engine::maybe_rebalance_ep8_dyn_replicas(int B_local, int TG_ver) {
             int aug_ge1 = -1, aug_mid = -1, aug_ge2 = -1, aug_cool = -1;
             float aug_gain = 1.5f;
             for (int r_mid = 0; r_mid < 8; ++r_mid) {
-                if (r_mid == r_max || rep_used[size_t(r_mid)] < R) continue;
+                if (r_mid == r_max || rep_used[size_t(r_mid)] < max_rep) continue;
                 for (int ge2 = 0; ge2 < 384; ++ge2) {
                     if (int(owner[size_t(ge2)]) != r_mid || peer[size_t(ge2)] >= 0 || ge2 / 48 == r_mid) continue;
                     const float w2 = mme_cost(ema[size_t(ge2)]);
@@ -4551,7 +6704,7 @@ void Dsv41Engine::maybe_rebalance_ep8_dyn_replicas(int B_local, int TG_ver) {
                     const int hr2 = ge2 / 48;
                     for (int r_cool = 0; r_cool < 8; ++r_cool) {
                         if (r_cool == r_mid || r_cool == r_max) continue;
-                        if (r_cool != hr2 && rep_used[size_t(r_cool)] >= R) continue;
+                        if (r_cool != hr2 && rep_used[size_t(r_cool)] >= max_rep) continue;
                         const float n_cool = load[size_t(r_cool)] + w2;
                         if (n_cool >= L_max - aug_gain) continue;
                         for (int ge1 = 0; ge1 < 384; ++ge1) {
@@ -4601,58 +6754,32 @@ void Dsv41Engine::maybe_rebalance_ep8_dyn_replicas(int B_local, int TG_ver) {
             continue;
         }
 
-        // Compute required foreign experts per rank and minimal P2P diff against current replica slots [48..e_loc-1].
-        struct CopyJob { int src_r, src_le, dst_r, dst_le, ge; };
-        std::vector<CopyJob> layer_copies;
-        std::array<std::array<int16_t, 64>, 8> next_slot_ge;
-        for (int r = 0; r < 8; ++r) next_slot_ge[size_t(r)] = ep8_dyn_slot_ge_[size_t(r)][size_t(l)];
-
-        bool slot_ok = true;
-        for (int r = 0; r < 8; ++r) {
-            std::vector<int> need_foreign;
-            for (int ge = 0; ge < 384; ++ge) {
-                if (ge / 48 == r) continue;
-                if (int(owner[size_t(ge)]) == r || int(peer[size_t(ge)]) == r) {
-                    need_foreign.push_back(ge);
-                }
-            }
-            if (int(need_foreign.size()) > R) { slot_ok = false; break; }
-            std::array<bool, 16> slot_pinned{};
-            std::vector<int> missing;
-            for (int ge : need_foreign) {
-                int found = -1;
-                for (int s = 0; s < R; ++s) {
-                    if (int(next_slot_ge[size_t(r)][size_t(48 + s)]) == ge) { found = s; break; }
-                }
-                if (found >= 0) slot_pinned[size_t(found)] = true;
-                else missing.push_back(ge);
-            }
-            int cur_s = 0;
-            for (int ge : missing) {
-                while (cur_s < R && slot_pinned[size_t(cur_s)]) ++cur_s;
-                if (cur_s >= R) { slot_ok = false; break; }
-                slot_pinned[size_t(cur_s)] = true;
-                next_slot_ge[size_t(r)][size_t(48 + cur_s)] = int16_t(ge);
-                layer_copies.push_back({ge / 48, ge % 48, r, 48 + cur_s, ge});
-            }
-            if (!slot_ok) break;
-        }
-        if (!slot_ok || (total_p2p_experts + int(layer_copies.size()) > max_p2p_experts && layers_updated > 0)) {
+        // Compute required foreign experts per rank and minimal P2P diff via single SSOT planner.
+        // P0-2: Enforces EplbPartition (A active, S staging) for BOTH STW and Trickle whenever S > 0
+        // so destination slots NEVER collide with slots currently routed by active_buf!
+        std::array<std::array<int16_t, 64>, 8> layer_cur_slot_ge{};
+        for (int r = 0; r < 8; ++r) layer_cur_slot_ge[size_t(r)] = ep8_dyn_slot_ge_[size_t(r)][size_t(l)];
+        const EplbLayerPlanResult plan = plan_eplb_layer_copies(
+            l, R, part, enforce_as,
+            ep8_dyn_owner_[size_t(l)], ep8_dyn_split_peer_[size_t(l)],
+            owner, peer, layer_cur_slot_ge);
+        if (!plan.ok || (total_p2p_experts + int(plan.copies.size()) > max_p2p_experts && layers_updated > 0)) {
             sum_new_max += old_max;
             continue;
         }
 
-        // Commit layer plan identically on all 8 ranks!
-        total_p2p_experts += int(layer_copies.size());
+        // Stage layer plan identically on all 8 ranks (active shadow commits ONLY on flip!).
+        total_p2p_experts += int(plan.copies.size());
         ++layers_updated;
         sum_new_max += new_max;
-        ep8_dyn_owner_[size_t(l)] = owner;
-        ep8_dyn_split_peer_[size_t(l)] = peer;
-        for (int r = 0; r < 8; ++r) ep8_dyn_slot_ge_[size_t(r)][size_t(l)] = next_slot_ge[size_t(r)];
-        for (const auto& cj : layer_copies) {
-            all_copies.push_back({l, cj.src_r, cj.src_le, cj.dst_r, cj.dst_le});
+        ep8_dyn_owner_staging_[size_t(l)] = owner;
+        ep8_dyn_split_peer_staging_[size_t(l)] = peer;
+        for (int r = 0; r < 8; ++r) ep8_dyn_slot_ge_staging_[size_t(r)][size_t(l)] = plan.next_slot_ge[size_t(r)];
+        for (const auto& cj : plan.copies) {
+            all_copies.push_back(cj);
         }
-        // Rebuild rank-local LUT for layer l
+        dirty_layers.push_back(l);
+        // Rebuild rank-local staging LUT for layer l (active_buf remains untouched until flip!)
         for (int ge = 0; ge < 384; ++ge) {
             const int o = int(owner[size_t(ge)]);
             const int p = int(peer[size_t(ge)]);
@@ -4663,7 +6790,7 @@ void Dsv41Engine::maybe_rebalance_ep8_dyn_replicas(int B_local, int TG_ver) {
                     if (ge / 48 == my_r) le = ge % 48;
                     else {
                         for (int s = 0; s < R; ++s) {
-                            if (int(next_slot_ge[size_t(my_r)][size_t(48 + s)]) == ge) { le = 48 + s; break; }
+                            if (int(plan.next_slot_ge[size_t(my_r)][size_t(48 + s)]) == ge) { le = 48 + s; break; }
                         }
                     }
                     if (le >= 0) entry = (le & 0xff);  // n_rep=1, ord=0
@@ -4676,55 +6803,254 @@ void Dsv41Engine::maybe_rebalance_ep8_dyn_replicas(int B_local, int TG_ver) {
                     if (ge / 48 == my_r) le = ge % 48;
                     else {
                         for (int s = 0; s < R; ++s) {
-                            if (int(next_slot_ge[size_t(my_r)][size_t(48 + s)]) == ge) { le = 48 + s; break; }
+                            if (int(plan.next_slot_ge[size_t(my_r)][size_t(48 + s)]) == ge) { le = 48 + s; break; }
                         }
                     }
                     const int ord = (my_r == r0) ? 0 : 1;
                     if (le >= 0) entry = (le & 0xff) | (1 << 8) | (ord << 12);  // n_rep=2
                 }
             }
-            ep8_dyn_lut_host_[size_t(l) * kNumExperts + size_t(ge)] = entry;
+            ep8_dyn_lut_staging_[size_t(l) * kNumExperts + size_t(ge)] = entry;
         }
         lut_dirty = true;
     }
 
-    if (!all_copies.empty()) {
-        comm_->synchronize();
-        // Batch HBM-to-HBM RoCE P2P transfers in chunks of <= 16 experts (<= 32 ops/rank per hcclGroupStart/End).
-        constexpr size_t kChunkExp = 16;
-        std::vector<EpCommunicator::P2pOp> chunk_ops;
-        chunk_ops.reserve(64);
-        for (size_t off = 0; off < all_copies.size(); off += kChunkExp) {
-            const size_t end = std::min(all_copies.size(), off + kChunkExp);
-            chunk_ops.clear();
-            for (size_t i = off; i < end; ++i) {
-                const auto& c = all_copies[i];
-                if (my_r == c.src_r) {
-                    chunk_ops.push_back({true, c.dst_r, fp8_w13_addr_[c.l] + uint64_t(c.src_le) * w13_exp_bytes, w13_exp_bytes});
-                    chunk_ops.push_back({true, c.dst_r, fp8_w2_addr_[c.l]  + uint64_t(c.src_le) * w2_exp_bytes,  w2_exp_bytes});
+    const double new_sk = (sum_old_mean > 1.0) ? (sum_new_max / sum_old_mean) : 1.0;
+    const bool want_rebal = lut_dirty && (new_sk <= old_sk * 1.05);
+    const bool agreed_rebal = all_ranks_agree_and(want_rebal);
+    if (lut_dirty && new_sk > old_sk * 1.05) {
+        if (my_r == 0) {
+            std::printf("[dsv41][EP8_EPLB_SKIP] predicted skew regress %.3fx->%.3fx\n", old_sk, new_sk);
+            std::fflush(stdout);
+        }
+    } else if (agreed_rebal) {
+        if (all_copies.empty()) {
+            const int stg = eplb_ctrl_.staging_buf();
+            if (ep4_eplb_lut_buf_[stg]) {
+                eplb_ctrl_.begin_rebalance(dirty_layers, synced_now_ns, old_sk);
+                EplbTrickleSlice sl{};
+                std::vector<int> bl;
+                while (eplb_ctrl_.next_trickle_slice(sl, bl)) {
+                    eplb_ctrl_.finish_trickle_slice(sl.layer_count, true, synced_now_ns);
                 }
-                if (my_r == c.dst_r) {
-                    chunk_ops.push_back({false, c.src_r, fp8_w13_addr_[c.l] + uint64_t(c.dst_le) * w13_exp_bytes, w13_exp_bytes});
-                    chunk_ops.push_back({false, c.src_r, fp8_w2_addr_[c.l]  + uint64_t(c.dst_le) * w2_exp_bytes,  w2_exp_bytes});
+                rt_.pdma_h2d_sync(ep8_dyn_lut_staging_.data(), ep4_eplb_lut_buf_[stg]->address(),
+                                  uint32_t(ep8_dyn_lut_staging_.size() * 4ull));
+                eplb_ctrl_.flip_if_ready(synced_now_ns, /*allow_guard_rollback=*/enforce_as);
+                commit_staged_eplb();
+            }
+        } else if (!use_trickle) {
+            // Default STW path (--eplb-trickle 0): synchronous chunked P2P (bilateral send/recv <= 32)
+            // with A+S staging isolation (R >= 2) and unconditional barrier before atomic LUT flip.
+            const bool stw_ok = execute_eplb_trickle_chunks_tracked(
+                all_copies, ops_per_copy, kEplbMaxP2pOpsPerRank,
+                [&]() { comm_->synchronize(); },
+                [&](const std::vector<EplbCopyOp>& chunk) { comm_->send_recv_batch(build_rank_p2p_ops(chunk)); },
+                [&]() { coord.barrier(); },
+                [&](bool ok) { return all_ranks_agree_and(ok); },
+                [&](const std::vector<EplbCopyOp>& chunk, bool ok) {
+                    apply_eplb_chunk_slot_ge_update(ep8_dyn_slot_ge_, chunk, ok);
+                });
+            if (stw_ok) {
+                const int stg = eplb_ctrl_.staging_buf();
+                if (ep4_eplb_lut_buf_[stg]) {
+                    eplb_ctrl_.begin_rebalance(dirty_layers, synced_now_ns, old_sk);
+                    EplbTrickleSlice sl{};
+                    std::vector<int> bl;
+                    while (eplb_ctrl_.next_trickle_slice(sl, bl)) {
+                        eplb_ctrl_.finish_trickle_slice(sl.layer_count, true, synced_now_ns);
+                    }
+                    rt_.pdma_h2d_sync(ep8_dyn_lut_staging_.data(), ep4_eplb_lut_buf_[stg]->address(),
+                                      uint32_t(ep8_dyn_lut_staging_.size() * 4ull));
+                    eplb_ctrl_.flip_if_ready(synced_now_ns, /*allow_guard_rollback=*/enforce_as);
+                    commit_staged_eplb();
+                }
+            } else {
+                ep8_dyn_lut_staging_.clear();
+                (void)eplb_ctrl_.rollback(EplbRollbackReason::P2pError, synced_now_ns);
+                if (!enforce_as) {
+                    // P0-2 Fail-Closed (R < 2 in-place): partial P2P may have overwritten active replica
+                    // slots, so revert all 40 layers to strict identity LUT and clear unknown slots.
+                    reset_eplb_to_identity_routing(my_r, R, ep8_dyn_lut_host_, ep8_dyn_owner_,
+                                                   ep8_dyn_split_peer_, ep8_dyn_slot_ge_);
+                    ep8_dyn_has_prev_snapshot_ = false;
+                    const int act = eplb_ctrl_.active_buf();
+                    if (ep4_eplb_lut_buf_[act]) {
+                        rt_.pdma_h2d_sync(ep8_dyn_lut_host_.data(), ep4_eplb_lut_buf_[act]->address(),
+                                          uint32_t(ep8_dyn_lut_host_.size() * 4ull));
+                    }
+                }
+                clear_win_counts();
+                if (my_r == 0) {
+                    std::printf("[dsv41][EP8_EPLB_ROLLBACK] reason=P2pError mode=stw buf=%d (%s)\n",
+                                eplb_ctrl_.active_buf(),
+                                enforce_as ? "A+S active untouched" : "R<2 Fail-Closed identity LUT restored");
+                    std::fflush(stdout);
                 }
             }
-            if (!chunk_ops.empty()) comm_->send_recv_batch(chunk_ops);
-            coord.barrier();
+        } else {
+            eplb_dirty_layers_ = std::move(dirty_layers);
+            eplb_pending_copies_ = std::move(all_copies);
+            eplb_layer_copy_cursor_ = 0;
+            if (eplb_ctrl_.begin_rebalance(eplb_dirty_layers_, synced_now_ns, old_sk)) {
+                eplb_trickle_active_ = true;
+            }
         }
-    }
-    if (lut_dirty) {
-        rt_.pdma_h2d_sync(ep8_dyn_lut_host_.data(), ep4_eplb_lut_buf_->address(),
-                          uint32_t(ep8_dyn_lut_host_.size() * 4ull));
+    } else if (want_rebal && my_r == 0) {
+        std::printf("[dsv41][WARN][EP8_EPLB_SKIP] cross-rank consensus disagreement (Fail-Closed skip)\n");
+        std::fflush(stdout);
     }
     ++ep8_dyn_rep_rebalances_;
     if (my_r == 0 && (layers_updated > 0 || ep8_dyn_rep_rebalances_ <= 2)) {
-        const double old_sk = (sum_old_mean > 1.0) ? (sum_old_max / sum_old_mean) : 1.0;
-        const double new_sk = (sum_old_mean > 1.0) ? (sum_new_max / sum_old_mean) : 1.0;
-        std::printf("[dsv41][EP8_DYN_REP] epoch=%d B=%d TG=%d win=%d layers_upd=%d/40 p2p_exp=%d dt=%.2f ms est_skew=%.3fx->%.3fx\n",
+        std::printf("[dsv41][EP8_DYN_REP] epoch=%d B=%d TG=%d win=%d layers_upd=%d/40 p2p_exp=%d dt=%.2f ms est_skew=%.3fx->%.3fx trickle=%d\n",
                     ep8_dyn_rep_rebalances_, B_local, TG_ver, n_steps, layers_updated, total_p2p_experts,
-                    now_ms() - t0, old_sk, new_sk);
+                    now_ms() - t0, old_sk, new_sk, eplb_trickle_active_ ? 1 : 0);
         std::fflush(stdout);
     }
+}
+
+Dsv41Engine::EffectiveManifest Dsv41Engine::effective_manifest() const {
+    EffectiveManifest m;
+    m.git_commit = g2m::git_commit();
+    if (is_dp2_tp4()) {
+        m.topology = "DP2xTP4xEP8";
+    } else if (use_tp4_dense_) {
+        m.topology = use_tp4_moe_ ? "TP4-Dense-x-TP4-MoE" : "TP4-Dense-x-EP4";
+    } else {
+        m.topology = "DP" + std::to_string(dp_groups_) + "xEP" + std::to_string(cfg_.world_size);
+    }
+    m.comm_backend = comm_backend_name();
+    m.dense_weight_dtype = use_hbm_fp8_dense_ ? "FP8_143_PC_PoT" : "BF16";
+    if (!use_hbm_fp8_dense_) {
+        m.dense_act_prefill = "BF16";
+        m.dense_act_decode = "BF16";
+    } else if (use_sym_dense_hilo_) {
+        const std::string tag = "FP8_143_Sym40L(" + summarize_dense_layer_hilo_masks(layer_hilo_mask_) + ")";
+        m.dense_act_prefill = tag;
+        m.dense_act_decode = tag;
+    } else {
+        m.dense_act_prefill = (pf_hilo_mask_ == 63)
+                                  ? "FP8_143_HiLo_all6"
+                                  : ("FP8_143_HiLo_mask" + std::to_string(pf_hilo_mask_));
+        m.dense_act_decode = (c1_dense_1pass_ >= 1) ? "FP8_143_QKV1p_OShHiLo" : "FP8_143_HiLo";
+    }
+    m.moe_weight_dtype = use_moe_fp8_143_ ? "MXFP4_to_FP8_143_PC" : "MXFP4_to_FP8_152";
+    if (use_moe_fp8_143_) {
+        const int wht_cnt = popcount_mask40(layer_wht64_mask_);
+        const std::string wht_tag = (layer_wht_rot_ == WhtRotBlockSize::Wht32) ? "WHT32" : "WHT64";
+        if (wht_cnt == 40) {
+            m.moe_act_dtype = "FP8_143_" + wht_tag + "_1pass_40L";
+        } else if (wht_cnt > 0) {
+            m.moe_act_dtype = "FP8_143_" + wht_tag + "_" + std::to_string(wht_cnt) + "L_W2HiLo_" + std::to_string(40 - wht_cnt) + "L";
+        } else if (use_moe_w2_hilo_) {
+            m.moe_act_dtype = use_pf_w2_1pass_ ? "FP8_143_decW2HiLo_pfW21p" : "FP8_143_W2HiLo";
+        } else {
+            m.moe_act_dtype = "FP8_143_1pass";
+        }
+    } else {
+        m.moe_act_dtype = "FP8_152_unscaled";
+    }
+    m.kv_dtype = use_compact_kv_ ? "win_BF16_cmp_idx_MXFP4" : "BF16";
+    m.lm_head_dtype = (use_two_stage_lmhead_ && fp8_head_addr_ != 0)
+                          ? "two_stage_FP8_143_top24x24_BF16_rescore"
+                          : "BF16_full";
+    m.collective_dtype = (dp2_moe_f32() || use_hcl_fp32_) ? "FP32" : "BF16";
+    m.world_size = cfg_.world_size;
+    m.tp_size = tp_size_;
+    m.dp_size = dp_groups_;
+    m.pf_hilo_mask = pf_hilo_mask_;
+    m.pf_attn_fp8 = pf_attn_fp8_;
+    m.pf_w2_1pass = use_pf_w2_1pass_;
+    m.use_two_stage_lmhead = use_two_stage_lmhead_ && (fp8_head_addr_ != 0);
+    m.use_hcl_fp32 = use_hcl_fp32_;
+    {
+        const Dsv41CommRsFp32DefaultDecision rs_f32_em = resolve_dsv41_comm_rs_fp32_default({
+            cfg_.world_size,
+            dsv41_default_ep_size(cfg_.world_size),
+            use_tp4_dense_,
+            cfg_.comm_rs_fp32,
+            cfg_.hcl_fp32,
+            /*use_pf_1cat_moe=*/!use_tp4_dense_});
+        m.comm_rs_fp32 = rs_f32_em.valid && rs_f32_em.effective_comm_rs_fp32;
+    }
+    m.pf_1cat_moe = !use_tp4_dense_ && use_pf_1cat_moe_;
+    m.pf_tbo = pf_tbo_enabled_;
+    m.comm_max_lanes = comm_ ? comm_->max_concurrent_lanes() : 1u;
+    m.use_moe_fp8_143 = use_moe_fp8_143_;
+    m.use_moe_w2_hilo = use_moe_w2_hilo_;
+    m.use_hbm_bf16_dense = use_hbm_bf16_dense_;
+    m.use_hbm_fp8_dense = use_hbm_fp8_dense_;
+    m.hbm_fp8_layers = hbm_fp8_layers_;
+    m.tp4_flat_min_rows = use_tp4_moe_ ? tp4_flat_min_rows_ : 18432ull;
+    m.ep8_dyn_replicas = ep8_dyn_rep_active_ ? ep8_dyn_rep_slots_ : 0;
+    m.eplb_trickle = eplb_trickle_enabled();
+    m.dp_mme_idx_enabled = resolve_dp_mme_idx_enabled(use_hbm_bf16_dense_, rt_.sram_usable(), kv_.compact_idx,
+                                                      mme_d_idx_dot_t1_8192_.signal_count != 0);
+    m.route3b = use_route3b_;
+    m.route3b_l20_only = cfg_.route3b_l20_only;
+    m.route1c = use_route1c_;
+    m.pf_idx_fp8 = use_pf_idx_fp8_;
+    m.pf_att_sp_dedup = cfg_.pf_att_sp_dedup;
+    m.dsv41_mme_merge = cfg_.dsv41_mme_merge;
+    m.dyn_ovf_batch = cfg_.dyn_ovf_batch;
+    m.mme_splitk = cfg_.mme_splitk;
+    const int wht_cnt_all = popcount_mask40(layer_wht64_mask_);
+    m.moe_w2_wht_rot = wht_rot_block_size_int(layer_wht_rot_);
+    m.moe_w2_wht64 = (layer_wht_rot_ == WhtRotBlockSize::Wht64 && layer_wht64_mask_ != 0ull);
+    m.moe_w2_wht32 = (layer_wht_rot_ == WhtRotBlockSize::Wht32 && layer_wht64_mask_ != 0ull);
+    m.moe_w2_wht32_layers = m.moe_w2_wht32 ? wht_cnt_all : 0;
+    m.moe_w2_wht64_scope = cfg_.moe_w2_wht64_scope;
+    m.layer_wht64_mask_hex = m.moe_w2_wht64 ? format_layer_mask40_hex(layer_wht64_mask_) : "0x0000000000";
+    m.layer_wht_mask_hex = format_layer_mask40_hex(layer_wht64_mask_);
+    m.wht64_layer_count = m.moe_w2_wht64 ? wht_cnt_all : 0;
+    m.pf_idx_zero_survivor = cfg_.pf_idx_zero_survivor;
+    m.dense_hilo_summary = summarize_dense_layer_hilo_masks(layer_hilo_mask_);
+    m.sq_calib_sha256 = sq_calib_sha256_;
+    m.epilogue_f8_fuse = cfg_.epilogue_f8_fuse;
+    m.kv_paged = kv_.paged_idx;
+    m.host_kv_offload = host_kv_.enabled();
+    m.host_kv_hbm_rows = host_kv_hbm_rows_;
+    m.stream_idx_mirror = kv_.stream_idx_mirror;
+    m.rdec_surplus = cfg_.rdec_surplus;
+    m.rdec_surplus_applied = rdec_surplus_applied_;
+    m.stream_mir_unbound = stream_mir_unbound_;
+    m.c1_route3b = dsv41_c1_has_r3b_tail(use_route3b_, sc_.idx_scores_stride_dp);
+    m.c1_attn_short_4k = cfg_.c1_attn_short_4k;
+    m.c1_attn_short_4k_active = dsv41_c1_attn_short_4k_manifest_active(
+        cfg_.c1_attn_short_4k, k_.c1_attn_short_4k != 0, c1_tree_enabled_,
+        dspark_enabled_, use_hbm_bf16_dense_, rt_.sram_usable(), uint32_t(tp4_heads()));
+    m.engram_l1_prelaunch = cfg_.engram_l1_prelaunch;
+    m.draft_tp_moe = use_draft_tp_moe_;
+    m.draft_tp_moe_f_loc = use_draft_tp_moe_ ? mtp_moe_inter_dim() : 0;
+    m.draft_tp_moe_reason = cfg_.draft_tp_moe ? draft_tp_moe_layout_.reason : "disabled";
+    m.dspark_enabled = dspark_enabled_;
+    m.weight_dir = cfg_.weight_dir;
+    m.ckpt_dir = cfg_.ckpt_dir;
+    m.weight_fingerprint = prefix_model_fingerprint().hex();
+    return m;
+}
+
+Dsv41Engine::PathCoverageCounters Dsv41Engine::path_coverage() const noexcept {
+    PathCoverageCounters c;
+    c.verify_b6_steps = cov_verify_b6_steps_.load(std::memory_order_relaxed);
+    c.verify_b12_steps = cov_verify_b12_steps_.load(std::memory_order_relaxed);
+    c.verify_t6_steps = cov_verify_t6_steps_.load(std::memory_order_relaxed);
+    c.verify_t12_steps = cov_verify_t12_steps_.load(std::memory_order_relaxed);
+    c.verify_t24p_steps = cov_verify_t24p_steps_.load(std::memory_order_relaxed);
+    c.pf_attn_fp8_sp_calls = cov_pf_attn_fp8_sp_calls_.load(std::memory_order_relaxed);
+    c.two_stage_lmhead_calls = cov_two_stage_lmhead_calls_.load(std::memory_order_relaxed);
+    c.bf16_full_lmhead_calls = cov_bf16_full_lmhead_calls_.load(std::memory_order_relaxed);
+    // ServingEngine allocates max_slots = slots_per_rank + 1 (dummy slot); B in {6,12} folding is TP4 + DSpark only.
+    const int live_slots = (cfg_.max_live_slots > 0) ? cfg_.max_live_slots : std::max(0, cfg_.max_slots - 1);
+    c.verify_b6_applicable = use_tp4_dense_ && dspark_enabled_ && (live_slots >= 6);
+    c.verify_b12_applicable = use_tp4_dense_ && dspark_enabled_ && (live_slots >= 12);
+    c.verify_t6_applicable = dspark_enabled_;
+    c.verify_t12_applicable = dspark_enabled_ && (live_slots >= 2 || c1_t12_supported() || c1_wide_supported(12));
+    c.pf_attn_fp8_sp_applicable = (pf_attn_fp8_ >= 2) && kv_.compact_cmp &&
+                                  (cfg_.world_size == 4 || cfg_.world_size == 8) &&
+                                  (!use_tp4_dense_ || tp4_fsdp_sp4_enabled_) &&
+                                  (mme_p_att_pv_f8_b32_.signal_count > 0);
+    c.two_stage_lmhead_applicable = use_two_stage_lmhead_ && (fp8_head_addr_ != 0);
+    return c;
 }
 
 }  // namespace g2m

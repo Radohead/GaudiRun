@@ -1,6 +1,8 @@
 // g2m runtime: one Gaudi2 device per OS process, HBM/host buffers, Synapse streams & events.
 #pragma once
 
+#include "g2m/dtype.hpp"
+
 #include <synapse_api.h>
 
 #include <cstdint>
@@ -11,10 +13,7 @@ namespace g2m {
 
 void check(synStatus status, const char* operation);
 
-enum class DType : uint8_t { F32, BF16, F16, F8, F8_152, I32, I64, I16, I8, U8 };
-uint64_t dtype_bytes(DType type);
 synDataType sdk_type(DType type);
-const char* dtype_name(DType type);
 
 struct DeviceMemory { uint64_t live, peak; };
 DeviceMemory device_memory();
@@ -36,6 +35,7 @@ public:
     DeviceInfo info() const;
     void synchronize() const;
     synDeviceId id() const;
+    uint64_t shared_workspace(uint64_t bytes) const;
     const std::shared_ptr<detail::DeviceState>& state() const { return state_; }
 private:
     std::shared_ptr<detail::DeviceState> state_;

@@ -19,7 +19,10 @@
 //   slot_tok: (slot_b << 16) | (t_base & 0xffff)
 //   k_base:   starting compressed key index (multiple of 8192 in paged mode)
 //   ratio:    1 or 2
-//   flags:    bit 0 = is_prefill (0/1), bit 8 (0x100) = stream_seg (64K ring window), bits[16..23] = t_off
+//   flags:    bit 0 = is_prefill (0/1), bit 8 (0x100) = stream_seg (64K ring window),
+//             bit 9 (0x200) = emit_bmax128 (W7.5 Route 3B: writes 128-key super-block maxes to the
+//             8256-float scores tail [scores_dim0-8256 .. scores_dim0-1] when !stream_seg && scores_dim0>8256),
+//             bits[16..23] = t_off
 #include "g2m_math_gaudi2.h"
 
 __local__ float iw_loc[32];
@@ -33,17 +36,24 @@ void main(tensor dots_f32, tensor iw, tensor pos_buf, tensor scores, tensor idx_
     const int5 end = start + get_index_space_size();
     const int tile_n = get_dim_size(dots_f32, 0);
     const int tw_dim = get_dim_size(dots_f32, 2);
+    const int scores_dim0 = get_dim_size(scores, 0);
     const int nv_shift = (tile_n == 8192) ? 7 : ((tile_n == 4096) ? 6 : ((tile_n == 2048) ? 5 : 4));
-    const int nv = 1 << nv_shift;
-    const int nv_mask = nv - 1;
+    const int stream_seg = ((flags & 0x100) != 0);
+    // W7.5 Route 3B + Wave 1.5 G2-BUG-58: bit 9 (0x200) pairs 128 keys/item AND writes the 8256-float bmax128 tail;
+    // bit 10 (0x400) keeps identical 128-key pairing (preserving build-time red_grid=64*k_ver) while skipping tail writes on L2/L8/L14.
+    const int emit_bmax128 = ((flags & 0x200) != 0) && !stream_seg && (scores_dim0 > 8256);
+    const int pair_128 = ((flags & 0x600) != 0) && !stream_seg && (scores_dim0 > 8256);
+    const int bmax128_off = scores_dim0 - 8256;
+    const int eff_nv_shift = pair_128 ? (nv_shift - 1) : nv_shift;
+    const int eff_nv = 1 << eff_nv_shift;
+    const int eff_nv_mask = eff_nv - 1;
     const int T_full = get_dim_size(iw, 1);
 
     const int slot_b = (slot_tok >> 16) & 0xffff;
     const int t_base = slot_tok & 0xffff;
     const int is_pf = flags & 0xff;
-    const int stream_seg = ((flags & 0x100) != 0);
     const int t_off = (flags >> 16) & 0xff;
-    const int wrap_64k = stream_seg || (get_dim_size(scores, 0) == 65536);
+    const int wrap_64k = stream_seg || (scores_dim0 == 65536);
     const int k_seg_end = (k_base & ~65535) + 65536;
 
     const int pt_pages = get_dim_size(idx_pt, 0);
@@ -94,8 +104,8 @@ void main(tensor dots_f32, tensor iw, tensor pos_buf, tensor scores, tensor idx_
     int cached_gt_N = gt_N;
     int cached_gt_nr2 = gt_nr2;
 
-    int wt = start[0] >> nv_shift;
-    int v = start[0] & nv_mask;
+    int wt = start[0] >> eff_nv_shift;
+    int v = start[0] & eff_nv_mask;
     for (int idx = start[0]; idx < end[0]; ++idx) {
         const int t = t_off + t_base + wt;
 
@@ -187,14 +197,19 @@ void main(tensor dots_f32, tensor iw, tensor pos_buf, tensor scores, tensor idx_
         }
 
         const int N_eff = cached_N_eff;
-        const int j0 = k_base + (v << 6);
+        const int n_pair = pair_128 ? 2 : 1;
+        const int v_base = pair_128 ? (v << 1) : v;
+        float64 sb_mx = (float64)(-1.0e30f);
+        for (int ph = 0; ph < n_pair; ++ph) {
+        const int vv = v_base + ph;
+        const int j0 = k_base + (vv << 6);
         if (j0 < N_eff) {
             float64 acc;
             if (!page_mapped) {
                 // P0 C-7 Fail-Closed: unmapped page (pg_b < 0) always writes -1.0e30f directly.
                 acc = (float64)(-1.0e30f);
             } else {
-                const int dv = v << 6;
+                const int dv = vv << 6;
                 float64 acc0 = (float64)0.0f;
                 float64 acc1 = (float64)0.0f;
                 float64 acc2 = (float64)0.0f;
@@ -254,12 +269,22 @@ void main(tensor dots_f32, tensor iw, tensor pos_buf, tensor scores, tensor idx_
                 }
             }
 
+            if (emit_bmax128) sb_mx = v_f32_max_b(sb_mx, acc);
             const int j_loc = wrap_64k ? (j0 & 65535) : j0;
             int5 sc = {j_loc, t, 0, 0, 0};
             v_f32_st_tnsr(sc, scores, acc);
         }
+        }
+        if (emit_bmax128) {
+            const int j_pair = k_base + (v_base << 6);
+            if (j_pair < N_eff) {
+                const float64 mx128 = g2m_max64(sb_mx);
+                int5 bc = {bmax128_off + (j_pair >> 7), t, 0, 0, 0};
+                v_f32_st_tnsr_partial(bc, scores, mx128, 0, 0);
+            }
+        }
 
-        if (++v == nv) {
+        if (++v == eff_nv) {
             v = 0;
             ++wt;
         }

@@ -2,6 +2,7 @@
 // Layer 3b: Mistral 5 Nano Content-Hashed Prefix Cache — thin adapter over Layer-2 UnifiedRadixPrefixCache.
 #include "g2m/mistral5_prefix_cache.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace g2m {
@@ -190,8 +191,8 @@ Mistral5PrefixCache::Mistral5PrefixCache(const M5PrefixLayout& layout, const M5P
     uc.map_host_pcie = cfg_.map_host_pcie;
     uc.unmap_host_pcie = cfg_.unmap_host_pcie;
     uc.on_checkpoint_evicted = [this](PrefixHash128 fk) {
-        std::lock_guard<std::mutex> lk(snap_mu_);
-        decoded_snaps_.erase(HashKey{fk.h1, fk.h2});
+        std::lock_guard<std::mutex> lk(jkey_mu_);
+        junction_keys_.erase(HashKey{fk.h1, fk.h2});
     };
 
     BoundarySnapshotCodec codec;
@@ -230,29 +231,23 @@ std::vector<uint32_t> Mistral5PrefixCache::missing_block_indices(const M5PrefixK
 
 bool Mistral5PrefixCache::prepare_restore(const M5PrefixKeys& keys, M5RestoreBundle& out) {
     out = M5RestoreBundle{};
+    // Serialize core_->prepare_restore() + decode_snap() under core_op_mu_ so concurrent eviction
+    // cannot invalidate ub.boundary_payload before decode completes. Zero decoded copy stays resident.
+    std::shared_ptr<M5BoundarySnapshot> decoded;
     UnifiedRestoreBundle ub;
-    if (!core_->prepare_restore(to_unified_keys(keys), ub) || !ub.boundary_payload) {
-        return false;
-    }
-    const HashKey hk{keys.full_key.h1, keys.full_key.h2};
-    std::shared_ptr<const M5BoundarySnapshot> snap_ptr;
     {
-        std::lock_guard<std::mutex> lk(snap_mu_);
-        auto it = decoded_snaps_.find(hk);
-        if (it == decoded_snaps_.end()) {
-            auto decoded = std::make_shared<M5BoundarySnapshot>();
-            if (!decode_snap(layout_, ub.prefix_len, *ub.boundary_payload, *decoded)) {
-                return false;
-            }
-            snap_ptr = decoded;
-            decoded_snaps_.emplace(hk, std::move(decoded));
-        } else {
-            snap_ptr = it->second;
+        std::lock_guard<std::mutex> lk(core_op_mu_);
+        if (!core_->prepare_restore(to_unified_keys(keys), ub) || !ub.boundary_payload) {
+            return false;
+        }
+        decoded = std::make_shared<M5BoundarySnapshot>();
+        if (!decode_snap(layout_, ub.prefix_len, *ub.boundary_payload, *decoded)) {
+            return false;
         }
     }
     out.block_ptrs = std::move(ub.block_ptrs);
     out.block_dev_vas = std::move(ub.block_dev_vas);
-    out.snap = std::move(snap_ptr);
+    out.snap = std::move(decoded);
     return true;
 }
 
@@ -279,32 +274,180 @@ void Mistral5PrefixCache::release_uncommitted_blocks(const std::vector<M5BlockSl
 void Mistral5PrefixCache::commit_checkpoint(const M5PrefixKeys& keys,
                                             const std::vector<uint32_t>& new_blk_indices,
                                             std::vector<M5BlockSlotBuf>&& new_blks,
-                                            M5BoundarySnapshot&& snap) {
+                                            M5BoundarySnapshot&& snap,
+                                            bool is_junction_pt) {
     std::vector<PrefixDevVaSlot> slots;
     slots.reserve(new_blks.size());
     for (const auto& b : new_blks) {
         slots.push_back(PrefixDevVaSlot{b.host_ptr, b.dev_va, b.slab_idx, b.slot_idx});
     }
     std::vector<uint8_t> payload = encode_snap(snap);
+    // Drop caller's decoded snapshot immediately so only the single wire copy inside core_ remains resident.
+    {
+        M5BoundarySnapshot discard = std::move(snap);
+        (void)discard;
+    }
     const HashKey hk{keys.full_key.h1, keys.full_key.h2};
+    std::lock_guard<std::mutex> lk(core_op_mu_);
     core_->commit_checkpoint(to_unified_keys(keys), new_blk_indices, std::move(slots), std::move(payload));
-    if (core_->has_checkpoint(keys.full_key)) {
-        std::lock_guard<std::mutex> lk(snap_mu_);
-        decoded_snaps_[hk] = std::make_shared<M5BoundarySnapshot>(std::move(snap));
+    if (is_junction_pt && core_->has_checkpoint(keys.full_key)) {
+        std::lock_guard<std::mutex> jlk(jkey_mu_);
+        junction_keys_.insert(hk);
     }
 }
 
 void Mistral5PrefixCache::insert_checkpoint(const M5PrefixKeys& keys,
                                             const std::vector<uint32_t>& new_blk_indices,
                                             std::vector<std::vector<uint8_t>>&& new_blk_data,
-                                            M5BoundarySnapshot&& snap) {
+                                            M5BoundarySnapshot&& snap,
+                                            bool is_junction_pt) {
     std::vector<uint8_t> payload = encode_snap(snap);
-    const HashKey hk{keys.full_key.h1, keys.full_key.h2};
-    core_->insert_checkpoint(to_unified_keys(keys), new_blk_indices, std::move(new_blk_data), std::move(payload));
-    if (core_->has_checkpoint(keys.full_key)) {
-        std::lock_guard<std::mutex> lk(snap_mu_);
-        decoded_snaps_[hk] = std::make_shared<M5BoundarySnapshot>(std::move(snap));
+    {
+        M5BoundarySnapshot discard = std::move(snap);
+        (void)discard;
     }
+    const HashKey hk{keys.full_key.h1, keys.full_key.h2};
+    std::lock_guard<std::mutex> lk(core_op_mu_);
+    core_->insert_checkpoint(to_unified_keys(keys), new_blk_indices, std::move(new_blk_data), std::move(payload));
+    if (is_junction_pt && core_->has_checkpoint(keys.full_key)) {
+        std::lock_guard<std::mutex> jlk(jkey_mu_);
+        junction_keys_.insert(hk);
+    }
+}
+
+namespace {
+
+// Y4 P2-1 SSOT: compute the exact grid key at `pos` (multiple of kJunctionGridTokens = 64) using the
+// unified 256-token block mm_salt granularity so every grid key matches
+// compute_m5_prefix_keys(tokens, pos, vl_spans).full_key bit-for-bit (both text-only and multimodal).
+PrefixHash128 m5_grid_key_at(PrefixHash128& h_block,
+                             const int32_t* tokens,
+                             size_t pos,
+                             const std::vector<VlPrefixSpan>* vl_spans) noexcept {
+    constexpr size_t kBlk = M5PrefixLayout::kBlockTokens;
+    const size_t rem = pos % kBlk;
+    if (rem == 0u) {
+        const size_t blk_start = pos - kBlk;
+        h_block = PrefixHash128::advance_range(h_block, tokens + blk_start, int(blk_start), int(kBlk), vl_spans);
+        return h_block;
+    }
+    const size_t blk_start = pos - rem;
+    return PrefixHash128::advance_range(h_block, tokens + blk_start, int(blk_start), int(rem), vl_spans);
+}
+
+}  // namespace
+
+void Mistral5PrefixCache::record_prompt_grid(const int32_t* tokens,
+                                             size_t len,
+                                             const std::vector<VlPrefixSpan>* vl_spans) {
+    if (!tokens || len < M5PrefixLayout::kJunctionGridTokens) return;
+    constexpr size_t kGrid = M5PrefixLayout::kJunctionGridTokens;
+    const size_t n_steps = len / kGrid;
+    std::vector<HashKey> keys;
+    keys.reserve(n_steps);
+    PrefixHash128 h_block = PrefixHash128::seed();
+    for (size_t s = 1u; s <= n_steps; ++s) {
+        const size_t pos = s * kGrid;
+        const PrefixHash128 h = m5_grid_key_at(h_block, tokens, pos, vl_spans);
+        keys.push_back(HashKey{h.h1, h.h2});
+    }
+    std::lock_guard<std::mutex> jlk(jkey_mu_);
+    for (const HashKey& k : keys) {
+        if (junction_grid_.insert(k).second) {
+            junction_grid_fifo_.push_back(k);
+            while (junction_grid_fifo_.size() > M5PrefixLayout::kMaxJunctionGridEntries) {
+                const HashKey old = junction_grid_fifo_.front();
+                junction_grid_fifo_.pop_front();
+                junction_grid_.erase(old);
+            }
+        }
+    }
+}
+
+uint32_t Mistral5PrefixCache::suggest_junction(const int32_t* tokens,
+                                               size_t max_len,
+                                               const std::vector<VlPrefixSpan>* vl_spans,
+                                               uint32_t restored_len,
+                                               uint32_t min_gain_tokens) const {
+    if (!tokens || max_len <= M5PrefixLayout::kJunctionGridTokens) return 0u;
+    constexpr size_t kGrid = M5PrefixLayout::kJunctionGridTokens;
+    auto cuts_vl_span = [&](size_t pos) noexcept -> bool {
+        if (!vl_spans) return false;
+        for (const auto& vs : *vl_spans) {
+            if (vs.n_tokens <= 0) continue;
+            const size_t s0 = size_t(std::max<int32_t>(0, vs.start_pos));
+            const size_t s1 = s0 + size_t(vs.n_tokens);
+            if (pos > s0 && pos < s1) return true;
+        }
+        return false;
+    };
+
+    PrefixHash128 h_block = PrefixHash128::seed();
+    uint32_t best_pos = 0u;
+    PrefixHash128 best_key{};
+    {
+        std::lock_guard<std::mutex> jlk(jkey_mu_);
+        if (junction_grid_.empty()) return 0u;
+        for (size_t pos = kGrid; pos < max_len; pos += kGrid) {
+            const PrefixHash128 h = m5_grid_key_at(h_block, tokens, pos, vl_spans);
+            const HashKey hk{h.h1, h.h2};
+            if (junction_grid_.find(hk) == junction_grid_.end()) break;
+            if (!cuts_vl_span(pos)) {
+                best_pos = uint32_t(pos);
+                best_key = h;
+            }
+        }
+    }
+    if (best_pos == 0u) return 0u;
+    if (uint64_t(best_pos) < uint64_t(restored_len) + uint64_t(min_gain_tokens)) return 0u;
+    if (core_->has_checkpoint(best_key)) return 0u;
+    return best_pos;
+}
+
+void Mistral5PrefixCache::mark_junction(PrefixHash128 full_key) {
+    if (!core_->has_checkpoint(full_key)) return;
+    std::lock_guard<std::mutex> jlk(jkey_mu_);
+    junction_keys_.insert(HashKey{full_key.h1, full_key.h2});
+}
+
+bool Mistral5PrefixCache::is_junction(PrefixHash128 full_key) const noexcept {
+    std::lock_guard<std::mutex> jlk(jkey_mu_);
+    return junction_keys_.find(HashKey{full_key.h1, full_key.h2}) != junction_keys_.end();
+}
+
+std::vector<uint32_t> Mistral5PrefixCache::plan_retained_snapshots(
+    const std::vector<uint32_t>& positions,
+    uint32_t total_len,
+    const std::vector<uint32_t>& junctions) noexcept {
+    std::vector<uint32_t> out;
+    out.reserve(positions.size());
+    for (uint32_t p : positions) {
+        if (p > 0u && p <= total_len) out.push_back(p);
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    if (out.empty()) return out;
+
+    const size_t recent_start = (out.size() > M5PrefixLayout::kRecentSnapshotsKeep)
+                                    ? (out.size() - M5PrefixLayout::kRecentSnapshotsKeep)
+                                    : 0u;
+    auto is_j = [&](uint32_t p) noexcept {
+        return std::find(junctions.begin(), junctions.end(), p) != junctions.end();
+    };
+    std::vector<uint32_t> kept;
+    kept.reserve(out.size());
+    uint32_t last_kept = 0u;
+    for (size_t i = 0u; i < out.size(); ++i) {
+        const uint32_t p = out[i];
+        const bool keep = (i >= recent_start) ||
+                          (uint64_t(p) >= uint64_t(last_kept) + M5PrefixLayout::kSnapshotSpacingTokens) ||
+                          is_j(p);
+        if (keep) {
+            kept.push_back(p);
+            last_kept = p;
+        }
+    }
+    return kept;
 }
 
 void Mistral5PrefixCache::record_hit(uint32_t cached_tokens) noexcept {
@@ -328,6 +471,12 @@ M5PrefixCacheStats Mistral5PrefixCache::stats() const noexcept {
     s.disk_hits = u.disk_hits;
     s.disk_writes = u.disk_writes;
     s.disk_corrupt_rejects = u.disk_corrupt_rejects;
+    s.decoded_resident_bytes = 0u;
+    {
+        std::lock_guard<std::mutex> jlk(jkey_mu_);
+        s.junction_ckpts = uint64_t(junction_keys_.size());
+        s.junction_grid_entries = uint64_t(junction_grid_.size());
+    }
     return s;
 }
 

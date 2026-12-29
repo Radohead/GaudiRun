@@ -43,8 +43,9 @@ void Dsv41Engine::build_decode_plans() {
 
         if (use_tp4_dense_) {
             const bool dec1_ag = is_dp2_tp4() ? c1_use_ep8_ag() : tp4_use_ag(1);
+            const bool tp8_wht_l = use_tp_w13_tb() && (fp8_w13_addr_[l] != 0) && use_moe_fp8_143_ && layer_uses_wht64(l);
             dl.post_attn = std::make_unique<DirectPlan>(rt_);
-            emit_layer_post_attn(*dl.post_attn, l, 1, dec1_ag, /*include_moe=*/true,
+            emit_layer_post_attn(*dl.post_attn, l, 1, dec1_ag, /*include_moe=*/!tp8_wht_l,
                                  is_dp2_tp4() ? tp_size_ : -1);
             dl.post_attn->prepare();
         } else {
@@ -74,9 +75,9 @@ void Dsv41Engine::build_decode_plans() {
     // 3. Final Norm + Direct LM Head (TP4 sliced when use_tp4_dense_)
     dec_head_ = std::make_unique<DirectPlan>(rt_);
     if (use_tp4_dense_) {
-        emit_lmhead_plan(*dec_head_, 1, mme_lmhead_tp4_t1_, &mme_lmhead_tp4_f8_t1_);
+        dec_head_is_two_stage_ = emit_lmhead_plan(*dec_head_, 1, mme_lmhead_tp4_t1_, &mme_lmhead_tp4_f8_t1_);
     } else {
-        emit_lmhead_plan(*dec_head_, 1, mme_lmhead_t1_, &mme_lmhead_f8_t1_);
+        dec_head_is_two_stage_ = emit_lmhead_plan(*dec_head_, 1, mme_lmhead_t1_, &mme_lmhead_f8_t1_);
     }
     dec_head_->prepare();
     dec_plans_built_ = true;
@@ -305,6 +306,13 @@ void Dsv41Engine::ensure_dp_b1_lc_plans() {
             if (dspark_c1_.ctx_built[other]) {
                 for (int l = 0; l < 40; ++l) dspark_c1_.verify_pre[l][other].reset();
                 if (other == 3) {
+                    for (int db = 0; db < 2; ++db) {
+                        dspark_c1_.verify_pre_r2_db[db].reset();
+                        dspark_c1_.verify_pre_r1_db[db].reset();
+                        dspark_c1_.verify_pre_idx_a_r1_db[db].reset();
+                        dspark_c1_.verify_pre_idx_b_r2_db[db].reset();
+                        dspark_c1_.verify_pre_idx_b_r1_db[db].reset();
+                    }
                     for (int ii = 0; ii < 8; ++ii) {
                         dspark_c1_.verify_pre_idx_a[ii].reset();
                         dspark_c1_.verify_pre_idx_topk[ii].reset();
@@ -335,6 +343,11 @@ void Dsv41Engine::ensure_dp_b1_lc_plans() {
                     dspark_dp_[bi].verify_pre_r1_db[other][db].reset();
                 }
                 if (other == 3) {
+                    for (int db = 0; db < 2; ++db) {
+                        dspark_dp_[bi].verify_pre_idx_a_r1_db[db].reset();
+                        dspark_dp_[bi].verify_pre_idx_b_r2_db[db].reset();
+                        dspark_dp_[bi].verify_pre_idx_b_r1_db[db].reset();
+                    }
                     for (int ii = 0; ii < 8; ++ii) {
                         dspark_dp_[bi].verify_pre_idx_a[ii].reset();
                         dspark_dp_[bi].verify_pre_idx_topk[ii].reset();
@@ -499,6 +512,8 @@ void Dsv41Engine::prepare_dp_bucket(int B_local) {
             dl.moe_prep = std::make_unique<DirectPlan>(rt_);
             emit_verify_layer_moe_prep(*dl.moe_prep, l, T_glob, x_moe_in, 8u, /*route_only=*/true);
             dl.moe_prep->prepare();
+        } else if (use_tp_w13_tb() && (fp8_w13_addr_[l] != 0) && use_moe_fp8_143_ && layer_uses_wht64(l)) {
+            dl.moe_glob.reset();  // Executed via run_tp8_wht_moe_dynamic (WHT-32 flat MME + SwiGLU_tp)
         } else {
             dl.moe_glob = std::make_unique<DirectPlan>(rt_);
             emit_layer_dp_moe_glob(*dl.moe_glob, l, T_glob, x_moe_in, y_moe_out);
@@ -618,7 +633,7 @@ void Dsv41Engine::prepare_dp_bucket(int B_local) {
                                                            : ((B_local == 2) ? &mme_lmhead_f8_t2_
                                                                              : ((B_local <= 4) ? &mme_lmhead_f8_t4_
                                                                                                : ((B_local <= 8) ? &mme_lmhead_f8_t8_ : &mme_lmhead_f8_t16_))));
-        emit_lmhead_plan(*bk.head, B_local, tmpl, f8_tmpl);
+        bk.head_is_two_stage = emit_lmhead_plan(*bk.head, B_local, tmpl, f8_tmpl);
         bk.head->prepare();
     }
     bk.built = true;
@@ -642,11 +657,411 @@ void Dsv41Engine::dump_f32_last(const std::string& key, uint64_t addr, int T, in
 
 void Dsv41Engine::dump_i32_last(const std::string& key, uint64_t addr, int T, int elems, Dsv41StepDebug& dbg) {
     const uint64_t row_off = uint64_t(T - 1) * uint64_t(elems) * 4;
-    auto& dst = dbg.i32_tensors[key];
-    dst.resize(size_t(elems));
-    rt_.pdma_d2h_sync(addr + row_off, dst.data(), dst.size() * 4);
+    std::vector<int32_t> raw(static_cast<size_t>(elems));
+    rt_.pdma_d2h_sync(addr + row_off, raw.data(), raw.size() * 4);
+    dbg.i32_tensors[key] = std::move(raw);
 }
 
+namespace {
+// Exact Gaudi2 FP8_143 (E4M3, bias=7, max=240.0) round-to-nearest-even simulate for Wave 2A sensitivity probe.
+float qdq_fp8_143_scalar(float v) noexcept {
+    if (!std::isfinite(v) || v == 0.0f) return 0.0f;
+    const float sgn = (v < 0.0f) ? -1.0f : 1.0f;
+    float a = std::fabs(v);
+    if (a >= 240.0f) return sgn * 240.0f;
+    if (a < std::ldexp(1.0f, -6)) {
+        // Subnormal grid step = 2^-9
+        const float q = std::nearbyint(a * 512.0f) * (1.0f / 512.0f);
+        return sgn * q;
+    }
+    int exp = 0;
+    float frac = std::frexp(a, &exp);  // a = frac * 2^exp, frac in [0.5, 1.0)
+    // mantissa in [1.0, 2.0) = frac * 2, 3 frac bits -> scale by 16 * frac in [8, 16)
+    float scaled = std::nearbyint(frac * 16.0f);
+    if (scaled >= 16.0f) {
+        scaled = 8.0f;
+        ++exp;
+    }
+    const float res = std::ldexp(scaled * 0.0625f, exp);
+    return sgn * std::min(res, 240.0f);
+}
+
+void accumulate_act_bf16_rows(Dsv41ActOpStats& st,
+                              const uint16_t* raw,
+                              int n_rows,
+                              int cols,
+                              int row_stride,
+                              const int32_t* active_mask = nullptr) {
+    if (n_rows <= 0 || cols <= 0) return;
+    if (int(st.chan_amax.size()) < cols) st.chan_amax.assign(size_t(cols), 0.0f);
+    std::vector<float> row_vals(static_cast<size_t>(cols));
+    std::vector<float> abs_vals(static_cast<size_t>(cols));
+    for (int r = 0; r < n_rows; ++r) {
+        if (active_mask && active_mask[r] < 0) continue;
+        const uint16_t* src = raw + size_t(r) * size_t(row_stride);
+        float ramax = 0.0f;
+        for (int c = 0; c < cols; ++c) {
+            const float x = from_bf16(src[c]);
+            const float ax = std::fabs(x);
+            row_vals[size_t(c)] = x;
+            abs_vals[size_t(c)] = ax;
+            if (ax > ramax) ramax = ax;
+            if (ax > st.chan_amax[size_t(c)]) st.chan_amax[size_t(c)] = ax;
+            const double dx = double(x);
+            const double dx2 = dx * dx;
+            st.sum_x += dx;
+            st.sum_x2 += dx2;
+            st.sum_x3 += dx2 * dx;
+            st.sum_x4 += dx2 * dx2;
+            st.sum_abs += double(ax);
+        }
+        if (ramax > st.global_amax) st.global_amax = ramax;
+        st.n_elems += uint64_t(cols);
+        st.n_rows += 1u;
+
+        const size_t mid = size_t(cols) / 2u;
+        std::nth_element(abs_vals.begin(), abs_vals.begin() + ptrdiff_t(mid), abs_vals.end());
+        const float med = abs_vals[mid];
+        const float ratio = (ramax > 0.0f) ? (ramax / std::max(med, 1.0e-7f)) : 0.0f;
+        st.row_ratio_sum += double(ratio);
+        if (ratio > st.row_ratio_max) st.row_ratio_max = ratio;
+
+        if (ramax > 1.0e-30f) {
+            const int pot = std::max(-126, int(std::ceil(std::log2(double(ramax) / 240.0))));
+            const float sc = std::ldexp(1.0f, pot);
+            const float inv = 1.0f / sc;
+            double e2 = 0.0;
+            for (int c = 0; c < cols; ++c) {
+                const float x = row_vals[size_t(c)];
+                const float xq = qdq_fp8_143_scalar(x * inv) * sc;
+                const double d = double(x) - double(xq);
+                e2 += d * d;
+            }
+            st.fp8_err2 += e2;
+        }
+    }
+}
+}  // namespace
+
+void Dsv41Engine::run_tp8_wht_moe_dynamic(int l,
+                                          int T_in,
+                                          uint64_t x_in_addr,
+                                          uint64_t y_out_addr,
+                                          bool f32_moe_out,
+                                          bool do_tp4_sh,
+                                          int T_sh,
+                                          uint64_t sh_dst) {
+    if (!use_tp_w13_tb() || fp8_w13_addr_[l] == 0 || !use_moe_fp8_143_ || !layer_uses_wht64(l)) {
+        throw std::logic_error("dsv41: run_tp8_wht_moe_dynamic requires TP8 trans_b HBM FP8_143 WHT layer");
+    }
+    ensure_flat_moe_plans();
+    if (!flat_hbm_dyn_set_ || !flat_hbm_exec_2s_wht64_ || !flat_hbm_exec_4s_wht64_) {
+        throw std::logic_error("dsv41: fail-closed: flat HBM WHT plans unavailable for TP8 dynamic MoE");
+    }
+
+    const uint32_t UT = uint32_t(T_in);
+    const uint32_t tb4 = uint32_t((T_in + 3) / 4);
+    const uint32_t e_loc = uint32_t(ep_local_experts());
+    const int e_start = ep_e_start_default();
+    const uint32_t F_loc = uint32_t(moe_inter_dim());
+    const uint32_t flat_max_rows = sc_.moe_flat_max_rows_1p;
+    const uint32_t flat_y13_rows = sc_.moe_flat_y13_rows;
+    const uint64_t w13_stride = uint64_t(2u * F_loc) * uint64_t(kDim);
+    const uint64_t w2_stride = uint64_t(kDim) * uint64_t(F_loc);
+    const DType y_out_dt = f32_moe_out ? DType::F32 : DType::BF16;
+    const uint32_t rd_f32_bit = f32_moe_out ? 0x400u : 0u;
+    const uint32_t g_sh = (UT >= 256u) ? 0u : ((UT >= 48u) ? 1u : 2u);
+
+    uint64_t s_cnt = 0ull, s_hits = 0ull;
+    uint32_t cnt_stride = 384u;
+    sram_route_addrs(rt_.sram_base(), /*high_sram=*/false, s_cnt, s_hits, cnt_stride, e_loc);
+
+    // 1. Gate GEMM + route_gate + BF16->FP8_143 quant + moe_route_pack (skip_hits=1)
+    {
+        DirectPlan pl_prep(rt_);
+        SobTracker sob;
+        DirectTpcTensor t_gt[3] = {
+            t2(x_in_addr, DType::BF16, kDim, UT),
+            t2(laddr_[l].gate_w, DType::BF16, kDim, kNumExperts),
+            t2(sc_.gate_logits, DType::F32, kNumExperts, UT),
+        };
+        const uint32_t s_one[1] = {f32_bits(1.0f)};
+        sob.add_tpc(pl_prep, (T_in >= 4) ? k_.bf16_gemm4 : k_.bf16_gemv_f32, t_gt, s_one,
+                    (T_in >= 4) ? (uint32_t(kNumExperts) * tb4) : (uint32_t(kNumExperts) * UT));
+
+        const uint32_t s_rg[4] = {f32_bits(kRouteScale), uint32_t(kTopK), uint32_t(e_start), e_loc};
+        if (dyn_chunk_has_vl_ && bias_vl_buf_) {
+            if (ep4_eplb_active_) {
+                DirectTpcTensor t_rg[8] = {
+                    t2(sc_.gate_logits, DType::F32, kNumExperts, UT),
+                    t1(laddr_[l].gate_bias, DType::F32, kNumExperts),
+                    t1(bias_vl_addr(l), DType::F32, kNumExperts),
+                    t1(vl_mask_addr(), DType::I32, UT),
+                    t1(eplb_lut_addr(l), DType::I32, kNumExperts),
+                    t2(sc_.idx_local, DType::I32, kTopK, UT),
+                    t2(sc_.top_w, DType::F32, kTopK, UT),
+                    t2(sc_.idx_glob, DType::I32, kTopK, UT),
+                };
+                sob.add_tpc(pl_prep, k_.route_gate_eplb_vl, t_rg, s_rg, UT);
+            } else {
+                DirectTpcTensor t_rg[7] = {
+                    t2(sc_.gate_logits, DType::F32, kNumExperts, UT),
+                    t1(laddr_[l].gate_bias, DType::F32, kNumExperts),
+                    t1(bias_vl_addr(l), DType::F32, kNumExperts),
+                    t1(vl_mask_addr(), DType::I32, UT),
+                    t2(sc_.idx_local, DType::I32, kTopK, UT),
+                    t2(sc_.top_w, DType::F32, kTopK, UT),
+                    t2(sc_.idx_glob, DType::I32, kTopK, UT),
+                };
+                sob.add_tpc(pl_prep, k_.route_gate_vl, t_rg, s_rg, UT);
+            }
+        } else if (ep4_eplb_active_) {
+            DirectTpcTensor t_rg[6] = {
+                t2(sc_.gate_logits, DType::F32, kNumExperts, UT),
+                t1(laddr_[l].gate_bias, DType::F32, kNumExperts),
+                t1(eplb_lut_addr(l), DType::I32, kNumExperts),
+                t2(sc_.idx_local, DType::I32, kTopK, UT),
+                t2(sc_.top_w, DType::F32, kTopK, UT),
+                t2(sc_.idx_glob, DType::I32, kTopK, UT),
+            };
+            sob.add_tpc(pl_prep, k_.route_gate_eplb, t_rg, s_rg, UT);
+        } else {
+            DirectTpcTensor t_rg[5] = {
+                t2(sc_.gate_logits, DType::F32, kNumExperts, UT),
+                t1(laddr_[l].gate_bias, DType::F32, kNumExperts),
+                t2(sc_.idx_local, DType::I32, kTopK, UT),
+                t2(sc_.top_w, DType::F32, kTopK, UT),
+                t2(sc_.idx_glob, DType::I32, kTopK, UT),
+            };
+            sob.add_tpc(pl_prep, k_.route_gate, t_rg, s_rg, UT);
+        }
+
+        DirectTpcTensor t_cast[3] = {
+            t2(x_in_addr, DType::BF16, kDim, UT),
+            t2(sc_.x_glob_fp8, DType::U8, kDim, UT),
+            t2(sc_.moe_x_scale, DType::F32, 64u, UT),
+        };
+        sob.add_tpc(pl_prep, k_.bf16_to_f8_dyn, t_cast, {}, UT);
+
+        DirectTpcTensor t_rp[5] = {
+            t1(sc_.idx_local, DType::I32, uint32_t(kTopK) * UT),
+            t2(s_cnt, DType::I32, cnt_stride, 24u),
+            t3(s_hits, DType::I32, 4u, e_loc, 24u),
+            t2(sc_.moe_route_cnt, DType::I32, cnt_stride, 24u),
+            t1(sc_.tok_active, DType::I32, 1u),
+        };
+        const uint32_t s_rp[2] = {uint32_t(kTopK), e_loc | (1u << 16)};
+        sob.add_tpc(pl_prep, k_.moe_route_pack, t_rp, s_rp, 24u, /*is_final=*/true);
+        pl_prep.prepare();
+        pl_prep.run();
+    }
+
+    // 2. Host count reduction + sub-batched flat HBM WHT MME+SwiGLU_tp execution
+    std::vector<int32_t> route_cnt_host(size_t(24u) * size_t(cnt_stride), 0);
+    rt_.pdma_d2h_sync(sc_.moe_route_cnt, route_cnt_host.data(), 24ull * uint64_t(cnt_stride) * 4ull);
+    int32_t exp_cnt[384] = {};
+    int all_act[384];
+    int n_all_act = 0;
+    for (uint32_t e = 0; e < e_loc; ++e) {
+        int32_t c = 0;
+        for (uint32_t p = 0; p < 24u; ++p) c += route_cnt_host[size_t(p) * cnt_stride + size_t(e)];
+        exp_cnt[e] = c;
+        if (c > 0) all_act[n_all_act++] = int(e);
+    }
+
+    auto make_red_plan = [&](bool accum) -> std::unique_ptr<DirectPlan> {
+        auto pl_red = std::make_unique<DirectPlan>(rt_);
+        DirectTpcTensor t_rd[7] = {
+            t2(sc_.moe_y_w2, DType::BF16, kDim, flat_max_rows),
+            t2(w2_c_scale_base_, DType::BF16, kDim, 40u * e_loc),
+            t2(sc_.moe_exp_as, DType::F32, 64u, flat_max_rows),
+            t2(sc_.idx_local, DType::I32, kTopK, UT),
+            t3(sc_.moe_tok_em, DType::I32, 64u, kTopK, UT),
+            t2(y_out_addr, y_out_dt, kDim, UT),
+            t1(sc_.moe_meta, DType::I32, 2688u),
+        };
+        const uint32_t s_rd[2] = {g_sh | (accum ? 0x100u : 0u) | rd_f32_bit, uint32_t(l) * e_loc};
+        pl_red->add_tpc_grid(k_.moe_reduce_flat_f8, t_rd, s_rd, {UT << g_sh, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+        pl_red->prepare();
+        return pl_red;
+    };
+
+    if (n_all_act == 0) {
+        const int32_t eb = l * int(e_loc);
+        rt_.pdma_h2d_sync(&eb, sc_.moe_meta + 256ull * 4ull, 4u);
+        auto pl_red = make_red_plan(/*accum=*/false);
+        pl_red->run();
+    } else {
+        std::sort(all_act, all_act + n_all_act, [&](int a, int b) {
+            return (exp_cnt[a] != exp_cnt[b]) ? (exp_cnt[a] > exp_cnt[b]) : (a < b);
+        });
+        const MmeTemplate* tm13_tab[6] = {
+            &mme_moe13_f8_t8_, &mme_moe13_f8_t16_, &mme_moe13_f8_t32_,
+            &mme_moe13_f8_t64_, &mme_moe13_f8_t128_, &mme_moe13_f8_t256_
+        };
+        const MmeTemplate* tm2_tab[6] = {
+            &mme_moe2_f8_t8_, &mme_moe2_f8_t16_, &mme_moe2_f8_t32_,
+            &mme_moe2_f8_t64_, &mme_moe2_f8_t128_, &mme_moe2_f8_t256_
+        };
+        auto padded_m = [](int c) -> uint32_t {
+            uint32_t tot = 0u;
+            int rem = c;
+            while (rem > 0) {
+                if (rem > 128) { tot += 256u; rem -= 256; }
+                else {
+                    tot += (rem <= 8) ? 8u : ((rem <= 16) ? 16u : ((rem <= 32) ? 32u : ((rem <= 64) ? 64u : 128u)));
+                    rem = 0;
+                }
+            }
+            return tot;
+        };
+        auto emit_w13_jobs = [&](std::vector<DirectMmeJob>& dst, uint32_t row_off, int cnt, uint64_t w_addr) {
+            for (int off = 0; off < cnt; ) {
+                const int rem = cnt - off;
+                int tier = 5, step = 256;
+                if (rem <= 8)        { tier = 0; step = 8; }
+                else if (rem <= 16)  { tier = 1; step = 16; }
+                else if (rem <= 32)  { tier = 2; step = 32; }
+                else if (rem <= 64)  { tier = 3; step = 64; }
+                else if (rem <= 128) { tier = 4; step = 128; }
+                dst.push_back({tm13_tab[tier],
+                               sc_.moe_x_exp + uint64_t(row_off + uint32_t(off)) * kDim,
+                               w_addr,
+                               sc_.moe_y_w13 + uint64_t(row_off + uint32_t(off)) * (2ull * F_loc) * 2ull,
+                               0});
+                off += step;
+            }
+        };
+        auto emit_w2_jobs = [&](std::vector<DirectMmeJob>& dst, uint32_t row_off, int cnt, uint64_t w_addr) {
+            for (int off = 0; off < cnt; ) {
+                const int rem = cnt - off;
+                int tier = 5, step = 256;
+                if (rem <= 8)        { tier = 0; step = 8; }
+                else if (rem <= 16)  { tier = 1; step = 16; }
+                else if (rem <= 32)  { tier = 2; step = 32; }
+                else if (rem <= 64)  { tier = 3; step = 64; }
+                else if (rem <= 128) { tier = 4; step = 128; }
+                dst.push_back({tm2_tab[tier],
+                               sc_.moe_act_exp + uint64_t(row_off + uint32_t(off)) * F_loc,
+                               w_addr,
+                               sc_.moe_y_w2 + uint64_t(row_off + uint32_t(off)) * kDim * 2ull,
+                               0});
+                off += step;
+            }
+        };
+
+        DirectPlan pl_gather(rt_);
+        {
+            const uint32_t gather_rows = std::max(sc_.moe_flat_max_rows, flat_max_rows);
+            DirectTpcTensor t_gf[10] = {
+                t2(sc_.x_glob_fp8, DType::U8, kDim, UT),
+                t1(sc_.top_w, DType::F32, uint32_t(kTopK) * UT),
+                t2(sc_.moe_x_scale, DType::F32, 64u, UT),
+                t2(s_cnt, DType::I32, cnt_stride, 24u),
+                t2(sc_.idx_local, DType::I32, kTopK, UT),
+                t1(sc_.moe_meta, DType::I32, 2688u),
+                t2(sc_.moe_x_exp, DType::U8, kDim, gather_rows),
+                t2(sc_.moe_exp_tw, DType::F32, 64u, gather_rows),
+                t2(sc_.moe_exp_sx, DType::F32, 64u, gather_rows),
+                t3(sc_.moe_tok_em, DType::I32, 64u, kTopK, UT),
+            };
+            const uint32_t s_gf[1] = {uint32_t(kTopK) | (4u << 8) | (e_loc << 12)};
+            pl_gather.add_tpc_grid(k_.moe_gather_flat_f8, t_gf, s_gf, {24u, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
+            pl_gather.prepare();
+        }
+        auto pl_red0 = make_red_plan(/*accum=*/false);
+        std::unique_ptr<DirectPlan> pl_red_acc;
+
+        std::vector<int32_t> meta_host(2688u, 0);
+        std::vector<DirectMmeJob> j13_a, j13_b, j2_a, j2_b;
+        const uint32_t kHalfHbm = (e_loc + 1u) / 2u;
+        const uint32_t row_lim = std::min(flat_max_rows, flat_y13_rows);
+        int idx = 0;
+        int sub_batch = 0;
+        while (idx < n_all_act) {
+            int batch_e[384];
+            int n_b = 0;
+            uint32_t cur_row = 0u;
+            while (idx < n_all_act) {
+                const int e = all_act[idx];
+                const uint32_t pm = padded_m(exp_cnt[e]);
+                if (pm > row_lim) {
+                    throw std::runtime_error("dsv41: TP8 dynamic MoE expert rows exceed flat scratch limit");
+                }
+                if (n_b > 0 && (cur_row + pm > row_lim)) break;
+                batch_e[n_b++] = e;
+                cur_row += pm;
+                ++idx;
+            }
+            for (int i = 0; i < 384; ++i) {
+                meta_host[384 + i]  = -1;
+                meta_host[768 + i]  = -1;
+                meta_host[1152 + i] = -1;
+                meta_host[1536 + i] = 0;
+                meta_host[1920 + i] = (i < int(e_loc)) ? exp_cnt[i] : 0;
+                meta_host[2304 + i] = 0;
+            }
+            meta_host[256] = l * int(e_loc);
+            j13_a.clear(); j13_b.clear(); j2_a.clear(); j2_b.clear();
+            uint32_t r_off = 0u;
+            int na = 0, nb = 0;
+            for (int i = 0; i < n_b; ++i) {
+                const int e = batch_e[i];
+                const int c = exp_cnt[e];
+                const uint32_t pm = padded_m(c);
+                const bool go_b = (n_b >= 2) && ((i & 1) != 0);
+                const int mk = go_b ? (int(kHalfHbm) + nb++) : (na++);
+                meta_host[1152 + e] = int32_t(r_off);
+                meta_host[1536 + e] = int32_t(r_off);
+                meta_host[2304 + e] = int32_t(pm);
+                meta_host[384 + mk] = l * int(e_loc) + e;
+                meta_host[768 + mk] = e;
+                emit_w13_jobs(go_b ? j13_b : j13_a, r_off, c, fp8_w13_addr_[l] + uint64_t(e) * w13_stride);
+                emit_w2_jobs(go_b ? j2_b : j2_a, r_off, c, fp8_w2_addr_[l] + uint64_t(e) * w2_stride);
+                r_off += pm;
+            }
+            rt_.pdma_h2d_sync(meta_host.data(), sc_.moe_meta, 2688u * 4u);
+
+            auto* dset = flat_hbm_dyn_set_.get();
+            dset->reset();
+            DirectPlan* exec_pl = nullptr;
+            if (nb > 0) {
+                const uint32_t c13_a = dset->set_stage(0u, j13_a, false, 0u, 3u, rt_.sob_base() + 0u);
+                const uint32_t c13_b = dset->set_stage(1u, j13_b, false, 0u, 2u, rt_.sob_base() + 1u);
+                const uint32_t c2_a  = dset->set_stage(2u, j2_a,  true, 24u, 3u, rt_.chain_sob());
+                const uint32_t c2_b  = dset->set_stage(3u, j2_b,  true, 24u, 2u, rt_.chain_sob());
+                dset->upload();
+                flat_hbm_exec_4s_wht64_->set_dyn_wait(0, c13_a);
+                flat_hbm_exec_4s_wht64_->set_dyn_wait(1, c13_b);
+                flat_hbm_exec_4s_wht64_->set_dyn_host_credits(c2_a + c2_b);
+                exec_pl = flat_hbm_exec_4s_wht64_.get();
+            } else {
+                const uint32_t c13 = dset->set_stage(0u, j13_a, false, 0u, 3u, rt_.sob_base() + 0u);
+                const uint32_t c2  = dset->set_stage(1u, j2_a,  true, 24u, 3u, rt_.chain_sob());
+                dset->upload();
+                flat_hbm_exec_2s_wht64_->set_dyn_wait(0, c13);
+                flat_hbm_exec_2s_wht64_->set_dyn_host_credits(c2);
+                exec_pl = flat_hbm_exec_2s_wht64_.get();
+            }
+            DirectPlan* red_pl = pl_red0.get();
+            if (sub_batch > 0) {
+                if (!pl_red_acc) pl_red_acc = make_red_plan(/*accum=*/true);
+                red_pl = pl_red_acc.get();
+            }
+            DirectPlan* chain[3] = {&pl_gather, exec_pl, red_pl};
+            rt_.run_chain(std::span<DirectPlan* const>(chain, 3u));
+            ++sub_batch;
+        }
+    }
+
+    // 3. Optional TP4 sharded shared expert accumulated into y_out_addr
+    if (do_tp4_sh) {
+        DirectPlan pl_sh(rt_);
+        emit_layer_shared(pl_sh, l, (T_sh > 0) ? T_sh : T_in, /*add_to_ymoe=*/true, sh_dst);
+        pl_sh.prepare();
+        pl_sh.run();
+    }
+}
 
 Dsv41StepResult Dsv41Engine::run_forward_dynamic(int kv_slot,
                                                  const std::vector<int32_t>& token_ids,
@@ -661,14 +1076,16 @@ Dsv41StepResult Dsv41Engine::run_forward_dynamic(int kv_slot,
                                                  int score_n,
                                                  std::vector<PromptTokenLogprob>* out_prompt_logprobs,
                                                  int max_layers,
-                                                 int replay_min_pos) {
-    if (is_prefill && (!dbg || !dbg->enabled)) {
+                                                 int replay_min_pos,
+                                                 int valid_len_override) {
+    auto _llm_step_guard = scoped_llm_step_guard();
+    if (is_prefill && valid_len_override < 0 && (!dbg || !dbg->enabled)) {
         const int e_loc = ep_local_experts();
         const bool hbm_pf_ok = !(is_dp2_tp4() && dp_mode) && use_hbm_bf16_dense_ && use_hbm_fp8_moe_ &&
                                (use_tp8_moe_ || (e_loc >= 48 && e_loc <= 64)) && rt_.sram_usable() >= (45ull << 20);
         const bool sram_pf_ok = !dp_mode && !use_hbm_fp8_moe_ && use_sram_fp8_moe_ &&
                                 (use_tp4_moe_ || (e_loc >= 96 && e_loc <= 128)) &&
-                                use_hbm_bf16_dense_ && rt_.sram_usable() >= (47ull << 20);
+                                use_hbm_bf16_dense_ && rt_.sram_usable() >= kDsv41HighSramMinUsable;
         if (hbm_pf_ok || sram_pf_ok) {
             const int n_tok = int(token_ids.size());
             const bool in_st = host_kv_.enabled() && (host_kv_.slot_region(kv_slot) == KvHbmRegion::PrefillStage);
@@ -697,9 +1114,25 @@ Dsv41StepResult Dsv41Engine::run_forward_dynamic(int kv_slot,
     const int T = int(token_ids.size());
     if (T <= 0 || T > cfg_.max_prefill_tokens)
         throw std::invalid_argument("dsv41: invalid token_ids length");
+    const int eff_valid = (valid_len_override >= 0 && valid_len_override <= T) ? valid_len_override : T;
+    // W4.9 Landmine #2 fail-closed guard: in DP2xTP4 dp_mode, all ranks MUST agree on (T % 4) == 0 so
+    // comm_->all_gather vs dp_comm_->all_gather can never diverge across DP groups!
+    bool dp2_mod4_ag = ((T % 4) == 0);
+    if (dp_mode && is_dp2_tp4() && comm_ && cfg_.world_size > 1) {
+        const bool all_mod4 = all_ranks_agree_and(dp2_mod4_ag);
+        const bool all_non_mod4 = all_ranks_agree_and(!dp2_mod4_ag);
+        if (!all_mod4 && !all_non_mod4) {
+            throw std::runtime_error("dsv41: DP2xTP4 dp_mode rank divergence on (T % 4) == 0 (local T=" +
+                                     std::to_string(T) + ")");
+        }
+        dp2_mod4_ag = all_mod4;
+    }
     if (kv_slot < 0 || kv_slot >= int(comp_hist_.size()))
         throw std::invalid_argument("dsv41: invalid kv_slot");
     if (kv_.paged_idx) {
+        if (!dp_mode && kv_slot >= 0 && kv_slot == dummy_sink_slot_ && kv_.idx_pool.has_sink_frame()) {
+            throw std::logic_error("dsv41: dummy_sink_slot forbidden in dp_mode=false dynamic forward");
+        }
         if (!kv_.idx_pool.cow_ensure_writable_tokens(rt_, syn_st_, kv_slot, start_pos, start_pos + T)) {
             throw std::runtime_error("dsv41: paged idx_k pool exhausted on CoW split in run_forward_dynamic");
         }
@@ -753,6 +1186,7 @@ Dsv41StepResult Dsv41Engine::run_forward_dynamic(int kv_slot,
     if (kv_.index_mirror) idx_mirror_slot_ = -1;
 
     // 1. Update host Engram history for kv_slot & lookup layers 1 and 14 embeddings on CPU
+    drain_c1_engram_prelaunch();
     auto& hist = comp_hist_[size_t(kv_slot)];
     engram_->push_tokens(hist, start_pos, token_ids.data(), T);
     std::vector<int64_t> h_l1(size_t(T) * 24), h_l14(size_t(T) * 24);
@@ -1240,9 +1674,12 @@ Dsv41StepResult Dsv41Engine::run_forward_dynamic(int kv_slot,
                 emit_layer_post_attn(pl_pa, l, T, /*ag_reduce=*/ag_att, /*include_moe=*/false, tp_size_);
                 pl_pa.prepare();
 
+                const bool tp8_wht_dyn = use_tp_w13_tb() && (fp8_w13_addr_[l] != 0) && use_moe_fp8_143_ && layer_uses_wht64(l);
                 DirectPlan pl_moe(rt_);
-                emit_layer_dp_moe_glob(pl_moe, l, T_glob, sc_.x_glob, sc_.y_moe_glob);
-                pl_moe.prepare();
+                if (!tp8_wht_dyn) {
+                    emit_layer_dp_moe_glob(pl_moe, l, T_glob, sc_.x_glob, sc_.y_moe_glob);
+                    pl_moe.prepare();
+                }
 
                 DirectPlan pl_sh_dp2(rt_);
                 emit_layer_shared(pl_sh_dp2, l, T, /*add_to_ymoe=*/true, dp2_sh_dst);
@@ -1259,7 +1696,7 @@ Dsv41StepResult Dsv41Engine::run_forward_dynamic(int kv_slot,
                 else        tpc->all_reduce(sc_.attn_out_part, sc_.attn_out, size_t(T) * kDim, hcclBfloat16, hcclSum);
                 tpc->synchronize();
                 pl_pa.run();
-                if ((T % 4) == 0) {
+                if (dp2_mod4_ag) {
                     const size_t chunk_elems = size_t(T / 4) * kDim;
                     comm_->all_gather(sc_.x_norm + uint64_t(tp_rank_) * chunk_elems * 2ull,
                                       sc_.x_glob, chunk_elems, hcclBfloat16);
@@ -1268,7 +1705,11 @@ Dsv41StepResult Dsv41Engine::run_forward_dynamic(int kv_slot,
                     dp_comm_->all_gather(sc_.x_norm, sc_.x_glob, size_t(T) * kDim, hcclBfloat16);
                     dp_comm_->synchronize();
                 }
-                pl_moe.run();
+                if (tp8_wht_dyn) {
+                    run_tp8_wht_moe_dynamic(l, T_glob, sc_.x_glob, sc_.y_moe_glob, f32_dp2, /*do_tp4_sh=*/false);
+                } else {
+                    pl_moe.run();
+                }
                 pl_sh_dp2.run();
                 comm_->all_reduce(sc_.y_moe_glob, sc_.y_moe_sum, size_t(T_glob) * kDim,
                                   f32_dp2 ? hcclFloat32 : hcclBfloat16, hcclSum);
@@ -1325,8 +1766,9 @@ Dsv41StepResult Dsv41Engine::run_forward_dynamic(int kv_slot,
             const bool ag_attn = is_dp2_tp4() ? (use_small_t_ag_ && T <= 128) : tp4_use_ag(T);
             const bool ag_moe  = is_dp2_tp4() ? (use_small_t_ag_ && T <= tp4_ag_max_t()) : tp4_use_ag(T);
             const bool f32_moe = !ag_moe && dp2_moe_f32();
+            const bool tp8_wht_dyn = use_tp_w13_tb() && (fp8_w13_addr_[l] != 0) && use_moe_fp8_143_ && layer_uses_wht64(l);
             DirectPlan pl_pa(rt_);
-            emit_layer_post_attn(pl_pa, l, T, ag_attn, /*include_moe=*/true,
+            emit_layer_post_attn(pl_pa, l, T, ag_attn, /*include_moe=*/!tp8_wht_dyn,
                                  is_dp2_tp4() ? tp_size_ : 0, f32_moe);
             pl_pa.prepare();
 
@@ -1336,22 +1778,118 @@ Dsv41StepResult Dsv41Engine::run_forward_dynamic(int kv_slot,
             pl_tp4_post.prepare();
 
             pl_pre.run();
+            if (dbg && dbg->enabled && dbg->capture_act_stats && cfg_.rank == 0 && eff_valid > 0) {
+                const std::string lp = "l" + std::to_string(l);
+                auto d2h_cap = [&](const char* op, uint64_t dev_addr, int n_rows, int cols, int stride,
+                                   const int32_t* mask = nullptr) {
+                    const size_t total_u16 = size_t(n_rows) * size_t(stride);
+                    std::vector<uint16_t> buf(total_u16);
+                    constexpr size_t kChunkB = 4ull << 20;
+                    const size_t nbytes = total_u16 * 2u;
+                    for (size_t off = 0; off < nbytes; off += kChunkB) {
+                        const size_t take = std::min(kChunkB, nbytes - off);
+                        rt_.pdma_d2h_sync(dev_addr + off, reinterpret_cast<char*>(buf.data()) + off, take);
+                    }
+                    accumulate_act_bf16_rows(dbg->act_stats[lp + "." + op], buf.data(), n_rows, cols, stride, mask);
+                };
+                d2h_cap("wqkv", sc_.x_norm, eff_valid, kDim, kDim);
+                d2h_cap("wq_b", sc_.qr, eff_valid, kQLora, kQLora);
+                const int woa_cols = tp4_woa_grps() * 4096;
+                const int wob_cols = tp4_woa_grps() * kOLora;
+                d2h_cap("wo_a", sc_.o, eff_valid, woa_cols, woa_cols);
+                d2h_cap("wo_b", sc_.o_proj, eff_valid, wob_cols, wob_cols);
+            }
             if (ag_attn) tpc->all_gather(sc_.attn_out_part, sc_.attn_out, size_t(T) * kDim, hcclBfloat16);
             else         tpc->all_reduce(sc_.attn_out_part, sc_.attn_out, size_t(T) * kDim, hcclBfloat16, hcclSum);
             tpc->synchronize();
             pl_pa.run();
+            if (tp8_wht_dyn) {
+                run_tp8_wht_moe_dynamic(l, T, sc_.x_norm, sc_.y_moe_part, f32_moe,
+                                        /*do_tp4_sh=*/!(is_dp2_tp4() && dp_rank_ == 1),
+                                        T, f32_moe ? sc_.y_moe_part : 0ull);
+            }
+            if (dbg && dbg->enabled && dbg->capture_act_stats && cfg_.rank == 0 && eff_valid > 0) {
+                const std::string lp = "l" + std::to_string(l);
+                auto d2h_cap = [&](const char* op, uint64_t dev_addr, int n_rows, int cols, int stride,
+                                   const int32_t* mask = nullptr) {
+                    const size_t total_u16 = size_t(n_rows) * size_t(stride);
+                    std::vector<uint16_t> buf(total_u16);
+                    constexpr size_t kChunkB = 4ull << 20;
+                    const size_t nbytes = total_u16 * 2u;
+                    for (size_t off = 0; off < nbytes; off += kChunkB) {
+                        const size_t take = std::min(kChunkB, nbytes - off);
+                        rt_.pdma_d2h_sync(dev_addr + off, reinterpret_cast<char*>(buf.data()) + off, take);
+                    }
+                    accumulate_act_bf16_rows(dbg->act_stats[lp + "." + op], buf.data(), n_rows, cols, stride, mask);
+                };
+                d2h_cap("sh13", sc_.x_norm, eff_valid, kDim, kDim);
+                const int f_loc = moe_inter_dim();
+                const int f_act = (f_loc + 127) & ~127;
+                std::vector<int32_t> idxl(size_t(eff_valid * kTopK));
+                rt_.pdma_d2h_sync(sc_.idx_local, idxl.data(), idxl.size() * 4u);
+                d2h_cap("moe_w2", sc_.moe_act, eff_valid * kTopK, f_loc, f_act, idxl.data());
+            }
             if (ag_moe) comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(T) * kDim, hcclBfloat16);
             else        comm_->all_reduce(sc_.y_moe_part, sc_.y_moe_sum, size_t(T) * kDim,
                                           f32_moe ? hcclFloat32 : hcclBfloat16, hcclSum);
             comm_->synchronize();
             pl_tp4_post.run();
         } else {
+            const bool cap_non_tp4 = (dbg && dbg->enabled && dbg->capture_act_stats);
             DirectPlan pl_pre(rt_);
-            emit_layer_pre_moe(pl_pre, l, T, is_prefill, decode_r2_emit, prefill_r2_new, /*include_moe=*/true, kv_slot,
-                               /*use_mme_attn_lc=*/false, pre_idx_split, /*short_ctx_mme=*/false, replay_min_pos);
+            emit_layer_pre_moe(pl_pre, l, T, is_prefill, decode_r2_emit, prefill_r2_new,
+                               /*include_moe=*/!cap_non_tp4, kv_slot,
+                               /*use_mme_attn_lc=*/false, pre_idx_split, /*short_ctx_mme=*/false,
+                               replay_min_pos, /*stop_after_attn=*/cap_non_tp4);
             pl_pre.prepare();
 
-            if (cfg_.world_size > 1 && comm_) {
+            if (cap_non_tp4) {
+                DirectPlan pl_pa(rt_);
+                emit_layer_post_attn(pl_pa, l, T, /*ag_reduce=*/false, /*include_moe=*/true,
+                                     /*ag_w_override=*/0, /*f32_moe_out=*/(cfg_.world_size > 1 && use_hcl_fp32_));
+                pl_pa.prepare();
+                pl_pre.run();
+                auto d2h_cap = [&](const char* op, uint64_t dev_addr, int n_rows, int cols, int stride,
+                                   const int32_t* mask = nullptr) {
+                    const std::string lp = "l" + std::to_string(l);
+                    const size_t total_u16 = size_t(n_rows) * size_t(stride);
+                    std::vector<uint16_t> buf(total_u16);
+                    constexpr size_t kChunkB = 4ull << 20;
+                    const size_t nbytes = total_u16 * 2u;
+                    for (size_t off = 0; off < nbytes; off += kChunkB) {
+                        const size_t take = std::min(kChunkB, nbytes - off);
+                        rt_.pdma_d2h_sync(dev_addr + off, reinterpret_cast<char*>(buf.data()) + off, take);
+                    }
+                    accumulate_act_bf16_rows(dbg->act_stats[lp + "." + op], buf.data(), n_rows, cols, stride, mask);
+                };
+                if (cfg_.rank == 0 && eff_valid > 0) {
+                    d2h_cap("wqkv", sc_.x_norm, eff_valid, kDim, kDim);
+                    d2h_cap("wq_b", sc_.qr, eff_valid, kQLora, kQLora);
+                    const int woa_cols = tp4_woa_grps() * 4096;
+                    const int wob_cols = tp4_woa_grps() * kOLora;
+                    d2h_cap("wo_a", sc_.o, eff_valid, woa_cols, woa_cols);
+                    d2h_cap("wo_b", sc_.o_proj, eff_valid, wob_cols, wob_cols);
+                }
+                pl_pa.run();
+                if (cfg_.rank == 0 && eff_valid > 0) {
+                    d2h_cap("sh13", sc_.x_norm, eff_valid, kDim, kDim);
+                    const int f_loc = moe_inter_dim();
+                    const int f_act = (f_loc + 127) & ~127;
+                    std::vector<int32_t> idxl(size_t(eff_valid * kTopK));
+                    rt_.pdma_d2h_sync(sc_.idx_local, idxl.data(), idxl.size() * 4u);
+                    d2h_cap("moe_w2", sc_.moe_act, eff_valid * kTopK, f_loc, f_act, idxl.data());
+                }
+                if (cfg_.world_size > 1 && comm_) {
+                    const hcclDataType_t moe_dt = use_hcl_fp32_ ? hcclFloat32 : hcclBfloat16;
+                    comm_->all_reduce(sc_.y_moe_part, sc_.y_moe_sum, size_t(T) * kDim, moe_dt, hcclSum);
+                    pl_sh.run();
+                    comm_->synchronize();
+                    pl_post.run();
+                } else {
+                    pl_sh.run();
+                    pl_post.run();
+                }
+            } else if (cfg_.world_size > 1 && comm_) {
                 const hcclDataType_t moe_dt = use_hcl_fp32_ ? hcclFloat32 : hcclBfloat16;
                 if (comm_->tier() == 2 && comm_->hw_chain_supported()) {
                     const uint64_t seq = rt_.submit_plan_signal_hcl(pl_pre, /*also_fence63=*/true, /*also_host=*/false);
@@ -1408,30 +1946,30 @@ Dsv41StepResult Dsv41Engine::run_forward_dynamic(int kv_slot,
     }
 
     // 4b. Automatically seed DSpark MTP context KV ring after prefill (zero extra caller steps!)
-    if (is_prefill && dspark_enabled_ && seed_dspark) {
-        dspark_seed_prefill_context(kv_slot, T);
+    if (is_prefill && dspark_enabled_ && seed_dspark && eff_valid > 0) {
+        dspark_seed_prefill_context(kv_slot, eff_valid);
     }
 
     if (out_prompt_logprobs && score_targets && score_n > 0) {
         compute_chunk_prompt_logprobs(T, score_targets, score_n, *out_prompt_logprobs);
     }
 
-    if (!compute_logits) {
+    if (!compute_logits || eff_valid <= 0) {
         Dsv41StepResult res;
         res.step_ms = now_ms() - t0;
         return res;
     }
 
-    // 5. Final hc_pre + RMSNorm + Direct MME LM Head (on LAST token T-1!) + 24-TPC Argmax (+ DFly2 prev_h capture!)
-    if (is_prefill && dfly2_enabled_ && !token_ids.empty()) {
-        dfly_last_tok_[size_t(kv_slot)] = token_ids.back();
+    // 5. Final hc_pre + RMSNorm + Direct MME LM Head (on LAST valid token eff_valid-1!) + 24-TPC Argmax (+ DFly2 prev_h capture!)
+    if (is_prefill && dfly2_enabled_ && eff_valid > 0 && eff_valid <= int(token_ids.size())) {
+        dfly_last_tok_[size_t(kv_slot)] = token_ids[size_t(eff_valid - 1)];
     }
     const uint32_t V_loc = uint32_t(tp4_vocab());
     const uint32_t v_off = uint32_t(tp4_vocab_off());
     const MmeTemplate& lm_t1 = use_tp4_dense_ ? mme_lmhead_tp4_t1_ : mme_lmhead_t1_;
     {
-        const uint64_t h_last = sc_.h + uint64_t(T - 1) * 4 * kDim * 2;
-        const uint64_t pm_last = sc_.pre_mix_a + uint64_t(T - 1) * 4 * 4;
+        const uint64_t h_last = sc_.h + uint64_t(eff_valid - 1) * 4 * kDim * 2;
+        const uint64_t pm_last = sc_.pre_mix_a + uint64_t(eff_valid - 1) * 4 * 4;
         DirectPlan pl_head(rt_);
         DirectTpcTensor t_fn[4] = {
             t3(h_last, DType::BF16, kDim, 4, 1),
@@ -1539,6 +2077,7 @@ Dsv41StepResult Dsv41Engine::run_forward_dynamic(int kv_slot,
 void Dsv41Engine::compute_chunk_prompt_logprobs(int T, const int32_t* targets, int score_n,
                                               std::vector<PromptTokenLogprob>& out) {
     if (score_n <= 0 || !targets) return;
+    cov_bf16_full_lmhead_calls_.fetch_add(1, std::memory_order_relaxed);
     {
         DirectPlan pl_fn(rt_);
         DirectTpcTensor t_fn[4] = {
@@ -1630,6 +2169,7 @@ Dsv41StepResult Dsv41Engine::decode_step(int32_t token_id,
                                          int pos,
                                          bool copy_logits,
                                          Dsv41StepDebug* dbg) {
+    auto _llm_step_guard = scoped_llm_step_guard();
     drain_c1_commit();
     drain_pf_lookahead();
     c1_deferred_ingest_pending_ = false;
@@ -1656,6 +2196,7 @@ Dsv41StepResult Dsv41Engine::decode_step(int32_t token_id,
     const double t0 = now_ms();
 
     // 1. CPU Engram lookup (< 15 us) + single scattered Direct PDMA H2D upload
+    drain_c1_engram_prelaunch();
     auto& hist = g1 ? c1_g1_hist_ : comp_hist_[0];
     if (g1 && c1_g1_prev_pos_ == pos && pos > 0) {
         if (int(hist.size()) < pos) hist.resize(size_t(pos), -1);
@@ -1777,7 +2318,8 @@ Dsv41StepResult Dsv41Engine::decode_step(int32_t token_id,
         }
     };
 
-    if (cfg_.world_size > 1 && comm_ && comm_->tier() == 2 && comm_->hw_chain_supported()) {
+    if (cfg_.world_size > 1 && comm_ && comm_->tier() == 2 && comm_->hw_chain_supported() &&
+        !(use_tp_w13_tb() && layer_wht64_mask_ != 0ull)) {
         // FULL 40-LAYER ZERO-HOST-WAIT HARDWARE CHAIN (SM2 <-> SM3 LongSO)
         dec_embed_->run();
 
@@ -2004,7 +2546,11 @@ Dsv41StepResult Dsv41Engine::decode_step(int32_t token_id,
         }
 
         // Final Norm + Direct MME LM Head + 24-TPC Argmax (skipped on Group 1 in DP2xTP4!)
-        if (!g1) dec_head_->run();
+        if (!g1) {
+            if (dec_head_is_two_stage_) cov_two_stage_lmhead_calls_.fetch_add(1, std::memory_order_relaxed);
+            else cov_bf16_full_lmhead_calls_.fetch_add(1, std::memory_order_relaxed);
+            dec_head_->run();
+        }
     } else {
         // Single-card or Tier-1 fallback
         dec_embed_->run();
@@ -2122,6 +2668,10 @@ Dsv41StepResult Dsv41Engine::decode_step(int32_t token_id,
                 else         comm_->all_reduce(sc_.attn_out_part, sc_.attn_out, size_t(kDim), hcclBfloat16, hcclSum);
                 comm_->synchronize();
                 dl.post_attn->run();
+                if (use_tp_w13_tb() && (fp8_w13_addr_[l] != 0) && use_moe_fp8_143_ && layer_uses_wht64(l)) {
+                    run_tp8_wht_moe_dynamic(l, 1, sc_.x_norm, sc_.y_moe_part, /*f32_moe_out=*/false,
+                                            /*do_tp4_sh=*/!g1, 1, 0ull);
+                }
                 if (dec1_ag) comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(kDim), hcclBfloat16);
                 else         comm_->all_reduce(sc_.y_moe_part, sc_.y_moe_sum, size_t(kDim), hcclBfloat16, hcclSum);
                 comm_->synchronize();
@@ -2142,7 +2692,11 @@ Dsv41StepResult Dsv41Engine::decode_step(int32_t token_id,
                 dec_post_moe_for(l)->run();
             }
         }
-        if (!g1) dec_head_->run();
+        if (!g1) {
+            if (dec_head_is_two_stage_) cov_two_stage_lmhead_calls_.fetch_add(1, std::memory_order_relaxed);
+            else cov_bf16_full_lmhead_calls_.fetch_add(1, std::memory_order_relaxed);
+            dec_head_->run();
+        }
     }
 
     float best_v = -1.0e30f;
@@ -2205,6 +2759,7 @@ Dsv41BatchResult Dsv41Engine::decode_batch(const int32_t* token_ids,
                                            int B_local,
                                            bool copy_slot0_logits,
                                            std::vector<float>* out_slot0_logits) {
+    auto _llm_step_guard = scoped_llm_step_guard();
     if (B_local <= 0 || B_local > 16)
         throw std::invalid_argument("dsv41: decode_batch supports B_local in {1,2,4,8,16}; use dspark FB96 for B>16");
     drain_c1_commit();
@@ -2237,6 +2792,7 @@ Dsv41BatchResult Dsv41Engine::decode_batch(const int32_t* token_ids,
     const double t0 = now_ms();
 
     // 1. Batched per-slot CPU Engram lookup: issue ALL MADV_WILLNEED across all B_local slots x both layers in ONE wave!
+    drain_c1_engram_prelaunch();
     uint16_t* dst_l1 = h_engram_l1_->as<uint16_t>();
     uint16_t* dst_l14 = h_engram_l14_->as<uint16_t>();
     int64_t h_l1[Dsv41Engine::kVerifyBatchMax * 24];
@@ -2492,7 +3048,7 @@ Dsv41BatchResult Dsv41Engine::decode_batch(const int32_t* token_ids,
     // 3. Embed + 40-Layer DPxEP Hardware Chain + Batched MME LM Head + Batched Argmax!
     bk.embed->run();
 
-    if (use_tp4_dense_ && use_t2_all) {
+    if (use_tp4_dense_ && use_t2_all && !(use_tp_w13_tb() && layer_wht64_mask_ != 0ull)) {
         const int kChunk = 4;
         for (int l0 = 0; l0 < 40; l0 += kChunk) {
             const int l1 = std::min(40, l0 + kChunk);
@@ -2551,6 +3107,10 @@ Dsv41BatchResult Dsv41Engine::decode_batch(const int32_t* token_ids,
                                               /*out_hcl_seq=*/nullptr, /*also_fence63=*/true);
                 } else {
                     comm_->wait_long_so(rt_.hcl_out_long_so(), seq_att);
+                    // Keep Phase-0 RTR enabled on sc_.attn_out (o_ao): it lives in scratch union
+                    // branch u_a2 aliasing u_a1 (Indexer buffers written/read in pre_attn before
+                    // seq_att), so eliding RTR for B_local >= 4 would risk racing with a peer's
+                    // live pre_attn Indexer execution.
                     if (tp4_use_ag(B_local)) comm_->all_gather(sc_.attn_out_part, sc_.attn_out, size_t(B_local) * kDim, hcclBfloat16);
                     else                     comm_->all_reduce(sc_.attn_out_part, sc_.attn_out, size_t(B_local) * kDim, hcclBfloat16, hcclSum);
                     const auto ev_att = comm_->record_long_so();
@@ -2560,8 +3120,12 @@ Dsv41BatchResult Dsv41Engine::decode_batch(const int32_t* token_ids,
                     rt_.submit_overlap_chain_after_hcl(nullptr, uint32_t(ev_att.long_so_index), ev_att.target_value,
                                                         ffn_chain, /*signal_host=*/false, &seq_ffn, /*also_fence63=*/false);
                     comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ffn);
-                    if (tp4_use_ag(B_local)) comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(B_local) * kDim, hcclBfloat16);
-                    else                     comm_->all_reduce(sc_.y_moe_part, sc_.y_moe_sum, size_t(B_local) * kDim, hcclBfloat16, hcclSum);
+                    {
+                        CommStreamDesc ag_desc{};
+                        ag_desc.allow_rtr_elision = true;
+                        if (tp4_use_ag(B_local)) (void)comm_->all_gather_async(sc_.y_moe_part, sc_.y_moe_ag, size_t(B_local) * kDim, hcclBfloat16, ag_desc);
+                        else                     comm_->all_reduce(sc_.y_moe_part, sc_.y_moe_sum, size_t(B_local) * kDim, hcclBfloat16, hcclSum);
+                    }
                     const auto ev_ffn = comm_->record_long_so();
 
                     rt_.submit_plan_after_hcl(uint32_t(ev_ffn.long_so_index), ev_ffn.target_value,
@@ -2606,7 +3170,11 @@ Dsv41BatchResult Dsv41Engine::decode_batch(const int32_t* token_ids,
                 seq_ag = submit_b1_pre(l);
             }
             comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ag);
-            comm_->all_gather(sc_.x_norm, sc_.x_glob, size_t(B_local) * kDim, hcclBfloat16);
+            {
+                CommStreamDesc ag_desc{};
+                ag_desc.allow_rtr_elision = true;
+                (void)comm_->all_gather_async(sc_.x_norm, sc_.x_glob, size_t(B_local) * kDim, hcclBfloat16, ag_desc);
+            }
             const auto ev_ag = comm_->record_long_so();
 
             DirectPlan& sh_ag = dl.shared_up ? *dl.shared_up : *dl.shared;
@@ -2816,7 +3384,12 @@ Dsv41BatchResult Dsv41Engine::decode_batch(const int32_t* token_ids,
                         dp_comm_->all_gather(sc_.x_norm, sc_.x_glob, size_t(B_local) * kDim, hcclBfloat16);
                         dp_comm_->synchronize();
                     }
-                    dl.moe_glob->run();
+                    if (dl.moe_glob) {
+                        dl.moe_glob->run();
+                    } else {
+                        run_tp8_wht_moe_dynamic(l, dp_groups_ * B_local, sc_.x_glob, sc_.y_moe_glob,
+                                                dp2_moe_f32(), /*do_tp4_sh=*/false);
+                    }
                     dl.shared->run();
                     comm_->all_reduce(sc_.y_moe_glob, sc_.y_moe_sum, size_t(dp_groups_ * B_local) * kDim,
                                       dp2_moe_f32() ? hcclFloat32 : hcclBfloat16, hcclSum);
@@ -2850,6 +3423,8 @@ Dsv41BatchResult Dsv41Engine::decode_batch(const int32_t* token_ids,
         }
     }
 
+    if (bk.head_is_two_stage) cov_two_stage_lmhead_calls_.fetch_add(1, std::memory_order_relaxed);
+    else cov_bf16_full_lmhead_calls_.fetch_add(1, std::memory_order_relaxed);
     bk.head->run();
 
     Dsv41BatchResult res;
@@ -2931,19 +3506,19 @@ void Dsv41Engine::gather_tp4_logits(int first_slot, int count) {
 }
 
 void Dsv41Engine::gather_tp4_verify_topk(int n_slots) {
-    last_verify_has_sparse_ = false;
     EpCommunicator* const tpc = tp_comm_eff();
     if (!use_tp4_dense_ || !tpc || n_slots <= 0) return;
     drain_c1_commit();
     if (!use_two_stage_lmhead_ || fp8_head_addr_ == 0 ||
-        lmhead_k_part_ <= 0 || lmhead_k_part_ > 63 || n_slots > 12) {
+        lmhead_k_part_ <= 0 || lmhead_k_part_ > 63 || n_slots > sc_.argmax_max_slots) {
+        tp4_sparse_rows_ = 0;
         return;
     }
     const size_t n_elems = size_t(n_slots) * 24u * 64u;
     tpc->all_gather(sc_.argmax_val, sc_.tp4_ag_val, n_elems, hcclFloat32);
     tpc->all_gather(sc_.argmax_idx, sc_.tp4_ag_idx, n_elems, hcclInt32);
     tpc->synchronize();
-    last_verify_has_sparse_ = true;
+    tp4_sparse_rows_ = n_slots;
 }
 
 void Dsv41Engine::download_slot_logits(int slot, std::vector<float>& out) {
@@ -3003,19 +3578,31 @@ bool Dsv41Engine::download_verify_topk_sparse_range(int first_slot, int n_slots,
     }
     drain_c1_commit();
     if (use_tp4_dense_ && comm_) {
-        if (!last_verify_has_sparse_ || !use_two_stage_lmhead_ || fp8_head_addr_ == 0 ||
-            first_slot != 0 || n_slots > 12) {
+        if (!use_two_stage_lmhead_ || fp8_head_addr_ == 0 ||
+            tp4_sparse_rows_ <= 0 || first_slot + n_slots > tp4_sparse_rows_) {
             return false;
         }
+        const size_t stride_elems = size_t(tp4_sparse_rows_) * 24u * 64u;
         const size_t rank_elems = size_t(n_slots) * 24u * 64u;
         const size_t total_elems = 4u * rank_elems;
         std::vector<float> tmp_v(total_elems);
         std::vector<int32_t> tmp_i(total_elems);
-        DirectRuntime::PdmaD2H d2hs[2] = {
-            {sc_.tp4_ag_val, tmp_v.data(), uint32_t(total_elems * 4u)},
-            {sc_.tp4_ag_idx, tmp_i.data(), uint32_t(total_elems * 4u)},
-        };
-        rt_.pdma_d2h_scatter_sync(d2hs);
+        if (first_slot == 0 && n_slots == tp4_sparse_rows_) {
+            DirectRuntime::PdmaD2H d2hs[2] = {
+                {sc_.tp4_ag_val, tmp_v.data(), uint32_t(total_elems * 4u)},
+                {sc_.tp4_ag_idx, tmp_i.data(), uint32_t(total_elems * 4u)},
+            };
+            rt_.pdma_d2h_scatter_sync(d2hs);
+        } else {
+            DirectRuntime::PdmaD2H d2hs[8];
+            const uint32_t chunk_bytes = uint32_t(rank_elems * 4u);
+            for (int r = 0; r < 4; ++r) {
+                const uint64_t elem_off = uint64_t(r) * uint64_t(stride_elems) + uint64_t(first_slot) * 24ull * 64ull;
+                d2hs[2 * r]     = {sc_.tp4_ag_val + elem_off * 4ull, tmp_v.data() + size_t(r) * rank_elems, chunk_bytes};
+                d2hs[2 * r + 1] = {sc_.tp4_ag_idx + elem_off * 4ull, tmp_i.data() + size_t(r) * rank_elems, chunk_bytes};
+            }
+            rt_.pdma_d2h_scatter_sync(d2hs);
+        }
         vals_out.resize(total_elems);
         idxs_out.resize(total_elems);
         for (int k = 0; k < n_slots; ++k) {
@@ -3051,6 +3638,109 @@ bool Dsv41Engine::download_verify_topk_sparse(int n_slots, std::vector<float>& v
     return download_verify_topk_sparse_range(0, n_slots, vals_out, idxs_out, k_per_part_out);
 }
 
+void Dsv41Engine::resolve_bounded_lmhead_fallbacks(int n_rows, std::vector<int32_t>& target_tokens) {
+    if (n_rows <= 0 || int(target_tokens.size()) < n_rows) return;
+    int uncert_count = 0;
+    for (int b = 0; b < n_rows; ++b) {
+        if (lmhead_token_needs_bf16_fallback(target_tokens[size_t(b)])) {
+            ++uncert_count;
+        }
+    }
+    if (uncert_count == 0) {
+        cov_lmhead_bounded_certified_.fetch_add(uint64_t(n_rows), std::memory_order_relaxed);
+        return;
+    }
+    cov_lmhead_bounded_certified_.fetch_add(uint64_t(n_rows - uncert_count), std::memory_order_relaxed);
+
+    EpCommunicator* const tpc = tp_comm_eff();
+    if (!use_tp4_dense_ || !tpc) {
+        for (int b = 0; b < n_rows; ++b) {
+            if (lmhead_token_needs_bf16_fallback(target_tokens[size_t(b)])) {
+                target_tokens[size_t(b)] = strip_lmhead_uncertified_flag(target_tokens[size_t(b)]);
+            }
+        }
+        return;
+    }
+
+    const uint32_t V_loc = uint32_t(tp4_vocab());
+    const uint32_t v_off = uint32_t(tp4_vocab_off());
+    const uint32_t kp = (lmhead_k_part_ > 0 && lmhead_k_part_ <= 63) ? uint32_t(lmhead_k_part_) : 0u;
+    const MmeTemplate& lm_t1 = mme_lmhead_tp4_t1_;
+    if (lm_t1.signal_count == 0) {
+        throw std::runtime_error("dsv41: BoundedW8A8 BF16 fallback missing mme_lmhead_tp4_t1_");
+    }
+
+    for (int b = 0; b < n_rows; ++b) {
+        const int32_t raw_tok = target_tokens[size_t(b)];
+        if (!lmhead_token_needs_bf16_fallback(raw_tok)) continue;
+        // P1-11: fail-closed scratch bounds guard protecting both argmax and logits row buffers.
+        validate_bounded_lmhead_fallback_row(b, sc_.argmax_max_slots);
+
+        const uint64_t am_off = uint64_t(b) * 24ull * 64ull * 4ull;
+        const uint64_t h_addr = sc_.h_norm + uint64_t(b) * uint64_t(kDim) * 2ull;
+        const uint64_t lg_addr = sc_.logits + uint64_t(b) * uint64_t(V_loc) * 4ull;
+        const uint64_t av_addr = sc_.argmax_val + am_off;
+        const uint64_t ai_addr = sc_.argmax_idx + am_off;
+
+        {
+            DirectPlan pl_fb(rt_);
+            pl_fb.add_mme(lm_t1, h_addr, shared_w_->addr("head.weight"), lg_addr, 0, -1, 0, 0);
+            DirectTpcTensor t_am[3] = {
+                t2(lg_addr, DType::F32, V_loc, 1),
+                t3(av_addr, DType::F32, 64, 24, 1),
+                t3(ai_addr, DType::I32, 64, 24, 1),
+            };
+            const uint32_t s_am[2] = {V_loc | (kp << 24), v_off};
+            pl_fb.add_tpc_grid(k_.argmax, t_am, s_am, {24u, 1, 1, 1, 1}, 0, 24, 0, lm_t1.signal_count, 1);
+            DirectTpcTensor t_r3[7] = {
+                t2(h_addr, DType::BF16, kDim, 1),
+                t2(shared_w_->addr("head.weight"), DType::BF16, kDim, V_loc),
+                t3(sc_.dfly_cand_ids, DType::I32, 64u, 24u, 1),
+                t3(av_addr, DType::F32, 64, 24, 1),
+                t3(ai_addr, DType::I32, 64, 24, 1),
+                t1(sc_.tok_ids, DType::I32, 1),
+                t2(sc_.tp4_ag_part, DType::F32, 64, 1),
+            };
+            const uint32_t s_r3[2] = {0u /*slot_s=0: exact BF16 certified*/, 3u};
+            pl_fb.add_tpc_grid(k_.dfly_cand_lmhead, t_r3, s_r3, {1u, 1, 1, 1, 1}, 0, 24, 1, 24u, -1);
+            pl_fb.prepare();
+            pl_fb.run();
+        }
+
+        tpc->all_gather(sc_.tp4_ag_part, sc_.tp4_ag_recv, 64u, hcclFloat32);
+        tpc->synchronize();
+        uint32_t raw[4 * 64]{};
+        rt_.pdma_d2h_sync(sc_.tp4_ag_recv, raw, sizeof(raw));
+
+        float best_v = -1.0e30f;
+        int32_t best_i = 0;
+        bool bad_bf16 = false;
+        for (int r = 0; r < 4; ++r) {
+            float v = 0.0f;
+            int32_t idx = 0;
+            std::memcpy(&v, &raw[r * 64 + 0], 4);
+            std::memcpy(&idx, &raw[r * 64 + 1], 4);
+            if (!std::isfinite(v) || idx < 0 || idx >= kVocab) {
+                bad_bf16 = true;
+            } else if (v > best_v || (v == best_v && idx < best_i)) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+        const int32_t prev_tok = strip_lmhead_uncertified_flag(raw_tok);
+        if (bad_bf16) {
+            best_i = (prev_tok >= 0 && prev_tok < kVocab) ? prev_tok : 0;
+        }
+        target_tokens[size_t(b)] = best_i;
+        const uint64_t fb_n = cov_lmhead_bounded_fallbacks_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (cfg_.rank == 0 && (fb_n <= 32 || (fb_n & (fb_n - 1)) == 0)) {
+            std::printf("[WARN][dsv41][BoundedW8A8] BF16 lm_head fallback #%llu row=%d/%d fp8_tok=%d -> bf16_tok=%d (changed=%d bf16_bad=%d)\n",
+                        static_cast<unsigned long long>(fb_n), b, n_rows, prev_tok, best_i,
+                        (prev_tok != best_i) ? 1 : 0, bad_bf16 ? 1 : 0);
+        }
+    }
+}
+
 void Dsv41Engine::profile_c1_breakdown(int pos) {
     // Runs micro-benchmarks of every individual kernel and phase on rank 0 (plus full 40-layer breakdown).
     if (cfg_.rank != 0) return;
@@ -3071,6 +3761,7 @@ void Dsv41Engine::profile_c1_breakdown(int pos) {
     };
 
     // 1. Measure Engram CPU lookup + PDMA H2D
+    drain_c1_engram_prelaunch();
     double engram_us = 0.0, pdma_us = 0.0;
     {
         const int32_t tid = 11111;

@@ -94,6 +94,9 @@ void main(tensor sub_out, tensor aux_out, tensor residual, tensor post, tensor c
                 int5 sc1 = {d0 + 64, t, 0, 0, 0};
                 x.v1 = v_f32_ld_tnsr_b(sc, sub_out, SW_L0CS);
                 x.v2 = v_f32_ld_tnsr_b(sc1, sub_out, SW_L0CS);
+                if (deinter_sub) {
+                    x = g2m_nat_to_eo(x.v1, x.v2);
+                }
             } else if (deinter_sub) {
                 // Share 256-col pair across adjacent even/odd tiles via 2-vector VLM cache (2x fewer loads & converts!)
                 const int pair_key = (t << 6) | (tile >> 1);

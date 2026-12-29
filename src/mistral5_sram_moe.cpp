@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Layer 3: Mistral 5 Nano Rolling-SRAM MoE (extracted from mistral5_prefill.cpp).
 #include "mistral5_internal.hpp"
+#include "g2m/tpc_validate.hpp"
 
 #include <algorithm>
 #include <array>
@@ -43,6 +44,9 @@ void Mistral5Engine::ensure_sram_moe_plans() {
         if (cfg_.ffn_types[b] == M5FfnKind::MoE) { b0 = b; break; }
     }
     const auto& w0 = bw_[b0];
+    if (moe_3d_layout_.num_moe_layers == 0u || moe_3d_layout_.total_experts == 0u) {
+        throw std::logic_error("mistral5: Rolling-SRAM MoE requires validated 3D contiguous trunk MoE layout");
+    }
 
     auto build_sram_plan = [&](bool is_w2, uint32_t wave_base, uint32_t stage_base) -> M5SramChunkPlan {
         const uint32_t n_w = std::min(43u, max_waves - wave_base);
@@ -52,16 +56,14 @@ void Mistral5Engine::ensure_sram_moe_plans() {
         const uint32_t NB = K_in / 32u;
         (void)NG; (void)NB;
         const std::array<uint32_t, 5> grid = {24u, 1u, 1u, 1u, 1u};
-        const uint64_t init_wq = is_w2 ? w0.moe_w2_wq : w0.moe_w1_wq;
-        const uint64_t init_bs = is_w2 ? w0.moe_w2_bs : w0.moe_w1_bs;
+        const uint64_t base_wq = is_w2 ? moe_3d_layout_.w2_wq_base : moe_3d_layout_.w1_wq_base;
+        const uint64_t base_bs = is_w2 ? moe_3d_layout_.w2_bs_base : moe_3d_layout_.w1_bs_base;
+        const uint32_t total_experts = moe_3d_layout_.total_experts;
 
         M5SramChunkPlan cp;
         cp.wave_base = wave_base;
         cp.wave_cnt = n_w;
         cp.stage_base = stage_base;
-        // Shared patch tags 0 (wq) and 1 (bs) patch all waves in one DirectPlan::patch_addr call.
-        cp.h_wq.assign(1u, 0);
-        cp.h_bs.assign(1u, 1);
 
         auto pl = std::make_unique<DirectPlan>(*rt_);
         pl->set_tpc_lean(true);
@@ -74,16 +76,20 @@ void Mistral5Engine::ensure_sram_moe_plans() {
 
             pl->set_opt_id(int(w));
             if (w >= 2u) pl->set_next_dyn_wait(int(w - 2u));
-            const DirectTpcTensor td[4] = {
-                tpc_tensor_3d(init_wq, DType::U8, N_out, K_in / 2u, cfg_.experts),
-                tpc_tensor_3d(init_bs, DType::U8, N_out, K_in / 32u, cfg_.experts),
+            const DirectTpcTensor td[5] = {
+                tpc_tensor_3d(base_wq, DType::U8, N_out, K_in / 2u, total_experts),
+                tpc_tensor_3d(base_bs, DType::U8, N_out, K_in / 32u, total_experts),
                 tpc_tensor_1d(sc_.moe_exp_ids, DType::I32, 528u),
                 tpc_tensor_3d(sram_moe_buf_[w & 1u], DType::BF16, N_out, K_in, sram_moe_W_),
+                tpc_tensor_1d(sc_.moe_cur_layer, DType::I32, 1u),
             };
-            const uint32_t srfs[2] = {(wave_base + w) * sram_moe_W_, sram_moe_W_};
-            const int tags[4] = {0, 1, -1, -1};
+            if (w == 0u) {
+                for (const auto& tdesc : td) validate_tpc_tensor_desc(tdesc);
+            }
+            const uint32_t srfs[3] = {(wave_base + w) * sram_moe_W_, sram_moe_W_, cfg_.experts};
+            // Static 3D base_wq/base_bs + HBM cur_layer -> ZERO addr patches, ZERO dirty ECB bytes on w1/w2!
             pl->add_tpc_grid(k_.moe_deq_sram, td, srfs, grid, 0u, 24u, w_deq,
-                             (w >= 2u) ? 2u : 0u, s_deq, 0xa, tags, 0u, {}, f_buf);
+                             (w >= 2u) ? 2u : 0u, s_deq, 0xa, {}, 0u, {}, f_buf);
             pl->add_dyn_mme(sram_moe_dyn_.get(), stage_base + w, s_deq, s_mme, f_buf);
         }
         pl->prepare();
@@ -188,8 +194,9 @@ void Mistral5Engine::ensure_sram_moe_plans() {
     }
 
     sram_moe_ready_ = true;
-    std::fprintf(stderr, "[mistral5] Rolling-SRAM MoE ready: tp=%d W=%u chunks=%u exp=%.2f MiB pingpong=36.00 MiB (buckets=%zu, code_pool=%.2f MiB)\n",
-                 tp_world_, sram_moe_W_, n_chunk_plans, double(sram_moe_exp_bytes_) / (1024.0 * 1024.0),
+    std::fprintf(stderr, "[mistral5] Rolling-SRAM MoE ready: tp=%d W=%u chunks=%u shared_3d_layers=%u exp=%.2f MiB pingpong=36.00 MiB (buckets=%zu, code_pool=%.2f MiB)\n",
+                 tp_world_, sram_moe_W_, n_chunk_plans, moe_3d_layout_.num_moe_layers,
+                 double(sram_moe_exp_bytes_) / (1024.0 * 1024.0),
                  sram_mpad_buckets_.size(), double(rt_->code_pool_used_bytes()) / (1024.0 * 1024.0));
 }
 
@@ -197,7 +204,14 @@ bool Mistral5Engine::prepare_sram_moe_host(uint32_t b, uint32_t T, const int32_t
                                            uint32_t T_valid, SramMoePrepared& out) {
     // Wave M5-P2: pure-CPU host build (ZERO SCAL/PDMA/submit calls) so callers can overlap it
     // behind an async device chain (Tier-2 HW-chain / DSA32 ping-pong half 0 / TP1 submit_chain).
+    const bool hs_en = sram_host_stats_.enabled;
+    const auto hs_t0 = hs_en ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     ensure_sram_moe_plans();
+    if (b >= moe_layer_idx_.size() || moe_layer_idx_[b] < 0 ||
+        uint32_t(moe_layer_idx_[b]) >= moe_3d_layout_.num_moe_layers) {
+        throw std::logic_error("mistral5: prepare_sram_moe_host called on non-MoE block " + std::to_string(b));
+    }
+    const int32_t moe_li = int32_t(moe_layer_idx_[b]);
     const uint32_t J = cfg_.topk;
     const uint32_t E = cfg_.experts;
     const uint32_t D = cfg_.moe_latent;
@@ -387,16 +401,14 @@ bool Mistral5Engine::prepare_sram_moe_host(uint32_t b, uint32_t T, const int32_t
     }
 
     auto configure_chunk = [&](M5SramChunkPlan& cp, bool is_w2, uint32_t wave_off, uint32_t local_n_act) {
-        const uint64_t wq_addr = is_w2 ? w.moe_w2_wq : w.moe_w1_wq;
-        const uint64_t bs_addr = is_w2 ? w.moe_w2_bs : w.moe_w1_bs;
         const uint64_t a_base = is_w2 ? sc_.moe_a_sorted : sc_.moe_x_sorted;
         const uint64_t c_base = is_w2 ? sc_.moe_y_sorted : sc_.moe_h_sorted;
         const uint64_t a_row_b = uint64_t(is_w2 ? mi_loc : D) * 2ull;
         const uint64_t c_row_b = uint64_t(is_w2 ? D : mi_loc) * 2ull;
         const MmeTemplate* const* tmpls = is_w2 ? w2_tmpls : w1_tmpls;
 
-        cp.plan->patch_addr(0, wq_addr);
-        cp.plan->patch_addr(1, bs_addr);
+        // Shared 3D packed trunk plans bind static base_wq/base_bs + 4 B HBM cur_layer:
+        // ZERO patch_addr calls -> 0 dirty ECB bytes on w1/w2 across all TP1/TP2/TP4!
 
         uint32_t tail_credits = 0u;
         for (uint32_t lw = 0; lw < local_n_act; ++lw) {
@@ -437,6 +449,7 @@ bool Mistral5Engine::prepare_sram_moe_host(uint32_t b, uint32_t T, const int32_t
 
     // Single-chain execution for ALL TP=1/2/4 handled by commit_sram_moe_device(): ONE combined PDMA TX
     // (host routing tables + zero-copy devva dyn MME code + dirty sram plan ECB patches).
+    const auto hs_tdyn0 = hs_en ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     sram_moe_dyn_->reset();
     for (uint32_t ci = 0; ci < n_chunks; ++ci) {
         const uint32_t w_off = ci * 43u;
@@ -447,6 +460,17 @@ bool Mistral5Engine::prepare_sram_moe_host(uint32_t b, uint32_t T, const int32_t
 
     patch_srf(*sram_relu2_plan_, sram_relu2_h_rtot_, M_pad);
     patch_addr(*sram_scatter_plans_[ti], sram_scatter_h_norm_[ti], w.moe_norm);
+    if (hs_en) {
+        const auto hs_t1 = std::chrono::steady_clock::now();
+        sram_host_stats_.prep_calls += 1u;
+        sram_host_stats_.prep_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(hs_t1 - hs_t0).count());
+        sram_host_stats_.prep_dyn_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(hs_t1 - hs_tdyn0).count());
+        if (n_act > sram_host_stats_.max_n_act) sram_host_stats_.max_n_act = n_act;
+        if (M_pad > sram_host_stats_.max_m_pad) sram_host_stats_.max_m_pad = M_pad;
+        if (n_waves > sram_host_stats_.max_waves) sram_host_stats_.max_waves = n_waves;
+    }
+    out.b = b;
+    out.moe_layer = moe_li;
     out.ti = ti;
     out.bi = bi;
     out.n_chunks = n_chunks;
@@ -456,8 +480,10 @@ bool Mistral5Engine::prepare_sram_moe_host(uint32_t b, uint32_t T, const int32_t
 
 void Mistral5Engine::commit_sram_moe_device(const SramMoePrepared& prep, std::vector<DirectPlan*>& cur_seg) {
     auto& sh = sram_host_;
-    const DirectRuntime::PdmaH2D host_xfers[3] = {
+    sh.cur_layer_idx = prep.moe_layer;
+    const DirectRuntime::PdmaH2D host_xfers[4] = {
         {sh.all_exp_ids.data(), sc_.moe_exp_ids, uint32_t(sh.all_exp_ids.size() * 4u)},
+        {&sh.cur_layer_idx, sc_.moe_cur_layer, uint32_t(sizeof(int32_t))},
         {sh.gather_tok.data(), sc_.moe_gather_tok, uint32_t(sh.gather_tok.size() * 4u)},
         {sh.scatter_pos.data(), sc_.moe_scatter_pos, uint32_t(sh.scatter_pos.size() * 4u)},
     };
@@ -469,19 +495,41 @@ void Mistral5Engine::commit_sram_moe_device(const SramMoePrepared& prep, std::ve
         devva_storage[0] = {u_src, u_dst, u_bytes};
         devva_span = std::span<const DirectRuntime::PdmaDevVaXfer>(devva_storage, 1u);
     }
+    auto w1_ptr = [&](uint32_t ci) -> DirectPlan* {
+        return sram_w1_plans_[ci].plan.get();
+    };
+    auto w2_ptr = [&](uint32_t ci) -> DirectPlan* {
+        return sram_w2_plans_[ci].plan.get();
+    };
     std::vector<DirectPlan*> dirty_plans;
     dirty_plans.reserve(size_t(prep.n_chunks) * 2u + 3u);
     dirty_plans.push_back(sram_gather_plans_[prep.bi].get());
-    for (uint32_t ci = 0; ci < prep.n_chunks; ++ci) dirty_plans.push_back(sram_w1_plans_[ci].plan.get());
+    for (uint32_t ci = 0; ci < prep.n_chunks; ++ci) dirty_plans.push_back(w1_ptr(ci));
     dirty_plans.push_back(sram_relu2_plan_.get());
-    for (uint32_t ci = 0; ci < prep.n_chunks; ++ci) dirty_plans.push_back(sram_w2_plans_[ci].plan.get());
+    for (uint32_t ci = 0; ci < prep.n_chunks; ++ci) dirty_plans.push_back(w2_ptr(ci));
     dirty_plans.push_back(sram_scatter_plans_[prep.ti].get());
+    const bool hs_en = sram_host_stats_.enabled;
+    const auto hs_t0 = hs_en ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto ps0 = hs_en ? rt_->pdma_scatter_stats() : DirectRuntime::PdmaScatterStats{};
     rt_->pdma_h2d_scatter_with_devva_sync(host_xfers, devva_span, dirty_plans);
+    if (hs_en) {
+        const auto hs_t1 = std::chrono::steady_clock::now();
+        const auto ps1 = rt_->pdma_scatter_stats();
+        sram_host_stats_.commit_calls += 1u;
+        sram_host_stats_.commit_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(hs_t1 - hs_t0).count());
+        sram_host_stats_.pdma_memcpy_us += (ps1.memcpy_us - ps0.memcpy_us);
+        sram_host_stats_.pdma_submit_wait_us += (ps1.submit_wait_us - ps0.submit_wait_us);
+        sram_host_stats_.pdma_host_bytes += (ps1.host_bytes - ps0.host_bytes);
+        sram_host_stats_.pdma_devva_bytes += (ps1.devva_bytes - ps0.devva_bytes);
+        sram_host_stats_.pdma_dirty_bytes += (ps1.dirty_bytes - ps0.dirty_bytes);
+        if (ps1.max_xfers > sram_host_stats_.pdma_max_xfers) sram_host_stats_.pdma_max_xfers = ps1.max_xfers;
+        sram_host_stats_.last_cpu = ps1.last_cpu;
+    }
 
     cur_seg.push_back(sram_gather_plans_[prep.bi].get());
-    for (uint32_t ci = 0; ci < prep.n_chunks; ++ci) cur_seg.push_back(sram_w1_plans_[ci].plan.get());
+    for (uint32_t ci = 0; ci < prep.n_chunks; ++ci) cur_seg.push_back(w1_ptr(ci));
     cur_seg.push_back(sram_relu2_plan_.get());
-    for (uint32_t ci = 0; ci < prep.n_chunks; ++ci) cur_seg.push_back(sram_w2_plans_[ci].plan.get());
+    for (uint32_t ci = 0; ci < prep.n_chunks; ++ci) cur_seg.push_back(w2_ptr(ci));
     cur_seg.push_back(sram_scatter_plans_[prep.ti].get());
 }
 
@@ -520,13 +568,13 @@ void Mistral5Engine::run_sram_moe_layer(uint32_t b, uint32_t T,
 bool Mistral5Engine::test_sram_moe() {
     ensure_sram_moe_plans();
     for (const auto& cp : sram_w1_plans_) {
-        if (!cp.plan->audit_sync_manager(~uint64_t(0)).ok) {
+        if (cp.plan && !cp.plan->audit_sync_manager(~uint64_t(0)).ok) {
             std::printf("[TEST_SRAM_MOE] FAIL: w1 audit_sync_manager error\n");
             return false;
         }
     }
     for (const auto& cp : sram_w2_plans_) {
-        if (!cp.plan->audit_sync_manager(~uint64_t(0)).ok) {
+        if (cp.plan && !cp.plan->audit_sync_manager(~uint64_t(0)).ok) {
             std::printf("[TEST_SRAM_MOE] FAIL: w2 audit_sync_manager error\n");
             return false;
         }
@@ -700,9 +748,9 @@ bool Mistral5Engine::test_sram_moe() {
     }
     (void)S3; (void)si_loc; (void)s_routed;
 
-    // Build reusable grouped-TPC T=128 reference plan (chunked 4x128 for T=512).
+    // Build reusable grouped-TPC T=128 reference plan (chunked 4x128 for T=512) for any MoE block or MTP.L0.
     DeviceBuffer ref_buf(*dev_, uint64_t(out_dim) * 512ull * 2ull);
-    auto run_grouped_ref = [&](uint32_t T, std::vector<uint16_t>& out_h) {
+    auto run_grouped_ref_w = [&](const M5BlockWeights& wb_ref, uint32_t T, std::vector<uint16_t>& out_h) {
         const uint32_t n_q = T / 128u;
         for (uint32_t q = 0; q < n_q; ++q) {
             const uint32_t off = q * 128u;
@@ -723,8 +771,8 @@ bool Mistral5Engine::test_sram_moe() {
                     tpc_tensor_2d(sc_.moe_lat + uint64_t(off) * D * 2ull, DType::BF16, D, 128u),
                     tpc_tensor_2d(sc_.moe_grp_i32, DType::I32, 1024u, 4u),
                     tpc_tensor_1d(sc_.moe_meta_i32, DType::I32, 64u),
-                    tpc_tensor_3d(wm.moe_w1_wq, DType::U8, mi_loc, D / 2u, E),
-                    tpc_tensor_3d(wm.moe_w1_bs, DType::U8, mi_loc, D / 32u, E),
+                    tpc_tensor_3d(wb_ref.moe_w1_wq, DType::U8, mi_loc, D / 2u, E),
+                    tpc_tensor_3d(wb_ref.moe_w1_bs, DType::U8, mi_loc, D / 32u, E),
                     tpc_tensor_3d(sc_.moe_act, DType::BF16, mi_loc, J, 128u),
                 };
                 pb.tpc(k_.moe_vup_mxfp4, t_vu, s_clamp, {24u, 1u, 1u, 1u, 1u}, 0u, 24u, s_pl, s_mu);
@@ -735,8 +783,8 @@ bool Mistral5Engine::test_sram_moe() {
                     tpc_tensor_3d(sc_.moe_act, DType::BF16, mi_loc, J, 128u),
                     tpc_tensor_2d(sc_.moe_grp_i32, DType::I32, 1024u, 4u),
                     tpc_tensor_1d(sc_.moe_meta_i32, DType::I32, 64u),
-                    tpc_tensor_3d(wm.moe_w2_wq, DType::U8, D, mi_loc / 2u, E),
-                    tpc_tensor_3d(wm.moe_w2_bs, DType::U8, D, mi_loc / 32u, E),
+                    tpc_tensor_3d(wb_ref.moe_w2_wq, DType::U8, D, mi_loc / 2u, E),
+                    tpc_tensor_3d(wb_ref.moe_w2_bs, DType::U8, D, mi_loc / 32u, E),
                     tpc_tensor_3d(sc_.moe_ys, DType::BF16, D, J, 128u),
                 };
                 pb.tpc(k_.moe_vdn_mxfp4, t_vd, {}, {24u, 1u, 1u, 1u, 1u}, 0u, 24u, s_mu, s_md);
@@ -753,7 +801,7 @@ bool Mistral5Engine::test_sram_moe() {
                 DirectTpcTensor t[4] = {
                     tpc_tensor_3d(sc_.moe_ys, DType::BF16, D, J, 128u),
                     tpc_tensor_2d(sc_.top_rw_f32 + uint64_t(off) * J * 4ull, DType::F32, J, 128u),
-                    tpc_tensor_1d(wm.moe_norm, DType::BF16, D),
+                    tpc_tensor_1d(wb_ref.moe_norm, DType::BF16, D),
                     tpc_tensor_2d(ref_buf.address() + uint64_t(off) * out_dim * 2ull, DType::BF16, out_dim, 128u),
                 };
                 pb.tpc(k_.moe_combine_norm, t, s_eps, {128u, 1u, 1u, 1u, 1u}, 0u, 24u, s_md, SobHandle{});
@@ -764,6 +812,9 @@ bool Mistral5Engine::test_sram_moe() {
         }
         out_h.resize(size_t(T) * out_dim);
         rt_->pdma_d2h_sync(ref_buf.address(), out_h.data(), out_h.size() * 2u);
+    };
+    auto run_grouped_ref = [&](uint32_t T, std::vector<uint16_t>& out_h) {
+        run_grouped_ref_w(wm, T, out_h);
     };
 
     auto check_case = [&](const char* label, uint32_t T, const int32_t* override_idx) -> bool {
@@ -877,6 +928,110 @@ bool Mistral5Engine::test_sram_moe() {
         for (uint32_t e = 0; e < n_exp; ++e) syn_top[e] = int32_t(e);
         const std::string lbl = "syn_n" + std::to_string(n_exp) + "_w" + std::to_string((n_exp + W - 1u) / W);
         all_ok &= check_case(lbl.c_str(), 512u, syn_top.data());
+    }
+
+    // Lane B11: Multi-layer 3D WeightPack parity across layers {0, 1, 13, last} (crosses 4 GiB offset on TP1/2/4)
+    // + explicit w1/w2 dirty_bytes == 0 B verification + MTP.L0 isolation sanity check.
+    {
+        std::vector<uint32_t> target_lis = {0u, 1u, 13u, uint32_t(moe_blocks_.size() - 1u)};
+        std::vector<uint32_t> uniq_lis;
+        for (uint32_t li : target_lis) {
+            if (li < uint32_t(moe_blocks_.size()) &&
+                std::find(uniq_lis.begin(), uniq_lis.end(), li) == uniq_lis.end()) {
+                uniq_lis.push_back(li);
+            }
+        }
+        rt_->pdma_h2d_sync(real_top.data(), sc_.top_idx_i32, 128u * J * 4u);
+        std::vector<uint16_t> got_l0;
+        uint32_t distinct_vs_l0_cnt = 0u;
+        for (uint32_t li : uniq_lis) {
+            const uint32_t b_tgt = moe_blocks_[li];
+            std::vector<uint16_t> ref_h, got_h(size_t(128u) * out_dim);
+            run_grouped_ref_w(bw_[b_tgt], 128u, ref_h);
+
+            SramMoePrepared prep{};
+            const bool prepared = prepare_sram_moe_host(b_tgt, 128u, real_top.data(), 0u, prep);
+            uint64_t w12_dirty_b = 0ull;
+            if (prepared) {
+                std::vector<DirectPlan*> w12_only;
+                w12_only.reserve(size_t(prep.n_chunks) * 2u);
+                for (uint32_t ci = 0u; ci < prep.n_chunks; ++ci) {
+                    w12_only.push_back(sram_w1_plans_[ci].plan.get());
+                    w12_only.push_back(sram_w2_plans_[ci].plan.get());
+                }
+                const bool prev_ps = rt_->pdma_scatter_stats().enabled;
+                rt_->set_pdma_scatter_stats_enabled(true);
+                const uint64_t d0 = rt_->pdma_scatter_stats().dirty_bytes;
+                rt_->pdma_h2d_scatter_with_devva_sync({}, {}, w12_only);
+                const uint64_t d1 = rt_->pdma_scatter_stats().dirty_bytes;
+                rt_->set_pdma_scatter_stats_enabled(prev_ps);
+                w12_dirty_b = d1 - d0;
+
+                std::vector<DirectPlan*> cs;
+                commit_sram_moe_device(prep, cs);
+                if (!cs.empty()) rt_->run_chain(cs);
+            }
+            rt_->pdma_d2h_sync(out_addr, got_h.data(), got_h.size() * 2u);
+
+            double dot = 0.0, nr = 0.0, ng = 0.0, max_abs = 0.0;
+            uint32_t nan_cnt = 0u, sh_diff = 0u;
+            for (uint32_t t = 0; t < 128u; ++t) {
+                for (uint32_t i = 0; i < D; ++i) {
+                    const float r = bf16_to_f32(ref_h[size_t(t) * out_dim + i]);
+                    const float g = bf16_to_f32(got_h[size_t(t) * out_dim + i]);
+                    if (!std::isfinite(r) || !std::isfinite(g)) { ++nan_cnt; continue; }
+                    dot += double(r) * double(g);
+                    nr += double(r) * double(r);
+                    ng += double(g) * double(g);
+                    max_abs = std::max(max_abs, std::fabs(double(r) - double(g)));
+                }
+                if (is_tp) {
+                    for (uint32_t i = D; i < out_dim; ++i) {
+                        if (ref_h[size_t(t) * out_dim + i] != got_h[size_t(t) * out_dim + i]) ++sh_diff;
+                    }
+                }
+            }
+            const double cos = (nr > 0.0 && ng > 0.0) ? (dot / (std::sqrt(nr) * std::sqrt(ng))) : 0.0;
+            if (li == 0u) {
+                got_l0 = got_h;
+            } else if (!got_l0.empty() && got_h != got_l0) {
+                ++distinct_vs_l0_cnt;
+            }
+            const bool ok = prepared && (w12_dirty_b == 0ull) && (nan_cnt == 0u) && (sh_diff == 0u) && (cos >= 0.9999);
+            if (is_r0) {
+                std::printf("[TEST_SRAM_MOE] 3d_layer_%02u(B%02u)  T=128 cos=%.6f max_abs=%.4f nan=%u sh_diff=%u w12_dirty=%lluB %s\n",
+                            li, b_tgt, cos, max_abs, nan_cnt, sh_diff,
+                            static_cast<unsigned long long>(w12_dirty_b), ok ? "PASS" : "FAIL");
+            }
+            all_ok &= ok;
+        }
+        if (uniq_lis.size() > 1u) {
+            const bool distinct_ok = (distinct_vs_l0_cnt == uniq_lis.size() - 1u);
+            if (is_r0) {
+                std::printf("[TEST_SRAM_MOE] 3d_cross_layer_distinct %u/%zu %s\n",
+                            distinct_vs_l0_cnt, uniq_lis.size() - 1u, distinct_ok ? "PASS" : "FAIL");
+            }
+            all_ok &= distinct_ok;
+        }
+        if (has_mtp_) {
+            std::vector<uint16_t> mtp_ref;
+            run_grouped_ref_w(mtp_.l0, 128u, mtp_ref);
+            uint32_t mtp_nan = 0u;
+            double mtp_n2 = 0.0;
+            for (uint32_t t = 0; t < 128u; ++t) {
+                for (uint32_t i = 0; i < D; ++i) {
+                    const float v = bf16_to_f32(mtp_ref[size_t(t) * out_dim + i]);
+                    if (!std::isfinite(v)) ++mtp_nan;
+                    else mtp_n2 += double(v) * double(v);
+                }
+            }
+            const bool mtp_ok = (mtp_nan == 0u && mtp_n2 > 0.0 && (!got_l0.empty() ? (mtp_ref != got_l0) : true));
+            if (is_r0) {
+                std::printf("[TEST_SRAM_MOE] mtp_l0_isolated   T=128 norm=%.4f nan=%u %s\n",
+                            std::sqrt(mtp_n2), mtp_nan, mtp_ok ? "PASS" : "FAIL");
+            }
+            all_ok &= mtp_ok;
+        }
     }
 
     // Restore real routing and benchmark T=128 grouped-TPC vs Rolling-SRAM (10 iters each).

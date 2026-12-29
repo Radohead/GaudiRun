@@ -7,9 +7,11 @@
 #include <cstddef>
 #include <cstring>
 #include <fcntl.h>
+#include <new>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <type_traits>
 #include <unistd.h>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -17,6 +19,12 @@
 #endif
 
 namespace g2m {
+
+static_assert(alignof(FastArShmArena) <= 4096, "FastArShmArena alignment must not exceed page size");
+static_assert(std::is_trivially_destructible_v<FastArShmArena>,
+              "FastArShmArena must be trivially destructible for mmap");
+static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<uint32_t>::is_always_lock_free,
+              "FastArShmArena requires lock-free atomics across processes");
 namespace {
 
 inline void cpu_relax() noexcept {
@@ -133,23 +141,39 @@ FastArChannel::FastArChannel(DirectRuntime& rt, ShmCoord& coord, int rank, int w
     const size_t aligned_bytes = (sizeof(FastArShmArena) + 4095u) & ~size_t(4095u);
     shm_bytes_ = aligned_bytes;
 
+    struct CtorCleanupGuard {
+        FastArChannel* self;
+        bool armed = true;
+        bool unlink_owner = false;
+        ~CtorCleanupGuard() noexcept {
+            if (!armed) return;
+            self->cleanup();
+            if (unlink_owner) {
+                shm_unlink(self->shm_name_.c_str());
+            }
+        }
+    } guard{this, true, false};
+
     int fd = -1;
     if (rank_ == 0) {
         shm_unlink(shm_name_.c_str());
-        fd = shm_open(shm_name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0666);
+        fd = shm_open(shm_name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
         if (fd >= 0) {
+            guard.unlink_owner = true;
             if (ftruncate(fd, off_t(shm_bytes_)) != 0) {
                 close(fd);
                 shm_unlink(shm_name_.c_str());
+                guard.unlink_owner = false;
                 fd = -1;
             } else {
                 void* p = mmap(nullptr, shm_bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
                 close(fd);
                 if (p == MAP_FAILED) {
                     shm_unlink(shm_name_.c_str());
+                    guard.unlink_owner = false;
                 } else {
-                    std::memset(p, 0, shm_bytes_);
-                    arena_ = static_cast<FastArShmArena*>(p);
+                    // Begin FastArShmArena and std::atomic member lifetimes via placement-new (no memset over atomics).
+                    arena_ = new (p) FastArShmArena{};
                     arena_->world_size = uint32_t(world_size_);
                     arena_->joined_cnt.store(1u, std::memory_order_relaxed);
                     arena_->all_ok.store(0u, std::memory_order_relaxed);
@@ -162,19 +186,25 @@ FastArChannel::FastArChannel(DirectRuntime& rt, ShmCoord& coord, int rank, int w
     coord.barrier();
 
     if (rank_ != 0) {
-        fd = shm_open(shm_name_.c_str(), O_RDWR, 0666);
+        fd = shm_open(shm_name_.c_str(), O_RDWR, 0600);
         if (fd >= 0) {
-            void* p = mmap(nullptr, shm_bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            close(fd);
-            if (p != MAP_FAILED) {
-                auto* cand = static_cast<FastArShmArena*>(p);
-                if (cand->magic.load(std::memory_order_acquire) == FastArShmArena::kMagic &&
-                    cand->world_size == uint32_t(world_size_)) {
-                    arena_ = cand;
-                    arena_->joined_cnt.fetch_add(1u, std::memory_order_acq_rel);
-                } else {
-                    munmap(p, shm_bytes_);
+            struct stat st{};
+            if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+                uint64_t(st.st_size) >= shm_bytes_) {
+                void* p = mmap(nullptr, shm_bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                close(fd);
+                if (p != MAP_FAILED) {
+                    auto* cand = static_cast<FastArShmArena*>(p);
+                    if (cand->magic.load(std::memory_order_acquire) == FastArShmArena::kMagic &&
+                        cand->world_size == uint32_t(world_size_)) {
+                        arena_ = cand;
+                        arena_->joined_cnt.fetch_add(1u, std::memory_order_acq_rel);
+                    } else {
+                        munmap(p, shm_bytes_);
+                    }
                 }
+            } else {
+                close(fd);
             }
         }
     }
@@ -192,13 +222,17 @@ FastArChannel::FastArChannel(DirectRuntime& rt, ShmCoord& coord, int rank, int w
             if (arena_->map_ok[r].v.load(std::memory_order_acquire) == 0u) ok = false;
         }
         arena_->all_ok.store(ok ? 1u : 0u, std::memory_order_release);
+    }
+    if (rank_ == 0 && guard.unlink_owner) {
         shm_unlink(shm_name_.c_str());
+        guard.unlink_owner = false;
     }
 
     coord.barrier();
 
     if (!arena_ || arena_->all_ok.load(std::memory_order_acquire) == 0u || base_dev_va_ == 0ull) {
         cleanup();
+        guard.armed = false;
         return;
     }
 
@@ -208,6 +242,7 @@ FastArChannel::FastArChannel(DirectRuntime& rt, ShmCoord& coord, int rank, int w
     send_dev_va_ = base_dev_va_ + uint64_t(send_host - base_host);
     recv_dev_va_ = base_dev_va_ + uint64_t(recv_host - base_host);
     enabled_ = true;
+    guard.armed = false;
 }
 
 FastArChannel::~FastArChannel() { cleanup(); }

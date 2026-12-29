@@ -93,7 +93,19 @@ void main(tensor y_w2_flat, tensor idx_local, tensor tok_em, tensor y_out, int g
         }
 
 #define H8_RED_STORE_256(SA0, SA1, SB0, SB1) do { \
-        if (keep_inter) { \
+        if (keep_inter && f32_out) { \
+            float64 s0_ = (SA0), s1_ = (SA1), s2_ = (SB0), s3_ = (SB1); \
+            if (accum) { \
+                oc[0] = n0;       s0_ += v_f32_ld_tnsr_b(oc, y_out, SW_L0CS); \
+                oc[0] = n0 + 64;  s1_ += v_f32_ld_tnsr_b(oc, y_out, SW_L0CS); \
+                oc[0] = n0 + 128; s2_ += v_f32_ld_tnsr_b(oc, y_out, SW_L0CS); \
+                oc[0] = n0 + 192; s3_ += v_f32_ld_tnsr_b(oc, y_out, SW_L0CS); \
+            } \
+            oc[0] = n0;       v_f32_st_tnsr(oc, y_out, s0_); \
+            oc[0] = n0 + 64;  v_f32_st_tnsr(oc, y_out, s1_); \
+            oc[0] = n0 + 128; v_f32_st_tnsr(oc, y_out, s2_); \
+            oc[0] = n0 + 192; v_f32_st_tnsr(oc, y_out, s3_); \
+        } else if (keep_inter) { \
             float64_pair_t out0_; out0_.v1 = (SA0); out0_.v2 = (SB0); \
             float64_pair_t out1_; out1_.v1 = (SA1); out1_.v2 = (SB1); \
             if (accum) { \

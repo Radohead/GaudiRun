@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Thin DeepSeek-V4.1-Flash OpenAI HTTP server launcher (ICD-V2-4: uses Layer-2 run_multi_rank_supervisor).
-#include "g2m_server_state.hpp"
+// Thin DeepSeek-V4.1-Flash OpenAI HTTP server launcher (Route 2A: Layer-2 ServingEngine + supervisor).
+#include "g2m_server_internal.hpp"
 #include "g2m/serving_supervisor.hpp"
 #include "g2m/engram_pack_format.hpp"
 #include "g2m/host_table_residency.hpp"
@@ -28,8 +28,6 @@
 namespace g2m {
 namespace srv_detail {
 
-void dsv41_populate_health(ServerRuntimeContext& ctx, ojson& j);
-void dsv41_append_prometheus_metrics(ServerRuntimeContext& ctx, std::string& m);
 std::unique_ptr<ChatCodec> make_dsv41_chat_codec(int32_t think_end_id);
 int run_dsv41_worker(const ServerArgs& args, int rank, int world_size, int module_id,
                      const std::string& shm_name, const std::string& pfx_shm_name,
@@ -62,6 +60,53 @@ bool validate_dsv41_server_args(const ServerArgs& args, int& exit_code) {
     const int W = int(args.modules.size());
     std::string main_profile = !args.profile.empty() ? args.profile : server_env_str("G2M_SERVING_PROFILE", "interactive");
     for (char& c : main_profile) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    {
+        const bool tp4_dense = g2m::resolve_server_use_tp4_dense(
+            W, main_profile, args.tp_size, !args.dfly2_dir.empty());
+        const auto dp8_def = g2m::resolve_dp8_default_track(
+            g2m::make_dp8_default_track_input(
+                W, tp4_dense, !args.dfly2_dir.empty(),
+                args.moe_fp8_143,
+                args.moe_w2_wht64, args.moe_w2_wht64_set,
+                args.moe_w2_wht32,
+                args.pf_hilo_mask, args.pf_hilo_mask_set,
+                args.comm_rs_fp32,
+                args.pf_tbo,
+                args.moe_w2_wht64_hilo_keep_set, args.moe_w2_wht64_hilo_keep,
+                args.moe_w2_wht64_scope_set, args.moe_w2_wht64_scope));
+        const auto rs_f32_pol = g2m::resolve_dsv41_comm_rs_fp32_default({
+            W, g2m::dsv41_default_ep_size(W), tp4_dense, args.comm_rs_fp32, args.hcl_fp32,
+            /*use_pf_1cat_moe=*/!tp4_dense});
+        if (!rs_f32_pol.valid) {
+            std::fprintf(stderr, "FATAL: invalid --comm-rs-fp32/--hcl-fp32: %s\n", rs_f32_pol.reason);
+            exit_code = 2;
+            return false;
+        }
+        {
+            const bool is_nat_arc_pre =
+                g2m::resolve_comm_backend_is_native(args.comm_backend, W, g2m::CommAutoModel::Dsv41, args.tp_size) &&
+                (g2m::resolve_native_transport_kind(args.comm_backend) == g2m::NativeTransportKind::ScaleUpArc);
+            const auto tbo_pol = g2m::resolve_pf_tbo_policy({
+                W, tp4_dense, dp8_def.pf_tbo, is_nat_arc_pre ? 2u : 1u, /*bridge_lanes=*/2u});
+            if (!tbo_pol.valid) {
+                std::fprintf(stderr, "FATAL: invalid --pf-tbo: %s\n", tbo_pol.reason);
+                exit_code = 2;
+                return false;
+            }
+        }
+        const auto wht_sel = g2m::resolve_moe_w2_wht_cli(dp8_def.moe_w2_wht64, args.moe_w2_wht32);
+        if (!wht_sel.valid) {
+            std::fprintf(stderr, "FATAL: invalid WHT CLI flags: %s\n", wht_sel.reason);
+            exit_code = 2;
+            return false;
+        }
+        const auto wht_fp8 = g2m::validate_wht_cli_fp8_143_compat(wht_sel.rot, dp8_def.moe_fp8_143);
+        if (!wht_fp8.valid) {
+            std::fprintf(stderr, "FATAL: invalid WHT/--moe-fp8-143 combination: %s\n", wht_fp8.reason);
+            exit_code = 2;
+            return false;
+        }
+    }
     if (args.max_slots > 16) {
         if (!args.dspark) {
             std::fprintf(stderr, "FATAL: --max-slots %d (FB96/FB128) requires DSpark speculative decoding\n", args.max_slots);
@@ -73,10 +118,12 @@ bool validate_dsv41_server_args(const ServerArgs& args, int& exit_code) {
             exit_code = 2;
             return false;
         }
-        const bool allow_big_slots = (W == 4) || (W == 8 && main_profile == "interactive");
+        const bool allow_big_slots = g2m::allow_big_slots_for_server(
+            W, main_profile, args.max_slots, args.tp_size, args.dspark, !args.dfly2_dir.empty());
         if (!allow_big_slots) {
             std::fprintf(stderr,
-                         "FATAL: --max-slots %d (FB96/FB128) requires 4-card TP4xEP4 or 8-card interactive DP2xTP4xEP8\n",
+                         "FATAL: --max-slots %d exceeds supported DSpark cap "
+                         "(TP4-Dense <= 64, DP4xEP4/DP8xEP8 <= 32)\n",
                          args.max_slots);
             exit_code = 2;
             return false;
@@ -130,131 +177,7 @@ bool validate_dsv41_server_args(const ServerArgs& args, int& exit_code) {
             return false;
         }
     }
-    if (args.comm_backend == "native") {
-        std::fprintf(stderr,
-                     "FATAL: --comm-backend native is not yet supported for --arch dsv41 "
-                     "(use --comm-backend hcl; native RDMA is currently supported on --arch mistral5)\n");
-        exit_code = 2;
-        return false;
-    }
     return true;
-}
-
-class Dsv41ServingBackend final : public ServingBackend {
-public:
-    explicit Dsv41ServingBackend(ServerRuntimeContext& ctx)
-        : ctx_(ctx), codec_(make_dsv41_chat_codec(ctx.think_end_id)) {
-        cfg_.served_name = ctx.args.served_name;
-        cfg_.ckpt_dir = ctx.args.ckpt_dir;
-        cfg_.api_key = ctx.api_key;
-        cfg_.max_seq_len = ctx.args.max_seq_len;
-        cfg_.gen_seq_cap = ctx.gen_seq_cap;
-        cfg_.seq_guard_cfg = ctx.seq_guard_cfg;
-        cfg_.max_conc = ctx.max_conc;
-        cfg_.max_queue = ctx.max_queue;
-        cfg_.default_max_tokens = ctx.default_max_tokens;
-        cfg_.keepalive_sec = ctx.keepalive_sec;
-        cfg_.default_temperature = ctx.default_temperature;
-        cfg_.default_top_p = ctx.default_top_p;
-        cfg_.log_requests = ctx.log_requests;
-        cfg_.max_decompress_mb = ctx.args.max_decompress_mb;
-        cfg_.guided_decoding_enabled = ctx.guided_ctx.enabled;
-    }
-
-    const Tokenizer& tokenizer() const override { return ctx_.tok; }
-    const ChatCodec& chat_codec() const override { return *codec_; }
-    const FrontendConfig& config() const override { return cfg_; }
-    std::shared_ptr<VisionSidecarClient> vision_client() const override { return ctx_.vision_client; }
-    FlightRecorder* flight_recorder() override { return &ctx_.flight_recorder; }
-    FrontendCounters& counters() override { return ctx_.fe_counters; }
-    const GuidedVocabIndex* guided_vocab() const override { return ctx_.guided_ctx.vocab; }
-    bool is_draining() const override { return ctx_.draining.load(std::memory_order_acquire); }
-    bool supports_prompt_logprobs() const override { return true; }
-    bool is_prompt_logprobs_over_cap(size_t n_tokens) const override { return n_tokens > kMaxPromptLpTokens; }
-
-    // PR #4: advertised /v1/models capability card derived from the DSV4.1 runtime context.
-    ModelsMetadata models_metadata() const override {
-        ModelsMetadata m;
-        m.served_name = ctx_.args.served_name;
-        m.ckpt_dir = ctx_.args.ckpt_dir;
-        m.max_seq_len = ctx_.args.max_seq_len;
-        m.default_max_tokens = ctx_.default_max_tokens;
-        m.supports_vision = (ctx_.vision_client != nullptr && ctx_.vision_client->enabled()) &&
-                            ctx_.backend.capabilities().supports_vision;
-        m.supports_video = m.supports_vision;
-        m.supports_reasoning = (ctx_.think_end_id >= 0);
-        m.thinking_levels = m.supports_reasoning
-                                ? std::vector<std::string>{"low", "medium", "high", "xhigh", "max"}
-                                : std::vector<std::string>{};
-        m.supports_prompt_caching = (ctx_.pfx_eff_budget_bytes > 0 || ctx_.pfx_disk.enabled());
-        m.supports_function_calling = true;
-        m.supports_prompt_logprobs = true;
-        m.spec_decoding = ctx_.use_dspark;
-        m.default_temperature = ctx_.default_temperature;
-        m.default_top_p = ctx_.default_top_p;
-        return m;
-    }
-
-    bool validate_guided_spec(const std::string& wire_spec, std::string& err_msg) override {
-        CompiledGuidedGrammar check_gram;
-        return ctx_.guided_ctx.grammar_cache.get_or_compile(wire_spec, *ctx_.guided_ctx.vocab, check_gram, err_msg);
-    }
-
-    std::shared_ptr<FrontendRequest> create_request() const override {
-        auto st = std::make_shared<RequestState>();
-        const bool is_4c_srv = (ctx_.args.modules.size() == 4);
-        const bool is_dp2_tp4_srv = (ctx_.args.modules.size() == 8) && (ctx_.args.profile != "throughput");
-        if (ctx_.args.c1_tree_mode == "n6" || ctx_.args.c1_tree_mode == "fixed6") {
-            st->tree_ctl.configure(is_4c_srv, false, false);
-        } else if (ctx_.args.c1_tree_mode == "n8" || ctx_.args.c1_tree_mode == "fixed8") {
-            st->tree_ctl.configure(is_4c_srv, (is_4c_srv || is_dp2_tp4_srv), false);
-        } else if (ctx_.args.c1_tree_mode == "n12" || ctx_.args.c1_tree_mode == "fixed12") {
-            st->tree_ctl.configure(is_4c_srv, (is_4c_srv || is_dp2_tp4_srv), is_dp2_tp4_srv);
-        } else {
-            st->tree_ctl.configure(is_4c_srv, (is_4c_srv || is_dp2_tp4_srv), false);
-        }
-        return st;
-    }
-
-    bool submit_request(std::shared_ptr<FrontendRequest> req, std::string& err_msg, int& http_status) override {
-        auto st = std::static_pointer_cast<RequestState>(std::move(req));
-        uint64_t rid = 0;
-        {
-            std::lock_guard lk(ctx_.q_mu);
-            if (ctx_.draining.load(std::memory_order_acquire) || ctx_.stop_sched.load(std::memory_order_acquire)) {
-                err_msg = "Server is shutting down";
-                http_status = 503;
-                return false;
-            }
-            if (ctx_.max_queue > 0 && int(ctx_.pending_q.size()) >= ctx_.max_queue) {
-                err_msg = "server queue full (" + std::to_string(ctx_.pending_q.size()) + "/" +
-                          std::to_string(ctx_.max_queue) + ")";
-                http_status = 429;
-                return false;
-            }
-            rid = ++ctx_.req_counter;
-            st->id = rid;
-            st->rng_state ^= (rid * 0x9e3779b97f4a7c15ull);
-            ctx_.pending_q.push_back(st);
-            ctx_.pending_gauge.store(int(ctx_.pending_q.size()), std::memory_order_relaxed);
-        }
-        ctx_.total_prompt_tokens.fetch_add(uint64_t(st->prompt_ids.size()), std::memory_order_relaxed);
-        ctx_.q_cv.notify_one();
-        http_status = 200;
-        return true;
-    }
-
-    void populate_health(ojson& j) const override { dsv41_populate_health(ctx_, j); }
-    void append_prometheus_metrics(std::string& out) const override { dsv41_append_prometheus_metrics(ctx_, out); }
-
-private:
-    ServerRuntimeContext& ctx_;
-    std::unique_ptr<ChatCodec> codec_;
-    FrontendConfig cfg_{};
-};
-
-std::unique_ptr<ServingBackend> make_dsv41_serving_backend(ServerRuntimeContext& ctx) {
-    return std::make_unique<Dsv41ServingBackend>(ctx);
 }
 
 int run_dsv41_server(ServerArgs& args) {
@@ -293,22 +216,22 @@ int run_dsv41_server(ServerArgs& args) {
             std::memcpy(&bits, &d, sizeof(bits));
             a.store(bits, std::memory_order_relaxed);
         };
-        rpc->engram_total_bytes.store(st.total_bytes, std::memory_order_relaxed);
-        rpc->engram_locked_bytes.store(st.locked_bytes, std::memory_order_relaxed);
-        rpc->engram_reused_locked_bytes.store(st.reused_locked_bytes, std::memory_order_relaxed);
-        rpc->engram_prewarmed_bytes.store(st.prewarmed_bytes, std::memory_order_relaxed);
-        rpc->engram_rewarm_count.store(st.rewarm_count, std::memory_order_relaxed);
-        rpc->engram_mlock_failures.store(st.mlock_failures, std::memory_order_relaxed);
-        store_d(rpc->engram_resident_ratio_bits, st.resident_ratio);
-        store_d(rpc->engram_l1_ratio_bits, st.extent_ratio[0]);
-        store_d(rpc->engram_l14_ratio_bits, st.extent_ratio[1]);
-        store_d(rpc->engram_prewarm_sec_bits, st.prewarm_seconds);
-        rpc->engram_keeper_detected.store(st.keeper_detected ? 1u : 0u, std::memory_order_relaxed);
-        rpc->engram_active_residency_mode.store(uint32_t(st.active_mode), std::memory_order_relaxed);
-        rpc->engram_other_claim_bytes.store(st.other_claim_bytes, std::memory_order_relaxed);
-        rpc->engram_headroom_insufficient.store(st.headroom_insufficient ? uint8_t(1) : uint8_t(0),
-                                                std::memory_order_relaxed);
-        rpc->engram_residency_ready.store(1u, std::memory_order_release);
+        rpc->telemetry.engram_total_bytes.store(st.total_bytes, std::memory_order_relaxed);
+        rpc->telemetry.engram_locked_bytes.store(st.locked_bytes, std::memory_order_relaxed);
+        rpc->telemetry.engram_reused_locked_bytes.store(st.reused_locked_bytes, std::memory_order_relaxed);
+        rpc->telemetry.engram_prewarmed_bytes.store(st.prewarmed_bytes, std::memory_order_relaxed);
+        rpc->telemetry.engram_rewarm_count.store(st.rewarm_count, std::memory_order_relaxed);
+        rpc->telemetry.engram_mlock_failures.store(st.mlock_failures, std::memory_order_relaxed);
+        store_d(rpc->telemetry.engram_resident_ratio_bits, st.resident_ratio);
+        store_d(rpc->telemetry.engram_l1_ratio_bits, st.extent_ratio[0]);
+        store_d(rpc->telemetry.engram_l14_ratio_bits, st.extent_ratio[1]);
+        store_d(rpc->telemetry.engram_prewarm_sec_bits, st.prewarm_seconds);
+        rpc->telemetry.engram_keeper_detected.store(st.keeper_detected ? 1u : 0u, std::memory_order_relaxed);
+        rpc->telemetry.engram_active_residency_mode.store(uint32_t(st.active_mode), std::memory_order_relaxed);
+        rpc->telemetry.engram_other_claim_bytes.store(st.other_claim_bytes, std::memory_order_relaxed);
+        rpc->telemetry.engram_headroom_insufficient.store(st.headroom_insufficient ? uint8_t(1) : uint8_t(0),
+                                                          std::memory_order_relaxed);
+        rpc->telemetry.engram_residency_ready.store(1u, std::memory_order_release);
     };
 
     const HostTableCliArgs& tc = args.table_cache;
@@ -572,7 +495,7 @@ int run_dsv41_server(ServerArgs& args) {
             const uint64_t per_rank_raw = (rem * 4ull / 5ull) / uint64_t(std::max(1, W));
             const uint64_t dyn_cap = std::clamp<uint64_t>(
                 per_rank_raw, 256ull << 20, g2m::HostKvChunkStorage::kDefaultPrivateBudgetBytes);
-            rpc->host_kv_private_budget_bytes = dyn_cap;
+            rpc->arena.host_kv_private_budget_bytes = dyn_cap;
         }
     }
 
@@ -604,10 +527,11 @@ int run_dsv41_server(ServerArgs& args) {
         } catch (const std::exception& e) {
             std::fprintf(stderr, "FATAL [rank %d mod %d]: %s\n", r, args.modules[size_t(r)], e.what());
             owner.signal_error();
-            rpc->shutdown_requested.store(1u, std::memory_order_release);
+            rpc->telemetry.shutdown_requested.store(1u, std::memory_order_release);
             if (r == 0) {
-                rpc->cmd = CMD_QUIT;
-                rpc->seq.fetch_add(1u, std::memory_order_release);
+                rpc->ctrl.reset_for(g2m::StepFrameKind::Quit,
+                                    rpc->seq.load(std::memory_order_relaxed) + 1u);
+                rpc->seq.fetch_add(1, std::memory_order_release);
             }
             return 1;
         }
@@ -616,35 +540,35 @@ int run_dsv41_server(ServerArgs& args) {
         std::printf("[g2m_server] master caught signal %d: initiating graceful /dev/accel teardown (timeout=%ds)...\n",
                     sig, args.shutdown_timeout_sec);
         std::fflush(stdout);
-        if (!rank0_alive && rpc->shutdown_requested.load(std::memory_order_acquire) == 0) {
-            rpc->shutdown_requested.store(1u, std::memory_order_release);
-            rpc->cmd = CMD_QUIT;
-            rpc->seq.fetch_add(1u, std::memory_order_release);
+        if (!rank0_alive && rpc->telemetry.shutdown_requested.load(std::memory_order_acquire) == 0) {
+            rpc->telemetry.shutdown_requested.store(1u, std::memory_order_release);
+            rpc->ctrl.reset_for(g2m::StepFrameKind::Quit, rpc->seq.load(std::memory_order_relaxed) + 1u);
+            rpc->seq.fetch_add(1, std::memory_order_release);
         }
         if (engram_residency && !residency_stopping.exchange(true, std::memory_order_acq_rel)) {
             residency_stop_thr = std::thread([&]() { engram_residency->stop(); });
         }
     };
     hooks.on_child_exit = [&](int r, int rc, bool any_alive, bool& started) {
-        if (r == 0 && any_alive && rpc->shutdown_requested.load(std::memory_order_acquire) == 0) {
+        if (r == 0 && any_alive && rpc->telemetry.shutdown_requested.load(std::memory_order_acquire) == 0) {
             started = true;
             owner.signal_error();
-            rpc->shutdown_requested.store(1u, std::memory_order_release);
-            rpc->cmd = CMD_QUIT;
-            rpc->seq.fetch_add(1u, std::memory_order_release);
+            rpc->telemetry.shutdown_requested.store(1u, std::memory_order_release);
+            rpc->ctrl.reset_for(g2m::StepFrameKind::Quit, rpc->seq.load(std::memory_order_relaxed) + 1u);
+            rpc->seq.fetch_add(1, std::memory_order_release);
         } else if (r > 0 && rc != 0 && !started && any_alive) {
             started = true;
             owner.signal_error();
-            rpc->shutdown_requested.store(1u, std::memory_order_release);
+            rpc->telemetry.shutdown_requested.store(1u, std::memory_order_release);
         }
     };
     hooks.on_escalate_sigterm = [&](int r, bool rank0_alive) -> bool {
-        const uint32_t sd_req = rpc->shutdown_requested.load(std::memory_order_acquire);
-        const uint32_t acked = rpc->quit_acked_mask.load(std::memory_order_acquire);
+        const uint32_t sd_req = rpc->telemetry.shutdown_requested.load(std::memory_order_acquire);
+        const uint32_t acked = rpc->telemetry.quit_acked_mask.load(std::memory_order_acquire);
         if (!rank0_alive && sd_req == 0) {
-            rpc->shutdown_requested.store(1u, std::memory_order_release);
-            rpc->cmd = CMD_QUIT;
-            rpc->seq.fetch_add(1u, std::memory_order_release);
+            rpc->telemetry.shutdown_requested.store(1u, std::memory_order_release);
+            rpc->ctrl.reset_for(g2m::StepFrameKind::Quit, rpc->seq.load(std::memory_order_relaxed) + 1u);
+            rpc->seq.fetch_add(1, std::memory_order_release);
         }
         if (r == 0) return sd_req == 0;
         return (acked & (1u << uint32_t(r))) == 0u;

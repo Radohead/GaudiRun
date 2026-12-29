@@ -4,7 +4,7 @@
 #
 # Targets:
 #   - runtime (default): PyTorch-free slim Ubuntu 24.04 container with compiled
-#       g2m_server, g2m_direct_tool, g2m_pack_engram, g2m_engram_keeper, all 241
+#       g2m_server, g2m_direct_tool, g2m_pack_engram, g2m_engram_keeper, all compiled
 #       Gaudi2 TPC .o kernels, weight/vision packing tools (DeepSeek-V4.1 + Mistral 5),
 #       and ONLY the minimal SynapseAI 1.24.1 runtime libraries + SCAL firmware +
 #       Gaudi2 RDMA libs (zero PyTorch, zero compiler toolchain).
@@ -18,7 +18,7 @@
 #   MME hardware descriptors are dumped by SynapseAI on a live Gaudi2 card via:
 #     docker run --rm --runtime=habana -e HABANA_VISIBLE_MODULES=0 \
 #       -v "$PWD/mme_descs:/out" --entrypoint /opt/gaudirun/bin/g2m_direct_tool \
-#       ghcr.io/radohead/gaudirun:v2.0.0 capture /out 0
+#       gaudirun:latest capture /out 0
 #   Because `docker build` has no /dev/accel HPU access, generate ./mme_descs once
 #   per Gaudi2 node and mount it read-only at /opt/gaudirun/mme_descs.
 #   (Mistral 5 synthesizes all 555 text + 40 vision MME templates on host — zero capture required.)
@@ -28,7 +28,7 @@ ARG RUNTIME_IMAGE=ubuntu:24.04
 ARG VISION_BASE_IMAGE=python:3.12-slim
 
 # ---------------------------------------------------------------------------
-# Stage 1: Build C++20 server, MME capture tool, Engram tools, and all 241 Gaudi2 TPC kernels
+# Stage 1: Build C++20 server, MME capture tool, Engram tools, and all Gaudi2 TPC kernels
 # ---------------------------------------------------------------------------
 FROM ${BASE_IMAGE} AS builder
 
@@ -55,7 +55,9 @@ COPY apps/ ./apps/
 COPY tpc/ ./tpc/
 COPY third_party/ ./third_party/
 COPY deploy/ ./deploy/
+COPY tests/ ./tests/
 COPY tools/scal-g2m.json \
+     tools/scal-g2m-sram-code.json \
      tools/dsv41_ep4_eplb4.json \
      tools/dsv41_ep4_placement.json \
      tools/pack_dsv41_g2w.py \
@@ -65,6 +67,8 @@ COPY tools/scal-g2m.json \
      ./tools/
 COPY tools/test_*.cpp \
      tools/bench_engram_io.cpp \
+     tools/g2m_canon_v2_cli.cpp \
+     tools/probe_scaleup_rdv.cpp \
      tools/tpc_sim_check.cpp \
      tools/kv_abi_v2_suites.hpp \
      tools/check_direct_kernels.sh \
@@ -83,8 +87,11 @@ RUN mkdir -p /opt/gaudirun/bin /opt/gaudirun/tpc /opt/gaudirun/tools/vision_side
     && install -m 0755 /src/build/g2m_pack_engram /opt/gaudirun/bin/g2m_pack_engram \
     && install -m 0755 /src/build/g2m_engram_keeper /opt/gaudirun/bin/g2m_engram_keeper \
     && cp /src/build/tpc/*.o /opt/gaudirun/tpc/ \
-    && test "$(find /opt/gaudirun/tpc -maxdepth 1 -name '*.o' | wc -l)" -eq 241 \
+    && EXPECTED_TPC="$(awk '/set\(G2M_TPC_(COMMON|DSV41|MISTRAL5|VISION)_KERNELS/{f=1;next} /\)/{f=0} f && NF && $1 !~ /^#/ && $1 !~ /^\$\{/{c++} END{print c+0}' /src/tpc/CMakeLists.txt)" \
+    && ACTUAL_TPC="$(find /opt/gaudirun/tpc -maxdepth 1 -type f -name '*.o' | wc -l | tr -d ' ')" \
+    && test "${EXPECTED_TPC}" -gt 0 -a "${ACTUAL_TPC}" -eq "${EXPECTED_TPC}" \
     && cp /src/tools/scal-g2m.json \
+          /src/tools/scal-g2m-sram-code.json \
           /src/tools/dsv41_ep4_eplb4.json \
           /src/tools/dsv41_ep4_placement.json \
           /opt/gaudirun/tools/ \

@@ -26,8 +26,10 @@ Conventions
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime
 import json
+import math
 import pathlib
 import re
 import sys
@@ -74,7 +76,20 @@ REQUIRED_EVENT_FIELDS = (
 MME_DUAL_WAVE_COLS = 1024
 MME_TILE_COLS = 512
 CACHELINE_BYTES = 128
-CODE_POOL_HARD_CAP_MIB = 75.0
+def _load_code_pool_hard_cap_mib() -> float:
+    caps_path = pathlib.Path(__file__).resolve().parent.parent / "docs" / "perf_atlas" / "topology_caps.json"
+    if caps_path.is_file():
+        try:
+            data = json.loads(caps_path.read_text(encoding="utf-8"))
+            v = data.get("topologies", {}).get("track_c_4c", {}).get("code_pool_hard_mib")
+            if isinstance(v, (int, float)) and v > 0:
+                return float(v)
+        except Exception:
+            pass
+    return 75.0
+
+
+CODE_POOL_HARD_CAP_MIB = _load_code_pool_hard_cap_mib()
 
 DTYPE_BYTES = {
     "BF16": 2,
@@ -129,6 +144,12 @@ TRACE_HINT_KEYS = (
     "host_ms",
     "active_ms",
     "ops_union_ms",
+    "has_core_metrics",
+    "tpc_avg_cores",
+    "mme_avg_cores",
+    "ops_alone_ms",
+    "ops_avg_cores",
+    "gap_stats",
 )
 
 # ---------------------------------------------------------------------------
@@ -286,6 +307,24 @@ def _elem_bytes(dtype: Optional[str]) -> Optional[float]:
     if not dtype:
         return None
     return DTYPE_BYTES.get(str(dtype).strip().upper())
+
+
+# Model families reported by the scan-mme `by_model` breakdown. Inferred purely from the
+# manifest filename prefix (`dsv41_*` vs `m5_*`); anything else is bucketed as `other`,
+# so Mistral 5 and DSV4.1 static MME findings are never conflated.
+MME_MANIFEST_MODELS = ("dsv41", "mistral5", "other")
+
+
+def _manifest_model(manifest_rel: Optional[str]) -> str:
+    """Map a manifest path to its model family (`dsv41` / `mistral5` / `other`)."""
+    if not manifest_rel:
+        return "other"
+    base = pathlib.PurePosixPath(str(manifest_rel).replace("\\", "/")).name.lower()
+    if base.startswith("dsv41_"):
+        return "dsv41"
+    if base.startswith("m5_"):
+        return "mistral5"
+    return "other"
 
 
 def _load_manifest_specs(patterns: Sequence[str]) -> Tuple[List[Dict[str, Any]], List[str], List[str]]:
@@ -506,6 +545,8 @@ def scan_mme(
         g = merged.get(key)
         if g is None:
             g = dict(c)
+            g["large_manifests"] = list(c.get("large_manifests", []))
+            g["small_manifests"] = list(c.get("small_manifests", []))
             g["spec_pairs"] = 0
             g["M_values"] = []
             g["examples"] = []
@@ -513,12 +554,20 @@ def scan_mme(
         g["spec_pairs"] += 1
         if c["M"] not in g["M_values"]:
             g["M_values"].append(c["M"])
+        for man in c.get("large_manifests", []):
+            if man and man not in g["large_manifests"]:
+                g["large_manifests"].append(man)
+        for man in c.get("small_manifests", []):
+            if man and man not in g["small_manifests"]:
+                g["small_manifests"].append(man)
         for ex in list(c["large_examples"][:1]) + list(c["small_examples"][:1]):
             if ex and ex not in g["examples"] and len(g["examples"]) < 4:
                 g["examples"].append(ex)
     merge_candidates = list(merged.values())
     for g in merge_candidates:
         g["M_values"] = sorted(g["M_values"], key=lambda v: (v is None, v))
+        g["large_manifests"] = sorted(set(g["large_manifests"]))
+        g["small_manifests"] = sorted(set(g["small_manifests"]))
     # Prefer exact fills, then parity fixes with the fewest extra partial cols.
     merge_candidates.sort(key=lambda c: (not c["exact_fill"], not (c["tiles_before"] % 2 == 1), c["n_combined"]))
     merge_candidates = merge_candidates[:24]
@@ -590,6 +639,48 @@ def scan_mme(
     partial_agg = _aggregate_specs(partial_last, ("N", "K", "a", "b", "out", "tb"))
     nonalign_agg = _aggregate_specs(non_aligned, ("K", "N", "a", "out"))
 
+    # --- per-model breakdown (manifest filename prefix dsv41_* vs m5_*) ---
+    by_model: Dict[str, Dict[str, Any]] = {
+        mk: {
+            "manifests": [],
+            "specs": 0,
+            "MME1_IDLE": 0,
+            "ODD_512_TILES": 0,
+            "PARTIAL_LAST_TILE": 0,
+            "NON_128B_ALIGNED": 0,
+            "SHARED_INPUT_MERGE_CANDIDATE": 0,
+            "M_values": [],
+        }
+        for mk in MME_MANIFEST_MODELS
+    }
+    for spec in specs:
+        bm = by_model[_manifest_model(spec.get("_manifest"))]
+        bm["specs"] += 1
+        man = spec.get("_manifest")
+        if man and man not in bm["manifests"]:
+            bm["manifests"].append(man)
+        mval = spec.get("M")
+        if isinstance(mval, int) and not isinstance(mval, bool) and mval not in bm["M_values"]:
+            bm["M_values"].append(mval)
+    for finding_key, entries in (
+        ("MME1_IDLE", mme1_idle),
+        ("ODD_512_TILES", odd_tiles),
+        ("PARTIAL_LAST_TILE", partial_last),
+        ("NON_128B_ALIGNED", non_aligned),
+    ):
+        for entry in entries:
+            by_model[_manifest_model(entry.get("manifest"))][finding_key] += 1
+    for cand in merge_candidates:
+        models = {
+            _manifest_model(m)
+            for m in list(cand.get("large_manifests", [])) + list(cand.get("small_manifests", []))
+        }
+        for mk in models:
+            by_model[mk]["SHARED_INPUT_MERGE_CANDIDATE"] += 1
+    for bm in by_model.values():
+        bm["manifests"] = sorted(bm["manifests"])
+        bm["M_values"] = sorted(bm["M_values"])
+
     payload = {
         "tool": "scan-mme",
         "generated_at": _now_iso(),
@@ -611,6 +702,7 @@ def scan_mme(
             "add_mme_pair": {k: v["add_mme_pair"] for k, v in pair_counts.items()},
             "with_outer_loop": {k: v["with_outer_loop"] for k, v in pair_counts.items()},
             "EXPLICIT_TRANSPOSE_LDC_CANDIDATE": len(transpose_findings),
+            "by_model": by_model,
         },
         "findings": {
             "MME1_IDLE": mme1_agg,
@@ -665,6 +757,35 @@ def render_scan_mme(payload: Dict[str, Any]) -> str:
             ],
         )
     )
+    lines.append("## By model (inferred from manifest filename prefix: dsv41_* vs m5_*)")
+    lines.append("")
+    by_model = s.get("by_model", {})
+    bm_rows = []
+    for mk in MME_MANIFEST_MODELS:
+        bm = by_model.get(mk)
+        if not bm:
+            continue
+        bm_rows.append(
+            [
+                mk,
+                ", ".join(bm.get("manifests", [])) or "_none_",
+                bm.get("specs", 0),
+                bm.get("MME1_IDLE", 0),
+                bm.get("ODD_512_TILES", 0),
+                bm.get("PARTIAL_LAST_TILE", 0),
+                bm.get("NON_128B_ALIGNED", 0),
+                bm.get("SHARED_INPUT_MERGE_CANDIDATE", 0),
+                ", ".join(str(v) for v in bm.get("M_values", [])),
+            ]
+        )
+    lines.append(
+        _table(
+            ["model", "manifests", "specs", "MME1_IDLE", "ODD_512_TILES", "PARTIAL_LAST_TILE",
+             "NON_128B_ALIGNED", "SHARED_INPUT_MERGE_CANDIDATE", "M values"],
+            bm_rows,
+        )
+    )
+    lines.append("")
     lines.append("## ODD_512_TILES (dual-MME parity break)")
     lines.append("")
     rows = [
@@ -1076,174 +1197,427 @@ def _collect_traces(obj: Any, path: Sequence[str], out: List[Dict[str, Any]], me
 
 
 def _parse_tick_csv(path: pathlib.Path) -> Tuple[Dict[str, Any], List[str]]:
-    """Parse a raw 50 MHz DEVICE_TICK CSV into one aggregate trace dict."""
-    notes: List[str] = []
-    raw_lines = [l for l in _read_text(path).splitlines() if l.strip()]
-    if not raw_lines:
-        raise ValueError("empty CSV trace: %s" % _rel(path))
-    header = [h.strip() for h in raw_lines[0].split(",")]
-    idx = {name: i for i, name in enumerate(header)}
+    """Parse a raw 50 MHz DEVICE_TICK CSV into timeline traces.
 
-    def col(*names: str) -> Optional[int]:
+    Supports the real DEVICE_TICK schema (``t_start_min`` / ``t_end_max`` and/or
+    ``rel_start_us`` / ``rel_end_us``) as well as the legacy ``ts_tick`` /
+    ``dur_tick`` schema.  Real-schema rows are grouped by ``rank`` so that a step
+    CSV with dozens of distinct ``plan_tag`` rows stays ONE timeline trace per
+    rank, preserving true MME/TPC overlap, per-op interval unions and gaps.
+    """
+    notes: List[str] = []
+    raw_text = _read_text(path)
+    if not raw_text.strip():
+        raise ValueError("empty CSV trace: %s" % _rel(path))
+
+    lines = raw_text.splitlines()
+    hdr_reader = csv.reader(lines)
+    try:
+        header = [h.strip() for h in next(hdr_reader)]
+    except StopIteration:
+        header = []
+    if not any(header):
+        raise ValueError("empty CSV trace: %s" % _rel(path))
+    reader = csv.DictReader(lines[1:], fieldnames=header)
+    header_set = set(header)
+
+    def col(*names: str) -> Optional[str]:
         for n in names:
-            if n in idx:
-                return idx[n]
+            if n in header_set:
+                return n
         return None
 
     c_rank = col("rank")
     c_mhz = col("mhz")
     c_host = col("host_ms")
     c_plan = col("plan_tag", "plan")
-    c_slot = col("slot")
     c_op = col("op_name", "op")
     c_mme = col("is_mme")
+    c_tstart = col("t_start_min")
+    c_tend = col("t_end_max")
+    c_has_end = col("has_end")
+    c_dur_us = col("dur_us")
+    c_rel_s = col("rel_start_us")
+    c_rel_e = col("rel_end_us")
+    c_sum_core = col("sum_core_us")
+    c_avg_cores = col("avg_cores")
     c_start = col("ts_tick", "start_tick", "tick", "ts", "t_ticks", "start")
     c_end = col("end_tick", "te_tick", "end")
     c_dur = col("dur_tick", "dur", "dt_tick", "delta_tick", "duration_tick", "dur_ticks")
-    if c_start is None and c_dur is None:
+
+    real_schema = (c_tstart is not None) or (c_rel_s is not None and c_rel_e is not None)
+    legacy_schema = (c_start is not None) or (c_dur is not None)
+    if not real_schema and not legacy_schema:
         raise ValueError(
-            "CSV header lacks a tick column; expected one of ts_tick/start_tick/tick/ts "
-            "plus optional dur_tick/end_tick. Header was: %s" % ",".join(header)
+            "CSV header lacks a tick/time column; expected a DEVICE_TICK header with "
+            "t_start_min/t_end_max (or rel_start_us/rel_end_us) or a legacy tick header with "
+            "ts_tick/start_tick/tick/ts plus optional dur_tick/end_tick. Header was: %s"
+            % ",".join(header)
         )
+    has_core_metrics = (c_sum_core is not None) or (c_avg_cores is not None)
 
-    def fval(row: Sequence[str], c: Optional[int], default: float = 0.0) -> float:
-        if c is None or c >= len(row):
+    def field(row: Dict[str, Any], name: Optional[str]) -> str:
+        if not name:
+            return ""
+        v = row.get(name)
+        return "" if v is None else str(v).strip()
+
+    def fval(row: Dict[str, Any], name: Optional[str], default: float = 0.0) -> float:
+        s = field(row, name)
+        if not s:
             return default
         try:
-            return float(row[c])
+            return float(s)
         except ValueError:
             return default
 
+    def fopt(row: Dict[str, Any], name: Optional[str]) -> Optional[float]:
+        s = field(row, name)
+        if not s:
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    def iopt(row: Dict[str, Any], name: Optional[str]) -> Optional[int]:
+        s = field(row, name)
+        if not s:
+            return None
+        try:
+            return int(float(s))
+        except (ValueError, OverflowError):
+            return None
+
+    def flag(row: Dict[str, Any], name: Optional[str]) -> bool:
+        s = field(row, name).lower()
+        if not s:
+            return False
+        try:
+            return int(float(s)) != 0
+        except (ValueError, OverflowError):
+            return s in ("true", "yes", "mme")
+
+    # --- group rows ---------------------------------------------------------
     groups: Dict[str, List[Dict[str, Any]]] = {}
-    for line in raw_lines[1:]:
-        row = [v.strip() for v in line.split(",")]
-        if len(row) < 2:
+    for row in reader:
+        if row is None:
             continue
-        plan = row[c_plan] if c_plan is not None and c_plan < len(row) and row[c_plan] else "trace"
-        mhz = fval(row, c_mhz, 50.0) or 50.0
-        start_tick = fval(row, c_start, 0.0)
-        dur_tick = fval(row, c_dur, -1.0)
-        end_tick = fval(row, c_end, -1.0)
-        if end_tick < 0.0 and dur_tick >= 0.0:
-            end_tick = start_tick + dur_tick
-        try:
-            is_mme = bool(int(float(row[c_mme]))) if c_mme is not None and c_mme < len(row) else False
-        except ValueError:
-            is_mme = str(row[c_mme]).lower() in ("true", "yes", "mme") if c_mme is not None else False
-        groups.setdefault(plan, []).append(
-            {
-                "rank": row[c_rank] if c_rank is not None and c_rank < len(row) else "0",
-                "slot": row[c_slot] if c_slot is not None and c_slot < len(row) else "",
-                "op": row[c_op] if c_op is not None and c_op < len(row) else "op",
-                "is_mme": is_mme,
-                "mhz": mhz,
-                "start_tick": start_tick,
-                "end_tick": end_tick,
-                "host_ms": fval(row, c_host, 0.0),
-            }
-        )
+        core_us: Optional[float] = None
+        if has_core_metrics:
+            sc = fopt(row, c_sum_core)
+            if sc is not None:
+                core_us = sc
+            else:
+                ac = fopt(row, c_avg_cores)
+                du = fopt(row, c_dur_us)
+                if ac is not None and du is not None and du > 0.0:
+                    core_us = ac * du
+        ev: Dict[str, Any] = {
+            "rank": field(row, c_rank) or "0",
+            "mhz": fval(row, c_mhz, 50.0) or 50.0,
+            "host_ms": fval(row, c_host, 0.0),
+            "op": field(row, c_op) or "op",
+            "is_mme": flag(row, c_mme),
+            "core_us": core_us,
+        }
+        if real_schema:
+            ts = iopt(row, c_tstart)
+            te = iopt(row, c_tend)
+            ev["t_start_min"] = None if ts is None else (ts & 0xFFFFFFFF)
+            ev["t_end_max"] = None if te is None else (te & 0xFFFFFFFF)
+            # None == "no has_end column / empty cell": fall through to t_end_max.
+            ev["has_end"] = (
+                flag(row, c_has_end) if (c_has_end is not None and field(row, c_has_end)) else None
+            )
+            ev["dur_us"] = fopt(row, c_dur_us)
+            ev["rel_start_us"] = fopt(row, c_rel_s)
+            ev["rel_end_us"] = fopt(row, c_rel_e)
+            gkey = "rank_%s" % ev["rank"]
+        else:
+            start_tick = fval(row, c_start, 0.0)
+            dur_tick = fval(row, c_dur, -1.0)
+            end_tick = fval(row, c_end, -1.0)
+            if end_tick < 0.0 and dur_tick >= 0.0:
+                end_tick = start_tick + dur_tick
+            ev["start_tick"] = start_tick
+            ev["dur_tick"] = dur_tick
+            ev["end_tick"] = end_tick
+            gkey = field(row, c_plan) or "trace"
+        groups.setdefault(gkey, []).append(ev)
 
-    traces: List[Dict[str, Any]] = []
-    for plan, rows in sorted(groups.items()):
-        # Resolve missing end ticks by the next start tick within the same rank.
-        by_rank: Dict[str, List[Dict[str, Any]]] = {}
-        for r in rows:
-            by_rank.setdefault(r["rank"], []).append(r)
-        for rank_rows in by_rank.values():
-            rank_rows.sort(key=lambda r: r["start_tick"])
-            for i, r in enumerate(rank_rows):
-                if r["end_tick"] < 0.0:
-                    r["end_tick"] = rank_rows[i + 1]["start_tick"] if i + 1 < len(rank_rows) else r["start_tick"]
+    def _s32(x: int) -> int:
+        x &= 0xFFFFFFFF
+        if x >= 0x80000000:
+            return x - 0x100000000
+        return x
 
-        def to_ms(tick: float, mhz: float) -> float:
-            return tick / (mhz * 1000.0)
+    def merge_intervals(iv: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+        merged: List[Tuple[float, float]] = []
+        for s, e in sorted((s, e) for s, e in iv if e > s):
+            if merged and s <= merged[-1][1]:
+                if e > merged[-1][1]:
+                    merged[-1] = (merged[-1][0], e)
+            else:
+                merged.append((s, e))
+        return merged
+
+    def union_ms(iv: Sequence[Tuple[float, float]]) -> float:
+        return sum(e - s for s, e in merge_intervals(iv))
+
+    def overlap_ms(a: Sequence[Tuple[float, float]], b: Sequence[Tuple[float, float]]) -> float:
+        if not a or not b:
+            return 0.0
+        total = 0.0
+        a = sorted(a)
+        b = sorted(b)
+        i = j = 0
+        while i < len(a) and j < len(b):
+            lo = max(a[i][0], b[j][0])
+            hi = min(a[i][1], b[j][1])
+            if hi > lo:
+                total += hi - lo
+            if a[i][1] < b[j][1]:
+                i += 1
+            else:
+                j += 1
+        return total
+
+    def avg_cores(core_sum_us: float, iv: Sequence[Tuple[float, float]]) -> Optional[float]:
+        denom = union_ms(iv) * 1000.0
+        if denom <= 0.0:
+            return None
+        return round(core_sum_us / denom, 3)
+
+    if real_schema:
+        ordered: List[Tuple[str, List[Dict[str, Any]]]] = [(k, groups[k]) for k in sorted(groups)]
+    else:
+        ordered = [("plan_%d" % i, groups[k]) for i, k in enumerate(sorted(groups))]
+
+    traces: Dict[str, Dict[str, Any]] = {}
+    for trace_key, rows in ordered:
+        # ---- resolve the per-row [start, end] window ------------------------
+        t0: Optional[int] = None
+        if real_schema:
+            starts = [r["t_start_min"] for r in rows if r["t_start_min"] is not None]
+            if starts:
+                t0 = starts[0]
+                for v in starts[1:]:
+                    if _s32(v - t0) < 0:
+                        t0 = v
+        else:
+            # Resolve missing end ticks by the next start tick within the same rank.
+            by_rank: Dict[str, List[Dict[str, Any]]] = {}
+            for r in rows:
+                by_rank.setdefault(r["rank"], []).append(r)
+            for rank_rows in by_rank.values():
+                rank_rows.sort(key=lambda r: r["start_tick"])
+                for i, r in enumerate(rank_rows):
+                    if r["end_tick"] < 0.0:
+                        r["end_tick"] = (
+                            rank_rows[i + 1]["start_tick"] if i + 1 < len(rank_rows) else r["start_tick"]
+                        )
 
         intervals: List[Tuple[float, float]] = []
         mme_iv: List[Tuple[float, float]] = []
         tpc_iv: List[Tuple[float, float]] = []
         comm_iv: List[Tuple[float, float]] = []
-        ops: Dict[str, float] = {}
-        host_lo, host_hi = None, None
+        mme_all: List[Tuple[float, float]] = []
+        tpc_all: List[Tuple[float, float]] = []
+        all_ev: List[Tuple[str, float, float]] = []
+        op_ivs: Dict[str, List[Tuple[float, float]]] = {}
+        op_has_mme: Dict[str, bool] = {}
+        op_has_tpc: Dict[str, bool] = {}
+        core_by_op: Dict[Tuple[str, bool], List[Any]] = {}
+        tpc_core_us = 0.0
+        mme_core_us = 0.0
+        tpc_core_iv: List[Tuple[float, float]] = []
+        mme_core_iv: List[Tuple[float, float]] = []
+        host_vals: List[float] = []
+        host_lo: Optional[float] = None
+        host_hi: Optional[float] = None
+
         for r in rows:
-            s = to_ms(r["start_tick"], r["mhz"])
-            e = to_ms(r["end_tick"], r["mhz"])
-            if e < s:
-                e = s
-            is_comm = bool(COMM_OP_RE.search(r["op"])) and not r["is_mme"]
-            intervals.append((s, e))
-            if is_comm:
-                comm_iv.append((s, e))
-            elif r["is_mme"]:
-                mme_iv.append((s, e))
+            mhz = r["mhz"] or 50.0
+            if real_schema:
+                if r["t_start_min"] is not None and t0 is not None:
+                    s_us = _s32(r["t_start_min"] - t0) / mhz
+                    if r["has_end"] is False:
+                        e_us = s_us
+                    elif r["t_end_max"] is not None:
+                        t_us = _s32(r["t_end_max"] - t0) / mhz
+                        e_us = t_us if t_us > s_us else s_us
+                    elif r["dur_us"] is not None and r["dur_us"] >= 0.0:
+                        e_us = s_us + r["dur_us"]
+                    elif r["rel_start_us"] is not None and r["rel_end_us"] is not None:
+                        e_us = s_us + max(0.0, r["rel_end_us"] - r["rel_start_us"])
+                    else:
+                        e_us = s_us
+                    s_ms, e_ms = s_us / 1000.0, e_us / 1000.0
+                elif r["rel_start_us"] is not None:
+                    s_ms = r["rel_start_us"] / 1000.0
+                    e_ms = (r["rel_end_us"] / 1000.0) if r["rel_end_us"] is not None else s_ms
+                    if e_ms < s_ms:
+                        e_ms = s_ms
+                else:
+                    s_ms = e_ms = 0.0
             else:
-                tpc_iv.append((s, e))
-            ops[r["op"]] = ops.get(r["op"], 0.0) + (e - s)
-            if c_host is not None:
-                h = r["host_ms"]
-                host_lo = h if host_lo is None else min(host_lo, h)
-                host_hi = h if host_hi is None else max(host_hi, h)
+                s_ms = r["start_tick"] / (mhz * 1000.0)
+                e_ms = r["end_tick"] / (mhz * 1000.0)
+            if e_ms < s_ms:
+                e_ms = s_ms
 
-        def union_ms(iv: List[Tuple[float, float]]) -> float:
-            if not iv:
-                return 0.0
-            iv = sorted(iv)
-            total = 0.0
-            cs, ce = iv[0]
-            for s, e in iv[1:]:
-                if s > ce:
-                    total += ce - cs
-                    cs, ce = s, e
+            op = r["op"]
+            is_mme = bool(r["is_mme"])
+            is_comm = bool(COMM_OP_RE.search(op)) and not is_mme
+            intervals.append((s_ms, e_ms))
+            all_ev.append((op, s_ms, e_ms))
+            if is_comm:
+                comm_iv.append((s_ms, e_ms))
+            elif is_mme:
+                mme_iv.append((s_ms, e_ms))
+            else:
+                tpc_iv.append((s_ms, e_ms))
+            if is_mme:
+                mme_all.append((s_ms, e_ms))
+                if e_ms > s_ms:
+                    op_has_mme[op] = True
+            else:
+                tpc_all.append((s_ms, e_ms))
+                if e_ms > s_ms:
+                    op_has_tpc[op] = True
+            op_ivs.setdefault(op, []).append((s_ms, e_ms))
+            cu = r["core_us"]
+            if cu is not None and cu > 0.0 and e_ms > s_ms:
+                if is_mme:
+                    mme_core_us += cu
+                    mme_core_iv.append((s_ms, e_ms))
                 else:
-                    ce = max(ce, e)
-            total += ce - cs
-            return total
-
-        def overlap_ms(a: List[Tuple[float, float]], b: List[Tuple[float, float]]) -> float:
-            if not a or not b:
-                return 0.0
-            total = 0.0
-            a = sorted(a)
-            b = sorted(b)
-            i = j = 0
-            while i < len(a) and j < len(b):
-                lo = max(a[i][0], b[j][0])
-                hi = min(a[i][1], b[j][1])
-                if hi > lo:
-                    total += hi - lo
-                if a[i][1] < b[j][1]:
-                    i += 1
-                else:
-                    j += 1
-            return total
+                    tpc_core_us += cu
+                    tpc_core_iv.append((s_ms, e_ms))
+                slot = core_by_op.get((op, is_mme))
+                if slot is None:
+                    slot = [0.0, []]
+                    core_by_op[(op, is_mme)] = slot
+                slot[0] += cu
+                slot[1].append((s_ms, e_ms))
+            h = r["host_ms"]
+            host_vals.append(h)
+            host_lo = h if host_lo is None else min(host_lo, h)
+            host_hi = h if host_hi is None else max(host_hi, h)
 
         start = min((s for s, _ in intervals), default=0.0)
         end = max((e for _, e in intervals), default=0.0)
-        span = end - start
+        span = max(0.0, end - start)
         act = union_ms(intervals)
         mme = union_ms(mme_iv)
         tpc = union_ms(tpc_iv)
         comm = union_ms(comm_iv)
         ov = overlap_ms(mme_iv, tpc_iv)
         other = max(0.0, span - act)
-        host_span = (host_hi - host_lo) if (host_lo is not None and host_hi is not None) else span
-        traces.append(
-            {
-                "span_ms": round(span, 4),
-                "host_ms": round(max(host_span, span), 4),
-                "active_ms": round(max(0.0, act - comm), 4),
-                "mme_ms": round(mme, 4),
-                "tpc_ms": round(tpc, 4),
-                "overlap_ms": round(min(ov, mme, max(0.0, tpc - comm)), 4),
-                "comm_gap_ms": round(comm, 4),
-                "other_gap_ms": round(other, 4),
-                "ops_union_ms": {k: round(v, 4) for k, v in sorted(ops.items(), key=lambda kv: -kv[1])[:12]},
+        if real_schema:
+            host_span = max(host_vals) if (c_host is not None and host_vals) else span
+        else:
+            host_span = (host_hi - host_lo) if (host_lo is not None and host_hi is not None) else span
+            host_span = max(host_span, span)
+
+        # --- TRUE interval union per op (never the naive summed duration) ----
+        op_union: Dict[str, float] = {op: union_ms(ivs) for op, ivs in op_ivs.items()}
+        top_keys = [k for k, _ in sorted(op_union.items(), key=lambda kv: (-kv[1], kv[0]))[:12]]
+
+        # --- alone time: family time not shadowed by the other engine --------
+        mme_all_u = union_ms(mme_all)
+        tpc_all_u = union_ms(tpc_all)
+        alone_out: Dict[str, float] = {}
+        for op in op_union:
+            g = [(s, e) for s, e in op_ivs[op] if e > s]
+            if not g:
+                alone_out[op] = 0.0
+                continue
+            has_tpc = op_has_tpc.get(op, False)
+            has_mme = op_has_mme.get(op, False)
+            if has_tpc and not has_mme:
+                other_iv: List[Tuple[float, float]] = mme_all
+                other_u = mme_all_u
+            elif has_mme and not has_tpc:
+                other_iv = tpc_all
+                other_u = tpc_all_u
+            else:
+                other_iv = [(s, e) for (o, s, e) in all_ev if o != op]
+                other_u = union_ms(other_iv)
+            alone_out[op] = max(0.0, union_ms(g + other_iv) - other_u)
+        alone_ordered = {
+            k: round(alone_out[k], 4) for k in sorted(alone_out, key=lambda k: (-op_union.get(k, 0.0), k))
+        }
+
+        # --- core occupancy from sum_core_us / avg_cores ---------------------
+        if has_core_metrics:
+            tpc_avg_cores = avg_cores(tpc_core_us, tpc_core_iv)
+            mme_avg_cores = avg_cores(mme_core_us, mme_core_iv)
+            ops_avg_cores: Dict[str, Optional[float]] = {}
+            for k in top_keys:
+                slot = core_by_op.get((k, False))
+                val = avg_cores(slot[0], slot[1]) if slot is not None else None
+                if val is None:
+                    slot = core_by_op.get((k, True))
+                    val = avg_cores(slot[0], slot[1]) if slot is not None else None
+                ops_avg_cores[k] = val
+        else:
+            tpc_avg_cores = None
+            mme_avg_cores = None
+            ops_avg_cores = {k: None for k in top_keys}
+
+        # --- gap distribution over the merged busy intervals ------------------
+        merged = merge_intervals(intervals)
+        gaps_us = [
+            (merged[i + 1][0] - merged[i][1]) * 1000.0
+            for i in range(len(merged) - 1)
+            if merged[i + 1][0] > merged[i][1]
+        ]
+        n_gaps = len(gaps_us)
+        if n_gaps == 0:
+            gap_stats: Dict[str, Any] = {"count": 0, "mean_us": 0.0, "max_us": 0.0, "p95_us": 0.0}
+        else:
+            sg = sorted(gaps_us)
+            gap_stats = {
+                "count": n_gaps,
+                "mean_us": round(sum(gaps_us) / n_gaps, 3),
+                "max_us": round(sg[-1], 3),
+                "p95_us": round(sg[min(n_gaps - 1, math.ceil(0.95 * n_gaps) - 1)], 3),
             }
+
+        traces[trace_key] = {
+            "span_ms": round(span, 4),
+            "host_ms": round(host_span, 4),
+            "active_ms": round(max(0.0, act - comm), 4),
+            "mme_ms": round(mme, 4),
+            "tpc_ms": round(tpc, 4),
+            "overlap_ms": round(min(ov, mme, max(0.0, tpc - comm)), 4),
+            "comm_gap_ms": round(comm, 4),
+            "other_gap_ms": round(other, 4),
+            "ops_union_ms": {k: round(op_union[k], 4) for k in top_keys},
+            "ops_alone_ms": alone_ordered,
+            "has_core_metrics": has_core_metrics,
+            "tpc_avg_cores": tpc_avg_cores,
+            "mme_avg_cores": mme_avg_cores,
+            "ops_avg_cores": ops_avg_cores,
+            "gap_stats": gap_stats,
+        }
+    if real_schema:
+        notes.append(
+            "DEVICE_TICK CSV: rows grouped by rank into one timeline per rank; ticks converted at the row "
+            "mhz column (default 50 MHz) with 32-bit wrap-safe signed arithmetic relative to the earliest "
+            "t_start_min; comm ops detected by op_name regex; ops_union_ms is the TRUE per-op interval "
+            "union; ops_alone_ms is per-op time not shadowed by the other engine; core occupancy comes "
+            "from sum_core_us/avg_cores when the header carries them."
         )
-    notes.append(
-        "CSV ticks converted at the row mhz column (default 50 MHz); comm ops detected by op_name regex; "
-        "ops_union_ms is the summed (not unioned) per-op duration."
-    )
-    return {"cases": {_rel(path): {"traces": {("plan_" + str(i)): t for i, t in enumerate(traces)}}}}, notes
+    else:
+        notes.append(
+            "Legacy tick CSV: rows grouped by plan_tag; ticks converted at the row mhz column "
+            "(default 50 MHz); comm ops detected by op_name regex; ops_union_ms is the TRUE per-op "
+            "interval union; ops_alone_ms is per-op time not shadowed by the other engine."
+        )
+    return {"cases": {_rel(path): {"traces": traces}}}, notes
 
 
 def _detect_model(case: str, key: str, meta: Dict[str, Any]) -> str:
@@ -1612,7 +1986,7 @@ def _diagnose_recommendations(
                 "title": "Close the HBM / SRAM / code_pool byte ledger before adding anything",
                 "why": "resource pressure: " + (", ".join(detail) or "T_resource_wall share non-zero"),
                 "actions": [
-                    "Run the byte ledger (phase4a_hbm_ledger / preflight_env_check) before implementation.",
+                    "Run the byte ledger (hbm_budget_ledger / preflight_env_check) before implementation.",
                     "Compact KV rows and unify page pools instead of adding resident layers.",
                     "Reclaim code_pool via shared templates and compact buckets (cap 75 MiB).",
                 ],
@@ -1874,6 +2248,63 @@ def render_diagnose(payload: Dict[str, Any], patterns: Optional[Dict[str, Any]] 
     lines.append("")
     if agg["top_ops"]:
         lines.append("Top ops (ops_union_ms): " + ", ".join("`%s`=%.3f" % (o["op"], o["ms"]) for o in agg["top_ops"]))
+        lines.append("")
+    # NC-1 per-trace op detail: alone time, core occupancy and gap distribution.
+    detail: List[str] = []
+    for t in payload["traces"]:
+        raw = t.get("raw") if isinstance(t.get("raw"), dict) else {}
+        alone = raw.get("ops_alone_ms")
+        avgc = raw.get("ops_avg_cores")
+        gs = raw.get("gap_stats")
+        tpc_cores = raw.get("tpc_avg_cores")
+        mme_cores = raw.get("mme_avg_cores")
+        if not (
+            isinstance(alone, dict)
+            or isinstance(avgc, dict)
+            or isinstance(gs, dict)
+            or isinstance(tpc_cores, (int, float))
+            or isinstance(mme_cores, (int, float))
+        ):
+            continue
+        label = ("%s/%s" % (t["case"], t["trace"])) if t["case"] else t["trace"]
+        bits: List[str] = []
+        if isinstance(tpc_cores, (int, float)) or isinstance(mme_cores, (int, float)):
+            bits.append(
+                "avg_cores: tpc=%s mme=%s"
+                % (
+                    ("%.3f" % tpc_cores) if isinstance(tpc_cores, (int, float)) else "n/a",
+                    ("%.3f" % mme_cores) if isinstance(mme_cores, (int, float)) else "n/a",
+                )
+            )
+        if isinstance(gs, dict):
+            bits.append(
+                "gaps: n=%s mean=%.3fus max=%.3fus p95=%.3fus"
+                % (
+                    gs.get("count", 0),
+                    float(gs.get("mean_us") or 0.0),
+                    float(gs.get("max_us") or 0.0),
+                    float(gs.get("p95_us") or 0.0),
+                )
+            )
+        if isinstance(alone, dict) and alone:
+            top_alone = sorted(
+                ((str(k), float(v)) for k, v in alone.items() if isinstance(v, (int, float))),
+                key=lambda kv: -kv[1],
+            )[:6]
+            if top_alone:
+                bits.append("alone_ms: " + ", ".join("`%s`=%.3f" % (k, v) for k, v in top_alone))
+        if isinstance(avgc, dict) and avgc:
+            top_avg = sorted(
+                ((str(k), float(v)) for k, v in avgc.items() if isinstance(v, (int, float))),
+                key=lambda kv: -kv[1],
+            )[:6]
+            if top_avg:
+                bits.append("ops_avg_cores: " + ", ".join("`%s`=%.2f" % (k, v) for k, v in top_avg))
+        if bits:
+            detail.append("- `%s`: %s" % (label, " | ".join(bits)))
+    if detail:
+        lines.append("Per-trace op / core / gap detail:")
+        lines.extend(detail)
         lines.append("")
 
     lines.append("## Top-5 prioritized recommendations")
@@ -2360,6 +2791,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--include-scans", action="store_true", help="embed the full scan-mme / scan-tpc output")
     add_common(p_rep)
 
+    p_val = sub.add_parser("validate", help="fail-closed check of events.jsonl schema, scorecard sync, and unmapped tools")
+    add_common(p_val)
+
+    p_sync = sub.add_parser("sync-scorecard", help="recompute tools_scorecard.json catch counts from events.jsonl")
+    p_sync.add_argument("--dry-run", action="store_true", help="report changes without writing tools_scorecard.json")
+    add_common(p_sync)
+
     return parser
 
 
@@ -2390,6 +2828,61 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "report":
         out = report(include_scans=args.include_scans)
         _emit(out["payload"], out["markdown"], args.json, args.out)
+        return 0
+
+    if args.command == "validate":
+        events = load_events()
+        scorecard = load_scorecard()
+        seen_ids: List[str] = []
+        errors: List[str] = []
+        for idx, ev in enumerate(events, 1):
+            errs = _validate_event(ev, seen_ids, allow_duplicate=False)
+            if errs:
+                errors.append(f"events.jsonl:{idx} ({ev.get('id', '?')}): " + "; ".join(errs))
+            if ev.get("id"):
+                seen_ids.append(str(ev["id"]))
+        fam_of_tool = scorecard_tool_family(scorecard)
+        per_tool = derived_catch_counts(events)
+        unmapped = sorted(t for t in per_tool if t not in fam_of_tool)
+        if unmapped:
+            errors.append("unmapped tool id(s) in events.jsonl: " + ", ".join(unmapped))
+        stored_total = int(scorecard.get("catch_count_total", -1))
+        derived_total = sum(per_tool.values())
+        if stored_total != derived_total:
+            errors.append(f"scorecard catch_count_total drift: stored={stored_total} derived={derived_total}")
+        for fam in scorecard.get("families", []):
+            fid = fam.get("id", "unknown")
+            stored_c = int(fam.get("catch_count", -1))
+            derived_c = sum(per_tool.get(t, 0) for t in fam.get("representative_tools", []))
+            if stored_c != derived_c:
+                errors.append(f"scorecard family '{fid}' drift: stored={stored_c} derived={derived_c}")
+        if scorecard.get("unmapped_tools"):
+            errors.append("scorecard still lists unmapped_tools: " + ", ".join(scorecard["unmapped_tools"]))
+        payload = {
+            "total_events": len(events),
+            "catch_count_total": derived_total,
+            "unmapped_tools": unmapped,
+            "errors": errors,
+            "ok": not errors,
+        }
+        if errors:
+            md = "[FAIL] perf_atlas validate found %d error(s):\n" % len(errors) + "\n".join("  - " + e for e in errors)
+            _emit(payload, md, args.json, args.out)
+            return 1
+        md = "[PASS] perf_atlas validate: %d events valid, %d catches synced, 0 unmapped tools." % (len(events), derived_total)
+        _emit(payload, md, args.json, args.out)
+        return 0
+
+    if args.command == "sync-scorecard":
+        events = load_events()
+        sc = sync_scorecard(events=events, write=not args.dry_run)
+        md = "[%s] synced tools_scorecard.json from %d events: catch_count_total=%d, unmapped=%s" % (
+            "DRY-RUN" if args.dry_run else "OK",
+            len(events),
+            sc.get("catch_count_total", 0),
+            sc.get("unmapped_tools", []),
+        )
+        _emit(sc, md, args.json, args.out)
         return 0
 
     parser.print_help()

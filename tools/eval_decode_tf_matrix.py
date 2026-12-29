@@ -14,7 +14,7 @@ import eval_ppl_logprob as ep  # noqa: E402
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="C1/C2/C4/C8/C16 DECODE-TF + LONG-TF Matrix Gate")
-    ap.add_argument("--url", default="http://127.0.0.1:8081")
+    ap.add_argument("--url", default="http://127.0.0.1:18081")
     ap.add_argument("--oracle", default="/dev/shm/g2m/oracle_ppl_bf16_v41.json")
     ap.add_argument("--oracle-mxfp8", default="/dev/shm/g2m/oracle_ppl_mxfp8_v41.json")
     ap.add_argument("--include-ppl", action="store_true", help="Also run 1536-token PPL vs BF16 oracle")

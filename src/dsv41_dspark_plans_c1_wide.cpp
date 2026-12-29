@@ -7,6 +7,8 @@ using namespace dsv41_detail;
 void Dsv41Engine::ensure_t6_mme_idx_plans() {
     auto& dc = dspark_c1_;
     auto align256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
+    const uint32_t c1_isc_st = dsv41_c1_idx_scores_stride(use_route3b_, sc_.idx_scores_stride, sc_.idx_scores_stride_dp);
+    const bool c1_r3b_pair128 = dsv41_c1_r3b_pair128(use_route3b_, use_route1c_, sc_.idx_scores_stride_dp);
     for (int l = 0; l < 40; ++l) {
         const int ii = index_source_ordinal(l);
         if (ii < 0 || dc.idx_mme_t6_4096[ii]) continue;
@@ -21,34 +23,54 @@ void Dsv41Engine::ensure_t6_mme_idx_plans() {
         const uint64_t s_d = align256(rt_.sram_base());
         const int kv_owner = Dsv41KvCache::kv_owner_slot(l);
         const int ratio = Dsv41KvCache::compress_ratio(l);
-        const uint64_t ik_mme_owner = kv_.index_mirror
-                                          ? kv_.idx_mirror_slice(kv_owner)
-                                          : (kv_.paged_idx ? kv_.idx_pool.pool_base_addr() : kv_.idx_addr(kv_owner, 0));
-        sob.add_mme(pl, mme_d_idx_dot_t6_4096_, sc_.iq, ik_mme_owner, s_d);
-        DirectTpcTensor tr[5] = {
-            t3(s_d, DType::F32, 4096u, kIdxHeads, kVerifyK),
-            t2(sc_.iw, DType::F32, kIdxHeads, kVerifyK),
-            t1(sc_.pos_buf, DType::I32, 64u),
-            t2(sc_.cand_cnt, DType::I32, 64u, kVerifyK),
-            t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, kVerifyK),
-        };
-        const uint32_t sr[5] = {0u, 0u, uint32_t(ratio), 0u, 0u};
-        sob.add_tpc(pl, k_.indexer_mme_reduce, tr, sr, 64u * uint32_t(kVerifyK), /*is_final=*/true);
-        if (rt_.device_tick_enabled()) pl.set_prof_tag("idx_mme_4k_L" + std::to_string(l));
+        if (use_route1c_ && r1c_pool_ && k_.indexer_mme_reduce_f8_r1c != 0) {
+            pl.add_mme(mme_d_idx_dot_f8_bf16_t6_4096_, sc_.iq_f8, r1c_dummy_page_, s_d, 0,
+                       -1, 0u, sob.next_sob, {-1, 0, -1, -1});
+            const int sm = sob.next_sob++;
+            DirectTpcTensor tr[6] = {
+                t3(s_d, DType::BF16, 4096u, kIdxHeads, kVerifyK),
+                t2(sc_.iw_eff, DType::F32, kIdxHeads, kVerifyK),
+                t1(sc_.pos_buf, DType::I32, 64u),
+                t2(sc_.idx_scores, DType::F32, c1_isc_st, kVerifyK),
+                t1(r1c_dummy_page_ + kR1cDataB, DType::F32, 8192u),
+                t_idx_pt(kv_, kv_owner, sc_.pos_buf),
+            };
+            const uint32_t sr[4] = {0u, 0u, uint32_t(ratio), 0u};
+            const int ttr[6] = {-1, -1, kTagPosBuf, -1, 1, kv_.paged_idx ? 2 : -1};
+            const int st_r4k[4] = {-1, -1, -1, 66};
+            sob.add_tpc_into(pl, k_.indexer_mme_reduce_f8_r1c, tr, sr, 32u * uint32_t(kVerifyK),
+                             sm, mme_d_idx_dot_f8_bf16_t6_4096_.signal_count, -1, 24, ttr, st_r4k);
+        } else {
+            const uint64_t ik_mme_owner = kv_.index_mirror
+                                              ? kv_.idx_mirror_slice(kv_owner)
+                                              : (kv_.paged_idx ? kv_.idx_pool.pool_base_addr() : kv_.idx_addr(kv_owner, 0));
+            sob.add_mme(pl, mme_d_idx_dot_t6_4096_, sc_.iq, ik_mme_owner, s_d);
+            DirectTpcTensor tr[5] = {
+                t3(s_d, DType::F32, 4096u, kIdxHeads, kVerifyK),
+                t2(sc_.iw, DType::F32, kIdxHeads, kVerifyK),
+                t1(sc_.pos_buf, DType::I32, 64u),
+                t2(sc_.cand_cnt, DType::I32, 64u, kVerifyK),
+                t2(sc_.idx_scores, DType::F32, c1_isc_st, kVerifyK),
+            };
+            const uint32_t sr[5] = {0u, 0u, uint32_t(ratio), 0u, 0u};
+            const int tt_tr[5] = {-1, -1, kTagPosBuf, -1, -1};
+            sob.add_tpc(pl, k_.indexer_mme_reduce, tr, sr, 64u * uint32_t(kVerifyK), /*is_final=*/true, -2, 0, 24, tt_tr);
+        }
+        if (rt_.device_tick_enabled()) pl.set_prof_tag(use_route1c_ ? "idx_mme_4k_r1c_L" + std::to_string(l) : "idx_mme_4k_L" + std::to_string(l));
         pl.prepare();
     }
     if (!dc.idx_mme_t6_64k[0]) {
         // Double-buffered patched T=6 16x8192 (128K!) parity-isolated ZERO-BUBBLE Direct MME Indexer plans (1..16 tiles)!
-        // 12.0 MiB SRAM, 30 SOBs (<64), 748 monitors (<=1413). MME[ti] waits ONLY on same-parity reduce[ti-2]!
-        // Tags: addr 0..15 = ik_tile[0..15], srf 0..15 = k_base[0..15], srf 16 = ratio.
-        // opt_id: 0..15 = MME[ti] (+ reduce[14/15]); 16..29 = reduce[ti] -> s_r[ti] (ti+2 < n_tiles);
-        //         32..45 = reduce[ti] -> chain_sob (-1, terminal last 2 tiles for ti < 14).
+        // 12.0 MiB SRAM (6.0 MiB BF16 under Route 1C), 30 SOBs (<64), 748 monitors (<=1413).
+        // Route 1C tags: addr 0..15 = r1c_f8[ti], 16..31 = r1c_ksc[ti], 32 = idx_pt, srf 0..15 = k_base[ti], srf 16 = ratio, srf 66 = route3b flags.
+        // MXFP4 tags:    addr 0..15 = ik_tile[0..15], srf 0..15 = k_base[0..15], srf 16 = ratio, srf 66 = route3b flags.
         for (int bi = 0; bi < 2; ++bi) {
             dc.idx_mme_t6_64k[bi] = std::make_unique<DirectPlan>(rt_);
             auto& pl = *dc.idx_mme_t6_64k[bi];
             SobTracker sob;
             const uint64_t s_d0 = align256(rt_.sram_base());
-            const uint64_t s_d1 = align256(s_d0 + uint64_t(kVerifyK) * kIdxHeads * 8192ull * 4ull);
+            const uint64_t d_elem = use_route1c_ ? 2ull : 4ull;
+            const uint64_t s_d1 = align256(s_d0 + uint64_t(kVerifyK) * kIdxHeads * 8192ull * d_elem);
             const uint64_t s_d[2] = {s_d0, s_d1};
             int s_m[16], s_r[14];
             uint32_t c_m[16], c_r[14];
@@ -57,38 +79,72 @@ void Dsv41Engine::ensure_t6_mme_idx_plans() {
                 const int f_buf = (buf == 0) ? 3 : 2;
                 s_m[ti] = sob.next_sob++;
                 pl.set_opt_id(ti);
-                const uint64_t ik_mme_3 = kv_.index_mirror
-                                              ? kv_.idx_mirror(3)
-                                              : (kv_.paged_idx ? kv_.idx_pool.pool_base_addr() : kv_.idx_addr(3, 0));
-                pl.add_mme(mme_d_idx_dot_t6_8192_, sc_.iq, ik_mme_3, s_d[buf], 0,
-                           (ti < 2) ? -1 : s_r[ti - 2], (ti < 2) ? 0u : c_r[ti - 2], s_m[ti], {-1, ti, -1, -1}, f_buf);
-                c_m[ti] = mme_d_idx_dot_t6_8192_.signal_count;
+                if (use_route1c_ && r1c_pool_ && k_.indexer_mme_reduce_f8_r1c != 0) {
+                    pl.add_mme(mme_d_idx_dot_f8_bf16_t6_8192_, sc_.iq_f8, r1c_dummy_page_, s_d[buf], 0,
+                               (ti < 2) ? -1 : s_r[ti - 2], (ti < 2) ? 0u : c_r[ti - 2], s_m[ti], {-1, ti, -1, -1}, f_buf);
+                    c_m[ti] = mme_d_idx_dot_f8_bf16_t6_8192_.signal_count;
 
-                DirectTpcTensor tr[5] = {
-                    t3(s_d[buf], DType::F32, 8192u, kIdxHeads, kVerifyK),
-                    t2(sc_.iw, DType::F32, kIdxHeads, kVerifyK),
-                    t1(sc_.pos_buf, DType::I32, 64u),
-                    t2(sc_.cand_cnt, DType::I32, 64u, kVerifyK),
-                    t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, kVerifyK),
-                };
-                const uint32_t sr[5] = {0u, uint32_t(ti * 8192), 1u, 0u, 0u};
-                const int st[5] = {-1, ti, 16, -1, -1};
-                if (ti < 14) {
-                    s_r[ti] = sob.next_sob++;
-                    pl.set_opt_id(16 + ti);
-                    c_r[ti] = sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, 128u * uint32_t(kVerifyK),
-                                               s_m[ti], c_m[ti], s_r[ti], 24, {}, st, f_buf);
-                    pl.set_opt_id(32 + ti);
-                    sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, 128u * uint32_t(kVerifyK),
-                                     s_m[ti], c_m[ti], -1, 24, {}, st, f_buf);
+                    DirectTpcTensor tr[6] = {
+                        t3(s_d[buf], DType::BF16, 8192u, kIdxHeads, kVerifyK),
+                        t2(sc_.iw_eff, DType::F32, kIdxHeads, kVerifyK),
+                        t1(sc_.pos_buf, DType::I32, 64u),
+                        t2(sc_.idx_scores, DType::F32, c1_isc_st, kVerifyK),
+                        t1(r1c_dummy_page_ + kR1cDataB, DType::F32, 8192u),
+                        t_idx_pt(kv_, 3, sc_.pos_buf),
+                    };
+                    const uint32_t sr[4] = {0u, uint32_t(ti * 8192), 1u, 0u};
+                    const int tt_tr[6] = {-1, -1, kTagPosBuf, -1, 16 + ti, kv_.paged_idx ? 32 : -1};
+                    const int st[4] = {-1, ti, 16, 66};
+                    if (ti < 14) {
+                        s_r[ti] = sob.next_sob++;
+                        pl.set_opt_id(16 + ti);
+                        c_r[ti] = sob.add_tpc_into(pl, k_.indexer_mme_reduce_f8_r1c, tr, sr, 64u * uint32_t(kVerifyK),
+                                                   s_m[ti], c_m[ti], s_r[ti], 24, tt_tr, st, f_buf);
+                        pl.set_opt_id(32 + ti);
+                        sob.add_tpc_into(pl, k_.indexer_mme_reduce_f8_r1c, tr, sr, 64u * uint32_t(kVerifyK),
+                                         s_m[ti], c_m[ti], -1, 24, tt_tr, st, f_buf);
+                    } else {
+                        pl.set_opt_id(ti);
+                        sob.add_tpc_into(pl, k_.indexer_mme_reduce_f8_r1c, tr, sr, 64u * uint32_t(kVerifyK),
+                                         s_m[ti], c_m[ti], -1, 24, tt_tr, st, f_buf);
+                    }
                 } else {
-                    pl.set_opt_id(ti);
-                    sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, 128u * uint32_t(kVerifyK),
-                                     s_m[ti], c_m[ti], -1, 24, {}, st, f_buf);
+                    const uint64_t ik_mme_3 = kv_.index_mirror
+                                                  ? kv_.idx_mirror(3)
+                                                  : (kv_.paged_idx ? kv_.idx_pool.pool_base_addr() : kv_.idx_addr(3, 0));
+                    pl.add_mme(mme_d_idx_dot_t6_8192_, sc_.iq, ik_mme_3, s_d[buf], 0,
+                               (ti < 2) ? -1 : s_r[ti - 2], (ti < 2) ? 0u : c_r[ti - 2], s_m[ti], {-1, ti, -1, -1}, f_buf);
+                    c_m[ti] = mme_d_idx_dot_t6_8192_.signal_count;
+
+                    DirectTpcTensor tr[5] = {
+                        t3(s_d[buf], DType::F32, 8192u, kIdxHeads, kVerifyK),
+                        t2(sc_.iw, DType::F32, kIdxHeads, kVerifyK),
+                        t1(sc_.pos_buf, DType::I32, 64u),
+                        t2(sc_.cand_cnt, DType::I32, 64u, kVerifyK),
+                        t2(sc_.idx_scores, DType::F32, c1_isc_st, kVerifyK),
+                    };
+                    const uint32_t def_r3b = c1_r3b_pair128 ? 0x400u : 0u;
+                    const uint32_t sr[5] = {0u, uint32_t(ti * 8192), 1u, 0u, def_r3b};
+                    const int tt_tr[5] = {-1, -1, kTagPosBuf, -1, -1};
+                    const int st[5] = {-1, ti, 16, -1, 66};
+                    const uint32_t red_grid = (c1_r3b_pair128 ? 64u : 128u) * uint32_t(kVerifyK);
+                    if (ti < 14) {
+                        s_r[ti] = sob.next_sob++;
+                        pl.set_opt_id(16 + ti);
+                        c_r[ti] = sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, red_grid,
+                                                   s_m[ti], c_m[ti], s_r[ti], 24, tt_tr, st, f_buf);
+                        pl.set_opt_id(32 + ti);
+                        sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, red_grid,
+                                         s_m[ti], c_m[ti], -1, 24, tt_tr, st, f_buf);
+                    } else {
+                        pl.set_opt_id(ti);
+                        sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, red_grid,
+                                         s_m[ti], c_m[ti], -1, 24, tt_tr, st, f_buf);
+                    }
                 }
             }
             pl.set_opt_id(-1);
-            if (rt_.device_tick_enabled()) pl.set_prof_tag("idx_mme_64k_s" + std::to_string(bi));
+            if (rt_.device_tick_enabled()) pl.set_prof_tag((use_route1c_ ? "idx_mme_64k_r1c_s" : "idx_mme_64k_s") + std::to_string(bi));
             pl.prepare();
         }
         // Double-buffered T=6 24-TPC exact tail scorer for rem <= 512 keys (tags: addr 0 = ik_cache, srf 0 = ratio, srf 2 = j_start<<2)
@@ -105,10 +161,10 @@ void Dsv41Engine::ensure_t6_mme_idx_plans() {
                 t1(sc_.pos_buf, DType::I32, 64u),
                 t2(sc_.cand_blocks, DType::I32, 2048u, kVerifyK),
                 t2(sc_.cand_cnt, DType::I32, 64u, kVerifyK),
-                t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, kVerifyK),
+                t2(sc_.idx_scores, DType::F32, c1_isc_st, kVerifyK),
             };
             const uint32_t s_isc[3] = {1u, 0u, 0u};
-            const int tt[7] = {-1, 0, -1, -1, -1, -1, -1};
+            const int tt[7] = {-1, 0, -1, kTagPosBuf, -1, -1, -1};
             const int st[3] = {0, -1, 2};
             pl.add_tpc_grid(k_.indexer_score, t_isc, s_isc, {24u * uint32_t(kVerifyK), 1, 1, 1, 1},
                             0, 24, -1, 0, -1, 0xa, tt, 0, st);
@@ -122,7 +178,7 @@ void Dsv41Engine::ensure_t6_mme_idx_plans() {
                 auto& pl = *dc.idx_topk_stream_t6[slot];
                 SobTracker sob;
                 DirectTpcTensor t_p1[8] = {
-                    t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, kVerifyK),
+                    t2(sc_.idx_scores, DType::F32, c1_isc_st, kVerifyK),
                     t1(sc_.pos_buf, DType::I32, 64u),
                     t2(sc_.cand_blocks, DType::I32, 2048u, kVerifyK),
                     t2(sc_.cand_cnt, DType::I32, 64u, kVerifyK),
@@ -133,9 +189,10 @@ void Dsv41Engine::ensure_t6_mme_idx_plans() {
                 };
                 const uint32_t s_p1_0[6] = {1u, 0u, 0x200u, uint32_t(kIdxTopK), 2048u, 0u};
                 const uint32_t s_p1_1[6] = {1u, 0u, 0x200u, uint32_t(kIdxTopK), 2048u, 1u};
+                const int tt_p1[8] = {-1, kTagPosBuf, -1, -1, -1, -1, -1, -1};
                 const int st_p1[6] = {0, -1, 1, -1, -1, -1};
-                sob.add_tpc(pl, k_.indexer_topk_p1, t_p1, s_p1_0, 24u * uint32_t(kVerifyK), false, -2, 0, 24, {}, st_p1);
-                sob.add_tpc(pl, k_.indexer_topk_p1, t_p1, s_p1_1, 24u * uint32_t(kVerifyK), false, -2, 0, 24, {}, st_p1);
+                sob.add_tpc(pl, k_.indexer_topk_p1, t_p1, s_p1_0, 24u * uint32_t(kVerifyK), false, -2, 0, 24, tt_p1, st_p1);
+                sob.add_tpc(pl, k_.indexer_topk_p1, t_p1, s_p1_1, 24u * uint32_t(kVerifyK), false, -2, 0, 24, tt_p1, st_p1);
                 DirectTpcTensor t_p2[10] = {
                     t1(sc_.pos_buf, DType::I32, 64u),
                     t2(sc_.cand_blocks, DType::I32, 2048u, kVerifyK),
@@ -148,70 +205,139 @@ void Dsv41Engine::ensure_t6_mme_idx_plans() {
                     t2(sc_.stream_topk_val, DType::F32, kIdxTopK, kVerifyK),
                     t2(sc_.stream_cand_val, DType::F32, 2048u, kVerifyK),
                 };
-                sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_0, kVerifyK, false, -2, 0, 24, {}, st_p1);
-                sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_1, kVerifyK, true, -2, 0, 24, {}, st_p1);
+                const int tt_p2[10] = {kTagPosBuf, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+                sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_0, kVerifyK, false, -2, 0, 24, tt_p2, st_p1);
+                sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_1, kVerifyK, true, -2, 0, 24, tt_p2, st_p1);
                 if (rt_.device_tick_enabled()) pl.set_prof_tag("idx_topk_strm_s" + std::to_string(slot));
                 pl.prepare();
             }
         }
-        // Zero-patch T=6 pruned Direct MME Indexer (L24..36 >16K, always kv_owner=3!) with 6 disjoint SRAM buffers (36 MiB <= 40 MiB):
-        // Overlaps pack[0..5] with MME[0..5], then runs ONE balanced grid=1536 (64/TPC exact) fused reduce!
+        // Zero-patch T=6 pruned Direct MME Indexer (L24..36 >16K, always kv_owner=3!).
+        // Route 1C FP8 branch: 18.38 MiB SRAM (2 MiB/tok FP8 K + 64 KiB/tok F32 ksc + 0.5 MiB/half BF16 D),
+        // packs directly from 32-bit-AGU-safe MXFP4 idx_pool -> FP8_143 MME -> 128-wide BF16 reduce!
         dc.idx_mme_t6_pruned = std::make_unique<DirectPlan>(rt_);
         {
             auto& pl = *dc.idx_mme_t6_pruned;
             SobTracker sob;
-            const uint64_t k_sz = align256(16384ull * kIdxDim * 2ull);  // 4.0 MiB / tok
-            const uint64_t d_sz = align256(32ull * 8192ull * 4ull);     // 1.0 MiB / half
-            uint64_t sp = align256(rt_.sram_base());
-            uint64_t s_k[kVerifyK], s_d[kVerifyK][2];
-            for (int t = 0; t < kVerifyK; ++t) { s_k[t] = sp; sp += k_sz; }
-            for (int t = 0; t < kVerifyK; ++t) { s_d[t][0] = sp; sp += d_sz; s_d[t][1] = sp; sp += d_sz; }
-            const uint64_t iq_tok_bytes = uint64_t(kIdxHeads) * kIdxDim * 2ull;
-            const uint32_t cm = mme_d_idx_dot_t1_8192_.signal_count;
-            const int s_m_all = sob.next_sob++;
-            for (int t = 0; t < kVerifyK; ++t) {
-                const int s_pk = sob.next_sob++;
-                uint32_t c_pk = 0u;
-                const uint32_t spk[3] = {uint32_t(t), 1u, 2u /*bit1=allow_unpruned_id for 16384 straddle*/};
-                const uint32_t spk_v2[4] = {uint32_t(t), 1u, 2u,
-                                            kv_.paged_idx ? slot_fold_const(0) : kSlotFoldLegacy};
-                if (kv_.compact_idx) {
-                    DirectTpcTensor tpk[7] = {
+            const bool pruned_r1c = use_route1c_ && kv_.compact_idx &&
+                                    (k_.indexer_pack_cand_k_f4_f8 != 0) && (k_.iq_to_f8 != 0) &&
+                                    (k_.indexer_mme_reduce_f8_bf16 != 0) &&
+                                    (mme_d_idx_dot_f8_bf16_t1_8192_.signal_count > 0);
+            if (pruned_r1c) {
+                const uint64_t k_sz = align256(16384ull * kIdxDim);          // 2.0 MiB / tok (FP8)
+                const uint64_t ksc_sz = align256(16384ull * 4ull);           // 64 KiB / tok (F32, contiguous [16384, T])
+                const uint64_t d_sz = align256(32ull * 8192ull * 2ull);      // 0.5 MiB / half (BF16)
+                uint64_t sp = align256(rt_.sram_base());
+                uint64_t s_k[kVerifyK], s_ksc_base = 0, s_d[kVerifyK][2];
+                for (int t = 0; t < kVerifyK; ++t) { s_k[t] = sp; sp += k_sz; }
+                s_ksc_base = sp;
+                sp += uint64_t(kVerifyK) * ksc_sz;
+                for (int t = 0; t < kVerifyK; ++t) { s_d[t][0] = sp; sp += d_sz; s_d[t][1] = sp; sp += d_sz; }
+                const int s_iq = sob.next_sob++;
+                const IqToF8OutDims iq_out = dsv41_iq_to_f8_out_dims(uint32_t(kIdxDim), uint32_t(kIdxHeads));
+                validate_iq_to_f8_out_shape(iq_out.dim0, iq_out.dim1, uint32_t(kIdxDim), uint32_t(kIdxHeads));
+                DirectTpcTensor tiq[4] = {
+                    t3(sc_.iq, DType::BF16, kIdxDim, kIdxHeads, kVerifyK),
+                    t2(sc_.iw, DType::F32, kIdxHeads, kVerifyK),
+                    t3(sc_.iq_f8, DType::U8, iq_out.dim0, iq_out.dim1, kVerifyK),
+                    t2(sc_.iw_eff, DType::F32, kIdxHeads, kVerifyK),
+                };
+                const uint32_t c_iq = sob.add_tpc_into(pl, k_.iq_to_f8, tiq, {}, uint32_t(kVerifyK), -1, 0u, s_iq, 24);
+                const uint64_t iq_f8_tok_bytes = uint64_t(kIdxHeads) * kIdxDim;
+                const uint32_t cm = mme_d_idx_dot_f8_bf16_t1_8192_.signal_count;
+                const int s_m_all = sob.next_sob++;
+                for (int t = 0; t < kVerifyK; ++t) {
+                    const int s_pk = sob.next_sob++;
+                    const uint32_t spk_v2[4] = {uint32_t(t), 1u, 2u,
+                                                kv_.paged_idx ? slot_fold_const(0) : kSlotFoldLegacy};
+                    DirectTpcTensor tpk[8] = {
                         t_idx_data_quad(kv_, 3, 0, 1u),
                         t_idx_sc_quad(kv_, 3, 0, 1u),
                         t2(sc_.cand_blocks, DType::I32, 2048u, kVerifyK),
                         t2(sc_.cand_cnt, DType::I32, 64u, kVerifyK),
                         t1(sc_.pos_buf, DType::I32, 64u),
-                        t2(s_k[t], DType::BF16, kIdxDim, 16384u),
+                        t2(s_k[t], DType::U8, 256u, 8192u),
+                        t1(s_ksc_base + uint64_t(t) * ksc_sz, DType::F32, 16384u),
                         t_idx_pt(kv_, 3, sc_.pos_buf),
                     };
-                    c_pk = sob.add_tpc_into(pl, k_.indexer_pack_cand_k_f4, tpk, spk_v2, 24u, -1, 0u, s_pk, 24);
-                } else {
-                    DirectTpcTensor tpk[5] = {
-                        t3(kv_.idx_addr(3, 0), DType::BF16, kIdxDim, uint32_t(kv_.max_cmp_r1), 1u),
-                        t2(sc_.cand_blocks, DType::I32, 2048u, kVerifyK),
-                        t2(sc_.cand_cnt, DType::I32, 64u, kVerifyK),
-                        t1(sc_.pos_buf, DType::I32, 64u),
-                        t2(s_k[t], DType::BF16, kIdxDim, 16384u),
-                    };
-                    c_pk = sob.add_tpc_into(pl, k_.indexer_pack_cand_k, tpk, spk, 24u, -1, 0u, s_pk, 24);
+                    const int tt_tpk8[8] = {-1, -1, -1, -1, kTagPosBuf, -1, -1, -1};
+                    const uint32_t c_pk = sob.add_tpc_into(
+                        pl, k_.indexer_pack_cand_k_f4_f8, tpk, spk_v2, 24u,
+                        (t == 0) ? s_iq : -1, (t == 0) ? c_iq : 0u, s_pk, 24, tt_tpk8);
+                    const uint64_t iq_t = sc_.iq_f8 + uint64_t(t) * iq_f8_tok_bytes;
+                    pl.add_mme(mme_d_idx_dot_f8_bf16_t1_8192_, iq_t, s_k[t], s_d[t][0], 0, s_pk, c_pk, s_m_all);
+                    pl.add_mme(mme_d_idx_dot_f8_bf16_t1_8192_, iq_t, s_k[t] + 8192ull * kIdxDim, s_d[t][1], 0, -1, 0u, s_m_all);
                 }
+                DirectTpcTensor tr[6] = {
+                    t3(s_d[0][0], DType::BF16, 8192u, kIdxHeads, uint32_t(2 * kVerifyK)),
+                    t2(sc_.iw_eff, DType::F32, kIdxHeads, kVerifyK),
+                    t1(sc_.pos_buf, DType::I32, 64u),
+                    t2(sc_.cand_cnt, DType::I32, 64u, kVerifyK),
+                    t2(sc_.idx_scores, DType::F32, c1_isc_st, kVerifyK),
+                    t2(s_ksc_base, DType::F32, 16384u, kVerifyK),
+                };
+                const uint32_t sr[5] = {0u, 0u, 1u, 0u, 2u | 0x100u};
+                const int tt_tr[6] = {-1, -1, kTagPosBuf, -1, -1, -1};
+                sob.add_tpc_into(pl, k_.indexer_mme_reduce_f8_bf16, tr, sr, 64u * uint32_t(2 * kVerifyK),
+                                 s_m_all, cm * uint32_t(2 * kVerifyK), -1, 24, tt_tr);
+                if (rt_.device_tick_enabled()) pl.set_prof_tag("idx_mme_pruned_r1c");
+            } else {
+                const uint64_t k_sz = align256(16384ull * kIdxDim * 2ull);  // 4.0 MiB / tok
+                const uint64_t d_sz = align256(32ull * 8192ull * 4ull);     // 1.0 MiB / half
+                uint64_t sp = align256(rt_.sram_base());
+                uint64_t s_k[kVerifyK], s_d[kVerifyK][2];
+                for (int t = 0; t < kVerifyK; ++t) { s_k[t] = sp; sp += k_sz; }
+                for (int t = 0; t < kVerifyK; ++t) { s_d[t][0] = sp; sp += d_sz; s_d[t][1] = sp; sp += d_sz; }
+                const uint64_t iq_tok_bytes = uint64_t(kIdxHeads) * kIdxDim * 2ull;
+                const uint32_t cm = mme_d_idx_dot_t1_8192_.signal_count;
+                const int s_m_all = sob.next_sob++;
+                for (int t = 0; t < kVerifyK; ++t) {
+                    const int s_pk = sob.next_sob++;
+                    uint32_t c_pk = 0u;
+                    const uint32_t spk[3] = {uint32_t(t), 1u, 2u /*bit1=allow_unpruned_id for 16384 straddle*/};
+                    const uint32_t spk_v2[4] = {uint32_t(t), 1u, 2u,
+                                                kv_.paged_idx ? slot_fold_const(0) : kSlotFoldLegacy};
+                    if (kv_.compact_idx) {
+                        DirectTpcTensor tpk[7] = {
+                            t_idx_data_quad(kv_, 3, 0, 1u),
+                            t_idx_sc_quad(kv_, 3, 0, 1u),
+                            t2(sc_.cand_blocks, DType::I32, 2048u, kVerifyK),
+                            t2(sc_.cand_cnt, DType::I32, 64u, kVerifyK),
+                            t1(sc_.pos_buf, DType::I32, 64u),
+                            t2(s_k[t], DType::BF16, kIdxDim, 16384u),
+                            t_idx_pt(kv_, 3, sc_.pos_buf),
+                        };
+                        const int tt_tpk7[7] = {-1, -1, -1, -1, kTagPosBuf, -1, -1};
+                        c_pk = sob.add_tpc_into(pl, k_.indexer_pack_cand_k_f4, tpk, spk_v2, 24u, -1, 0u, s_pk, 24, tt_tpk7);
+                    } else {
+                        DirectTpcTensor tpk[5] = {
+                            t3(kv_.idx_addr(3, 0), DType::BF16, kIdxDim, uint32_t(kv_.max_cmp_r1), 1u),
+                            t2(sc_.cand_blocks, DType::I32, 2048u, kVerifyK),
+                            t2(sc_.cand_cnt, DType::I32, 64u, kVerifyK),
+                            t1(sc_.pos_buf, DType::I32, 64u),
+                            t2(s_k[t], DType::BF16, kIdxDim, 16384u),
+                        };
+                        const int tt_tpk5[5] = {-1, -1, -1, kTagPosBuf, -1};
+                        c_pk = sob.add_tpc_into(pl, k_.indexer_pack_cand_k, tpk, spk, 24u, -1, 0u, s_pk, 24, tt_tpk5);
+                    }
 
-                const uint64_t iq_t = sc_.iq + uint64_t(t) * iq_tok_bytes;
-                pl.add_mme(mme_d_idx_dot_t1_8192_, iq_t, s_k[t], s_d[t][0], 0, s_pk, c_pk, s_m_all);
-                pl.add_mme(mme_d_idx_dot_t1_8192_, iq_t, s_k[t] + 8192ull * kIdxDim * 2ull, s_d[t][1], 0, -1, 0u, s_m_all);
+                    const uint64_t iq_t = sc_.iq + uint64_t(t) * iq_tok_bytes;
+                    pl.add_mme(mme_d_idx_dot_t1_8192_, iq_t, s_k[t], s_d[t][0], 0, s_pk, c_pk, s_m_all);
+                    pl.add_mme(mme_d_idx_dot_t1_8192_, iq_t, s_k[t] + 8192ull * kIdxDim * 2ull, s_d[t][1], 0, -1, 0u, s_m_all);
+                }
+                DirectTpcTensor tr[5] = {
+                    t3(s_d[0][0], DType::F32, 8192u, kIdxHeads, uint32_t(2 * kVerifyK)),
+                    t2(sc_.iw, DType::F32, kIdxHeads, kVerifyK),
+                    t1(sc_.pos_buf, DType::I32, 64u),
+                    t2(sc_.cand_cnt, DType::I32, 64u, kVerifyK),
+                    t2(sc_.idx_scores, DType::F32, c1_isc_st, kVerifyK),
+                };
+                const uint32_t sr[5] = {0u, 0u, 1u, 0u, 2u | 0x100u /*is_pruned=2 fused + allow_unpruned_id*/};
+                const int tt_tr[5] = {-1, -1, kTagPosBuf, -1, -1};
+                sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, 128u * uint32_t(2 * kVerifyK),
+                                 s_m_all, cm * uint32_t(2 * kVerifyK), -1, 24, tt_tr);
+                if (rt_.device_tick_enabled()) pl.set_prof_tag("idx_mme_pruned");
             }
-            DirectTpcTensor tr[5] = {
-                t3(s_d[0][0], DType::F32, 8192u, kIdxHeads, uint32_t(2 * kVerifyK)),
-                t2(sc_.iw, DType::F32, kIdxHeads, kVerifyK),
-                t1(sc_.pos_buf, DType::I32, 64u),
-                t2(sc_.cand_cnt, DType::I32, 64u, kVerifyK),
-                t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, kVerifyK),
-            };
-            const uint32_t sr[5] = {0u, 0u, 1u, 0u, 2u | 0x100u /*is_pruned=2 fused + allow_unpruned_id*/};
-            sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, 128u * uint32_t(2 * kVerifyK),
-                             s_m_all, cm * uint32_t(2 * kVerifyK), -1);
-            if (rt_.device_tick_enabled()) pl.set_prof_tag("idx_mme_pruned");
             pl.prepare();
         }
     }
@@ -233,19 +359,89 @@ void Dsv41Engine::ensure_dspark_c1_ctx(int ctx_bucket) {
     if (use_t6_mme_idx) ensure_t6_mme_idx_plans();
     const bool inc_moe = !dc.use_sram_moe;
     const bool sram_prep = dc.use_sram_moe && !dc.use_zero_bounce;
-    const bool zb_all_vmoe = false;
-    const int zb_vmoe_val = 1;
     const bool c1_mega_seam_b = use_c1_mega_mhc_ && use_hbm_bf16_dense_ && (use_hbm_fp8_dense_ || use_tp4_dense_) &&
                                 use_p4_fused_path_;
     const int c1_sram_l0 = c1_zb_sram_start();
     const bool use_solo = kv_.has_solo_region();
+    // W7.0 FG3b + Wave 3A: DB-fold B1_c1 cb=3 non-idx verify_pre on BOTH 4c Track C TP4 AND DP8xEP8/DP4xEP4!
+    // Reclaims ~6.2-7.0 MiB on 8c Option A (78.02 -> ~70 MiB < 72 MiB!) and ~6.0 MiB on 4c DP4xEP4!
+    const bool sym_dense_varies = use_sym_dense_hilo_ && (dense_hilo_var_bits_ != 0u);
+    const bool use_c1_pre_db_tp4 = (ctx_bucket == 3) && dc.use_zero_bounce && use_tp4_dense_ && kv_.host_offload &&
+                                   !is_dp2_tp4() && use_hbm_bf16_dense_ && use_p4_fused_path_ &&
+                                   (rt_.sram_usable() >= (45ull << 20)) && kv_.compact_cmp && (tp4_woa_grps() == 2) &&
+                                   !dfly2_enabled_;
+    const bool ep8_zb_hbm_all = (c1_sram_l0 >= 40) && (hbm_fp8_layers_ >= 40);
+    int r2_sram_tmpl_l = -1;
+    if (!ep8_zb_hbm_all) {
+        for (int cand_l = std::max(3, c1_sram_l0); cand_l <= 19; ++cand_l) {
+            if (verify_pre_db_layer_eligible(cand_l, Dsv41KvCache::kv_src_slot(cand_l),
+                                             index_source_ordinal(cand_l) >= 0)) {
+                r2_sram_tmpl_l = cand_l;
+                break;
+            }
+        }
+    }
+    const bool ep8_zb_sram_tail = (r2_sram_tmpl_l >= 0);
+    const bool use_c1_pre_db_ep8 = (ctx_bucket == 3) && dc.use_zero_bounce && !use_tp4_dense_ &&
+                                   use_hbm_bf16_dense_ && use_hbm_fp8_dense_ && use_p4_fused_path_ &&
+                                   (rt_.sram_usable() >= (45ull << 20)) && kv_.compact_cmp && (tp4_woa_grps() == 8) &&
+                                   !dfly2_enabled_ && !sym_dense_varies && (ep8_zb_hbm_all || ep8_zb_sram_tail);
+    const bool use_c1_pre_db = use_c1_pre_db_tp4 || use_c1_pre_db_ep8;
+    const bool use_c1_idx_db = use_c1_pre_db_tp4 && use_t6_mme_idx;
+    if (use_c1_pre_db) {
+        const bool db_fuse_pm = dc.c1_fuse_pm_pre && c1_mega_seam_b;
+        const int zb_db_mode = use_c1_pre_db_ep8 ? (ep8_zb_hbm_all ? 1 : 2) : 0;
+        const int r2_tmpl_l = (use_c1_pre_db_ep8 && !ep8_zb_hbm_all) ? r2_sram_tmpl_l : 3;
+        const int r1_tmpl_l = 21;
+        for (int db = 0; db < 2; ++db) {
+            dc.verify_pre_r2_db[db] = std::make_unique<DirectPlan>(rt_);
+            emit_verify_layer_pre(*dc.verify_pre_r2_db[db], /*l=*/r2_tmpl_l, /*B_local=*/1, inc_moe, ctx_bucket, 0,
+                                  /*pack_fp8_ag=*/false, /*include_c1_sram_prep=*/sram_prep, zb_db_mode, c1_mega_seam_b,
+                                  false, use_solo, /*pre_db_patch=*/true, 0, db_fuse_pm);
+            if (rt_.device_tick_enabled()) dc.verify_pre_r2_db[db]->set_prof_tag("c1_pre_r2_db" + std::to_string(db));
+            dc.verify_pre_r2_db[db]->prepare();
+
+            dc.verify_pre_r1_db[db] = std::make_unique<DirectPlan>(rt_);
+            emit_verify_layer_pre(*dc.verify_pre_r1_db[db], /*l=*/r1_tmpl_l, /*B_local=*/1, inc_moe, ctx_bucket, 0,
+                                  /*pack_fp8_ag=*/false, /*include_c1_sram_prep=*/sram_prep, zb_db_mode, c1_mega_seam_b,
+                                  false, use_solo, /*pre_db_patch=*/true, 0, db_fuse_pm);
+            if (rt_.device_tick_enabled()) dc.verify_pre_r1_db[db]->set_prof_tag("c1_pre_r1_db" + std::to_string(db));
+            dc.verify_pre_r1_db[db]->prepare();
+        }
+    }
+    if (use_c1_idx_db) {
+        const bool db_fuse_pm = dc.c1_fuse_pm_pre && c1_mega_seam_b;
+        for (int db = 0; db < 2; ++db) {
+            dc.verify_pre_idx_a_r1_db[db] = std::make_unique<DirectPlan>(rt_);
+            emit_verify_layer_pre(*dc.verify_pre_idx_a_r1_db[db], /*l=*/24, /*B_local=*/1, /*include_c1_moe=*/false,
+                                  ctx_bucket, /*idx_split=*/1, false, false, 0, c1_mega_seam_b, false, use_solo,
+                                  /*pre_db_patch=*/true, 0, db_fuse_pm);
+            if (rt_.device_tick_enabled()) dc.verify_pre_idx_a_r1_db[db]->set_prof_tag("c1_idx_a_r1_db" + std::to_string(db));
+            dc.verify_pre_idx_a_r1_db[db]->prepare();
+
+            dc.verify_pre_idx_b_r2_db[db] = std::make_unique<DirectPlan>(rt_);
+            emit_verify_layer_pre(*dc.verify_pre_idx_b_r2_db[db], /*l=*/2, /*B_local=*/1, inc_moe, ctx_bucket,
+                                  /*idx_split=*/4, false, sram_prep, 0, false, false, use_solo,
+                                  /*pre_db_patch=*/true);
+            if (rt_.device_tick_enabled()) dc.verify_pre_idx_b_r2_db[db]->set_prof_tag("c1_idx_b_r2_db" + std::to_string(db));
+            dc.verify_pre_idx_b_r2_db[db]->prepare();
+
+            dc.verify_pre_idx_b_r1_db[db] = std::make_unique<DirectPlan>(rt_);
+            emit_verify_layer_pre(*dc.verify_pre_idx_b_r1_db[db], /*l=*/20, /*B_local=*/1, inc_moe, ctx_bucket,
+                                  /*idx_split=*/4, false, sram_prep, 0, false, false, use_solo,
+                                  /*pre_db_patch=*/true);
+            if (rt_.device_tick_enabled()) dc.verify_pre_idx_b_r1_db[db]->set_prof_tag("c1_idx_b_r1_db" + std::to_string(db));
+            dc.verify_pre_idx_b_r1_db[db]->prepare();
+        }
+    }
     for (int l = 0; l < 40; ++l) {
-        const int zb_mode = dc.use_zero_bounce ? ((l < c1_sram_l0 || zb_all_vmoe) ? zb_vmoe_val : 2) : 0;
+        const int zb_mode = dc.use_zero_bounce ? ((l < c1_sram_l0) ? 1 : 2) : 0;
         const bool skip_pre_norm = c1_mega_seam_b && (l > 0) && (l != 1) && (l != 14);
         const bool fuse_pm = dc.c1_fuse_pm_pre && skip_pre_norm;
         const int ii_raw = (ctx_bucket == 3) ? index_source_ordinal(l) : -1;
+        const bool is_special_idx = (ii_raw >= 0) || (dfly2_enabled_ && (l == 28 || l == 32 || l == 36));
         if (ii_raw >= 0 && (use_t6_mme_idx || kv_.host_offload)) {
-            if (use_t6_mme_idx) {
+            if (use_t6_mme_idx && !(use_c1_idx_db && ii_raw >= 4)) {
                 dc.verify_pre_idx_a[ii_raw] = std::make_unique<DirectPlan>(rt_);
                 emit_verify_layer_pre(*dc.verify_pre_idx_a[ii_raw], l, /*B_local=*/1, /*include_c1_moe=*/false,
                                       ctx_bucket, /*idx_split=*/1, false, false, 0, skip_pre_norm, false, use_solo,
@@ -266,12 +462,14 @@ void Dsv41Engine::ensure_dspark_c1_ctx(int ctx_bucket) {
                     dc.verify_pre_idx_topk[ii_raw]->prepare();
                 }
 
-                dc.verify_pre_idx_b[ii_raw] = std::make_unique<DirectPlan>(rt_);
-                emit_verify_layer_pre(*dc.verify_pre_idx_b[ii_raw], l, /*B_local=*/1, inc_moe, ctx_bucket,
-                                      /*idx_split=*/4, /*pack_fp8_ag=*/false, /*include_c1_sram_prep=*/sram_prep,
-                                      zb_mode, false, false, use_solo);
-                if (rt_.device_tick_enabled()) dc.verify_pre_idx_b[ii_raw]->set_prof_tag("c1_pre_idx_b_L" + std::to_string(l));
-                dc.verify_pre_idx_b[ii_raw]->prepare();
+                if (!use_c1_idx_db) {
+                    dc.verify_pre_idx_b[ii_raw] = std::make_unique<DirectPlan>(rt_);
+                    emit_verify_layer_pre(*dc.verify_pre_idx_b[ii_raw], l, /*B_local=*/1, inc_moe, ctx_bucket,
+                                          /*idx_split=*/4, /*pack_fp8_ag=*/false, /*include_c1_sram_prep=*/sram_prep,
+                                          zb_mode, false, false, use_solo);
+                    if (rt_.device_tick_enabled()) dc.verify_pre_idx_b[ii_raw]->set_prof_tag("c1_pre_idx_b_L" + std::to_string(l));
+                    dc.verify_pre_idx_b[ii_raw]->prepare();
+                }
             } else {
                 dc.verify_pre_idx_b[ii_raw] = std::make_unique<DirectPlan>(rt_);
                 emit_verify_layer_pre(*dc.verify_pre_idx_b[ii_raw], l, /*B_local=*/1, inc_moe, ctx_bucket,
@@ -280,6 +478,10 @@ void Dsv41Engine::ensure_dspark_c1_ctx(int ctx_bucket) {
                 if (rt_.device_tick_enabled()) dc.verify_pre_idx_b[ii_raw]->set_prof_tag("c1_pre_idx_b_L" + std::to_string(l));
                 dc.verify_pre_idx_b[ii_raw]->prepare();
             }
+        } else if (use_c1_pre_db &&
+                   verify_pre_db_layer_eligible(l, Dsv41KvCache::kv_src_slot(l), is_special_idx) &&
+                   (!use_c1_pre_db_ep8 || ep8_zb_hbm_all || l >= c1_sram_l0)) {
+            continue;  // Served by dc.verify_pre_r2_db[l&1] / dc.verify_pre_r1_db[l&1]
         } else {
             dc.verify_pre[l][ctx_bucket] = std::make_unique<DirectPlan>(rt_);
             emit_verify_layer_pre(*dc.verify_pre[l][ctx_bucket], l, /*B_local=*/1, inc_moe, ctx_bucket, 0,
@@ -302,8 +504,19 @@ bool Dsv41Engine::c1_wide_supported(int target_n) const {
     if (!dspark_c1_.built || !use_tp4_dense_ || !dspark_c1_.use_zero_bounce || use_hcl_fp32_ || dfly2_enabled_) {
         return false;
     }
+    if (use_hbm_fp8_dense_ && use_sym_dense_hilo_ && dense_hilo_var_bits_ != 0u) {
+        return false;
+    }
+    // Validation-only 4c all40 SRAM WHT-64 mode overflows ~33% of K=8 hits past c1_sram_kcap_=8 into BF16 vmoe,
+    // breaking PF/Dec symmetry on SP-TF (0.0459 vs 0.0363); keep K=6 there while enabling K=8/12 for all HBM WHT-64!
+    if (any_wht64_sram()) {
+        return false;
+    }
     if (target_n == 8) {
         if (is_dp2_tp4() && !dspark_c1_.use_c1_zb_mme) return false;
+        if (any_wht64_hbm() && mme_moe2_f8_t8_.signal_count == 0) {
+            return false;
+        }
         if (mme_lmhead_tp4_t8_.signal_count == 0 || mme_gate_t8_.signal_count == 0 ||
             mme_sh13_tp4_t8_.signal_count == 0 || mme_sh2_tp4_t8_.signal_count == 0 ||
             mme_wqb_tp4_t8_.signal_count == 0 || mme_wob_tp4_t8_.signal_count == 0 ||
@@ -323,6 +536,7 @@ bool Dsv41Engine::c1_wide_supported(int target_n) const {
     if (target_n == 12) {
         // Wave 0 hard cap: N=12 is STRICTLY 8-card DP2xTP4xEP8 native c1_zb_mme ONLY (NEVER on 4-card!).
         if (!is_dp2_tp4() || !dspark_c1_.use_c1_zb_mme) return false;
+        if (any_wht64_hbm() && mme_moe2_f8_t16_.signal_count == 0) return false;
         if (mme_moe13_f8_t32_.signal_count == 0 || mme_moe2_f8_t32_.signal_count == 0 ||
             mme_lmhead_tp4_t12_.signal_count == 0 || mme_gate_t16_.signal_count == 0) {
             return false;
@@ -336,6 +550,8 @@ void Dsv41Engine::ensure_c1_wide_mme_idx_plans(int wi, int K, bool need_long) {
     auto& wb = dspark_c1_.c1_wide[wi];
     const uint32_t UK = uint32_t(K);
     auto align256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
+    const uint32_t c1_isc_st = dsv41_c1_idx_scores_stride(use_route3b_, sc_.idx_scores_stride, sc_.idx_scores_stride_dp);
+    const bool c1_r3b_pair128 = dsv41_c1_r3b_pair128(use_route3b_, use_route1c_, sc_.idx_scores_stride_dp);
     for (int l = 0; l < 40; ++l) {
         const int ii = index_source_ordinal(l);
         if (ii < 0 || wb.idx_mme_4096[ii]) continue;
@@ -349,20 +565,40 @@ void Dsv41Engine::ensure_c1_wide_mme_idx_plans(int wi, int K, bool need_long) {
         const uint64_t s_d = align256(rt_.sram_base());
         const int kv_owner = Dsv41KvCache::kv_owner_slot(l);
         const int ratio = Dsv41KvCache::compress_ratio(l);
-        const uint64_t ik_mme_owner = kv_.index_mirror
-                                          ? kv_.idx_mirror_slice(kv_owner)
-                                          : (kv_.paged_idx ? kv_.idx_pool.pool_base_addr() : kv_.idx_addr(kv_owner, 0));
-        sob.add_mme(pl, mme_p_idx_dot_t16_4096_, sc_.iq, ik_mme_owner, s_d);
-        DirectTpcTensor tr[5] = {
-            t3(s_d, DType::F32, 4096u, kIdxHeads, UK),
-            t2(sc_.iw, DType::F32, kIdxHeads, UK),
-            t1(sc_.pos_buf, DType::I32, 64u),
-            t2(sc_.cand_cnt, DType::I32, 64u, UK),
-            t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, UK),
-        };
-        const uint32_t sr[5] = {0u, 0u, uint32_t(ratio), 0u, 0u};
-        sob.add_tpc(pl, k_.indexer_mme_reduce, tr, sr, 64u * UK, /*is_final=*/true);
-        if (rt_.device_tick_enabled()) pl.set_prof_tag("widx_mme_4k_L" + std::to_string(l));
+        if (use_route1c_ && r1c_pool_ && k_.indexer_mme_reduce_f8_r1c != 0) {
+            pl.add_mme(mme_d_idx_dot_f8_bf16_t16_4096_, sc_.iq_f8, r1c_dummy_page_, s_d, 0,
+                       -1, 0u, sob.next_sob, {-1, 0, -1, -1});
+            const int sm = sob.next_sob++;
+            DirectTpcTensor tr[6] = {
+                t3(s_d, DType::BF16, 4096u, kIdxHeads, UK),
+                t2(sc_.iw_eff, DType::F32, kIdxHeads, UK),
+                t1(sc_.pos_buf, DType::I32, 64u),
+                t2(sc_.idx_scores, DType::F32, c1_isc_st, UK),
+                t1(r1c_dummy_page_ + kR1cDataB, DType::F32, 8192u),
+                t_idx_pt(kv_, kv_owner, sc_.pos_buf),
+            };
+            const uint32_t sr[4] = {0u, 0u, uint32_t(ratio), 0u};
+            const int ttr[6] = {-1, -1, kTagPosBuf, -1, 1, kv_.paged_idx ? 2 : -1};
+            const int st_r4k[4] = {-1, -1, -1, 66};
+            sob.add_tpc_into(pl, k_.indexer_mme_reduce_f8_r1c, tr, sr, 32u * UK,
+                             sm, mme_d_idx_dot_f8_bf16_t16_4096_.signal_count, -1, 24, ttr, st_r4k);
+        } else {
+            const uint64_t ik_mme_owner = kv_.index_mirror
+                                              ? kv_.idx_mirror_slice(kv_owner)
+                                              : (kv_.paged_idx ? kv_.idx_pool.pool_base_addr() : kv_.idx_addr(kv_owner, 0));
+            sob.add_mme(pl, mme_p_idx_dot_t16_4096_, sc_.iq, ik_mme_owner, s_d);
+            DirectTpcTensor tr[5] = {
+                t3(s_d, DType::F32, 4096u, kIdxHeads, UK),
+                t2(sc_.iw, DType::F32, kIdxHeads, UK),
+                t1(sc_.pos_buf, DType::I32, 64u),
+                t2(sc_.cand_cnt, DType::I32, 64u, UK),
+                t2(sc_.idx_scores, DType::F32, c1_isc_st, UK),
+            };
+            const uint32_t sr[5] = {0u, 0u, uint32_t(ratio), 0u, 0u};
+            const int tt_tr[5] = {-1, -1, kTagPosBuf, -1, -1};
+            sob.add_tpc(pl, k_.indexer_mme_reduce, tr, sr, 64u * UK, /*is_final=*/true, -2, 0, 24, tt_tr);
+        }
+        if (rt_.device_tick_enabled()) pl.set_prof_tag((use_route1c_ ? "widx_mme_4k_r1c_L" : "widx_mme_4k_L") + std::to_string(l));
         pl.prepare();
     }
     if (need_long && !wb.idx_mme_64k[0]) {
@@ -372,8 +608,9 @@ void Dsv41Engine::ensure_c1_wide_mme_idx_plans(int wi, int K, bool need_long) {
             auto& pl = *wb.idx_mme_64k[bi];
             SobTracker sob;
             const uint64_t s_d0 = align256(rt_.sram_base());
-            // mme_p_idx_dot_t16_8192_ outputs 16 tokens x 32 heads x 8192 F32 = 16.0 MiB/buf (32.0 MiB <= 45 MiB).
-            const uint64_t s_d1 = align256(s_d0 + 16ull * uint64_t(kIdxHeads) * 8192ull * 4ull);
+            // mme_p_idx_dot_t16_8192_ outputs 16 tokens x 32 heads x 8192 F32 = 16.0 MiB/buf (8.0 MiB BF16 under Route 1C).
+            const uint64_t d_elem = use_route1c_ ? 2ull : 4ull;
+            const uint64_t s_d1 = align256(s_d0 + 16ull * uint64_t(kIdxHeads) * 8192ull * d_elem);
             const uint64_t s_d[2] = {s_d0, s_d1};
             int s_m[16], s_r[14];
             uint32_t c_m[16], c_r[14];
@@ -382,38 +619,72 @@ void Dsv41Engine::ensure_c1_wide_mme_idx_plans(int wi, int K, bool need_long) {
                 const int f_buf = (buf == 0) ? 3 : 2;
                 s_m[ti] = sob.next_sob++;
                 pl.set_opt_id(ti);
-                const uint64_t ik_mme_3 = kv_.index_mirror
-                                              ? kv_.idx_mirror(3)
-                                              : (kv_.paged_idx ? kv_.idx_pool.pool_base_addr() : kv_.idx_addr(3, 0));
-                pl.add_mme(mme_p_idx_dot_t16_8192_, sc_.iq, ik_mme_3, s_d[buf], 0,
-                           (ti < 2) ? -1 : s_r[ti - 2], (ti < 2) ? 0u : c_r[ti - 2], s_m[ti], {-1, ti, -1, -1}, f_buf);
-                c_m[ti] = mme_p_idx_dot_t16_8192_.signal_count;
+                if (use_route1c_ && r1c_pool_ && k_.indexer_mme_reduce_f8_r1c != 0) {
+                    pl.add_mme(mme_d_idx_dot_f8_bf16_t16_8192_, sc_.iq_f8, r1c_dummy_page_, s_d[buf], 0,
+                               (ti < 2) ? -1 : s_r[ti - 2], (ti < 2) ? 0u : c_r[ti - 2], s_m[ti], {-1, ti, -1, -1}, f_buf);
+                    c_m[ti] = mme_d_idx_dot_f8_bf16_t16_8192_.signal_count;
 
-                DirectTpcTensor tr[5] = {
-                    t3(s_d[buf], DType::F32, 8192u, kIdxHeads, UK),
-                    t2(sc_.iw, DType::F32, kIdxHeads, UK),
-                    t1(sc_.pos_buf, DType::I32, 64u),
-                    t2(sc_.cand_cnt, DType::I32, 64u, UK),
-                    t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, UK),
-                };
-                const uint32_t sr[5] = {0u, uint32_t(ti * 8192), 1u, 0u, 0u};
-                const int st[5] = {-1, ti, 16, -1, -1};
-                if (ti < 14) {
-                    s_r[ti] = sob.next_sob++;
-                    pl.set_opt_id(16 + ti);
-                    c_r[ti] = sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, 128u * UK,
-                                               s_m[ti], c_m[ti], s_r[ti], 24, {}, st, f_buf);
-                    pl.set_opt_id(32 + ti);
-                    sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, 128u * UK,
-                                     s_m[ti], c_m[ti], -1, 24, {}, st, f_buf);
+                    DirectTpcTensor tr[6] = {
+                        t3(s_d[buf], DType::BF16, 8192u, kIdxHeads, UK),
+                        t2(sc_.iw_eff, DType::F32, kIdxHeads, UK),
+                        t1(sc_.pos_buf, DType::I32, 64u),
+                        t2(sc_.idx_scores, DType::F32, c1_isc_st, UK),
+                        t1(r1c_dummy_page_ + kR1cDataB, DType::F32, 8192u),
+                        t_idx_pt(kv_, 3, sc_.pos_buf),
+                    };
+                    const uint32_t sr[4] = {0u, uint32_t(ti * 8192), 1u, 0u};
+                    const int tt_tr[6] = {-1, -1, kTagPosBuf, -1, 16 + ti, kv_.paged_idx ? 32 : -1};
+                    const int st[4] = {-1, ti, 16, 66};
+                    if (ti < 14) {
+                        s_r[ti] = sob.next_sob++;
+                        pl.set_opt_id(16 + ti);
+                        c_r[ti] = sob.add_tpc_into(pl, k_.indexer_mme_reduce_f8_r1c, tr, sr, 64u * UK,
+                                                   s_m[ti], c_m[ti], s_r[ti], 24, tt_tr, st, f_buf);
+                        pl.set_opt_id(32 + ti);
+                        sob.add_tpc_into(pl, k_.indexer_mme_reduce_f8_r1c, tr, sr, 64u * UK,
+                                         s_m[ti], c_m[ti], -1, 24, tt_tr, st, f_buf);
+                    } else {
+                        pl.set_opt_id(ti);
+                        sob.add_tpc_into(pl, k_.indexer_mme_reduce_f8_r1c, tr, sr, 64u * UK,
+                                         s_m[ti], c_m[ti], -1, 24, tt_tr, st, f_buf);
+                    }
                 } else {
-                    pl.set_opt_id(ti);
-                    sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, 128u * UK,
-                                     s_m[ti], c_m[ti], -1, 24, {}, st, f_buf);
+                    const uint64_t ik_mme_3 = kv_.index_mirror
+                                                  ? kv_.idx_mirror(3)
+                                                  : (kv_.paged_idx ? kv_.idx_pool.pool_base_addr() : kv_.idx_addr(3, 0));
+                    pl.add_mme(mme_p_idx_dot_t16_8192_, sc_.iq, ik_mme_3, s_d[buf], 0,
+                               (ti < 2) ? -1 : s_r[ti - 2], (ti < 2) ? 0u : c_r[ti - 2], s_m[ti], {-1, ti, -1, -1}, f_buf);
+                    c_m[ti] = mme_p_idx_dot_t16_8192_.signal_count;
+
+                    DirectTpcTensor tr[5] = {
+                        t3(s_d[buf], DType::F32, 8192u, kIdxHeads, UK),
+                        t2(sc_.iw, DType::F32, kIdxHeads, UK),
+                        t1(sc_.pos_buf, DType::I32, 64u),
+                        t2(sc_.cand_cnt, DType::I32, 64u, UK),
+                        t2(sc_.idx_scores, DType::F32, c1_isc_st, UK),
+                    };
+                    const uint32_t def_r3b = c1_r3b_pair128 ? 0x400u : 0u;
+                    const uint32_t sr[5] = {0u, uint32_t(ti * 8192), 1u, 0u, def_r3b};
+                    const int tt_tr[5] = {-1, -1, kTagPosBuf, -1, -1};
+                    const int st[5] = {-1, ti, 16, -1, 66};
+                    const uint32_t red_grid = (c1_r3b_pair128 ? 64u : 128u) * UK;
+                    if (ti < 14) {
+                        s_r[ti] = sob.next_sob++;
+                        pl.set_opt_id(16 + ti);
+                        c_r[ti] = sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, red_grid,
+                                                   s_m[ti], c_m[ti], s_r[ti], 24, tt_tr, st, f_buf);
+                        pl.set_opt_id(32 + ti);
+                        sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, red_grid,
+                                         s_m[ti], c_m[ti], -1, 24, tt_tr, st, f_buf);
+                    } else {
+                        pl.set_opt_id(ti);
+                        sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr, red_grid,
+                                         s_m[ti], c_m[ti], -1, 24, tt_tr, st, f_buf);
+                    }
                 }
             }
             pl.set_opt_id(-1);
-            if (rt_.device_tick_enabled()) pl.set_prof_tag("widx_mme_64k_s" + std::to_string(bi));
+            if (rt_.device_tick_enabled()) pl.set_prof_tag((use_route1c_ ? "widx_mme_64k_r1c_s" : "widx_mme_64k_s") + std::to_string(bi));
             pl.prepare();
         }
         for (int bi = 0; bi < 2; ++bi) {
@@ -429,10 +700,10 @@ void Dsv41Engine::ensure_c1_wide_mme_idx_plans(int wi, int K, bool need_long) {
                 t1(sc_.pos_buf, DType::I32, 64u),
                 t2(sc_.cand_blocks, DType::I32, 2048u, UK),
                 t2(sc_.cand_cnt, DType::I32, 64u, UK),
-                t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, UK),
+                t2(sc_.idx_scores, DType::F32, c1_isc_st, UK),
             };
             const uint32_t s_isc[3] = {1u, 0u, 0u};
-            const int tt[7] = {-1, 0, -1, -1, -1, -1, -1};
+            const int tt[7] = {-1, 0, -1, kTagPosBuf, -1, -1, -1};
             const int st[3] = {0, -1, 2};
             pl.add_tpc_grid(k_.indexer_score, t_isc, s_isc, {24u * UK, 1, 1, 1, 1},
                             0, 24, -1, 0, -1, 0xa, tt, 0, st);
@@ -445,7 +716,7 @@ void Dsv41Engine::ensure_c1_wide_mme_idx_plans(int wi, int K, bool need_long) {
                 auto& pl = *wb.idx_topk_stream[slot];
                 SobTracker sob;
                 DirectTpcTensor t_p1[8] = {
-                    t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, UK),
+                    t2(sc_.idx_scores, DType::F32, c1_isc_st, UK),
                     t1(sc_.pos_buf, DType::I32, 64u),
                     t2(sc_.cand_blocks, DType::I32, 2048u, UK),
                     t2(sc_.cand_cnt, DType::I32, 64u, UK),
@@ -456,9 +727,10 @@ void Dsv41Engine::ensure_c1_wide_mme_idx_plans(int wi, int K, bool need_long) {
                 };
                 const uint32_t s_p1_0[6] = {1u, 0u, 0x200u, uint32_t(kIdxTopK), 2048u, 0u};
                 const uint32_t s_p1_1[6] = {1u, 0u, 0x200u, uint32_t(kIdxTopK), 2048u, 1u};
+                const int tt_p1[8] = {-1, kTagPosBuf, -1, -1, -1, -1, -1, -1};
                 const int st_p1[6] = {0, -1, 1, -1, -1, -1};
-                sob.add_tpc(pl, k_.indexer_topk_p1, t_p1, s_p1_0, 24u * UK, false, -2, 0, 24, {}, st_p1);
-                sob.add_tpc(pl, k_.indexer_topk_p1, t_p1, s_p1_1, 24u * UK, false, -2, 0, 24, {}, st_p1);
+                sob.add_tpc(pl, k_.indexer_topk_p1, t_p1, s_p1_0, 24u * UK, false, -2, 0, 24, tt_p1, st_p1);
+                sob.add_tpc(pl, k_.indexer_topk_p1, t_p1, s_p1_1, 24u * UK, false, -2, 0, 24, tt_p1, st_p1);
                 DirectTpcTensor t_p2[10] = {
                     t1(sc_.pos_buf, DType::I32, 64u),
                     t2(sc_.cand_blocks, DType::I32, 2048u, UK),
@@ -471,84 +743,163 @@ void Dsv41Engine::ensure_c1_wide_mme_idx_plans(int wi, int K, bool need_long) {
                     t2(sc_.stream_topk_val, DType::F32, kIdxTopK, UK),
                     t2(sc_.stream_cand_val, DType::F32, 2048u, UK),
                 };
-                sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_0, UK, false, -2, 0, 24, {}, st_p1);
-                sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_1, UK, true, -2, 0, 24, {}, st_p1);
+                const int tt_p2[10] = {kTagPosBuf, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+                sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_0, UK, false, -2, 0, 24, tt_p2, st_p1);
+                sob.add_tpc(pl, k_.indexer_topk, t_p2, s_p1_1, UK, true, -2, 0, 24, tt_p2, st_p1);
                 if (rt_.device_tick_enabled()) pl.set_prof_tag("widx_topk_strm_s" + std::to_string(slot));
                 pl.prepare();
             }
         }
-        // Chunked 4-buffer (24 MiB <= 40 MiB SRAM) pruned Direct MME Indexer (L24..36 >16K, kv_owner=3):
-        // Processes 4 tokens per chunk (2 chunks for K=8, 3 chunks for K=12) using indexer_mme_reduce t_base!
+        // Chunked 4-buffer pruned Direct MME Indexer (L24..36 >16K, kv_owner=3) with Route 1C FP8 branch.
         wb.idx_mme_pruned = std::make_unique<DirectPlan>(rt_);
         {
             auto& pl = *wb.idx_mme_pruned;
             SobTracker sob;
             constexpr int kChunk = 4;
-            const uint64_t k_sz = align256(16384ull * kIdxDim * 2ull);  // 4.0 MiB / tok
-            const uint64_t d_sz = align256(32ull * 8192ull * 4ull);     // 1.0 MiB / half
-            uint64_t sp = align256(rt_.sram_base());
-            uint64_t s_k[kChunk], s_d[kChunk][2];
-            for (int b = 0; b < kChunk; ++b) { s_k[b] = sp; sp += k_sz; }
-            for (int b = 0; b < kChunk; ++b) { s_d[b][0] = sp; sp += d_sz; s_d[b][1] = sp; sp += d_sz; }
-            const uint64_t iq_tok_bytes = uint64_t(kIdxHeads) * kIdxDim * 2ull;
-            const uint32_t cm = mme_d_idx_dot_t1_8192_.signal_count;
-            int prev_red_sob = -1;
-            uint32_t prev_red_cred = 0u;
-            for (int t0 = 0; t0 < K; t0 += kChunk) {
-                const int s_m_all = sob.next_sob++;
-                for (int b = 0; b < kChunk; ++b) {
-                    const int t = t0 + b;
-                    const int s_pk = sob.next_sob++;
-                    uint32_t c_pk = 0u;
-                    const uint32_t spk[3] = {uint32_t(t), 1u, 2u /*bit1=allow_unpruned_id for 16384 straddle*/};
-                    const uint32_t spk_v2[4] = {uint32_t(t), 1u, 2u,
-                                                kv_.paged_idx ? slot_fold_const(0) : kSlotFoldLegacy};
-                    const int pk_wsob = (b == 0) ? prev_red_sob : -1;
-                    const uint32_t pk_wcred = (b == 0) ? prev_red_cred : 0u;
-                    if (kv_.compact_idx) {
-                        DirectTpcTensor tpk[7] = {
+            const bool pruned_r1c = use_route1c_ && kv_.compact_idx &&
+                                    (k_.indexer_pack_cand_k_f4_f8 != 0) && (k_.iq_to_f8 != 0) &&
+                                    (k_.indexer_mme_reduce_f8_bf16 != 0) &&
+                                    (mme_d_idx_dot_f8_bf16_t1_8192_.signal_count > 0);
+            if (pruned_r1c) {
+                const uint64_t k_sz = align256(16384ull * kIdxDim);
+                const uint64_t ksc_sz = align256(16384ull * 4ull);
+                const uint64_t d_sz = align256(32ull * 8192ull * 2ull);
+                uint64_t sp = align256(rt_.sram_base());
+                uint64_t s_k[kChunk], s_ksc_base = 0, s_d[kChunk][2];
+                for (int b = 0; b < kChunk; ++b) { s_k[b] = sp; sp += k_sz; }
+                s_ksc_base = sp;
+                sp += uint64_t(kChunk) * ksc_sz;
+                for (int b = 0; b < kChunk; ++b) { s_d[b][0] = sp; sp += d_sz; s_d[b][1] = sp; sp += d_sz; }
+                const int s_iq = sob.next_sob++;
+                const IqToF8OutDims iq_out = dsv41_iq_to_f8_out_dims(uint32_t(kIdxDim), uint32_t(kIdxHeads));
+                validate_iq_to_f8_out_shape(iq_out.dim0, iq_out.dim1, uint32_t(kIdxDim), uint32_t(kIdxHeads));
+                DirectTpcTensor tiq[4] = {
+                    t3(sc_.iq, DType::BF16, kIdxDim, kIdxHeads, UK),
+                    t2(sc_.iw, DType::F32, kIdxHeads, UK),
+                    t3(sc_.iq_f8, DType::U8, iq_out.dim0, iq_out.dim1, UK),
+                    t2(sc_.iw_eff, DType::F32, kIdxHeads, UK),
+                };
+                const uint32_t c_iq = sob.add_tpc_into(pl, k_.iq_to_f8, tiq, {}, UK, -1, 0u, s_iq, 24);
+                const uint64_t iq_f8_tok_bytes = uint64_t(kIdxHeads) * kIdxDim;
+                const uint32_t cm = mme_d_idx_dot_f8_bf16_t1_8192_.signal_count;
+                int prev_red_sob = s_iq;
+                uint32_t prev_red_cred = c_iq;
+                for (int t0 = 0; t0 < K; t0 += kChunk) {
+                    const int s_m_all = sob.next_sob++;
+                    for (int b = 0; b < kChunk; ++b) {
+                        const int t = t0 + b;
+                        const int s_pk = sob.next_sob++;
+                        const uint32_t spk_v2[4] = {uint32_t(t), 1u, 2u,
+                                                    kv_.paged_idx ? slot_fold_const(0) : kSlotFoldLegacy};
+                        const int pk_wsob = (b == 0) ? prev_red_sob : -1;
+                        const uint32_t pk_wcred = (b == 0) ? prev_red_cred : 0u;
+                        DirectTpcTensor tpk[8] = {
                             t_idx_data_quad(kv_, 3, 0, 1u),
                             t_idx_sc_quad(kv_, 3, 0, 1u),
                             t2(sc_.cand_blocks, DType::I32, 2048u, UK),
                             t2(sc_.cand_cnt, DType::I32, 64u, UK),
                             t1(sc_.pos_buf, DType::I32, 64u),
-                            t2(s_k[b], DType::BF16, kIdxDim, 16384u),
+                            t2(s_k[b], DType::U8, 256u, 8192u),
+                            t1(s_ksc_base + uint64_t(b) * ksc_sz, DType::F32, 16384u),
                             t_idx_pt(kv_, 3, sc_.pos_buf),
                         };
-                        c_pk = sob.add_tpc_into(pl, k_.indexer_pack_cand_k_f4, tpk, spk_v2, 24u,
-                                                pk_wsob, pk_wcred, s_pk, 24);
-                    } else {
-                        DirectTpcTensor tpk[5] = {
-                            t3(kv_.idx_addr(3, 0), DType::BF16, kIdxDim, uint32_t(kv_.max_cmp_r1), 1u),
-                            t2(sc_.cand_blocks, DType::I32, 2048u, UK),
-                            t2(sc_.cand_cnt, DType::I32, 64u, UK),
-                            t1(sc_.pos_buf, DType::I32, 64u),
-                            t2(s_k[b], DType::BF16, kIdxDim, 16384u),
-                        };
-                        c_pk = sob.add_tpc_into(pl, k_.indexer_pack_cand_k, tpk, spk, 24u,
-                                                pk_wsob, pk_wcred, s_pk, 24);
+                        const int tt_tpk8[8] = {-1, -1, -1, -1, kTagPosBuf, -1, -1, -1};
+                        const uint32_t c_pk = sob.add_tpc_into(
+                            pl, k_.indexer_pack_cand_k_f4_f8, tpk, spk_v2, 24u,
+                            pk_wsob, pk_wcred, s_pk, 24, tt_tpk8);
+                        const uint64_t iq_t = sc_.iq_f8 + uint64_t(t) * iq_f8_tok_bytes;
+                        pl.add_mme(mme_d_idx_dot_f8_bf16_t1_8192_, iq_t, s_k[b], s_d[b][0], 0, s_pk, c_pk, s_m_all);
+                        pl.add_mme(mme_d_idx_dot_f8_bf16_t1_8192_, iq_t, s_k[b] + 8192ull * kIdxDim, s_d[b][1], 0, -1, 0u, s_m_all);
                     }
-                    const uint64_t iq_t = sc_.iq + uint64_t(t) * iq_tok_bytes;
-                    pl.add_mme(mme_d_idx_dot_t1_8192_, iq_t, s_k[b], s_d[b][0], 0, s_pk, c_pk, s_m_all);
-                    pl.add_mme(mme_d_idx_dot_t1_8192_, iq_t, s_k[b] + 8192ull * kIdxDim * 2ull, s_d[b][1], 0, -1, 0u, s_m_all);
+                    const bool is_last_chunk = (t0 + kChunk >= K);
+                    const int s_red = is_last_chunk ? -1 : sob.next_sob++;
+                    DirectTpcTensor tr[6] = {
+                        t3(s_d[0][0], DType::BF16, 8192u, kIdxHeads, uint32_t(2 * kChunk)),
+                        t2(sc_.iw_eff, DType::F32, kIdxHeads, UK),
+                        t1(sc_.pos_buf, DType::I32, 64u),
+                        t2(sc_.cand_cnt, DType::I32, 64u, UK),
+                        t2(sc_.idx_scores, DType::F32, c1_isc_st, UK),
+                        t2(s_ksc_base, DType::F32, 16384u, uint32_t(kChunk)),
+                    };
+                    const uint32_t sr[5] = {uint32_t(t0), 0u, 1u, 0u, 2u | 0x100u};
+                    const int tt_tr[6] = {-1, -1, kTagPosBuf, -1, -1, -1};
+                    const uint32_t cred_red = sob.add_tpc_into(
+                        pl, k_.indexer_mme_reduce_f8_bf16, tr, sr, 64u * uint32_t(2 * kChunk),
+                        s_m_all, cm * uint32_t(2 * kChunk), s_red, 24, tt_tr);
+                    prev_red_sob = s_red;
+                    prev_red_cred = cred_red;
                 }
-                const bool is_last_chunk = (t0 + kChunk >= K);
-                const int s_red = is_last_chunk ? -1 : sob.next_sob++;
-                DirectTpcTensor tr[5] = {
-                    t3(s_d[0][0], DType::F32, 8192u, kIdxHeads, uint32_t(2 * kChunk)),
-                    t2(sc_.iw, DType::F32, kIdxHeads, UK),
-                    t1(sc_.pos_buf, DType::I32, 64u),
-                    t2(sc_.cand_cnt, DType::I32, 64u, UK),
-                    t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, UK),
-                };
-                const uint32_t sr[5] = {uint32_t(t0), 0u, 1u, 0u, 2u | 0x100u /*is_pruned=2 fused + allow_unpruned_id*/};
-                const uint32_t cred_red = sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr,
-                                                           128u * uint32_t(2 * kChunk),
-                                                           s_m_all, cm * uint32_t(2 * kChunk), s_red);
-                prev_red_sob = s_red;
-                prev_red_cred = cred_red;
+                if (rt_.device_tick_enabled()) pl.set_prof_tag("widx_mme_pruned_r1c");
+            } else {
+                const uint64_t k_sz = align256(16384ull * kIdxDim * 2ull);  // 4.0 MiB / tok
+                const uint64_t d_sz = align256(32ull * 8192ull * 4ull);     // 1.0 MiB / half
+                uint64_t sp = align256(rt_.sram_base());
+                uint64_t s_k[kChunk], s_d[kChunk][2];
+                for (int b = 0; b < kChunk; ++b) { s_k[b] = sp; sp += k_sz; }
+                for (int b = 0; b < kChunk; ++b) { s_d[b][0] = sp; sp += d_sz; s_d[b][1] = sp; sp += d_sz; }
+                const uint64_t iq_tok_bytes = uint64_t(kIdxHeads) * kIdxDim * 2ull;
+                const uint32_t cm = mme_d_idx_dot_t1_8192_.signal_count;
+                int prev_red_sob = -1;
+                uint32_t prev_red_cred = 0u;
+                for (int t0 = 0; t0 < K; t0 += kChunk) {
+                    const int s_m_all = sob.next_sob++;
+                    for (int b = 0; b < kChunk; ++b) {
+                        const int t = t0 + b;
+                        const int s_pk = sob.next_sob++;
+                        uint32_t c_pk = 0u;
+                        const uint32_t spk[3] = {uint32_t(t), 1u, 2u /*bit1=allow_unpruned_id for 16384 straddle*/};
+                        const uint32_t spk_v2[4] = {uint32_t(t), 1u, 2u,
+                                                    kv_.paged_idx ? slot_fold_const(0) : kSlotFoldLegacy};
+                        const int pk_wsob = (b == 0) ? prev_red_sob : -1;
+                        const uint32_t pk_wcred = (b == 0) ? prev_red_cred : 0u;
+                        if (kv_.compact_idx) {
+                            DirectTpcTensor tpk[7] = {
+                                t_idx_data_quad(kv_, 3, 0, 1u),
+                                t_idx_sc_quad(kv_, 3, 0, 1u),
+                                t2(sc_.cand_blocks, DType::I32, 2048u, UK),
+                                t2(sc_.cand_cnt, DType::I32, 64u, UK),
+                                t1(sc_.pos_buf, DType::I32, 64u),
+                                t2(s_k[b], DType::BF16, kIdxDim, 16384u),
+                                t_idx_pt(kv_, 3, sc_.pos_buf),
+                            };
+                            const int tt_tpk7[7] = {-1, -1, -1, -1, kTagPosBuf, -1, -1};
+                            c_pk = sob.add_tpc_into(pl, k_.indexer_pack_cand_k_f4, tpk, spk_v2, 24u,
+                                                    pk_wsob, pk_wcred, s_pk, 24, tt_tpk7);
+                        } else {
+                            DirectTpcTensor tpk[5] = {
+                                t3(kv_.idx_addr(3, 0), DType::BF16, kIdxDim, uint32_t(kv_.max_cmp_r1), 1u),
+                                t2(sc_.cand_blocks, DType::I32, 2048u, UK),
+                                t2(sc_.cand_cnt, DType::I32, 64u, UK),
+                                t1(sc_.pos_buf, DType::I32, 64u),
+                                t2(s_k[b], DType::BF16, kIdxDim, 16384u),
+                            };
+                            const int tt_tpk5[5] = {-1, -1, -1, kTagPosBuf, -1};
+                            c_pk = sob.add_tpc_into(pl, k_.indexer_pack_cand_k, tpk, spk, 24u,
+                                                    pk_wsob, pk_wcred, s_pk, 24, tt_tpk5);
+                        }
+                        const uint64_t iq_t = sc_.iq + uint64_t(t) * iq_tok_bytes;
+                        pl.add_mme(mme_d_idx_dot_t1_8192_, iq_t, s_k[b], s_d[b][0], 0, s_pk, c_pk, s_m_all);
+                        pl.add_mme(mme_d_idx_dot_t1_8192_, iq_t, s_k[b] + 8192ull * kIdxDim * 2ull, s_d[b][1], 0, -1, 0u, s_m_all);
+                    }
+                    const bool is_last_chunk = (t0 + kChunk >= K);
+                    const int s_red = is_last_chunk ? -1 : sob.next_sob++;
+                    DirectTpcTensor tr[5] = {
+                        t3(s_d[0][0], DType::F32, 8192u, kIdxHeads, uint32_t(2 * kChunk)),
+                        t2(sc_.iw, DType::F32, kIdxHeads, UK),
+                        t1(sc_.pos_buf, DType::I32, 64u),
+                        t2(sc_.cand_cnt, DType::I32, 64u, UK),
+                        t2(sc_.idx_scores, DType::F32, c1_isc_st, UK),
+                    };
+                    const uint32_t sr[5] = {uint32_t(t0), 0u, 1u, 0u, 2u | 0x100u /*is_pruned=2 fused + allow_unpruned_id*/};
+                    const int tt_tr[5] = {-1, -1, kTagPosBuf, -1, -1};
+                    const uint32_t cred_red = sob.add_tpc_into(pl, k_.indexer_mme_reduce, tr, sr,
+                                                               128u * uint32_t(2 * kChunk),
+                                                               s_m_all, cm * uint32_t(2 * kChunk), s_red, 24, tt_tr);
+                    prev_red_sob = s_red;
+                    prev_red_cred = cred_red;
+                }
+                if (rt_.device_tick_enabled()) pl.set_prof_tag("widx_mme_pruned");
             }
-            if (rt_.device_tick_enabled()) pl.set_prof_tag("widx_mme_pruned");
             pl.prepare();
         }
     }
@@ -604,140 +955,158 @@ void Dsv41Engine::ensure_dspark_c1_wide(int target_n) {
         const uint32_t e_half = (zb_eloc / 2u) & ~3u;
         const uint32_t e_b = zb_eloc - e_half;
         const uint32_t kC1MCap = (K <= 8) ? 16u : 32u;
-        const uint32_t kC1MCapW2 = kC1MCap;
-        DirectDynMmeSet* dyn_set_ptr = nullptr;
-        if (K <= 8) {
-            dyn_set_ptr   = dc.c1_zb_dyn_set.get();
-            c1_qbase      = dc.c1_zb_qman_addr;
-            c1_cfg_base   = dc.c1_zb_cfg_addr;
-            c1_lw_addr    = dc.c1_zb_layer_w_addr;
-            c1_qman_bytes = dc.c1_zb_qman_bytes;
-        } else {
-            const uint32_t kC1ZbQmanBytes = (zb_eloc > 64u) ? 65536u : 32768u;
-            c1_qman_bytes = kC1ZbQmanBytes;
-            wb.c1_zb_dyn_set = std::make_unique<DirectDynMmeSet>(rt_, 4u, 4u, /*max_code_bytes=*/kC1ZbQmanBytes + 1024u);
-            if (rt_.device_tick_enabled()) wb.c1_zb_dyn_set->set_prof_tag("c1w_zb_mme_K12");
-            wb.c1_zb_dyn_set->reset();
-            dyn_set_ptr = wb.c1_zb_dyn_set.get();
-            c1_qbase    = wb.c1_zb_dyn_set->code_dev_addr();
-            c1_cfg_base = c1_qbase + kC1ZbQmanBytes;
-            c1_lw_addr  = dc.c1_zb_layer_w_addr;
+        c1_lw_addr = dc.c1_zb_layer_w_addr;
+        auto build_wide_zb_mme_variant = [&](bool wide_wht64,
+                                             bool reuse_dc_wht64,
+                                             std::unique_ptr<DirectDynMmeSet>& out_dset,
+                                             uint64_t& out_qbase,
+                                             uint64_t& out_cfg,
+                                             std::unique_ptr<DirectPlan>& out_exec) {
+            const uint32_t kC1MCapW2 = wide_wht64 ? (kC1MCap / 2u) : kC1MCap;
+            DirectDynMmeSet* dyn_set_ptr = nullptr;
+            if (K <= 8) {
+                dyn_set_ptr   = reuse_dc_wht64 ? dc.c1_zb_dyn_set_wht64.get() : dc.c1_zb_dyn_set.get();
+                out_qbase     = reuse_dc_wht64 ? dc.c1_zb_qman_addr_wht64     : dc.c1_zb_qman_addr;
+                out_cfg       = reuse_dc_wht64 ? dc.c1_zb_cfg_addr_wht64      : dc.c1_zb_cfg_addr;
+                c1_qman_bytes = dc.c1_zb_qman_bytes;
+            } else {
+                const uint32_t kC1ZbQmanBytes = (zb_eloc > 64u) ? 65536u : 32768u;
+                c1_qman_bytes = kC1ZbQmanBytes;
+                out_dset = std::make_unique<DirectDynMmeSet>(rt_, 4u, 4u, /*max_code_bytes=*/kC1ZbQmanBytes + 1024u);
+                if (rt_.device_tick_enabled()) out_dset->set_prof_tag(wide_wht64 ? "c1w_zb_mme_wht64_K12" : "c1w_zb_mme_K12");
+                out_dset->reset();
+                dyn_set_ptr = out_dset.get();
+                out_qbase   = out_dset->code_dev_addr();
+                out_cfg     = out_qbase + kC1ZbQmanBytes;
 
-            uint32_t off_b = 0u;
-            const DevMmeStageInfo s13_a = dyn_set_ptr->init_device_stage(
-                0u, mme_moe13_f8_t32_, c1_qbase + off_b, e_half, /*has_wait=*/false, 0u, 3u, rt_.sob_base() + 0u);
-            const uint32_t base13_a_u32 = off_b / 4u;
-            off_b += s13_a.total_bytes;
+                const MmeTemplate& tm2_k12 = wide_wht64 ? mme_moe2_f8_t16_ : mme_moe2_f8_t32_;
+                uint32_t off_b = 0u;
+                const DevMmeStageInfo s13_a = dyn_set_ptr->init_device_stage(
+                    0u, mme_moe13_f8_t32_, out_qbase + off_b, e_half, /*has_wait=*/false, 0u, 3u, rt_.sob_base() + 0u);
+                const uint32_t base13_a_u32 = off_b / 4u;
+                off_b += s13_a.total_bytes;
 
-            const DevMmeStageInfo s13_b = dyn_set_ptr->init_device_stage(
-                1u, mme_moe13_f8_t32_, c1_qbase + off_b, e_b, /*has_wait=*/false, 0u, 2u, rt_.sob_base() + 1u);
-            const uint32_t base13_b_u32 = off_b / 4u;
-            off_b += s13_b.total_bytes;
+                const DevMmeStageInfo s13_b = dyn_set_ptr->init_device_stage(
+                    1u, mme_moe13_f8_t32_, out_qbase + off_b, e_b, /*has_wait=*/false, 0u, 2u, rt_.sob_base() + 1u);
+                const uint32_t base13_b_u32 = off_b / 4u;
+                off_b += s13_b.total_bytes;
 
-            const DevMmeStageInfo s2_a = dyn_set_ptr->init_device_stage(
-                2u, mme_moe2_f8_t32_, c1_qbase + off_b, e_half, /*has_wait=*/true, 24u, 3u, rt_.sob_base() + 4u);
-            const uint32_t base2_a_u32 = off_b / 4u;
-            off_b += s2_a.total_bytes;
+                const DevMmeStageInfo s2_a = dyn_set_ptr->init_device_stage(
+                    2u, tm2_k12, out_qbase + off_b, e_half, /*has_wait=*/true, 24u, 3u, rt_.sob_base() + 4u);
+                const uint32_t base2_a_u32 = off_b / 4u;
+                off_b += s2_a.total_bytes;
 
-            const DevMmeStageInfo s2_b = dyn_set_ptr->init_device_stage(
-                3u, mme_moe2_f8_t32_, c1_qbase + off_b, e_b, /*has_wait=*/true, 24u, 2u, rt_.sob_base() + 4u);
-            const uint32_t base2_b_u32 = off_b / 4u;
-            off_b += s2_b.total_bytes;
-            if (off_b > kC1ZbQmanBytes) {
-                throw std::runtime_error("dsv41: c1_wide K12 qman_buf overflow (" + std::to_string(off_b) + ")");
+                const DevMmeStageInfo s2_b = dyn_set_ptr->init_device_stage(
+                    3u, tm2_k12, out_qbase + off_b, e_b, /*has_wait=*/true, 24u, 2u, rt_.sob_base() + 4u);
+                const uint32_t base2_b_u32 = off_b / 4u;
+                off_b += s2_b.total_bytes;
+                if (off_b > kC1ZbQmanBytes) {
+                    throw std::runtime_error("dsv41: c1_wide K12 qman_buf overflow (" + std::to_string(off_b) + ")");
+                }
+                const uint32_t x_str_u32   = uint32_t(uint64_t(kC1MCap) * uint64_t(kDim));
+                const uint32_t y13_str_u32 = uint32_t(uint64_t(kC1MCap) * uint64_t(2u * F_loc) * 2ull);
+                const uint32_t act_str_u32 = uint32_t(uint64_t(kC1MCapW2) * uint64_t(F_loc));
+                const uint32_t y2_str_u32  = uint32_t(uint64_t(kC1MCapW2) * uint64_t(kDim) * 2ull);
+                const uint32_t w13_str_u32 = uint32_t(uint64_t(2u * F_loc) * uint64_t(kDim));
+                const uint32_t w2_str_u32  = uint32_t(uint64_t(kDim) * uint64_t(F_loc));
+                uint32_t cfg_h[32] = {};
+                cfg_h[0]  = base13_a_u32 + s13_a.off0_u32;
+                cfg_h[1]  = base13_a_u32 + s13_a.off1_u32;
+                cfg_h[2]  = base13_b_u32 + s13_b.off0_u32;
+                cfg_h[3]  = base13_b_u32 + s13_b.off1_u32;
+                cfg_h[4]  = base2_a_u32  + s2_a.off0_u32;
+                cfg_h[5]  = base2_a_u32  + s2_a.off1_u32;
+                cfg_h[6]  = base2_b_u32  + s2_b.off0_u32;
+                cfg_h[7]  = base2_b_u32  + s2_b.off1_u32;
+                cfg_h[8]  = uint32_t(sc_.moe_x_exp);
+                cfg_h[9]  = uint32_t(sc_.moe_x_exp >> 32);
+                cfg_h[10] = x_str_u32;
+                cfg_h[11] = uint32_t(sc_.moe_y_w13);
+                cfg_h[12] = uint32_t(sc_.moe_y_w13 >> 32);
+                cfg_h[13] = y13_str_u32;
+                cfg_h[14] = uint32_t(sc_.moe_act_exp);
+                cfg_h[15] = uint32_t(sc_.moe_act_exp >> 32);
+                cfg_h[16] = act_str_u32;
+                cfg_h[17] = uint32_t(sc_.moe_y_w2);
+                cfg_h[18] = uint32_t(sc_.moe_y_w2 >> 32);
+                cfg_h[19] = y2_str_u32;
+                cfg_h[20] = w13_str_u32;
+                cfg_h[21] = w2_str_u32;
+                cfg_h[22] = e_half;
+                cfg_h[23] = zb_eloc;
+                cfg_h[24] = (zb_eloc < 96u) ? 1u : 0u;
+                cfg_h[25] = use_tp_moe() ? e_loc_u : 0u;
+                rt_.pdma_h2d_sync(cfg_h, out_cfg, sizeof(cfg_h));
             }
-            const uint32_t x_str_u32   = uint32_t(uint64_t(kC1MCap) * uint64_t(kDim));
+
             const uint32_t y13_str_u32 = uint32_t(uint64_t(kC1MCap) * uint64_t(2u * F_loc) * 2ull);
             const uint32_t act_str_u32 = uint32_t(uint64_t(kC1MCapW2) * uint64_t(F_loc));
-            const uint32_t y2_str_u32  = uint32_t(uint64_t(kC1MCapW2) * uint64_t(kDim) * 2ull);
-            const uint32_t w13_str_u32 = uint32_t(uint64_t(2u * F_loc) * uint64_t(kDim));
-            const uint32_t w2_str_u32  = uint32_t(uint64_t(kDim) * uint64_t(F_loc));
-            uint32_t cfg_h[32] = {};
-            cfg_h[0]  = base13_a_u32 + s13_a.off0_u32;
-            cfg_h[1]  = base13_a_u32 + s13_a.off1_u32;
-            cfg_h[2]  = base13_b_u32 + s13_b.off0_u32;
-            cfg_h[3]  = base13_b_u32 + s13_b.off1_u32;
-            cfg_h[4]  = base2_a_u32  + s2_a.off0_u32;
-            cfg_h[5]  = base2_a_u32  + s2_a.off1_u32;
-            cfg_h[6]  = base2_b_u32  + s2_b.off0_u32;
-            cfg_h[7]  = base2_b_u32  + s2_b.off1_u32;
-            cfg_h[8]  = uint32_t(sc_.moe_x_exp);
-            cfg_h[9]  = uint32_t(sc_.moe_x_exp >> 32);
-            cfg_h[10] = x_str_u32;
-            cfg_h[11] = uint32_t(sc_.moe_y_w13);
-            cfg_h[12] = uint32_t(sc_.moe_y_w13 >> 32);
-            cfg_h[13] = y13_str_u32;
-            cfg_h[14] = uint32_t(sc_.moe_act_exp);
-            cfg_h[15] = uint32_t(sc_.moe_act_exp >> 32);
-            cfg_h[16] = act_str_u32;
-            cfg_h[17] = uint32_t(sc_.moe_y_w2);
-            cfg_h[18] = uint32_t(sc_.moe_y_w2 >> 32);
-            cfg_h[19] = y2_str_u32;
-            cfg_h[20] = w13_str_u32;
-            cfg_h[21] = w2_str_u32;
-            cfg_h[22] = e_half;
-            cfg_h[23] = zb_eloc;
-            cfg_h[24] = (zb_eloc < 96u) ? 1u : 0u;
-            cfg_h[25] = use_tp_moe() ? e_loc_u : 0u;
-            rt_.pdma_h2d_sync(cfg_h, c1_cfg_base, sizeof(cfg_h));
+            const uint32_t tp_sw_flags = use_tp_w13_tb() ? 0x1800u : (use_tp_moe() ? 0x800u : 0u);  // indirect_ge | optional fixed_m_plane
+            out_exec = std::make_unique<DirectPlan>(rt_);
+            auto& zp = *out_exec;
+            zp.add_dyn_mme(dyn_set_ptr, 0u, -1, 0, 3);
+            zp.add_dyn_mme(dyn_set_ptr, 1u, -1, 1, 2);
+            DirectTpcTensor t_swa[8] = {
+                use_tp_w13_tb() ? t3(sc_.moe_y_w13, DType::BF16, F_loc, 2u * kC1MCap, e_half)
+                                : t3(sc_.moe_y_w13, DType::BF16, 2u * F_loc, kC1MCap, e_half),
+                t2(w13_c_scale_addr_[0], DType::BF16, 2u * F_loc, 40u * e_loc_u),
+                t2(sc_.moe_exp_cnt, DType::I32, 64, e_half),
+                t2(sc_.moe_exp_tw, DType::F32, 256, e_half),
+                t2(sc_.moe_exp_sx, DType::F32, 256, e_half),
+                t3(sc_.moe_act_exp, DType::U8, F_loc, kC1MCapW2, e_half),
+                t3(sc_.moe_exp_as, DType::F32, 64, kC1MCap, e_half),
+                t1(sc_.moe_meta, DType::I32, use_tp_moe() ? 512u : 384u),
+            };
+            const uint32_t sw_psh = (e_half <= 24u) ? 2u : 1u;
+            const uint32_t sw_w2_bits = 0x600u | (wide_wht64 ? dsv41_swiglu_wht_par_shift_bits(layer_wht_rot_) : 0x100u);
+            const uint32_t s_swa[3] = {f32_bits(kSwigluLimit), 0u, tp_sw_flags | sw_w2_bits | sw_psh};
+            zp.add_tpc_grid(k_.moe_mme_swiglu_f8, t_swa, s_swa, {24u, 1, 1, 1, 1}, 0, 24, 0, 2u, 2,
+                            0xa, {}, 0, {}, 3);
+            DirectTpcTensor t_swb[8] = {
+                use_tp_w13_tb() ? t3(sc_.moe_y_w13 + uint64_t(e_half) * y13_str_u32, DType::BF16, F_loc, 2u * kC1MCap, e_b)
+                                : t3(sc_.moe_y_w13 + uint64_t(e_half) * y13_str_u32, DType::BF16, 2u * F_loc, kC1MCap, e_b),
+                t2(w13_c_scale_addr_[0], DType::BF16, 2u * F_loc, 40u * e_loc_u),
+                t2(sc_.moe_exp_cnt + uint64_t(e_half) * 64ull * 4ull, DType::I32, 64, e_b),
+                t2(sc_.moe_exp_tw + uint64_t(e_half) * 256ull * 4ull, DType::F32, 256, e_b),
+                t2(sc_.moe_exp_sx + uint64_t(e_half) * 256ull * 4ull, DType::F32, 256, e_b),
+                t3(sc_.moe_act_exp + uint64_t(e_half) * act_str_u32, DType::U8, F_loc, kC1MCapW2, e_b),
+                t3(sc_.moe_exp_as + uint64_t(e_half) * 64ull * uint64_t(kC1MCap) * 4ull, DType::F32, 64, kC1MCap, e_b),
+                t1(sc_.moe_meta, DType::I32, use_tp_moe() ? 512u : 384u),
+            };
+            const uint32_t s_swb[3] = {f32_bits(kSwigluLimit), e_half, tp_sw_flags | sw_w2_bits | sw_psh};
+            zp.add_tpc_grid(k_.moe_mme_swiglu_f8, t_swb, s_swb, {24u, 1, 1, 1, 1}, 0, 24, 1, 2u, 3,
+                            0xa, {}, 0, {}, 2);
+            zp.add_dyn_mme(dyn_set_ptr, 2u, 2, 4, 3);
+            zp.add_dyn_mme(dyn_set_ptr, 3u, 3, 4, 2);
+            DirectTpcTensor t_rd[7] = {
+                t3(sc_.moe_y_w2, DType::BF16, kDim, kC1MCapW2, zb_eloc),
+                t2(w2_c_scale_addr_[0], DType::BF16, kDim, 40u * e_loc_u),
+                t3(sc_.moe_exp_as, DType::F32, 64, kC1MCap, zb_eloc),
+                t2(sc_.idx_local, DType::I32, kTopK, UK),
+                t3(sc_.moe_tok_em, DType::I32, 64, kTopK, UK),
+                t2(y_moe_dst, DType::BF16, kDim, UK),
+                use_tp_moe() ? t1(sc_.moe_meta + 320ull * 4ull, DType::I32, 128u)
+                             : t1(sc_.moe_meta, DType::I32, 384u),
+            };
+            const bool c1_packed_ag_init = is_dp2_tp4() && c1_use_ep8_ag();
+            const uint32_t rd_acc_bit = (c1_direct_sh_owner() && !c1_packed_ag_init) ? 0x100u : 0u;
+            const uint32_t rd_ind_bit = use_tp_moe() ? 0x800u : 0u;
+            const uint32_t s_rd[2] = {2u | rd_acc_bit | (wide_wht64 ? 0u : 0x200u) | rd_ind_bit, uint32_t(-1)};
+            zp.add_tpc_grid(k_.moe_mme_reduce_f8, t_rd, s_rd, {UK << 2, 1, 1, 1, 1}, 0, 24, 4, 4u, -1,
+                            0xa, {}, 0, {}, 3);
+            if (rt_.device_tick_enabled()) zp.set_prof_tag((wide_wht64 ? "c1w_zb_mme_wht64_K" : "c1w_zb_mme_K") + std::to_string(K));
+            zp.prepare();
+        };
+        const bool all_hbm_w = all_hbm_wht64();
+        const bool mixed_hbm_w = mixed_hbm_wht64();
+        build_wide_zb_mme_variant(all_hbm_w, /*reuse_dc_wht64=*/false, wb.c1_zb_dyn_set,
+                                  c1_qbase, c1_cfg_base, wb.c1_zb_mme_exec);
+        wb.c1_zb_qman_addr = c1_qbase;
+        wb.c1_zb_cfg_addr  = c1_cfg_base;
+        if (mixed_hbm_w) {
+            build_wide_zb_mme_variant(/*wide_wht64=*/true, /*reuse_dc_wht64=*/true, wb.c1_zb_dyn_set_wht64,
+                                      wb.c1_zb_qman_addr_wht64, wb.c1_zb_cfg_addr_wht64, wb.c1_zb_mme_exec_wht64);
         }
-
-        const uint32_t y13_str_u32 = uint32_t(uint64_t(kC1MCap) * uint64_t(2u * F_loc) * 2ull);
-        const uint32_t act_str_u32 = uint32_t(uint64_t(kC1MCapW2) * uint64_t(F_loc));
-        const uint32_t tp_sw_flags = use_tp_w13_tb() ? 0x1800u : (use_tp_moe() ? 0x800u : 0u);  // indirect_ge | optional fixed_m_plane
-        wb.c1_zb_mme_exec = std::make_unique<DirectPlan>(rt_);
-        auto& zp = *wb.c1_zb_mme_exec;
-        zp.add_dyn_mme(dyn_set_ptr, 0u, -1, 0, 3);
-        zp.add_dyn_mme(dyn_set_ptr, 1u, -1, 1, 2);
-        DirectTpcTensor t_swa[8] = {
-            use_tp_w13_tb() ? t3(sc_.moe_y_w13, DType::BF16, F_loc, 2u * kC1MCap, e_half)
-                            : t3(sc_.moe_y_w13, DType::BF16, 2u * F_loc, kC1MCap, e_half),
-            t2(w13_c_scale_addr_[0], DType::BF16, 2u * F_loc, 40u * e_loc_u),
-            t2(sc_.moe_exp_cnt, DType::I32, 64, e_half),
-            t2(sc_.moe_exp_tw, DType::F32, 256, e_half),
-            t2(sc_.moe_exp_sx, DType::F32, 256, e_half),
-            t3(sc_.moe_act_exp, DType::U8, F_loc, kC1MCapW2, e_half),
-            t3(sc_.moe_exp_as, DType::F32, 64, kC1MCap, e_half),
-            t1(sc_.moe_meta, DType::I32, use_tp_moe() ? 512u : 384u),
-        };
-        const uint32_t sw_psh = (e_half <= 24u) ? 2u : 1u;
-        const uint32_t s_swa[3] = {f32_bits(kSwigluLimit), 0u, tp_sw_flags | 0x700u | sw_psh};
-        zp.add_tpc_grid(k_.moe_mme_swiglu_f8, t_swa, s_swa, {24u, 1, 1, 1, 1}, 0, 24, 0, 2u, 2,
-                        0xa, {}, 0, {}, 3);
-        DirectTpcTensor t_swb[8] = {
-            use_tp_w13_tb() ? t3(sc_.moe_y_w13 + uint64_t(e_half) * y13_str_u32, DType::BF16, F_loc, 2u * kC1MCap, e_b)
-                            : t3(sc_.moe_y_w13 + uint64_t(e_half) * y13_str_u32, DType::BF16, 2u * F_loc, kC1MCap, e_b),
-            t2(w13_c_scale_addr_[0], DType::BF16, 2u * F_loc, 40u * e_loc_u),
-            t2(sc_.moe_exp_cnt + uint64_t(e_half) * 64ull * 4ull, DType::I32, 64, e_b),
-            t2(sc_.moe_exp_tw + uint64_t(e_half) * 256ull * 4ull, DType::F32, 256, e_b),
-            t2(sc_.moe_exp_sx + uint64_t(e_half) * 256ull * 4ull, DType::F32, 256, e_b),
-            t3(sc_.moe_act_exp + uint64_t(e_half) * act_str_u32, DType::U8, F_loc, kC1MCapW2, e_b),
-            t3(sc_.moe_exp_as + uint64_t(e_half) * 64ull * uint64_t(kC1MCap) * 4ull, DType::F32, 64, kC1MCap, e_b),
-            t1(sc_.moe_meta, DType::I32, use_tp_moe() ? 512u : 384u),
-        };
-        const uint32_t s_swb[3] = {f32_bits(kSwigluLimit), e_half, tp_sw_flags | 0x700u | sw_psh};
-        zp.add_tpc_grid(k_.moe_mme_swiglu_f8, t_swb, s_swb, {24u, 1, 1, 1, 1}, 0, 24, 1, 2u, 3,
-                        0xa, {}, 0, {}, 2);
-        zp.add_dyn_mme(dyn_set_ptr, 2u, 2, 4, 3);
-        zp.add_dyn_mme(dyn_set_ptr, 3u, 3, 4, 2);
-        DirectTpcTensor t_rd[7] = {
-            t3(sc_.moe_y_w2, DType::BF16, kDim, kC1MCapW2, zb_eloc),
-            t2(w2_c_scale_addr_[0], DType::BF16, kDim, 40u * e_loc_u),
-            t3(sc_.moe_exp_as, DType::F32, 64, kC1MCap, zb_eloc),
-            t2(sc_.idx_local, DType::I32, kTopK, UK),
-            t3(sc_.moe_tok_em, DType::I32, 64, kTopK, UK),
-            t2(y_moe_dst, DType::BF16, kDim, UK),
-            use_tp_moe() ? t1(sc_.moe_meta + 320ull * 4ull, DType::I32, 128u)
-                         : t1(sc_.moe_meta, DType::I32, 384u),
-        };
-        const bool c1_packed_ag_init = is_dp2_tp4() && c1_use_ep8_ag();
-        const uint32_t rd_acc_bit = (c1_direct_sh_owner() && !c1_packed_ag_init) ? 0x100u : 0u;
-        const uint32_t rd_ind_bit = use_tp_moe() ? 0x800u : 0u;
-        const uint32_t s_rd[2] = {2u | rd_acc_bit | 0x200u | rd_ind_bit, uint32_t(-1)};
-        zp.add_tpc_grid(k_.moe_mme_reduce_f8, t_rd, s_rd, {UK << 2, 1, 1, 1, 1}, 0, 24, 4, 4u, -1,
-                        0xa, {}, 0, {}, 3);
-        if (rt_.device_tick_enabled()) zp.set_prof_tag("c1w_zb_mme_K" + std::to_string(K));
-        zp.prepare();
     }
 
     // 2. Phase 8 W2.0: DB-patched verify_pre / verify_post_attn / verify_hc_ffn / verify_post_moe
@@ -752,6 +1121,7 @@ void Dsv41Engine::ensure_dspark_c1_wide(int target_n) {
     const bool sram_prep = dc.use_sram_moe && !dc.use_zero_bounce;
     const bool use_wide_pre_db = !g1 && use_tp4_dense_ && use_hbm_bf16_dense_ && use_p4_fused_path_ &&
                                  (rt_.sram_usable() >= (45ull << 20)) && kv_.compact_cmp && (tp4_woa_grps() == 2);
+    const bool use_wide_idx_db = use_wide_pre_db && use_wide_mme_idx && kv_.host_offload && !dfly2_enabled_;
     if (use_wide_pre_db) {
         for (int db = 0; db < 2; ++db) {
             wb.verify_pre_r2_db[db] = std::make_unique<DirectPlan>(rt_);
@@ -765,6 +1135,30 @@ void Dsv41Engine::ensure_dspark_c1_wide(int target_n) {
                                   false, sram_prep, 0, c1_mega_seam_b, false, use_solo, /*pre_db_patch=*/true, K);
             if (rt_.device_tick_enabled()) wb.verify_pre_r1_db[db]->set_prof_tag("c1w_pre_r1_db" + std::to_string(db));
             wb.verify_pre_r1_db[db]->prepare();
+        }
+    }
+    if (use_wide_idx_db) {
+        for (int db = 0; db < 2; ++db) {
+            wb.verify_pre_idx_a_r1_db[db] = std::make_unique<DirectPlan>(rt_);
+            emit_verify_layer_pre(*wb.verify_pre_idx_a_r1_db[db], /*l=*/24, /*B_local=*/1, /*include_c1_moe=*/false,
+                                  /*ctx_bucket=*/3, /*idx_split=*/1, false, false, 0, c1_mega_seam_b, false,
+                                  use_solo, /*pre_db_patch=*/true, K);
+            if (rt_.device_tick_enabled()) wb.verify_pre_idx_a_r1_db[db]->set_prof_tag("c1w_idx_a_r1_db" + std::to_string(db));
+            wb.verify_pre_idx_a_r1_db[db]->prepare();
+
+            wb.verify_pre_idx_b_r2_db[db] = std::make_unique<DirectPlan>(rt_);
+            emit_verify_layer_pre(*wb.verify_pre_idx_b_r2_db[db], /*l=*/2, /*B_local=*/1, inc_moe, /*ctx_bucket=*/3,
+                                  /*idx_split=*/4, false, sram_prep, 0, false, false, use_solo,
+                                  /*pre_db_patch=*/true, K);
+            if (rt_.device_tick_enabled()) wb.verify_pre_idx_b_r2_db[db]->set_prof_tag("c1w_idx_b_r2_db" + std::to_string(db));
+            wb.verify_pre_idx_b_r2_db[db]->prepare();
+
+            wb.verify_pre_idx_b_r1_db[db] = std::make_unique<DirectPlan>(rt_);
+            emit_verify_layer_pre(*wb.verify_pre_idx_b_r1_db[db], /*l=*/20, /*B_local=*/1, inc_moe, /*ctx_bucket=*/3,
+                                  /*idx_split=*/4, false, sram_prep, 0, false, false, use_solo,
+                                  /*pre_db_patch=*/true, K);
+            if (rt_.device_tick_enabled()) wb.verify_pre_idx_b_r1_db[db]->set_prof_tag("c1w_idx_b_r1_db" + std::to_string(db));
+            wb.verify_pre_idx_b_r1_db[db]->prepare();
         }
     }
     uint64_t c1_sram_qbase = 0ull;
@@ -900,7 +1294,7 @@ void Dsv41Engine::ensure_dspark_c1_wide(int target_n) {
             const int ii_raw = index_source_ordinal(l);
             const bool is_special_idx = (ii_raw >= 0);
             if (ii_raw >= 0 && (use_wide_mme_idx || kv_.host_offload)) {
-                if (use_wide_mme_idx) {
+                if (use_wide_mme_idx && !(use_wide_idx_db && ii_raw >= 4)) {
                     wb.verify_pre_idx_a[ii_raw] = std::make_unique<DirectPlan>(rt_);
                     emit_verify_layer_pre(*wb.verify_pre_idx_a[ii_raw], l, /*B_local=*/1, /*include_c1_moe=*/false,
                                           /*ctx_bucket=*/3, /*idx_split=*/1, false, false, 0, skip_pre_norm, false,
@@ -921,10 +1315,12 @@ void Dsv41Engine::ensure_dspark_c1_wide(int target_n) {
                         wb.verify_pre_idx_topk[ii_raw]->prepare();
                     }
 
-                    wb.verify_pre_idx_b[ii_raw] = std::make_unique<DirectPlan>(rt_);
-                    emit_verify_layer_pre(*wb.verify_pre_idx_b[ii_raw], l, /*B_local=*/1, inc_moe, /*ctx_bucket=*/3,
-                                          /*idx_split=*/4, false, sram_prep, zb_mode, false, false, use_solo, false, K);
-                    wb.verify_pre_idx_b[ii_raw]->prepare();
+                    if (!use_wide_idx_db) {
+                        wb.verify_pre_idx_b[ii_raw] = std::make_unique<DirectPlan>(rt_);
+                        emit_verify_layer_pre(*wb.verify_pre_idx_b[ii_raw], l, /*B_local=*/1, inc_moe, /*ctx_bucket=*/3,
+                                              /*idx_split=*/4, false, sram_prep, zb_mode, false, false, use_solo, false, K);
+                        wb.verify_pre_idx_b[ii_raw]->prepare();
+                    }
                 } else {
                     wb.verify_pre_idx_b[ii_raw] = std::make_unique<DirectPlan>(rt_);
                     emit_verify_layer_pre(*wb.verify_pre_idx_b[ii_raw], l, /*B_local=*/1, inc_moe, /*ctx_bucket=*/3,
@@ -947,13 +1343,16 @@ void Dsv41Engine::ensure_dspark_c1_wide(int target_n) {
         if (!pa_covered_mme && !pa_covered_sram) {
             const bool is_sram_l = dc.use_zero_bounce && l >= c1_sram_l0;
             const bool is_mme_l  = c1_zb_mme && (l < hbm_fp8_layers_);
+            const bool l_wht_mme = is_mme_l && layer_uses_wht64(l) && (wb.c1_zb_mme_exec_wht64 != nullptr);
             wb.verify_post_attn[l] = std::make_unique<DirectPlan>(rt_);
             emit_verify_layer_post_attn(*wb.verify_post_attn[l], l, /*B_local=*/1,
                                         is_sram_l,
                                         false, false, 0, 0u, 0u, false, false, c1_defer_hc,
                                         is_mme_l,
-                                        (is_sram_l && use_tp4_moe_) ? c1_sram_qbase : c1_qbase,
-                                        (is_sram_l && use_tp4_moe_) ? c1_sram_cfg_base : c1_cfg_base,
+                                        (is_sram_l && use_tp4_moe_) ? c1_sram_qbase
+                                                                    : (l_wht_mme ? wb.c1_zb_qman_addr_wht64 : c1_qbase),
+                                        (is_sram_l && use_tp4_moe_) ? c1_sram_cfg_base
+                                                                    : (l_wht_mme ? wb.c1_zb_cfg_addr_wht64 : c1_cfg_base),
                                         K,
                                         (is_sram_l && use_tp4_moe_) ? 0ull : c1_lw_addr,
                                         (is_sram_l && use_tp4_moe_) ? c1_sram_qman_bytes : c1_qman_bytes);
@@ -996,6 +1395,7 @@ void Dsv41Engine::ensure_dspark_c1_wide(int target_n) {
 
         wb.c1_zb_w13 = std::make_unique<DirectPlan>(rt_);
         auto& pl = *wb.c1_zb_w13;
+        if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
         for (uint32_t b = 0; b < n_b13; ++b) {
             const uint32_t buf = b & 1u;
             const int f_buf = (buf == 0u) ? 3 : 2;
@@ -1086,13 +1486,91 @@ void Dsv41Engine::ensure_dspark_c1_wide(int target_n) {
                         0, 24, s_w2_tail, 4u, -1, 0xa, {}, 0, {}, 3);
         if (rt_.device_tick_enabled()) pl.set_prof_tag("c1w_zb_sram_tp4_K" + std::to_string(K));
         pl.prepare();
+        if (any_wht64_sram()) {
+            wb.c1_zb_w13_wht64 = std::make_unique<DirectPlan>(rt_);
+            auto& plw = *wb.c1_zb_w13_wht64;
+            if (cfg_.dsv41_mme_merge) plw.set_mme_merge(true);
+            const uint64_t kW2SlotB = uint64_t(kDim) * uint64_t(F_loc);
+            const uint32_t ks_wht = dsv41_mxfp4_deq_wht_ksplits(3u, layer_wht_rot_, /*write_cscale=*/false, /*slot_idx=*/0);
+            for (uint32_t b = 0; b < n_b13; ++b) {
+                const uint32_t buf = b & 1u;
+                const int f_buf = (buf == 0u) ? 3 : 2;
+                const int s_deq = int(b);
+                const int s_mme = (b + 2u < n_b13) ? int(n_b13 + b)
+                                : ((b + 2u == n_b13) ? s_mme13_penult : s_mme13_last);
+                const int w_deq = (b < 2u) ? -1 : int(n_b13 + (b - 2u));
+                const uint32_t c_deq = (b < 2u) ? 0u : 2u;
+                DirectTpcTensor td[5] = {
+                    t3(w13_w, DType::U8, 2u * F_loc, kDim / 2, e_all),
+                    t3(w13_s, DType::U8, 2u * F_loc, kDim / 32, e_all),
+                    t2(w13_c_code_addr_[l_sram], DType::U8, 2u * F_loc, e_all),
+                    t1(sc_.moe_meta, DType::I32, 128u),
+                    t3(s_w13[buf], DType::U8, 2u * F_loc, kDim, 4u),
+                };
+                const uint32_t sd[3] = {b * 4u, 4u, 4u};
+                plw.add_tpc_grid(k_.mxfp4_deq_tp4_batched_f8_143, td, sd, {24u, 1, 1, 1, 1},
+                                 0, 24, w_deq, c_deq, s_deq, 0xa, {}, 0, {}, f_buf);
+                plw.add_dyn_mme(wb.c1_sram_tp4_dyn_set.get(), b, s_deq, s_mme, f_buf);
+            }
+            const uint32_t s_f8a_w[4] = {f32_bits(kSwigluLimit), 0u, k_swa, dsv41_swiglu_wht_par_shift_bits(layer_wht_rot_)};
+            plw.add_tpc_grid(k_.moe_sram_swiglu_f8, t_swa, s_f8a_w, {k_swa, 1, 1, 1, 1},
+                             0, 24, -1, 0u, s_swa);
+            for (uint32_t p = 0; p < n_b2; ++p) {
+                const uint32_t buf = p & 1u;
+                const int f_buf = (((n_b13 + p) & 1u) == 0u) ? 3 : 2;
+                const int s_deq = s_deq2_base + int(p);
+                const int s_tmp = s_w2_tail + 1 + int(p);
+                const int s_mme = (p + 2u < n_b2) ? (s_mme2_base + int(p)) : s_w2_tail;
+                const int w_deq = (p == 0u) ? s_mme13_penult
+                                : ((p == 1u) ? s_mme13_last : (s_mme2_base + int(p - 2u)));
+                for (uint32_t s = 0; s < 8u; ++s) {
+                    DirectTpcTensor td[5] = {
+                        t3(w2_w, DType::U8, kDim, F_loc / 2, e_all),
+                        t3(w2_s, DType::U8, kDim, F_loc / 32, e_all),
+                        t2(w2_c_code_addr_[l_sram], DType::U8, kDim, e_all),
+                        t1(sc_.moe_meta, DType::I32, 128u),
+                        t2(s_w2[buf] + uint64_t(s) * kW2SlotB, DType::U8, kDim, F_loc),
+                    };
+                    const uint32_t sd[3] = {0u, p * 8u + s, ks_wht};
+                    const int ws = (s == 0u) ? w_deq : ((s == 7u) ? s_tmp : -1);
+                    const uint32_t wc = (s == 0u) ? 2u : ((s == 7u) ? (7u * 24u) : 0u);
+                    const int ss = (s == 7u) ? s_deq : s_tmp;
+                    plw.add_tpc_grid(k_.mxfp4_deq_f8_143, td, sd, {20u * 3u, 1, 1, 1, 1},
+                                     0, 24, ws, wc, ss, 0xa, {}, 0, {}, f_buf);
+                }
+                plw.add_dyn_mme(wb.c1_sram_tp4_dyn_set.get(), n_b13 + p, s_deq, s_mme, f_buf);
+                if (p == 1u) {
+                    const uint32_t k_rem = k_sram - k_swa;
+                    DirectTpcTensor t_swb[8] = {
+                        t3(sc_.moe_y_w13 + uint64_t(k_swa) * y13_stride, DType::BF16, 2u * F_loc, m_cap, k_rem),
+                        t2(w13_c_scale_addr_[l_sram], DType::BF16, 2u * F_loc, e_all),
+                        t2(sc_.moe_exp_cnt, DType::I32, 64, k_sram),
+                        t2(sc_.moe_exp_tw, DType::F32, 256, k_sram),
+                        t2(sc_.moe_exp_sx, DType::F32, 256, k_sram),
+                        t2(sc_.moe_meta, DType::I32, 128u, 2u),
+                        t3(sc_.moe_act_exp, DType::U8, F_loc, m_cap, k_sram),
+                        t3(sc_.moe_exp_as, DType::F32, 64u, 256u, k_sram),
+                    };
+                    const uint32_t s_f8b_w[4] = {f32_bits(kSwigluLimit), k_swa, k_rem, dsv41_swiglu_wht_par_shift_bits(layer_wht_rot_) | 1u};
+                    plw.add_tpc_grid(k_.moe_sram_swiglu_f8, t_swb, s_f8b_w, {2u * k_rem, 1, 1, 1, 1},
+                                     0, 24, -1, 0u, s_swb);
+                }
+            }
+            plw.add_tpc_grid(k_.moe_mme_reduce_f8, t_rd, s_rd, {UK << 2, 1, 1, 1, 1},
+                             0, 24, s_w2_tail, 4u, -1, 0xa, {}, 0, {}, 3);
+            if (rt_.device_tick_enabled()) plw.set_prof_tag("c1w_zb_sram_tp4_wht64_K" + std::to_string(K));
+            plw.prepare();
+        }
     } else if (c1_sram_l0 < 40) {
         const int l_sram = c1_sram_l0;
         const uint32_t k_sram = uint32_t(c1_sram_kcap_);
         const uint32_t p_sram = k_sram / 2u;
         const uint32_t m_cap = 8u;
-        const uint32_t m_cap_w2 = 8u;
-        const MmeTemplate& tm2 = mme_moe2_f8_t8_;
+        const bool c1_w2_hilo = use_moe_w2_hilo_ && (mme_moe2_f8_t16_.signal_count > 0);
+        const uint32_t m_cap_w2 = c1_w2_hilo ? 16u : 8u;
+        const MmeTemplate& tm2 = c1_w2_hilo ? mme_moe2_f8_t16_ : mme_moe2_f8_t8_;
+        const uint32_t sw_hilo = c1_w2_hilo ? 0x100u : 0u;
+        const uint32_t rd_hilo = c1_w2_hilo ? 0x200u : 0u;
         const uint64_t sb = align4k_u(rt_.sram_base());
         constexpr uint64_t kW13Bytes = uint64_t(2 * kInterDim) * uint64_t(kDim);
         constexpr uint64_t kW2Bytes  = uint64_t(kDim) * uint64_t(kInterDim);
@@ -1119,6 +1597,7 @@ void Dsv41Engine::ensure_dspark_c1_wide(int target_n) {
 
         wb.c1_zb_w13 = std::make_unique<DirectPlan>(rt_);
         auto& pl = *wb.c1_zb_w13;
+        if (cfg_.dsv41_mme_merge) pl.set_mme_merge(true);
         for (uint32_t k = 0; k < k_sram; ++k) {
             const uint32_t buf = k & 1u;
             const int s_deq = int(k);
@@ -1154,7 +1633,7 @@ void Dsv41Engine::ensure_dspark_c1_wide(int target_n) {
             t3(sc_.moe_act_exp, DType::U8, kInterDim, m_cap_w2, e_loc_u),
             t3(sc_.moe_exp_as, DType::F32, 64u, 256u, e_loc_u),
         };
-        const uint32_t s_f8a[4] = {f32_bits(kSwigluLimit), 0u, k_swa, 0x400u | 2u};
+        const uint32_t s_f8a[4] = {f32_bits(kSwigluLimit), 0u, k_swa, 0x400u | sw_hilo | 2u};
         pl.add_tpc_grid(k_.moe_sram_swiglu_f8, t_swa, s_f8a, {24u, 1, 1, 1, 1},
                         0, 24, -1, 0u, s_swa);
 
@@ -1198,7 +1677,7 @@ void Dsv41Engine::ensure_dspark_c1_wide(int target_n) {
                     t3(sc_.moe_act_exp, DType::U8, kInterDim, m_cap_w2, e_loc_u),
                     t3(sc_.moe_exp_as, DType::F32, 64u, 256u, e_loc_u),
                 };
-                const uint32_t s_f8b[4] = {f32_bits(kSwigluLimit), k_swa, 2u, 0x400u | 3u};
+                const uint32_t s_f8b[4] = {f32_bits(kSwigluLimit), k_swa, 2u, 0x400u | sw_hilo | 3u};
                 pl.add_tpc_grid(k_.moe_sram_swiglu_f8, t_swb, s_f8b, {24u, 1, 1, 1, 1},
                                 0, 24, -1, 0u, s_swb);
             }
@@ -1248,18 +1727,153 @@ void Dsv41Engine::ensure_dspark_c1_wide(int target_n) {
             t2(sc_.idx_glob, DType::I32, kTopK, UK),
             t1(sc_.moe_route_cnt, DType::I32, 64),
         };
-        const uint32_t s_rd[2] = {2u | c1_rd_acc | 0x800u /*indirect_ge=1*/, 0u};
+        const uint32_t s_rd[2] = {2u | c1_rd_acc | rd_hilo | 0x800u /*indirect_ge=1*/, 0u};
         pl.add_tpc_grid(k_.moe_mme_reduce_f8_ovf, t_rd, s_rd, {UK << 2, 1, 1, 1, 1},
                         0, 24, s_w2_tail, 4u * tm2.signal_count + 24u, -1);
         if (rt_.device_tick_enabled()) pl.set_prof_tag("c1w_zb_sram_moe_K" + std::to_string(K));
         pl.prepare();
+        if (any_wht64_sram()) {
+            wb.c1_zb_w13_wht64 = std::make_unique<DirectPlan>(rt_);
+            auto& plw = *wb.c1_zb_w13_wht64;
+            if (cfg_.dsv41_mme_merge) plw.set_mme_merge(true);
+            const uint32_t m_cap_w2_w = 8u;
+            const MmeTemplate& tm2_w = mme_moe2_f8_t8_;
+            const uint64_t a_stride_w  = uint64_t(m_cap_w2_w) * uint64_t(kInterDim);
+            const uint64_t y2_stride_w = uint64_t(m_cap_w2_w) * uint64_t(kDim) * 2ull;
+            const uint32_t ks_wht = dsv41_mxfp4_deq_wht_ksplits(3u, layer_wht_rot_, /*write_cscale=*/false, /*slot_idx=*/0);
+            for (uint32_t k = 0; k < k_sram; ++k) {
+                const uint32_t buf = k & 1u;
+                const int s_deq = int(k);
+                const int s_mme = (k + 2u < k_sram) ? int(k_sram + k)
+                                : ((k + 2u == k_sram) ? s_mme13_penult : s_mme13_last);
+                const int w_deq = (k < 2u) ? -1 : int(k_sram + (k - 2u));
+                const uint32_t c_deq = (k < 2u) ? 0u : mme_moe13_f8_t8_.signal_count;
+                DirectTpcTensor td[5] = {
+                    t3(w13_w, DType::U8, 2 * kInterDim, kDim / 2, e_all),
+                    t3(w13_s, DType::U8, 2 * kInterDim, kDim / 32, e_all),
+                    t2(w13_c_code_addr_[l_sram], DType::U8, 2 * kInterDim, e_all),
+                    t1(sc_.moe_meta, DType::I32, e_loc_u),
+                    t2(s_w13[buf], DType::U8, 2 * kInterDim, kDim),
+                };
+                const uint32_t sd[3] = {0u, k, 4u};
+                plw.add_tpc_grid(k_.mxfp4_deq_f8_143, td, sd, {18u * 4u, 1, 1, 1, 1},
+                                 0, 24, w_deq, c_deq, s_deq);
+                plw.end_mme_stage();
+                plw.add_mme(mme_moe13_f8_t8_, sc_.moe_x_exp + uint64_t(k) * x_stride,
+                            s_w13[buf], sc_.moe_y_w13 + uint64_t(k) * y13_stride,
+                            0, s_deq, 24u, s_mme);
+            }
+            DirectTpcTensor t_swa_w[8] = {
+                t3(sc_.moe_y_w13, DType::BF16, 2 * kInterDim, m_cap, k_swa),
+                t2(w13_c_scale_addr_[l_sram], DType::BF16, 2 * kInterDim, e_all),
+                t2(sc_.moe_exp_cnt, DType::I32, 64, e_loc_u),
+                t2(sc_.moe_exp_tw, DType::F32, 256, e_loc_u),
+                t2(sc_.moe_exp_sx, DType::F32, 256, e_loc_u),
+                t2(sc_.moe_meta, DType::I32, 128u, 2u),
+                t3(sc_.moe_act_exp, DType::U8, kInterDim, m_cap_w2_w, e_loc_u),
+                t3(sc_.moe_exp_as, DType::F32, 64u, 256u, e_loc_u),
+            };
+            const uint32_t s_f8a_w[4] = {f32_bits(kSwigluLimit), 0u, k_swa, dsv41_swiglu_wht_par_shift_bits(layer_wht_rot_) | 0x400u | 2u};
+            plw.add_tpc_grid(k_.moe_sram_swiglu_f8, t_swa_w, s_f8a_w, {24u, 1, 1, 1, 1},
+                             0, 24, -1, 0u, s_swa);
+            for (uint32_t p = 0; p < p_sram; ++p) {
+                const uint32_t buf = p & 1u;
+                const int s_deq = s_deq2_base + int(p);
+                const int s_mme = (p + 2u < p_sram) ? (s_mme2_base + int(p)) : s_w2_tail;
+                const int w_deq = (p == 0u) ? s_mme13_penult
+                                : ((p == 1u) ? s_mme13_last : (s_mme2_base + int(p - 2u)));
+                const uint32_t c_deq = (p < 2u) ? mme_moe13_f8_t8_.signal_count
+                                                : (2u * tm2_w.signal_count);
+                const uint32_t k0 = p * 2u;
+                const uint32_t k1 = p * 2u + 1u;
+                DirectTpcTensor td0[5] = {
+                    t3(w2_w, DType::U8, kDim, kInterDim / 2, e_all),
+                    t3(w2_s, DType::U8, kDim, kInterDim / 32, e_all),
+                    t2(w2_c_code_addr_[l_sram], DType::U8, kDim, e_all),
+                    t1(sc_.moe_meta, DType::I32, e_loc_u),
+                    t2(s_w2_pair[buf], DType::U8, kDim, kInterDim),
+                };
+                const uint32_t sd0[3] = {0u, k0, ks_wht};
+                plw.add_tpc_grid(k_.mxfp4_deq_f8_143, td0, sd0, {20u * 3u, 1, 1, 1, 1},
+                                 0, 24, w_deq, c_deq, s_deq);
+                DirectTpcTensor td1[5] = {
+                    t3(w2_w, DType::U8, kDim, kInterDim / 2, e_all),
+                    t3(w2_s, DType::U8, kDim, kInterDim / 32, e_all),
+                    t2(w2_c_code_addr_[l_sram], DType::U8, kDim, e_all),
+                    t1(sc_.moe_meta, DType::I32, e_loc_u),
+                    t2(s_w2_pair[buf] + kW2Bytes, DType::U8, kDim, kInterDim),
+                };
+                const uint32_t sd1[3] = {0u, k1, ks_wht};
+                plw.add_tpc_grid(k_.mxfp4_deq_f8_143, td1, sd1, {20u * 3u, 1, 1, 1, 1},
+                                 0, 24, -1, 0u, s_deq);
+                plw.end_mme_stage();
+                plw.add_mme(tm2_w, sc_.moe_act_exp + uint64_t(k0) * a_stride_w,
+                            s_w2_pair[buf], sc_.moe_y_w2 + uint64_t(k0) * y2_stride_w,
+                            0, s_deq, 48u, s_mme);
+                plw.add_mme(tm2_w, sc_.moe_act_exp + uint64_t(k1) * a_stride_w,
+                            s_w2_pair[buf] + kW2Bytes, sc_.moe_y_w2 + uint64_t(k1) * y2_stride_w,
+                            0, -1, 0u, s_mme);
+                if (p == 1u) {
+                    DirectTpcTensor t_swb_w[8] = {
+                        t3(sc_.moe_y_w13 + uint64_t(k_swa) * y13_stride, DType::BF16, 2 * kInterDim, m_cap, 2u),
+                        t2(w13_c_scale_addr_[l_sram], DType::BF16, 2 * kInterDim, e_all),
+                        t2(sc_.moe_exp_cnt, DType::I32, 64, e_loc_u),
+                        t2(sc_.moe_exp_tw, DType::F32, 256, e_loc_u),
+                        t2(sc_.moe_exp_sx, DType::F32, 256, e_loc_u),
+                        t2(sc_.moe_meta, DType::I32, 128u, 2u),
+                        t3(sc_.moe_act_exp, DType::U8, kInterDim, m_cap_w2_w, e_loc_u),
+                        t3(sc_.moe_exp_as, DType::F32, 64u, 256u, e_loc_u),
+                    };
+                    const uint32_t s_f8b_w[4] = {f32_bits(kSwigluLimit), k_swa, 2u, dsv41_swiglu_wht_par_shift_bits(layer_wht_rot_) | 0x400u | 3u};
+                    plw.add_tpc_grid(k_.moe_sram_swiglu_f8, t_swb_w, s_f8b_w, {24u, 1, 1, 1, 1},
+                                     0, 24, -1, 0u, s_swb);
+                }
+            }
+            // Overflow (>k_sram experts): exact BF16 mxfp4_vmoe_up/dn (reads raw MXFP4, never rotated w2_c_code!)
+            DirectTpcTensor t_up_w[7] = {
+                t2(sc_.x_norm, DType::BF16, kDim, UK),
+                t2(sc_.moe_grp, DType::I32, 384, 4),
+                t1(sc_.moe_route_cnt, DType::I32, 64),
+                t2(sc_.top_w, DType::F32, kTopK, UK),
+                t3(w13_w, DType::U8, 2 * kInterDim, kDim / 2, e_all),
+                t3(w13_s, DType::U8, 2 * kInterDim, kDim / 32, e_all),
+                t3(sc_.moe_act, DType::BF16, kInterDim, kTopK, UK),
+            };
+            plw.add_tpc_grid(k_.mxfp4_vmoe_up, t_up_w, s_lim, {24u, 1, 1, 1, 1}, 0, 24, -1, 0u, s_ovf_up);
+            DirectTpcTensor t_dn_w[6] = {
+                t3(sc_.moe_act, DType::BF16, kInterDim, kTopK, UK),
+                t2(sc_.moe_grp, DType::I32, 384, 4),
+                t1(sc_.moe_route_cnt, DType::I32, 64),
+                t3(w2_w, DType::U8, kDim, kInterDim / 2, e_all),
+                t3(w2_s, DType::U8, kDim, kInterDim / 32, e_all),
+                t3(sc_.y_moe_grp, DType::BF16, kDim, kTopK, UK),
+            };
+            plw.add_tpc_grid(k_.mxfp4_vmoe_dn, t_dn_w, {}, {24u, 1, 1, 1, 1}, 0, 24, s_ovf_up, 24u, s_w2_tail);
+            DirectTpcTensor t_rd_w[10] = {
+                t3(sc_.moe_y_w2, DType::BF16, kDim, m_cap_w2_w, e_loc_u),
+                t2(w2_c_scale_addr_[l_sram], DType::BF16, kDim, e_all),
+                t3(sc_.moe_exp_as, DType::F32, 64u, 256u, e_loc_u),
+                t2(sc_.idx_local, DType::I32, kTopK, UK),
+                t3(sc_.moe_tok_em, DType::I32, 64, kTopK, UK),
+                t2(y_moe_dst, DType::BF16, kDim, UK),
+                t1(sc_.moe_meta, DType::I32, 384u),
+                t3(sc_.y_moe_grp, DType::BF16, kDim, kTopK, UK),
+                t2(sc_.idx_glob, DType::I32, kTopK, UK),
+                t1(sc_.moe_route_cnt, DType::I32, 64),
+            };
+            const uint32_t s_rd_w[2] = {2u | c1_rd_acc | 0x800u /*indirect_ge=1*/, 0u};
+            plw.add_tpc_grid(k_.moe_mme_reduce_f8_ovf, t_rd_w, s_rd_w, {UK << 2, 1, 1, 1, 1},
+                             0, 24, s_w2_tail, 4u * tm2_w.signal_count + 24u, -1);
+            if (rt_.device_tick_enabled()) plw.set_prof_tag("c1w_zb_sram_moe_wht64_K" + std::to_string(K));
+            plw.prepare();
+        }
     }
 
     // 4. Post-MoE plans (Phase 8 W2.0: 1 nonorm + 2 DB-patched plans instead of 40 -> -1.1 MiB!)
     const bool c1_ver_ag = dc.c1_ver_ag;
     if (c1_mega_seam_b) {
         const bool c1_1p_safe = (c1_dense_1pass_ >= 1);
-        const bool hilo_qkv = use_hbm_fp8_dense_hilo_ && !c1_1p_safe;
+        const bool hilo_qkv = layer_dense_hilo(0, kDenseHiloBitWqkv, use_hbm_fp8_dense_hilo_ && !c1_1p_safe);
         const uint32_t hm_qkv = hilo_qkv ? 2u : 1u;
         const bool need_xnorm_f8 = use_fp8_wqa_ || use_fp8_wkv_;
         const uint32_t W = uint32_t(cfg_.world_size);
@@ -1370,9 +1984,9 @@ void Dsv41Engine::ensure_dspark_c1_wide(int target_n) {
 
     // 5. LM Head + TP4 Argmax Reduce + Commit Plan
     wb.verify_head = std::make_unique<DirectPlan>(rt_);
-    emit_lmhead_plan(*wb.verify_head, K,
-                     (K == 8) ? mme_lmhead_tp4_t8_ : mme_lmhead_tp4_t12_,
-                     (K == 8) ? &mme_lmhead_tp4_f8_t8_ : &mme_lmhead_tp4_f8_t12_);
+    wb.verify_head_is_two_stage = emit_lmhead_plan(*wb.verify_head, K,
+                                                   (K == 8) ? mme_lmhead_tp4_t8_ : mme_lmhead_tp4_t12_,
+                                                   (K == 8) ? &mme_lmhead_tp4_f8_t8_ : &mme_lmhead_tp4_f8_t12_);
     if (rt_.device_tick_enabled()) wb.verify_head->set_prof_tag("c1w_lmhead_K" + std::to_string(K));
     wb.verify_head->prepare();
 
@@ -1434,9 +2048,8 @@ void Dsv41Engine::ensure_dspark_c1_t12_ctx(int ctx_bucket) {
     ensure_code_pool_headroom(ctx_need, bi2, nullptr, ctx_bucket, /*allow_pf=*/true);
     const uint64_t cp_before = rt_.code_pool_used_bytes();
     const bool pack_fp8_ag = bk.use_sram_moe && bk.use_fp8_ag;
-    const bool dp_mme_hcmix = false;
     const bool dp_mega_seam_b = use_tp4_dense_ && use_c1_mega_mhc_ && use_hbm_bf16_dense_ &&
-                                use_p4_fused_path_ && !dp_mme_hcmix;
+                                use_p4_fused_path_;
     const bool use_solo = kv_.has_solo_region();
     if (use_pre_db) {
         const bool db_skip_norm = dp_mega_seam_b;

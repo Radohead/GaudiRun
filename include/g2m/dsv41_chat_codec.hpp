@@ -10,6 +10,7 @@
 //   - Non-streaming & incremental streaming SSE DSML -> OpenAI `tool_calls` parser
 
 #include "g2m/tool_call_format.hpp"
+#include "g2m/vision_spec_clamp.hpp"
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -210,11 +211,18 @@ struct VlMediaItem {
     int target_total_tokens = 0;  // 0 -> auto (4K-16K sweet spot)
 };
 
+struct VlMsgAnchor {
+    size_t part_idx = 0u;
+    size_t byte_off = 0u;
+};
+
 struct VlEncodedChat {
     // text_parts.size() == media_items.size() + 1;
     // media_items[i] is placed strictly between text_parts[i] and text_parts[i+1].
     std::vector<std::string> text_parts;
     std::vector<VlMediaItem> media_items;
+    std::vector<VlMsgAnchor> msg_start_anchors;
+    std::vector<VlMsgAnchor> msg_end_anchors;
     std::string error;  // non-empty on invalid media block or forbidden literal placeholder injection
 };
 
@@ -241,6 +249,11 @@ inline bool parse_vl_media_block(const ojson& b, VlMediaItem& item, std::string&
         }
         return true;
     };
+    auto clamp_json_max_tok = [](const ojson& v) -> int {
+        return v.is_number_unsigned()
+                   ? g2m::clamp_vision_max_tokens_u64(v.get<uint64_t>())
+                   : g2m::clamp_vision_max_tokens(v.get<int64_t>());
+    };
     if (bt == "image_url") {
         item.kind = VlMediaItem::Kind::Image;
         if (!b.contains("image_url") || b["image_url"].is_null()) {
@@ -258,14 +271,14 @@ inline bool parse_vl_media_block(const ojson& b, VlMediaItem& item, std::string&
                 else if (det == "high") item.max_n_token = 1024;
             }
             if (iu.contains("max_n_token") && iu["max_n_token"].is_number_integer()) {
-                item.max_n_token = std::clamp(iu["max_n_token"].get<int>(), 64, 2048);
+                item.max_n_token = clamp_json_max_tok(iu["max_n_token"]);
             }
         } else {
             err = "image_url must be a string or object";
             return false;
         }
         if (b.contains("max_n_token") && b["max_n_token"].is_number_integer()) {
-            item.max_n_token = std::clamp(b["max_n_token"].get<int>(), 64, 2048);
+            item.max_n_token = clamp_json_max_tok(b["max_n_token"]);
         }
         if (item.url.empty()) {
             err = "image_url block contains empty URL";
@@ -302,7 +315,7 @@ inline bool parse_vl_media_block(const ojson& b, VlMediaItem& item, std::string&
             }
         }
         if (b.contains("max_n_token") && b["max_n_token"].is_number_integer()) {
-            item.max_n_token = std::clamp(b["max_n_token"].get<int>(), 64, 2048);
+            item.max_n_token = clamp_json_max_tok(b["max_n_token"]);
         }
         if (item.url.empty()) {
             err = "image block does not contain a valid source/url";
@@ -367,14 +380,19 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
         vl_out->media_items.push_back(std::move(item));
     };
     // 1. Copy & normalize messages (developer -> system, inject top-level tools / response_format)
+    // Track original input message index for exact P1-14 canonical prefix block anchoring.
     std::vector<ojson> norm;
+    std::vector<int> norm_orig_idx;
+    size_t n_orig_msgs = 0u;
     if (messages_in.is_array()) {
         norm.reserve(messages_in.size() + 1);
+        norm_orig_idx.reserve(messages_in.size() + 1);
         for (const auto& raw_m : messages_in) {
             if (!raw_m.is_object()) continue;
             ojson m = raw_m;
             if (json_str_or(m, "role") == "developer") m["role"] = "system";
             norm.push_back(std::move(m));
+            norm_orig_idx.push_back(int(n_orig_msgs++));
         }
     }
 
@@ -388,6 +406,7 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
             sys_msg["role"] = "system";
             sys_msg["content"] = "";
             norm.insert(norm.begin(), std::move(sys_msg));
+            norm_orig_idx.insert(norm_orig_idx.begin(), -1);  // synthetic preamble (holds tools/rf)
         }
         if (has_top_tools && (!norm[0].contains("tools") || norm[0]["tools"].is_null())) {
             norm[0]["tools"] = *top_level_tools;
@@ -399,8 +418,14 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
 
     // 2. merge_tool_messages (encoding.py:184-226)
     std::vector<ojson> merged;
+    std::vector<int> merged_orig_idx;
+    std::vector<std::vector<int>> merged_block_orig_idx;
     merged.reserve(norm.size());
-    for (auto& msg : norm) {
+    merged_orig_idx.reserve(norm.size());
+    merged_block_orig_idx.reserve(norm.size());
+    for (size_t ni = 0; ni < norm.size(); ++ni) {
+        auto& msg = norm[ni];
+        const int oi = norm_orig_idx[ni];
         const std::string role = json_str_or(msg, "role", "user");
         if (role == "tool") {
             ojson tool_block = ojson::object();
@@ -414,11 +439,14 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
             if (!merged.empty() && json_str_or(merged.back(), "role") == "user" &&
                 merged.back().contains("content_blocks") && merged.back()["content_blocks"].is_array()) {
                 merged.back()["content_blocks"].push_back(std::move(tool_block));
+                merged_block_orig_idx.back().push_back(oi);
             } else {
                 ojson u = ojson::object();
                 u["role"] = "user";
                 u["content_blocks"] = ojson::array({std::move(tool_block)});
                 merged.push_back(std::move(u));
+                merged_orig_idx.push_back(oi);
+                merged_block_orig_idx.push_back({oi});
             }
         } else if (role == "user") {
             ojson blocks = ojson::array();
@@ -437,20 +465,29 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
             if (!merged.empty() && json_str_or(merged.back(), "role") == "user" &&
                 merged.back().contains("content_blocks") && merged.back()["content_blocks"].is_array() &&
                 (!merged.back().contains("task") || merged.back()["task"].is_null())) {
-                for (auto& b : blocks) merged.back()["content_blocks"].push_back(std::move(b));
+                for (auto& b : blocks) {
+                    merged.back()["content_blocks"].push_back(std::move(b));
+                    merged_block_orig_idx.back().push_back(oi);
+                }
             } else {
+                const size_t nb = blocks.size();
                 msg["content_blocks"] = std::move(blocks);
                 merged.push_back(std::move(msg));
+                merged_orig_idx.push_back(oi);
+                merged_block_orig_idx.emplace_back(nb, oi);
             }
         } else {
             merged.push_back(std::move(msg));
+            merged_orig_idx.push_back(oi);
+            merged_block_orig_idx.emplace_back();
         }
     }
 
     // 3. sort_tool_results_by_call_order (encoding.py:229-262)
     {
         std::unordered_map<std::string, int> last_tc_order;
-        for (auto& msg : merged) {
+        for (size_t mi = 0; mi < merged.size(); ++mi) {
+            auto& msg = merged[mi];
             const std::string role = json_str_or(msg, "role");
             if (role == "assistant" && msg.contains("tool_calls") && msg["tool_calls"].is_array() &&
                 !msg["tool_calls"].empty()) {
@@ -471,24 +508,29 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
             } else if (role == "user" && msg.contains("content_blocks") && msg["content_blocks"].is_array() &&
                        !last_tc_order.empty()) {
                 auto& cbs = msg["content_blocks"];
-                std::vector<ojson> tool_blocks;
-                for (const auto& b : cbs) {
+                auto& bo = merged_block_orig_idx[mi];
+                std::vector<std::pair<ojson, int>> tool_blocks;
+                for (size_t bi = 0; bi < cbs.size(); ++bi) {
+                    const auto& b = cbs[bi];
                     if (b.is_object() && json_str_or(b, "type") == "tool_result") {
-                        tool_blocks.push_back(b);
+                        tool_blocks.emplace_back(b, bi < bo.size() ? bo[bi] : -1);
                     }
                 }
                 if (tool_blocks.size() > 1) {
-                    std::stable_sort(tool_blocks.begin(), tool_blocks.end(), [&](const ojson& a, const ojson& b) {
-                        const auto ita = last_tc_order.find(json_str_or(a, "tool_use_id"));
-                        const auto itb = last_tc_order.find(json_str_or(b, "tool_use_id"));
+                    std::stable_sort(tool_blocks.begin(), tool_blocks.end(), [&](const auto& a, const auto& b) {
+                        const auto ita = last_tc_order.find(json_str_or(a.first, "tool_use_id"));
+                        const auto itb = last_tc_order.find(json_str_or(b.first, "tool_use_id"));
                         const int oa = (ita != last_tc_order.end()) ? ita->second : 0;
                         const int ob = (itb != last_tc_order.end()) ? itb->second : 0;
                         return oa < ob;
                     });
                     size_t ti = 0;
-                    for (auto& b : cbs) {
+                    for (size_t bi = 0; bi < cbs.size(); ++bi) {
+                        auto& b = cbs[bi];
                         if (b.is_object() && json_str_or(b, "type") == "tool_result") {
-                            b = std::move(tool_blocks[ti++]);
+                            b = std::move(tool_blocks[ti].first);
+                            if (bi < bo.size()) bo[bi] = tool_blocks[ti].second;
+                            ++ti;
                         }
                     }
                 }
@@ -525,8 +567,29 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
     out = bos;
     out.reserve(4096);
 
+    std::vector<VlMsgAnchor> msg_starts(n_orig_msgs);
+    std::vector<VlMsgAnchor> msg_ends(n_orig_msgs);
+    std::vector<uint8_t> has_start(n_orig_msgs, 0u);
+    std::vector<uint8_t> has_end(n_orig_msgs, 0u);
+    auto cur_anchor = [&]() -> VlMsgAnchor {
+        return VlMsgAnchor{vl_out ? vl_out->text_parts.size() : 0u, out.size()};
+    };
+    auto mark_start = [&](int oi) {
+        if (!vl_out || oi < 0 || size_t(oi) >= n_orig_msgs) return;
+        if (!has_start[size_t(oi)]) {
+            msg_starts[size_t(oi)] = cur_anchor();
+            has_start[size_t(oi)] = 1u;
+        }
+    };
+    auto mark_end = [&](int oi) {
+        if (!vl_out || oi < 0 || size_t(oi) >= n_orig_msgs) return;
+        msg_ends[size_t(oi)] = cur_anchor();
+        has_end[size_t(oi)] = 1u;
+    };
+
     for (size_t i = 0; i < n; ++i) {
         const auto& m = merged[i];
+        const int oi = merged_orig_idx[i];
         const std::string role = json_str_or(m, "role", "user");
 
         std::string effort_prefix;
@@ -542,6 +605,7 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
 
         if (role == "system") {
             if (i > 0) out += s_tag;
+            mark_start(oi);
             if (m.contains("content")) {
                 const std::string stxt = extract_text_from_content(m["content"]);
                 if (!check_no_img_tok(stxt, "system content")) return {};
@@ -559,14 +623,20 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
                 out += to_python_json(m["response_format"]);
             }
             if (!opt.has_ds_sys) out += "\n\n";
+            mark_end(oi);
         } else if (role == "user") {
             out += u_tag;
             if (m.contains("content_blocks") && m["content_blocks"].is_array() && !m["content_blocks"].empty()) {
+                const auto& cbs = m["content_blocks"];
+                const auto& bo = merged_block_orig_idx[i];
                 bool first = true;
-                for (const auto& b : m["content_blocks"]) {
+                for (size_t bi = 0; bi < cbs.size(); ++bi) {
+                    const auto& b = cbs[bi];
                     if (!b.is_object()) continue;
+                    const int boi = (bi < bo.size()) ? bo[bi] : oi;
                     if (!first) out += "\n\n";
                     first = false;
+                    mark_start(boi);
                     const std::string bt = json_str_or(b, "type");
                     if (bt == "text") {
                         const std::string t = json_str_or(b, "text");
@@ -608,20 +678,29 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
                     } else {
                         out += "[Unsupported " + bt + "]";
                     }
+                    mark_end(boi);
                 }
             } else if (m.contains("content")) {
+                mark_start(oi);
                 const std::string utxt = extract_text_from_content(m["content"]);
                 if (!check_no_img_tok(utxt, "user content")) return {};
                 out += utxt;
+                mark_end(oi);
+            } else {
+                mark_start(oi);
+                mark_end(oi);
             }
         } else if (role == "latest_reminder") {
             out += std::string(kLatestReminderToken);
+            mark_start(oi);
             if (m.contains("content")) {
                 const std::string rtxt = extract_text_from_content(m["content"]);
                 if (!check_no_img_tok(rtxt, "latest_reminder content")) return {};
                 out += rtxt;
             }
+            mark_end(oi);
         } else if (role == "assistant") {
+            mark_start(oi);
             std::string thinking_part;
             if (opt.enable_thinking && opt.has_think) {
                 if (!effective_drop_thinking || int(i) > last_user_idx) {
@@ -686,6 +765,7 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
             out += summary_content;
             out += tc_content;
             if (!wo_eos) out += eos;
+            mark_end(oi);
         }
 
         // Transition header (encoding.py:701-731)
@@ -723,6 +803,19 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
     }
     if (vl_out) {
         vl_out->text_parts.push_back(std::move(out));
+        auto anc_lt = [](const VlMsgAnchor& a, const VlMsgAnchor& b) noexcept {
+            return (a.part_idx != b.part_idx) ? (a.part_idx < b.part_idx) : (a.byte_off < b.byte_off);
+        };
+        VlMsgAnchor prev_end{0u, 0u};
+        for (size_t k = 0; k < n_orig_msgs; ++k) {
+            if (!has_start[k]) msg_starts[k] = prev_end;
+            if (!has_end[k]) msg_ends[k] = msg_starts[k];
+            if (anc_lt(msg_ends[k], prev_end)) msg_ends[k] = prev_end;
+            if (anc_lt(msg_ends[k], msg_starts[k])) msg_starts[k] = msg_ends[k];
+            prev_end = msg_ends[k];
+        }
+        vl_out->msg_start_anchors = std::move(msg_starts);
+        vl_out->msg_end_anchors = std::move(msg_ends);
         return {};
     }
     return out;

@@ -66,16 +66,24 @@ static inline void run_f8_moe_up_tile(int t, int j, int e, int n0, int N_tot, in
     const float64_pair_t cs_g = g2m_nat_to_eo(sa.v1, sb.v1);
     const float64_pair_t cs_u = g2m_nat_to_eo(sa.v2, sb.v2);
 
-    const float64 ge = v_f32_min_b(g0.v1 * cs_g.v1, limit);
-    const float64 go = v_f32_min_b(g0.v2 * cs_g.v2, limit);
-    const float64 ue = v_f32_min_b(v_f32_max_b(u0.v1 * cs_u.v1, -limit), limit);
-    const float64 uo = v_f32_min_b(v_f32_max_b(u0.v2 * cs_u.v2, -limit), limit);
+    const int use_wht64 = (limit < 0.0f) ? 1 : 0;
+    const float lim = use_wht64 ? -limit : limit;
+    const float64 ge = v_f32_min_b(g0.v1 * cs_g.v1, lim);
+    const float64 go = v_f32_min_b(g0.v2 * cs_g.v2, lim);
+    const float64 ue = v_f32_min_b(v_f32_max_b(u0.v1 * cs_u.v1, -lim), lim);
+    const float64 uo = v_f32_min_b(v_f32_max_b(u0.v2 * cs_u.v2, -lim), lim);
     float64_pair_t out_p;
     out_p.v1 = ((ge * g2m_sigmoid(ge)) * ue) * tw_s;
     out_p.v2 = ((go * g2m_sigmoid(go)) * uo) * tw_s;
 
     int5 oc = {n0 >> 1, j, t, 0, 0};
-    const bfloat128 out_bf = v_convert_f32_to_bf16_all_b(out_p);
+    bfloat128 out_bf;
+    if (use_wht64) {
+        const float64_pair_t nat = g2m_eo_to_nat(out_p.v1, out_p.v2);
+        out_bf = g2m_f32_pair_to_bf16_fast(g2m_wht64_f32(nat.v1), g2m_wht64_f32(nat.v2));
+    } else {
+        out_bf = v_convert_f32_to_bf16_all_b(out_p);
+    }
     if (get_dim_size(act, 0) - (n0 >> 1) >= 128) {
         v_bf16_st_tnsr(oc, act, out_bf);
     } else {

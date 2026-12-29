@@ -2,6 +2,7 @@
 // Supports 8-card DP8xEP8, 4-card DP4xEP4, and 1-card debug (with shared+EP .g2w packs).
 #pragma once
 
+#include "g2m/bounded_w8a8.hpp"
 #include "g2m/direct_mme.hpp"
 #include "g2m/engram.hpp"
 #include "g2m/ep_comm.hpp"
@@ -10,18 +11,23 @@
 #include "g2m/kv_trace.hpp"
 #include "g2m/mtp_varlen.hpp"
 #include "g2m/dsv41_control_laws.hpp"
+#include "g2m/eplb_double_buffer.hpp"
+#include "g2m/mme_selector_guards.hpp"
 #include "g2m/model_backend.hpp"
 #include "g2m/prefix_radix_cache.hpp"
 #include "g2m/unified_prefix_cache.hpp"
 #include "g2m/runtime.hpp"
 #include "g2m/spec_sampling.hpp"
+#include "g2m/vision_encoder.hpp"
 #include "g2m/weights.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <future>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -38,6 +44,7 @@ struct Dsv41Config {
     std::string engram_io_engine = "auto";
     std::string engram_direct_io = "auto";
     int engram_io_qd = 0;
+    bool engram_residency_locked[2] = {false, false};
     TinyLfuRowCache* engram_shared_caches[2] = {nullptr, nullptr};
     std::string mme_desc_dir = "./mme_descs";
     std::string tpc_obj_dir;   // empty = auto-resolve (<exe>/../tpc, <exe>/tpc, ./tpc, ./build/tpc, G2M_TPC_OBJ_DIR)
@@ -45,7 +52,8 @@ struct Dsv41Config {
     int rank = 0;
     int max_seq_len = 4096;
     int max_prefill_tokens = 256;
-    int max_slots = 8;         // max concurrent local streams per card (8 -> C64 on 8 cards!)
+    int max_slots = 8;         // max concurrent local streams per card (8 -> C64 on 8 cards!; g2m_server adds +1 dummy_slot)
+    int max_live_slots = 0;    // <=0 -> same as max_slots; g2m_server sets slots_per_rank (excluding dummy_slot)
     bool kv_quant_sim = true;  // true = exact FP8/FP4 KV quant-dequant matching model.py
     bool enable_dspark = true; // auto-enabled if MTP weights exist in shared pack & G2M_DSPARK != 0
     std::string dfly2_dir;     // non-empty (or env G2M_DFLY2_DIR): load AngelSlim DS-V4.1-Flash-DFly2-B6 drafter
@@ -54,43 +62,78 @@ struct Dsv41Config {
     int host_kv_hbm_rows = 0;  // Phase 4A W2: Decode hot-row cap R_dec (0 -> default 4096; diagnostic CLI override >=1024 pow2)
     uint64_t host_kv_private_budget_bytes = 0;  // 0 = default (24 GiB/rank); >0 = dynamic cap from post-residency RAM
     int kv_paged = -1;         // Phase 4A W3: -1 = auto (on when host_offload && compact_idx), 0 = off, 1 = on (diagnostic CLI)
+    int kv_pool_max_frames = 0;  // Optional diagnostic cap on paged idx_k pool frames (0 = auto/unbounded)
     bool fb128_force_f2 = false;  // Phase 4A W5b diagnostic CLI (--fb128-mode f2): latch CL-5 F2 (2x FB96) for L2 verification
-    bool hcl_fp32 = false;        // Phase 6 W3.2 opt-in CLI (--hcl-fp32): FP32 MoE AllReduce/ReduceScatter on 8-card Form A
+    bool hcl_fp32 = false;        // Phase 6 W3.2 opt-in CLI (--hcl-fp32): legacy alias for --comm-rs-fp32 1
+    int comm_rs_fp32 = -1;        // Wave 3A CLI (--comm-rs-fp32 0|1): orthogonal FP32 MoE RS/AR (-1 = inherit hcl_fp32)
+    int pf_tbo = 0;               // Wave 3B-P2 opt-in CLI (--pf-tbo 0|1): 8c Fence 59 2x1024 half-layer TBO (default 0)
+    int tbo_debug_stop_layer = -1; // Lane B18 diagnostic bisect hook (--tbo-debug-stop-layer L; -1 = off, zero overhead)
+    bool pf_tbo_test_allow_4c = false; // Strictly g2m_dsv41_test-only 4c DP4xEP4 TBO reproducer (never in g2m_server!)
     int tp_size = 0;              // Phase 7 W1.2: Dense TP degree (0 = auto: 4 on 4c, 1 on 8c; 4 on 8c -> DP2xTP4xEP8)
     bool profile_device_tick = false;  // Phase 8 W0.1 opt-in CLI (--profile-device-tick): 50 MHz zero-fence HW ticks (0 new env!)
     bool c1_exact_moe = false;         // Phase 8 W1 diagnostic CLI (--c1-exact-moe): disable 4c kcap=8 split for bit-exactness test
     std::string bias_vl_path;          // Phase 9A opt-in CLI (--bias-vl PATH): 60 KiB [40,384] F32 VL MoE bias (empty -> +0 B HBM!)
     int ep8_dyn_replicas = -1;         // Phase 9C-3 CLI (--ep8-dyn-replicas -1/0/4/8): -1=auto on 8c Track B (0 on 4c Track C / Track A!)
+    int pf_hilo_mask = 15;             // Track S CLI (--pf-hilo-mask 0..63): prefill selective HiLo bitmask (auto-promoted to 63 on 8c DP8xEP8)
+    bool pf_hilo_mask_set = false;
+    bool pf_w2_1pass = false;          // Track S CLI (--pf-w2-1pass 0|1): prefill MoE W2 single-pass FP8
+    int pf_attn_fp8 = 2;               // W2b V1-1 CLI (--pf-attn-fp8 0|1|2): 0=BF16, 1=QK FP8+PV BF16, 2=QK+PV FP8 W=32 (default)
+    int moe_fp8_143 = -1;              // P3 CLI (--moe-fp8-143 auto|0|1): -1=auto, 0=FP8_152 on Track B, 1=FP8_143+w2_hilo
+    bool lmhead_bounded_cert = false;  // Opt-in CLI (--lmhead-bounded-cert 0|1): global Cauchy-Schwarz BoundedW8A8 fallback (default 0)
+    bool route3b = false;              // W7.5 Route 3B CLI (--route3b 0|1): +8256-float bmax128 tail on DP idx_scores + L20 tau_2047
+    bool route1c = false;              // W7.5 Route 1C CLI (--route1c 0|1): persistent FP8_143 + F32 k_scale (132 B/row) indexer
+    bool pf_idx_fp8 = false;           // CLI (--pf-idx-fp8 0|1): opt-in FP8_143 MME prefill Indexer (gated by compact_idx+stream+templates)
+    bool eplb_trickle = kDefaultEplbTrickle;  // Opt-in CLI (--eplb-trickle 0|1, default 0): E7b Mode S1 micro-drip P2P
+    bool pf_att_sp_dedup = true;       // Wave 1.5 R1-1 CLI (--pf-att-sp-dedup 0|1): eliminate 4c pf_att_sp 7x host sync drain
+    bool dsv41_mme_merge = true;       // Wave 1.5 R1-2 CLI (--dsv41-mme-merge 0|1): enable DirectPlan::set_mme_merge on safe static DSV4.1 plans
+    bool route3b_l20_only = true;      // Wave 1.5 R1-2 CLI (--route3b-l20-only 0|1): limit Route 3B bmax128 tail writes to L20
+    bool dyn_ovf_batch = true;         // Wave 1.5 R1-3 CLI (--dyn-ovf-batch 0|1): W2HiLo dyn_m_cap=256 + batched overflow + LPT A/B balance
+    bool mme_splitk = false;           // Wave 1.5 R1-3 opt-in CLI (--mme-splitk 0|1): deterministic 2-slot FP32 SRAM fused Split-K (default 0: 4c E2E neutral/B6 regression)
+    bool moe_w2_wht64 = false;         // Wave 2A R1-4 CLI (--moe-w2-wht64 0|1): WHT-64 1-Pass FP8_143 MoE W2 (auto-promoted on 8c DP8xEP8)
+    bool moe_w2_wht64_set = false;
+    bool moe_w2_wht32 = false;         // Wave 3A CLI (--moe-w2-wht32 0|1): WHT-32 (rot=2) 1-Pass FP8_143 MoE W2 for TP8 F_loc=288
+    std::string moe_w2_wht64_scope = "hbm";  // Wave 2A R1-4 CLI (--moe-w2-wht64-scope hbm|all40): HBM pre-deq layers only vs all 40L
+    bool moe_w2_wht64_scope_set = false;
+    std::string moe_w2_wht64_hilo_keep;      // Wave 2A R1-4 CLI (--moe-w2-wht64-hilo-keep csv|hex): layers kept on W2HiLo
+    bool moe_w2_wht64_hilo_keep_set = false;
+    bool pf_idx_zero_survivor = true;  // Wave 2A R1-6 CLI (--pf-idx-zero-survivor 0|1): default 1 (0 sets cand_mode |= 0x8000 kill-switch)
+    std::string dense_hilo_layers;     // Wave 2A R1-5 CLI (--dense-hilo-layers spec): symmetric per-op 40L HiLo overrides
+    std::string sq_calib_path;         // Wave 2A R1-5 CLI (--sq-calib path): offline SmoothQuant static-fold JSON
+    bool epilogue_f8_fuse = false;     // Wave 2A R1-5 CLI (--epilogue-f8-fuse 0|1): fused pre-norm 1-Pass FP8 epilogue
+    bool rdec_surplus = true;          // Wave 4A CLI (--rdec-surplus 0|1): 120K-512K R_dec ladder & stream_mir surplus cure
+    bool c1_attn_short_4k = true;      // Wave 4A CLI (--c1-attn-short-4k 0|1): Blade 2A-4K fused linear short-ctx Attn
+    bool engram_l1_prelaunch = true;   // Wave 4A CLI (--engram-l1-prelaunch 0|1): Blade 3c Draft->Verify Engram L1 pre-launch
+    bool draft_tp_moe = false;         // Wave 4A CLI (--draft-tp-moe 0|1): Blade 3d 3L Draft TP-MME MTP MoE (default 0 pre-silicon A/B)
 };
 
-struct KvBudgetInfo {
-    bool paged_idx = false;
-    int total_frames = 0;
-    int free_frames = 0;
-    int admission_free_pages = 0;
-    int used_idx_frames = 0;
-    int solo_frames = 0;
-    int stage_frames = 0;
-    int reserved_pages = 0;
-    int low_watermark = 0;
-    int stage_max_seq = 0;
-    uint64_t host_private_bytes = 0;
-    uint64_t host_private_budget_bytes = 0;
-    uint64_t total_evac_moves = 0;
-    uint64_t stage_borrows = 0;
-    uint64_t stage_borrow_denials = 0;
-    int shared_page_refs = 0;
-    uint64_t cow_shares = 0;
-    uint64_t cow_splits = 0;
+// KvBudgetInfo hoisted to Layer-2 g2m/model_backend.hpp.
+
+// Wave 1.5: Streaming per-layer per-op activation outlier & quantization sensitivity accumulator.
+struct Dsv41ActOpStats {
+    std::vector<float> chan_amax;       // per-channel max(|x[:, c]|) across all sampled rows
+    double sum_x = 0.0;                 // 1st..4th raw moments for exact sample excess kurtosis
+    double sum_x2 = 0.0;
+    double sum_x3 = 0.0;
+    double sum_x4 = 0.0;
+    double sum_abs = 0.0;
+    double fp8_err2 = 0.0;              // sum((x - q_fp8_143_1pass(x))^2) for simulated 1-pass FP8_143 rel_l2
+    double row_ratio_sum = 0.0;         // sum of per-row (max(|row|) / median(|row|))
+    float row_ratio_max = 0.0f;
+    float global_amax = 0.0f;
+    uint64_t n_elems = 0;
+    uint64_t n_rows = 0;
 };
 
 // Optional diagnostic capture of intermediate layer outputs (for bit-faithful comparison vs Golden Oracle).
 struct Dsv41StepDebug {
     bool enabled = false;
+    bool capture_act_stats = false;  // Wave 1.5: capture per-layer activation stats (40L x 6 ops) for Wave 2A
     std::vector<int> layers = {0, 1, 2, 3, 8, 14, 20, 24, 39};
     std::map<std::string, std::vector<float>> f32_tensors;
     std::map<std::string, std::vector<int32_t>> i32_tensors;
     std::map<std::string, std::vector<int64_t>> i64_tensors;
+    // Keyed by "l<0..39>.<op>" where op in {wqkv, wq_b, wo_a, wo_b, sh13, moe_w2}.
+    std::map<std::string, Dsv41ActOpStats> act_stats;
 };
 
 struct Dsv41StepResult {
@@ -120,18 +163,9 @@ struct Dsv41VerifyResult {
     double verify_ms = 0.0;
 };
 
-struct PrefixKvSnapshot {
-    int prefix_len = 0;
-    int replay_min_pos = 0;
-    bool full_40l = false;
-    std::vector<uint8_t> data;  // packed win_kv + [mtp_win_kv] + cmp_kv + idx_k + comp_state
-    std::vector<uint8_t> host_cmp_data;  // populated when G2M_HOST_KV_OFFLOAD=1
-};
+// PrefixKvSnapshot and InteriorSwaCapture hoisted to Layer-2 g2m/model_backend.hpp.
 
-struct InteriorSwaCapture {
-    int prefix_len = 0;
-    std::vector<uint8_t> ckpt_blob;  // ready-to-store 21L boundary checkpoint (compact SWA + 24 KiB zero comp_state)
-};
+inline constexpr uint64_t kDsv41HighSramMinUsable = (45ull << 20) + (448ull << 10);  // 45.4375 MiB (fits 45.29 MiB peak w/ 2.5 MiB code pool)
 
 inline uint64_t align256_u(uint64_t x) { return (x + 255ull) & ~255ull; }
 inline uint64_t align4k_u(uint64_t x) { return (x + 4095ull) & ~4095ull; }
@@ -174,7 +208,25 @@ public:
     // Phase 9A: Opt-in VL image/video span binding for upcoming prefill calls (nullptr = pure text, 0 overhead).
     void set_active_vl_spans(const std::vector<VlSpan>* spans) noexcept { active_vl_spans_ = spans; }
     const std::vector<VlSpan>* active_vl_spans() const noexcept { return active_vl_spans_; }
+    // Opt-in discardable dummy-slot sink routing for non-owner multi-DP lockstep prefills.
+    void set_dummy_sink_slot(int slot) noexcept { dummy_sink_slot_ = slot; }
+    int dummy_sink_slot() const noexcept { return dummy_sink_slot_; }
     bool bias_vl_loaded() const noexcept { return bias_vl_buf_ != nullptr; }
+    // Ephemeral scratch arena view (strictly dead between LLM steps) for zero-HBM VisionHpuMode::Stream.
+    BorrowedScratchView ephemeral_prefill_scratch_view() const noexcept {
+        return BorrowedScratchView{ephemeral_union_base_, ephemeral_union_len_, &in_llm_step_};
+    }
+    struct ScopedLlmStepGuard {
+        std::atomic<bool>& flag;
+        bool prev;
+        explicit ScopedLlmStepGuard(std::atomic<bool>& f) noexcept
+            : flag(f), prev(f.exchange(true, std::memory_order_acq_rel)) {}
+        ~ScopedLlmStepGuard() noexcept { flag.store(prev, std::memory_order_release); }
+        ScopedLlmStepGuard(const ScopedLlmStepGuard&) = delete;
+        ScopedLlmStepGuard& operator=(const ScopedLlmStepGuard&) = delete;
+    };
+    ScopedLlmStepGuard scoped_llm_step_guard() noexcept { return ScopedLlmStepGuard(in_llm_step_); }
+    bool in_llm_step() const noexcept { return in_llm_step_.load(std::memory_order_acquire); }
     bool kv_reserve(int slot, int total_tokens);
     void kv_release(int slot);
     // Release mapped KV/shared blocks for `slot` while preserving its pre-existing paged admission reservation.
@@ -225,6 +277,20 @@ public:
                                        std::vector<PromptTokenLogprob>* out_prompt_logprobs = nullptr,
                                        bool disable_replay = false,
                                        bool allow_cross_slice_ov128 = false);
+    // W4.9 Escape-PF: heterogeneous fixed-bucket parallel DP prefill across all DP groups.
+    // Every DP rank executes identical bucket_len (%4==0) chunks in lockstep; ranks with valid_len < bucket_len
+    // mask padded rows via pf_tok_active_loc/glob (+0 B HBM) and evaluate LM Head at row (valid_len - 1).
+    Dsv41StepResult prefill_slot_hetero_dp(int slot,
+                                           int dummy_slot,
+                                           const int32_t* token_ids,
+                                           int start_off,
+                                           int valid_len,
+                                           int bucket_len,
+                                           const int32_t* dp_valid_lens,
+                                           int dp_groups_n,
+                                           bool is_final,
+                                           bool copy_logits,
+                                           int& replay_min_pos);
 
     // P5-1/P5-2 KV slot HBM copy & host RAM prefix cache snapshot/restore.
     void copy_kv_slot(int src_slot, int dst_slot, int seq_len);
@@ -245,31 +311,114 @@ public:
     HostKvStatsV2 host_kv_stats_v2() const { return host_kv_.stats_v2(); }
     void reset_host_kv_stats() { host_kv_.reset_stats(); }
     void print_host_kv_stats_v2(const char* tag = "summary") const;
+    void print_r1c_stats() const;
     bool kv_trace_enabled() const { return kv_trace_.enabled(); }
     void flush_kv_trace();
-    struct SharedIdxStats {
-        uint64_t batched_pages = 0;      // shared physical pages executed via p_idx_dot_t16_8192 (G>=2)
-        uint64_t batched_slot_pages = 0; // total logical (slot, page) jobs coalesced into batched_pages
-        uint64_t batched_tokens = 0;     // total query tokens processed via shared-page MME path
-        uint64_t single_pages = 0;       // exclusive (G==1) logical pages processed via d_idx_dot_tK
-        uint64_t reuse_plan_runs = 0;    // Plan B (1 unpack -> R=2..8 MME rounds) executions
-        uint64_t multi_plan_runs = 0;    // Plan A (1..8 distinct shared pages, 1 round each) executions
+    using SharedIdxStats = g2m::SharedIdxStats;
+    using HbmBreakdown = g2m::HbmBreakdown;
+
+    struct EffectiveManifest {
+        std::string git_commit;
+        std::string topology;
+        std::string comm_backend;
+        std::string dense_weight_dtype;
+        std::string dense_act_prefill;
+        std::string dense_act_decode;
+        std::string moe_weight_dtype;
+        std::string moe_act_dtype;
+        std::string kv_dtype;
+        std::string lm_head_dtype;
+        std::string collective_dtype;
+        int world_size = 1;
+        int tp_size = 1;
+        int dp_size = 1;
+        int pf_hilo_mask = 15;
+        int pf_attn_fp8 = 2;
+        bool pf_w2_1pass = false;
+        bool use_two_stage_lmhead = false;
+        bool use_hcl_fp32 = false;
+        bool comm_rs_fp32 = false;
+        bool pf_1cat_moe = false;
+        bool pf_tbo = false;
+        uint32_t comm_max_lanes = 1u;
+        bool use_moe_fp8_143 = false;
+        bool use_moe_w2_hilo = false;
+        bool use_hbm_bf16_dense = false;
+        bool use_hbm_fp8_dense = false;
+        int hbm_fp8_layers = 0;
+        uint64_t tp4_flat_min_rows = 18432ull;
+        int ep8_dyn_replicas = 0;
+        bool eplb_trickle = false;
+        bool dp_mme_idx_enabled = false;
+        bool route3b = false;
+        bool route3b_l20_only = true;
+        bool route1c = false;
+        bool pf_idx_fp8 = false;
+        bool pf_att_sp_dedup = true;
+        bool dsv41_mme_merge = true;
+        bool dyn_ovf_batch = true;
+        bool mme_splitk = false;
+        bool moe_w2_wht64 = false;
+        int moe_w2_wht_rot = 0;
+        bool moe_w2_wht32 = false;
+        int moe_w2_wht32_layers = 0;
+        std::string moe_w2_wht64_scope = "hbm";
+        std::string layer_wht64_mask_hex = "0x0000000000";
+        std::string layer_wht_mask_hex = "0x0000000000";
+        int wht64_layer_count = 0;
+        bool pf_idx_zero_survivor = true;
+        std::string dense_hilo_summary;
+        std::string sq_calib_sha256;
+        bool epilogue_f8_fuse = false;
+        bool kv_paged = false;
+        bool host_kv_offload = false;
+        int host_kv_hbm_rows = 0;
+        bool stream_idx_mirror = false;
+        bool rdec_surplus = true;
+        bool rdec_surplus_applied = false;
+        bool stream_mir_unbound = false;
+        bool c1_route3b = false;
+        bool c1_attn_short_4k = true;
+        bool c1_attn_short_4k_active = false;
+        bool engram_l1_prelaunch = true;
+        bool draft_tp_moe = false;
+        int draft_tp_moe_f_loc = 0;
+        std::string draft_tp_moe_reason = "disabled";
+        bool dspark_enabled = false;
+        std::string weight_dir;
+        std::string ckpt_dir;
+        std::string weight_fingerprint;
     };
-    struct HbmBreakdown {
-        uint64_t synapse_total_bytes = 0;
-        uint64_t synapse_free_bytes = 0;
-        uint64_t weights_bytes = 0;
-        uint64_t kv_fix_bytes = 0;
-        uint64_t kv_pool_bytes = 0;
-        uint64_t kv_frame_bytes = KvGeometry::kFrameB;
-        uint64_t scratch_bytes = 0;
-        uint64_t code_pool_used_bytes = 0;
-        uint64_t code_pool_cap_bytes = CodePoolHysteresis::kHardLimitB;
+
+    struct PathCoverageCounters {
+        uint64_t verify_b6_steps = 0;
+        uint64_t verify_b12_steps = 0;
+        uint64_t verify_t6_steps = 0;
+        uint64_t verify_t12_steps = 0;
+        uint64_t verify_t24p_steps = 0;
+        uint64_t pf_attn_fp8_sp_calls = 0;
+        uint64_t two_stage_lmhead_calls = 0;
+        uint64_t bf16_full_lmhead_calls = 0;
+        bool verify_b6_applicable = false;
+        bool verify_b12_applicable = false;
+        bool verify_t6_applicable = false;
+        bool verify_t12_applicable = false;
+        bool pf_attn_fp8_sp_applicable = false;
+        bool two_stage_lmhead_applicable = false;
     };
+
+    EffectiveManifest effective_manifest() const;
+    PathCoverageCounters path_coverage() const noexcept;
     HbmBreakdown hbm_breakdown() const noexcept {
         HbmBreakdown out = hbm_post_init_snap_;
         out.code_pool_used_bytes = rt_.code_pool_used_bytes();
         return out;
+    }
+    HostPcieMapStats host_pcie_map_stats() const noexcept {
+        return rt_.host_pcie_map_stats();
+    }
+    SramCodePoolStats sram_code_pool_stats() const noexcept {
+        return rt_.sram_code_pool_stats();
     }
 
     SharedIdxStats shared_idx_stats() const noexcept { return shared_idx_stats_; }
@@ -343,6 +492,22 @@ public:
     bool use_tp4_moe() const { return use_tp4_moe_; }
     EpCommunicator* tp_comm_eff() const { return tp_comm_ ? tp_comm_ : comm_; }
     EpCommunicator* dp_comm() const { return dp_comm_; }
+    // Active collective transport name for startup telemetry ("single" when world_size <= 1).
+    bool comm_is_native() const noexcept {
+        return comm_ && cfg_.world_size > 1 && comm_->backend_kind() == CommBackendKind::Native;
+    }
+    const char* comm_backend_name() const noexcept {
+        if (!comm_ || cfg_.world_size <= 1) return "single";
+        return comm_is_native() ? "native" : "hcl";
+    }
+    // Aggregated paired fast/slow-path collective telemetry across world/TP/DP communicators.
+    CommStats comm_stats() const noexcept {
+        CommStats s{};
+        if (comm_) s += comm_->comm_stats();
+        if (tp_comm_) s += tp_comm_->comm_stats();
+        if (dp_comm_) s += dp_comm_->comm_stats();
+        return s;
+    }
     void get_engram_prev3(int slot, int pos, int32_t out_prev3[3]) const;
     void set_c1_g1_engram_prev(int pos, const int32_t prev3[3]);
     // True only when fast DP prefill kernels exist (8-card HBM FP8 MoE); 4-card SRAM MoE uses fast SP4 instead.
@@ -381,7 +546,7 @@ public:
         // 4c caps at fast C1 ZB N<=8 and preserves 0-eviction code_pool headroom across 1M C64 interactive & throughput.
         return is_dp2_tp4() && use_tp4_dense_ && dspark_enabled_ && !dfly2_enabled_ && use_sram_fp8_moe_ &&
                use_moe_fp8_143_ && use_hbm_bf16_dense_ &&
-               (rt_.sram_usable() >= (47ull << 20)) &&
+               (rt_.sram_usable() >= kDsv41HighSramMinUsable) &&
                (!host_kv_.enabled() || t12_hcap >= 12 * 512) && c1_t12_enabled_;
     }
     int c1_t12_max_pos() const {
@@ -477,8 +642,45 @@ public:
                                           int slot_base = 0,
                                           bool gather_sparse_topk = false,
                                           int k_ver_override = 0);
+    Dsv41VerifyResult dspark_verify_batch_from_layer(int start_layer,
+                                                     const int32_t* toks6_batch, const int32_t* start_positions,
+                                                     int B_local,
+                                                     const uint8_t* active_mask = nullptr,
+                                                     const int32_t* verify_lens = nullptr,
+                                                     int slot_base = 0,
+                                                     bool gather_sparse_topk = false,
+                                                     int k_ver_override = 0);
     void dspark_commit_batch(const int32_t* start_positions, const int32_t* committed, int B_local,
                              int slot_base = 0, int k_ver_override = 0);
+
+    // W7.1 (8c) + W7.2 (4c W7-Lite-4c) True Hybrid Batch (shared Dense + MoE L0..L20, native YOCO L21..L39 shrink).
+    struct Dsv41HybridStepRequest {
+        int t_budget = 128;                 // 128 (4c Lite / 8c) or 256 (8c)
+        const int32_t* dec_toks = nullptr;
+        const int32_t* dec_start_pos = nullptr;
+        int B_local = 0;
+        const uint8_t* dec_active_mask = nullptr;
+        const int32_t* dec_verify_lens = nullptr;
+        int dec_slot_base = 0;
+        bool gather_sparse_topk = false;
+        int k_ver_override = 0;
+        int pf_slot = -1;
+        const int32_t* pf_tokens = nullptr; // prompt token array of length >= pf_start_off + pf_n_tokens (or >= pf_n_tokens when pf_tokens_is_slice=true)
+        int pf_start_off = 0;
+        int pf_n_tokens = 0;
+        int pf_total_len = 0;
+        int pf_replay_min_pos = 0;
+        bool pf_reset_slot = false;
+        bool pf_tokens_is_slice = false;    // when true, pf_tokens[0..pf_n_tokens-1] is already the current chunk slice
+        bool any_rank_yoco_tail = false;    // lockstep: true if ANY DP rank enters final 256 YOCO tail
+    };
+    bool supports_hybrid_step() const noexcept;
+    bool hybrid_step_code_pool_ready(int t_budget) const noexcept;
+    static uint64_t hybrid_est_code_bytes(int t_budget) noexcept;
+    Dsv41VerifyResult dspark_hybrid_verify_prefill_step(const Dsv41HybridStepRequest& req);
+    Dsv41StepResult dspark_hybrid_finalize_pf_head(int pf_slot, int t_budget, bool copy_logits);
+    void dspark_hybrid_seed_prefill_context(int pf_slot, int t_budget, int pf_n_tokens, int pf_start_off,
+                                            bool release_stage = true);
 
     // Per-component timing breakdown from C1 decode (rank 0).
     void profile_c1_breakdown(int pos);
@@ -502,8 +704,38 @@ public:
     bool mtp_conf_debug() const { return mtp_conf_debug_; }
     uint64_t mtp2_conf_proj_addr() const { return mtp2_conf_proj_addr_; }
     const MTPVarlenScheduler& mtp_varlen() const { return mtp_varlen_; }
+    bool tp4_sparse_topk_supported(int n_slots) const noexcept {
+        return use_tp4_dense_ && comm_ != nullptr && use_two_stage_lmhead_ &&
+               fp8_head_addr_ != 0 && lmhead_k_part_ > 0 && lmhead_k_part_ <= 63 &&
+               n_slots > 0 && n_slots <= sc_.argmax_max_slots;
+    }
     uint64_t code_pool_eviction_count() const { return cp_hyst_.total_evictions + rt_.code_pool_evictions(); }
     bool fb128_degraded_to_f2() const { return cp_hyst_.fb128_degraded_to_f2; }
+    // P0-1: Zero-TPC-ABI pos_buf / tree_pos_buf isolation fast-patch tags (free range [120..247] < kFastPatchTagLimit=256).
+    // Tag 120 patches offset-0 bindings; wave-offset bindings t1(sc_.pos_buf + t0*4) use kTagPosBuf + t0.
+    // NEVER reuse tag 60.
+    static constexpr int kTagPosBuf = 120;
+    static constexpr int kTagPosBufWaveMax = kTagPosBuf + kMaxVerifyTokens - 1;
+    static int pos_buf_tag_for_offset(uint32_t t0) {
+        if (t0 >= uint32_t(kMaxVerifyTokens)) {
+            throw std::out_of_range("dsv41: pos_buf wave offset exceeds kMaxVerifyTokens");
+        }
+        return kTagPosBuf + int(t0);
+    }
+    static void patch_plan_pos_buf(DirectPlan* pl, uint64_t base_addr) {
+        if (!pl) return;
+        pl->patch_addr(kTagPosBuf, base_addr);
+        for (int t0 = 1; t0 < kMaxVerifyTokens; ++t0) {
+            pl->patch_addr(kTagPosBuf + t0, base_addr + uint64_t(t0) * 4ull);
+        }
+    }
+
+    uint64_t pos_buf_dev_addr() const noexcept { return sc_.pos_buf; }
+    uint64_t tree_pos_buf_dev_addr() const noexcept { return sc_.tree_pos_buf; }
+    void set_c1_chain_commit_for_test(bool en);
+    void pdma_h2d_for_test(uint64_t dev_addr, const void* host, uint32_t bytes);
+    uint64_t synapse_free_bytes_for_test() const;
+
     // Live DP bucket & idx_mme_dp_seg residency bitmask for zero-eviction SmartDynK code_pool budgeting (+0 B HBM).
     uint32_t dp_plan_residency_mask() const noexcept {
         uint32_t m = kDynKResidencyValidBit;
@@ -531,6 +763,7 @@ private:
         uint64_t mxfp8_swiglu_b = 0;
         uint64_t mxfp8_deq = 0;
         uint64_t mxfp8_deq_f8_pc = 0;
+        uint64_t mxfp8_deq_f8_pc_sq = 0;
         uint64_t bf16_to_f8 = 0;
         uint64_t bf16_to_f8_hilo = 0;
         uint64_t f8_col_gemm = 0;
@@ -560,6 +793,7 @@ private:
         uint64_t c1_zb_gather_qman = 0;
         uint64_t moe_sram_swiglu_f8 = 0;
         uint64_t moe_mme_swiglu_f8 = 0;
+        uint64_t moe_mme_swiglu_f8_tp = 0;
         uint64_t moe_mme_reduce_f8 = 0;
         uint64_t bf16_swiglu = 0;
         uint64_t bf16_col_gemm = 0;
@@ -618,9 +852,12 @@ private:
         uint64_t indexer_mme_reduce_paged = 0;
         uint64_t indexer_mme_reduce_bf16 = 0;
         uint64_t indexer_mme_reduce_f8_bf16 = 0;
+        uint64_t indexer_mme_reduce_f8_r1c = 0;
+        uint64_t indexer_mme_reduce_f8_152_sqz = 0;
         uint64_t iq_to_f8 = 0;
         uint64_t indexer_pack_cand_k = 0;
         uint64_t indexer_pack_cand_k_f4 = 0;
+        uint64_t indexer_pack_cand_k_f4_f8 = 0;
         uint64_t idx_unpack_f4 = 0;
         uint64_t idx_unpack_f4_f8 = 0;
         uint64_t idx_unpack_page_sram = 0;
@@ -629,6 +866,7 @@ private:
         uint64_t idx_page_scatter = 0;
         uint64_t win_unpack_f8 = 0;
         uint64_t indexer_topk_p1 = 0;
+        uint64_t indexer_bmax128_filter = 0;
         uint64_t indexer_topk = 0;
         uint64_t indexer_topk_pf0 = 0;
         uint64_t indexer_topk_pf1 = 0;
@@ -643,10 +881,15 @@ private:
         uint64_t mme_attn_pack_kv_f4 = 0;
         uint64_t mme_attn_pack_kv_f4_p1 = 0;
         uint64_t mme_attn_pack_kv_swa = 0;
+        uint64_t mme_attn_pack_kv_f8 = 0;
+        uint64_t c1_attn_short_4k = 0;
         uint64_t mme_attn_softmax = 0;
         uint64_t mme_attn_softmax_split = 0;
+        uint64_t mme_attn_softmax_split_f8 = 0;
+        uint64_t mme_attn_softmax_split_qsc = 0;
         uint64_t o_invrope_tr = 0;
         uint64_t o_invrope_add_tr = 0;
+        uint64_t o_invrope_add_tr_sc = 0;
         uint64_t o_invrope_add_f8 = 0;
         uint64_t h_mean4 = 0;
         uint64_t dspark_attn = 0;
@@ -710,7 +953,8 @@ private:
     struct Scratch {
         std::unique_ptr<DeviceBuffer> arena;
         uint64_t tok_ids = 0;        // i32  [max_T]
-        uint64_t pos_buf = 0;        // i32  [max_slots]
+        uint64_t pos_buf = 0;        // i32  [max_T] (linear/decode/commit positions; NEVER receives tree magics)
+        uint64_t tree_pos_buf = 0;   // i32  [256] (1024 B dedicated tree descriptor buffer; tail slice of o_pos when >=2048 B)
         uint64_t pos_tail_buf = 0;   // i32  [1]
         uint64_t h = 0;              // bf16 [max_T, 4, 5120]
         uint64_t pre_mix_a = 0;      // f32  [max_T, 4]
@@ -791,6 +1035,7 @@ private:
         uint64_t moe_y_w13 = 0;      // bf16 [48, 64, 4608]
         uint64_t moe_act_exp = 0;    // u8   [48, 64, 2304]
         uint64_t moe_y_w2 = 0;       // bf16 [48, 64, 5120]
+        uint64_t moe_y_w2_rows = 0;  // allocated total rows in moe_y_w2 / moe_act_exp (W2HiLo cap=256 guard)
         uint64_t moe_exp_cnt = 0;    // i32  [48, 64]
         uint64_t moe_route_cnt = 0;  // i32  [24, 64] (HBM mirror of sram_cnt from moe_route_pack for overlapped PDMA_RX!)
         uint64_t moe_exp_tw = 0;     // f32  [48, 64]
@@ -801,6 +1046,8 @@ private:
         uint64_t dense_x_scale = 0;  // f32  [64, 8 * max_T] (per-token PoT scale for wq_b / grouped wo_a FP8_143)
         uint64_t dense_x_scale_b = 0;// f32  [64, max_T]     (per-token PoT scale for wo_b FP8_143)
         uint64_t tok_active = 0;     // i32  [128]           (per-token active mask for C2/C3 idle-rank skip)
+        uint64_t pf_tok_active_loc = 0;   // i32 [<=2048] aliased onto dfly_h_corr (+0 B HBM; prefill-only!)
+        uint64_t pf_tok_active_glob = 0;  // i32 [<=4096] aliased onto dfly_h_corr+8192 (+0 B HBM; prefill-only!)
         // Phase 4 DSpark scratch:
         uint64_t main_hidden = 0;    // bf16 [max_T, 15360] (L37, L38, L39 h.mean(dim=2))
         uint64_t main_x = 0;         // bf16 [max_T, 5120]  (rmsnorm(main_proj(main_hidden)))
@@ -843,6 +1090,7 @@ private:
         uint64_t sp4_idx_sc_send = 0;// u8   [256, 4]              (non-aliasing AllGather send for idx_sc)
         uint64_t sp4_idx_gather = 0; // 544 KiB (512 KiB data + 32 KiB sc) non-aliasing SP4 cross-page gather staging
         uint32_t moe_flat_max_rows = 0;
+        uint32_t moe_flat_max_rows_1p = 0;
         uint32_t moe_flat_y13_rows = 0;
         uint64_t moe_y_w2_bytes = 0;
         // Boost Prefill: 8-Query Union-Gather Sparse Attention scratch (2.53 MiB total)
@@ -869,6 +1117,62 @@ private:
         // Phase 9B Batch 4: Fixed 256 B HBM slot for active layer's attn.sink (8c only; 0 on 4c Track C -> +0 B!).
         // Eliminates per-layer dirty ECB copies (~2 MiB/layer) across att_win/att_sh768/att_sp640/att_union!
         uint64_t cur_attn_sink = 0;
+        // Wave 3A Target 4 (+0 B extra HBM!): pre-unpacked FP8_143 cmp_kv scratch windows inside dead union tail:
+        //   pf_cmp_kv_f8:         [align_up(u_a2) .. u_union_end) — valid across att_sp of a single layer
+        //   pf_cmp_kv_f8_persist: [align_up(max(u_a2, u_b)) .. u_union_end) — persists across 6-layer CSA2 group!
+        uint64_t pf_cmp_kv_f8 = 0;
+        uint64_t pf_cmp_kv_f8_cap_rows = 0;
+        uint64_t pf_cmp_kv_f8_persist = 0;
+        uint64_t pf_cmp_kv_f8_persist_rows = 0;
+        bool pf_cmp_kv_f8_persist_dedicated = false;
+    };
+
+    // Wave 3B-P2: Dedicated union-external boundary buffers for MB1 + ag_send_f8[0/1]
+    // Allocated ONLY when pf_tbo_enabled_ == true (strictly +0 B when --pf-tbo 0!).
+    struct TboMbBoundaryBufs {
+        uint64_t h = 0;
+        uint64_t pre_mix_a = 0;
+        uint64_t x_norm = 0;
+        uint64_t hc_post = 0;
+        uint64_t hc_comb = 0;
+        uint64_t x_ffn_f8 = 0;
+        uint64_t sh_x_scale = 0;
+        uint64_t x_glob = 0;
+        uint64_t y_moe_glob = 0;
+        uint64_t y_moe_sum = 0;
+        uint64_t sh_y = 0;
+        uint64_t sh_act = 0;
+        uint64_t sh_act_f8 = 0;
+        uint64_t sh_act_scale = 0;
+        uint64_t s_out = 0;
+        uint64_t engram_emb_l1 = 0;
+        uint64_t engram_emb_l14 = 0;
+        uint64_t c_idxs = 0;
+    };
+
+    struct TboMicroBatchView {
+        uint32_t lane = 0u;     // 0 = MB0 (Fence 62, SM3 1920, db=0), 1 = MB1 (Fence 59, SM3 1912, db=1)
+        int db = 0;
+        int start_pos = 0;
+        uint64_t h = 0;
+        uint64_t pre_mix_a = 0;
+        uint64_t x_norm = 0;
+        uint64_t hc_post = 0;
+        uint64_t hc_comb = 0;
+        uint64_t x_ffn_f8 = 0;
+        uint64_t sh_x_scale = 0;
+        uint64_t ag_send_f8 = 0;
+        uint64_t x_glob = 0;
+        uint64_t y_moe_glob = 0;
+        uint64_t y_moe_sum = 0;
+        uint64_t sh_y = 0;
+        uint64_t sh_act = 0;
+        uint64_t sh_act_f8 = 0;
+        uint64_t sh_act_scale = 0;
+        uint64_t s_out = 0;
+        uint64_t engram_emb_l1 = 0;
+        uint64_t engram_emb_l14 = 0;
+        uint64_t c_idxs = 0;
     };
 
     // Per-layer reusable T=1 C1 decode plans:
@@ -920,6 +1224,7 @@ private:
         std::unique_ptr<DirectPlan> post_moe_l[40];
         DirectPlan* post_moe_for(int l) const { return post_moe_l[l] ? post_moe_l[l].get() : post_moe.get(); }
         std::unique_ptr<DirectPlan> head;
+        bool head_is_two_stage = false;
     };
 
     // Phase 4: Zero-rebuild DSpark C1 plans (replicated EP8 AllReduce, verify T=6, draft T=5!)
@@ -931,10 +1236,15 @@ private:
         bool built = false;
         std::unique_ptr<DirectPlan> verify_embed;
         std::unique_ptr<DirectPlan> verify_pre[40][4];  // [l][ctx_bucket 0..3], built lazily!
+        std::unique_ptr<DirectPlan> verify_pre_r2_db[2];  // W7.0 FG3b: DB-patched non-idx R2 layers (cb=3)
+        std::unique_ptr<DirectPlan> verify_pre_r1_db[2];  // W7.0 FG3b: DB-patched non-idx R1 layers (cb=3)
         std::unique_ptr<DirectPlan> verify_pre_g1[40];  // Phase 7 W1.3: DP2xTP4 Group-1 lightweight C1 verify pre (Engram+hc_attn)
         std::unique_ptr<DirectPlan> verify_pre_idx_a[8];  // Split cb=3 index layers (up to iw) for Direct MME Indexer!
+        std::unique_ptr<DirectPlan> verify_pre_idx_a_r1_db[2]; // W7.0 FG3b: DB-patched R1 idx_a (L24/28/32/36)
         std::shared_ptr<DirectPlan> verify_pre_idx_topk[8]; // Split cb=3 topk+commit only (when G2M_HOST_KV_OFFLOAD=1; shared across identical ratio/cand_mode)!
         std::unique_ptr<DirectPlan> verify_pre_idx_b[8];  // Split cb=3 index layers (topk_p1..moe, or attn..moe on offload)!
+        std::unique_ptr<DirectPlan> verify_pre_idx_b_r2_db[2]; // W7.0 FG3b: DB-patched R2 idx_b (L2/8/14, host_offload)
+        std::unique_ptr<DirectPlan> verify_pre_idx_b_r1_db[2]; // W7.0 FG3b: DB-patched R1 idx_b (L20/24/28/32/36, host_offload)
         std::shared_ptr<DirectPlan> idx_mme_t6_4096[8];   // Zero-patch 1-tile 4K MME indexer plans (ii=4..7 share ii=3, identical kv_owner=3, ratio=1)!
         std::unique_ptr<DirectPlan> idx_mme_t6_64k[2];    // Double-buffered 16x8192 (128K, dynamic opt_mask!) MME indexer plans!
         std::unique_ptr<DirectPlan> idx_tail_t6[2];       // Double-buffered 24-TPC F32-exact tail scorer (rem <= 512 keys!)
@@ -972,8 +1282,13 @@ private:
         std::unique_ptr<DirectPlan> sram_w2[4];
         std::unique_ptr<DirectPlan> sram_reduce;
         std::unique_ptr<DirectPlan> dyn_moe_exec;
+        std::unique_ptr<DirectPlan> sram_w13_wht64[4];
+        std::unique_ptr<DirectPlan> sram_w2_wht64[4];
+        std::unique_ptr<DirectPlan> sram_reduce_wht64;
+        std::unique_ptr<DirectPlan> dyn_moe_exec_wht64;
         // Phase P9-1: Zero-Bounce Device-Driven Compact SRAM Ping-Pong MoE + On-Device Argmax Reduce!
         std::unique_ptr<DirectPlan> c1_zb_w13;
+        std::unique_ptr<DirectPlan> c1_zb_w13_wht64;
         std::unique_ptr<DirectPlan> c1_zb_w2;
         std::unique_ptr<DirectPlan> c1_zb_reduce_ovf;
         // Phase 7 W2.1-C + Phase 8 W2.1: Zero-Bounce 4-Stage MME DynMoE for 8c DP2xTP4 & 4c HBM layers (+0 B synapse_free via hbm_pool!)
@@ -981,11 +1296,15 @@ private:
         uint32_t c1_zb_qman_bytes = 32768u;
         uint64_t c1_zb_qman_addr = 0ull;
         uint64_t c1_zb_cfg_addr = 0ull;
+        uint64_t c1_zb_qman_addr_wht64 = 0ull;
+        uint64_t c1_zb_cfg_addr_wht64 = 0ull;
         uint64_t c1_zb_layer_w_addr = 0ull;
         std::unique_ptr<DirectDynMmeSet> c1_zb_dyn_set;
+        std::unique_ptr<DirectDynMmeSet> c1_zb_dyn_set_wht64;
         std::unique_ptr<DeviceBuffer> c1_zb_qman_buf;
         std::unique_ptr<DeviceBuffer> c1_zb_cfg_buf;
         std::unique_ptr<DirectPlan> c1_zb_mme_exec;
+        std::unique_ptr<DirectPlan> c1_zb_mme_exec_wht64;
         // Phase 8 W3.2: 4c 128K Full TP4-MoE QMAN-skipped Batched 4e/8e SRAM Ping-Pong (0% skew, 0% overflow, +0 B HBM!)
         uint32_t c1_sram_tp4_qman_bytes = 0u;
         uint64_t c1_sram_tp4_qman_addr = 0ull;
@@ -996,6 +1315,7 @@ private:
         std::unique_ptr<DirectPlan> verify_post_moe_l[40];
         DirectPlan* verify_post_moe_for(int l) const { return verify_post_moe_l[l] ? verify_post_moe_l[l].get() : verify_post_moe.get(); }
         std::unique_ptr<DirectPlan> verify_head;
+        bool verify_head_is_two_stage = false;
         std::unique_ptr<DirectPlan> commit_plan;
         std::unique_ptr<DirectPlan> c1_tree_fixup_b;  // Phase 3C: parallel KV row fixup when Branch B wins (~10 us!)
         std::unique_ptr<DirectPlan> draft_embed;
@@ -1008,6 +1328,13 @@ private:
         std::unique_ptr<DirectPlan> draft_head_fused_stoch; // Wave 2B: single-plan on-device top-192 softmax+top_k/top_p+sample!
         // Phase 3A TP4 C1 DSpark draft plans (shared across greedy/stochastic Markov AG steps):
         std::unique_ptr<DirectPlan> draft_post_attn[3];
+        // Wave 4A Blade 3d: 3L Draft TP-MME MTP MoE DirectDynMmeSet & execution plan (chained after draft_post_attn[m])
+        bool use_draft_tp_mme = false;
+        std::unique_ptr<DirectDynMmeSet> draft_tp_dyn_set;
+        uint64_t draft_tp_qman_addr = 0;
+        uint64_t draft_tp_cfg_addr = 0;
+        uint64_t draft_tp_layer_w_addr = 0;
+        std::unique_ptr<DirectPlan> draft_tp_mme_exec;
         std::unique_ptr<DirectPlan> draft_pre_g1[3];    // Phase 7 W1.3: DP2xTP4 Group-1 lightweight C1 draft pre (hc_attn)
         std::unique_ptr<DirectPlan> draft_head_step0;
         std::unique_ptr<DirectPlan> draft_markov_tp4[4];       // steps 1..4 (reduce 4->1 + embed + markov MME + markov_add + 24->1)
@@ -1040,8 +1367,11 @@ private:
             std::unique_ptr<DirectPlan> verify_pre_r2_db[2];
             std::unique_ptr<DirectPlan> verify_pre_r1_db[2];
             std::unique_ptr<DirectPlan> verify_pre_idx_a[8];
+            std::unique_ptr<DirectPlan> verify_pre_idx_a_r1_db[2];
             std::shared_ptr<DirectPlan> verify_pre_idx_topk[8];
             std::unique_ptr<DirectPlan> verify_pre_idx_b[8];
+            std::unique_ptr<DirectPlan> verify_pre_idx_b_r2_db[2];
+            std::unique_ptr<DirectPlan> verify_pre_idx_b_r1_db[2];
             std::shared_ptr<DirectPlan> idx_mme_4096[8];
             std::unique_ptr<DirectPlan> idx_mme_64k[2];
             std::unique_ptr<DirectPlan> idx_mme_pruned;
@@ -1070,15 +1400,23 @@ private:
                 return verify_hc_ffn[l] ? verify_hc_ffn[l].get() : verify_hc_ffn_db[l & 1].get();
             }
             std::unique_ptr<DirectDynMmeSet> c1_zb_dyn_set;  // N=12 (8c only); N=8 reuses dc.c1_zb_dyn_set (+0 B HBM!)
+            std::unique_ptr<DirectDynMmeSet> c1_zb_dyn_set_wht64;
+            uint64_t c1_zb_qman_addr = 0ull;
+            uint64_t c1_zb_cfg_addr = 0ull;
+            uint64_t c1_zb_qman_addr_wht64 = 0ull;
+            uint64_t c1_zb_cfg_addr_wht64 = 0ull;
             std::unique_ptr<DeviceBuffer> c1_zb_qman_buf;
             std::unique_ptr<DeviceBuffer> c1_zb_cfg_buf;
             std::unique_ptr<DirectPlan> c1_zb_mme_exec;
+            std::unique_ptr<DirectPlan> c1_zb_mme_exec_wht64;
             uint32_t c1_sram_tp4_qman_bytes = 0u;
             uint64_t c1_sram_tp4_qman_addr = 0ull;
             uint64_t c1_sram_tp4_cfg_addr = 0ull;
             std::unique_ptr<DirectDynMmeSet> c1_sram_tp4_dyn_set;
             std::unique_ptr<DirectPlan> c1_zb_w13;           // 4c N=8 SRAM Ping-Pong MoE (+0 B HBM!)
+            std::unique_ptr<DirectPlan> c1_zb_w13_wht64;
             std::unique_ptr<DirectPlan> verify_head;
+            bool verify_head_is_two_stage = false;
             std::unique_ptr<DirectPlan> verify_argmax_reduce;
             std::unique_ptr<DirectPlan> commit_plan;
             void reset_plans() {
@@ -1087,8 +1425,11 @@ private:
                 for (auto& p : verify_pre_r2_db) p.reset();
                 for (auto& p : verify_pre_r1_db) p.reset();
                 for (auto& p : verify_pre_idx_a) p.reset();
+                for (auto& p : verify_pre_idx_a_r1_db) p.reset();
                 for (auto& p : verify_pre_idx_topk) p.reset();
                 for (auto& p : verify_pre_idx_b) p.reset();
+                for (auto& p : verify_pre_idx_b_r2_db) p.reset();
+                for (auto& p : verify_pre_idx_b_r1_db) p.reset();
                 for (auto& p : idx_mme_4096) p.reset();
                 for (auto& p : idx_mme_64k) p.reset();
                 idx_mme_pruned.reset();
@@ -1106,9 +1447,16 @@ private:
                 verify_post_moe_nonorm.reset();
                 verify_post_moe.reset();
                 c1_zb_dyn_set.reset();
+                c1_zb_dyn_set_wht64.reset();
+                c1_zb_qman_addr = 0ull;
+                c1_zb_cfg_addr = 0ull;
+                c1_zb_qman_addr_wht64 = 0ull;
+                c1_zb_cfg_addr_wht64 = 0ull;
                 c1_zb_mme_exec.reset();
+                c1_zb_mme_exec_wht64.reset();
                 c1_sram_tp4_dyn_set.reset();
                 c1_zb_w13.reset();
+                c1_zb_w13_wht64.reset();
                 verify_head.reset();
                 verify_argmax_reduce.reset();
                 commit_plan.reset();
@@ -1131,33 +1479,51 @@ private:
         bool use_sram_moe = false;
         bool use_fp8_ag = false;
         bool use_w13_hilo = false;
+        bool use_hbm_w13_hilo = false;
         bool use_w2_hilo = false;
         bool use_sram_w2_hilo = false;
         bool fused_post_prep = false;
         bool direct_shared = false;
         bool dp2_packed_ag = false;
+        bool use_lpt_pipe = false;       // Wave 1.5 R1-3: LPT A/B half balance via moe_sram_swiglu_f8 + exp_meta
+        uint32_t dyn_m_cap = 0u;         // Wave 1.5 R1-3: exact build-time dyn_m_cap SSOT
         uint32_t sram_m_cap = 32u;
+        uint32_t hbm_m_cap = 0u;
         std::unique_ptr<DirectPlan> verify_embed;
         std::unique_ptr<DirectPlan> verify_pre[40][4];  // [l][ctx_bucket 0..3]
         std::unique_ptr<DirectPlan> verify_pre_r2_db[4][2];  // W5b+4B-W1.3: double-buffered non-idx r2 layers per cb
         std::unique_ptr<DirectPlan> verify_pre_r1_db[4][2];  // W5b+4B-W1.3: double-buffered non-idx r1 layers per cb
         std::unique_ptr<DirectPlan> verify_pre_idx_a[8];    // Split B_local==1 cb=3 index layers (up to iw) for Direct MME Indexer!
+        std::unique_ptr<DirectPlan> verify_pre_idx_a_r1_db[2]; // W7.0 FG3b: DB-patched R1 idx_a (L24/28/32/36)
         std::unique_ptr<DirectPlan> verify_pre_idx_topk[8]; // Split cb=3 topk+commit only (when G2M_HOST_KV_OFFLOAD=1)!
         std::unique_ptr<DirectPlan> verify_pre_idx_b[8];    // Split cb=3 index layers (topk_p1..ffn_norm or post-host_kv attn)
+        std::unique_ptr<DirectPlan> verify_pre_idx_b_r2_db[2]; // W7.0 FG3b: DB-patched R2 idx_b (L2/8/14, host_offload)
+        std::unique_ptr<DirectPlan> verify_pre_idx_b_r1_db[2]; // W7.0 FG3b: DB-patched R1 idx_b (L20/24/28/32/36, host_offload)
         DpLayerPlans verify_layers[40];
         std::unique_ptr<DirectPlan> moe_prep_pkt;       // Shared layer-invariant route_pkt mode 1 (unpack+route_pack)
         std::unique_ptr<DirectPlan> moe_gather;         // Shared layer-invariant moe_gather_sram (signals gather_sob!)
+        std::unique_ptr<DirectPlan> moe_gather_hilo;    // Early-layer HBM w13_hilo gather (4c 1M EP4 L0..hbmL-1)
         std::unique_ptr<DirectDynMmeSet> sram_dyn_set;  // Active-only 192-stage tiered FP8 MME set for SRAM Ping-Pong!
         std::unique_ptr<DirectPlan> sram_w13[4];        // Zero-patch active-only SRAM ping-pong w13+swiglu (24e/chunk)
         std::unique_ptr<DirectPlan> sram_swiglu[4];     // 4B-W1.3: per-bucket SwiGLU tail paired with dp_shared_sram_w13_core_
         std::unique_ptr<DirectPlan> sram_w2[4];         // Zero-patch active-only SRAM ping-pong w2 (24e/chunk)
         std::unique_ptr<DirectPlan> sram_reduce;        // Standalone moe_mme_reduce after active SRAM w2 chunks
+        std::unique_ptr<DirectPlan> sram_w13_wht64[4];
+        std::unique_ptr<DirectPlan> sram_swiglu_wht64[4];
+        std::unique_ptr<DirectPlan> sram_w2_wht64[4];
+        std::unique_ptr<DirectPlan> sram_reduce_wht64;
         std::unique_ptr<DirectPlan> moe_gather_ovf;     // Lossless overflow gather (patchable m_start)
+        std::unique_ptr<DirectPlan> hbm_moe_gather_ovf_hilo; // Lossless overflow gather for HBM w13_hilo (B=16)
         std::unique_ptr<DirectPlan> sram_ovf_exp;       // 1-expert patchable SRAM ping-pong overflow plan
         std::unique_ptr<DirectPlan> sram_ovf_red;       // Lossless overflow accumulate reduce_slice(accum=1)
+        std::unique_ptr<DirectPlan> sram_ovf_exp_wht64;
+        std::unique_ptr<DirectPlan> sram_ovf_red_wht64;
         std::unique_ptr<DirectPlan> hbm_ovf_exp;        // Lossless overflow 1-expert HBM FP8 plan for promoted layers
         std::unique_ptr<DirectPlan> hbm_ovf_red;        // Separate HBM overflow reduce when use_w2_hilo != use_sram_w2_hilo
         std::unique_ptr<DirectPlan> hbm_ovf_red_init;   // Phase 7 W1 fix: exact FP32 Pass-0 init into sc_.y_moe_sum for BF16 packed-AG overflow
+        std::unique_ptr<DirectPlan> hbm_ovf_exp_wht64;
+        std::unique_ptr<DirectPlan> hbm_ovf_red_wht64;
+        std::unique_ptr<DirectPlan> hbm_ovf_red_init_wht64;
         std::unique_ptr<DirectPlan> hbm_ovf_fin;        // Phase 7 W1 fix: single-round FP32->BF16 finalize sc_.y_moe_sum -> sc_.y_moe_glob
         std::unique_ptr<DirectPlan> sram_ovf_save_sh;   // Phase 8 W3.2: save direct_shared y_moe_part -> s_out before HBM overflow exec_pl
         std::unique_ptr<DirectPlan> sram_ovf_rest_sh;   // Phase 8 W3.2: restore direct_shared s_out -> y_moe_part before ovf_fin
@@ -1174,9 +1540,14 @@ private:
         std::shared_ptr<DirectDynMmeSet> dyn_moe_set;   // Reusable active-only 4-stage MME set (shared across DP buckets!)
         std::unique_ptr<DirectPlan> dyn_moe_exec;       // Fallback 2-stage active-only w13->swiglu->w2->reduce plan!
         std::unique_ptr<DirectPlan> dyn_moe_exec_pipe;  // 4-stage MME||TPC pipelined (w13_A||sw_A, w13_B||sw_A, w2_A||sw_B)!
+        std::unique_ptr<DirectPlan> dyn_moe_ovf_exec;   // Wave 1.5 R1-3: batched dyn_mme_set overflow (0 serial per-expert host loops!)
+        std::unique_ptr<DirectPlan> dyn_moe_exec_wht64;
+        std::unique_ptr<DirectPlan> dyn_moe_exec_pipe_wht64;
+        std::unique_ptr<DirectPlan> dyn_moe_ovf_exec_wht64;
         std::unique_ptr<DirectPlan> verify_head;
         bool verify_head_has_sparse = false;
         std::unique_ptr<DirectPlan> verify_sparse_topk;  // Lazy BF16-head sparse top-k extractor (built only on B>=8 T>0!)
+        std::unique_ptr<DirectPlan> l21_seam;            // W7-Hybrid YOCO shrink seam: final_norm(h, pre_mix_a, l21.attn_norm)
         std::unique_ptr<DirectPlan> commit_plan;
         std::unique_ptr<DirectPlan> draft_embed;
         DpLayerPlans draft_layers[3];
@@ -1195,12 +1566,17 @@ private:
         std::unique_ptr<DirectPlan> draft_markov[5];
         std::unique_ptr<DirectPlan> verify_post_attn[40];
         std::unique_ptr<DirectPlan> verify_post_attn_db[2];
+        std::unique_ptr<DirectPlan> verify_post_attn_hilo_db[2];
         std::unique_ptr<DirectPlan> verify_hc_ffn_db[2];
         std::unique_ptr<DirectPlan> shared_up_g_db[2];
         std::unique_ptr<DirectPlan> shared_dn_db[2];
         std::unique_ptr<DirectPlan> moe_prep_db[2];
-        DirectPlan* verify_post_attn_for(int l) const {
-            return verify_post_attn[l] ? verify_post_attn[l].get() : verify_post_attn_db[l & 1].get();
+        DirectPlan* verify_post_attn_for(int l, int hbm_l = 0) const {
+            if (verify_post_attn[l]) return verify_post_attn[l].get();
+            if (use_hbm_w13_hilo && l < hbm_l && verify_post_attn_hilo_db[l & 1]) {
+                return verify_post_attn_hilo_db[l & 1].get();
+            }
+            return verify_post_attn_db[l & 1].get();
         }
         DirectPlan* verify_hc_ffn_for(int l) const {
             return verify_hc_ffn_db[l & 1].get();
@@ -1278,6 +1654,7 @@ private:
     EpCommunicator* comm_ = nullptr;     // global EP communicator (nullptr if world_size == 1)
     EpCommunicator* tp_comm_ = nullptr;  // optional TP4 subgroup communicator ({0..3}/{4..7} on 8c DP2xTP4)
     EpCommunicator* dp_comm_ = nullptr;  // optional DP2 subgroup communicator ({0,4}..{3,7} on 8c DP2xTP4)
+    std::vector<std::pair<EpCommunicator*, uint64_t>> registered_comm_bufs_;  // Native RDMA MR registry (unregistered in ~Dsv41Engine; 0 B HBM)
     int tp_size_ = 1;
     int dp_groups_ = 1;
     int tp_rank_ = 0;
@@ -1294,6 +1671,61 @@ private:
     bool use_sram_fp8_moe_ = false;
     bool use_moe_fp8_143_ = false;
     bool use_moe_w2_hilo_ = false;
+    WhtRotBlockSize layer_wht_rot_ = WhtRotBlockSize::None;  // Wave 2A/3A: active rotation (None, Wht64=rot1, Wht32=rot2)
+    uint64_t layer_wht64_mask_ = 0ull;   // Wave 2A/3A: 40-bit symmetric PF/Dec WHT-64/32 1-Pass W2 mask
+    uint64_t pf_wht64_mask_ = 0ull;
+    uint64_t dec_wht64_mask_ = 0ull;
+    std::array<uint8_t, 40> layer_hilo_mask_{};  // Wave 2A R1-5: 40L symmetric PF/Dec 6-bit Dense HiLo masks
+    bool use_sym_dense_hilo_ = false;            // True when explicit --dense-hilo-layers or non-default --pf-hilo-mask active on FP8 Dense
+    uint8_t dense_hilo_union_mask_ = 15u;        // Bitwise OR across all 40 layers (for scratch buffer sizing)
+    uint8_t dense_hilo_var_bits_ = 0u;           // Bits that vary across layers 0..39 (OR ^ AND)
+    std::string sq_calib_sha256_;
+    bool layer_dense_hilo(int l, uint8_t bit, bool fallback_default) const noexcept {
+        if (!use_sym_dense_hilo_ || l < 0 || l >= 40) return fallback_default;
+        return (layer_hilo_mask_[size_t(l)] & bit) != 0u;
+    }
+    bool layer_sh_hilo(int l, int T) const noexcept {
+        const bool def_h = c1_sh_hilo(T);
+        if (!use_sym_dense_hilo_) return def_h;
+        return use_fp8_shared_expert_ && layer_dense_hilo(l, kDenseHiloBitSh13, def_h);
+    }
+    bool layer_uses_wht64(int l) const noexcept {
+        return (l >= 0 && l < 40) && (((layer_wht64_mask_ >> l) & 1ull) != 0ull);
+    }
+    WhtRotBlockSize layer_wht_rot(int l) const noexcept {
+        return layer_uses_wht64(l) ? layer_wht_rot_ : WhtRotBlockSize::None;
+    }
+    bool layer_uses_w2_hilo(int l, bool is_prefill) const noexcept {
+        if (layer_uses_wht64(l)) return false;
+        return use_moe_w2_hilo_ && !(is_prefill && use_pf_w2_1pass_);
+    }
+    bool any_wht64_hbm() const noexcept {
+        return resolve_hbm_wht_plan_split(hbm_fp8_layers_, layer_wht64_mask_).any_hbm_wht;
+    }
+    bool all_hbm_wht64() const noexcept {
+        return resolve_hbm_wht_plan_split(hbm_fp8_layers_, layer_wht64_mask_).all_hbm_wht;
+    }
+    bool mixed_hbm_wht64() const noexcept {
+        return resolve_hbm_wht_plan_split(hbm_fp8_layers_, layer_wht64_mask_).mixed_hbm_wht;
+    }
+    bool any_wht64_sram() const noexcept {
+        return dsv41_any_wht_sram_layers(hbm_fp8_layers_, layer_wht64_mask_);
+    }
+    bool any_w2_hilo_hbm(bool is_prefill) const noexcept {
+        for (int l = 0; l < hbm_fp8_layers_ && l < 40; ++l) {
+            if (layer_uses_w2_hilo(l, is_prefill)) return true;
+        }
+        return false;
+    }
+    bool any_w2_hilo_sram(bool is_prefill) const noexcept {
+        for (int l = std::max(0, hbm_fp8_layers_); l < 40; ++l) {
+            if (layer_uses_w2_hilo(l, is_prefill)) return true;
+        }
+        return false;
+    }
+    bool any_w2_hilo_any(bool is_prefill) const noexcept {
+        return any_w2_hilo_hbm(is_prefill) || any_w2_hilo_sram(is_prefill);
+    }
     bool use_hcl_fp32_ = false;
     int hbm_fp8_layers_ = 0;     // Hybrid EP4: layers [0..hbm_fp8_layers_-1] promoted to HBM FP8_152; rest SRAM Ping-Pong!
     bool use_draft_fp8_moe_ = false;
@@ -1306,6 +1738,7 @@ private:
     bool use_fp8_sh_hilo_ = false;         // Hi+Lo stacked FP8_143 MME for shared.w13 (and shared.w2 when use_fp8_sh2_=1).
     bool use_fp8_wqa_ = false;             // Store 40L target attn.wq_a as Tight PoT FP8_143 (+0.244 GiB HBM).
     bool use_fp8_wkv_ = false;             // Store 40L target attn.wkv as Tight PoT FP8_143 (+0.098 GiB HBM).
+    bool use_bf16_wqkv_ = false;           // Phase 4A W4.8 (E8-a): 4c TP4 BF16 merged wq_a+wkv [K=5120,N=1792] in-place (+0 B HBM, 0-ULP).
     bool use_fp8_engwkv_ = false;          // Store L1/L14 engram.wkv as FP8_143 (default 0 keeps exact BF16 for unnormalized engram_emb).
     bool use_fp8_idxqb_ = false;           // Store 8x idx.wq_b as Tight PoT FP8_143 (+0.039 GiB HBM).
     bool dedup_shared_hbm_ = false;
@@ -1317,6 +1750,14 @@ private:
     bool smart_dyn_k_conf_ = false;
     bool c1_t12_enabled_ = false;
     bool c1_tree_enabled_ = false;
+    bool rdec_surplus_applied_ = false;
+    bool stream_mir_unbound_ = false;
+    DraftTpMoeLayout draft_tp_moe_layout_{};
+    bool use_draft_tp_moe_ = false;
+    C1EngramPrelaunchController c1_engram_prelaunch_;
+    void prelaunch_c1_engram(const SpecTreeTopology& tree, int start_pos, int K, bool g1);
+    void drain_c1_engram_prelaunch();
+    int mtp_moe_inter_dim() const noexcept { return use_draft_tp_moe_ ? draft_tp_moe_layout_.f_loc : 2304; }
     float c1_tree_max_p1_ = 0.65f;
     float c1_tree_min_p2_ = 0.15f;
     float c1_tree_min_ratio_ = 0.35f;
@@ -1330,6 +1771,10 @@ private:
     int dfly2_topk_head_ = 0;    // 0=exact full 129280 LM head (FP8_143 MME when dfly2_fp8_head_ else BF16); 256/512=sparse cand!
     bool use_two_stage_lmhead_ = false;
     int lmhead_k_part_ = 24;
+    float lmhead_w_max_l2_ = kBoundedW8A8FailClosedErr;
+    float lmhead_w_err_max_l2_ = kBoundedW8A8FailClosedErr;
+    std::atomic<uint64_t> cov_lmhead_bounded_certified_{0};
+    std::atomic<uint64_t> cov_lmhead_bounded_fallbacks_{0};
     bool last_verify_has_sparse_ = false;
     bool use_p4_fused_path_ = true;
     bool use_compact_kv_ = false;
@@ -1449,18 +1894,21 @@ private:
     bool use_pf_w2_1pass_ = false;       // G2M_PF_W2_1PASS: 0=exact Hi+Lo W2 (passes eval_ppl_logprob + 0 overflow @ T=2048!), 1=single-pass PoT W2
     bool use_pf_sp4_512_tail_ = true;    // G2M_PF_SP4_512_TAIL: pf128 SP4/SP8 tail for remainder prefix tokens
     bool use_pf_split_attn_ = true;      // G2M_PF_SPLIT_ATTN: split att_sp640 into shared 256 win + 512 sparse (2-pass MME!)
+    int pf_attn_fp8_ = 2;                // W2b V1-1 CLI (--pf-attn-fp8): 0=BF16, 1=QK FP8+PV BF16, 2=QK+PV FP8 W=32 (default)
     bool use_pf_union_attn_ = false;     // G2M_PF_UNION_ATTN: Unified Q=16/32/64 Union-Gather Big-M (M=1024, N=512) FlashAttention!
     int pf_union_q_ = 64;                // G2M_PF_UNION_Q: query block size in {16, 32, 64}
     bool use_pf_1cat_moe_ = true;        // G2M_PF_1CAT_MOE: 1Cat delayed 256-col de-interleave after ReduceScatter!
     // Boost Wave 3: True M=1024 1-pass FP8 Dense + v41f Wq.A+Wkv + 5376B FP8 Packet AG + Async Engram + Overlapped MoE
     bool use_pf_dense_1pass_ = true;     // G2M_PF_DENSE_1PASS: enable M=1024/2048 big-M tiled FP8 Dense on prefill
-    int pf_hilo_mask_ = 63;              // G2M_PF_HILO_MASK: selective Hi+Lo bitmask (b0=eng,b1=wqkv,b2=wqb+idx,b3=woa,b4=wob,b5=sh; default 63=all Hi+Lo via 2x M=2048!)
+    int pf_hilo_mask_ = 15;              // Selective Hi+Lo bitmask (b0=eng,b1=wqkv,b2=wqb+idx,b3=woa,b4=wob,b5=sh; default 15 = wo_b+sh 1-pass)
     int pf_dec_hilo_mode_ = 0;           // G2M_PF_DEC_HILO: optional selective decoder Hi+Lo override (0=off; full Hi+Lo W2 enabled by default!)
     bool use_v41f_wqkv_ = true;          // G2M_V41F_WQKV: merged Wq.A+Wkv [1792, 5120] single FP8 MME on L0..19
     bool use_pf_fp8_ag_ = true;          // G2M_PF_FP8_AG: pre-AG local route + 5376B FP8 packet AllGather
     bool use_pf_async_engram_ = true;    // G2M_PF_ASYNC_ENGRAM: ZOS async Engram H2D overlapped behind L0 & L10..13
     bool use_pf_idx_bf16_out_ = true;    // G2M_PF_IDX_BF16_OUT: 128-wide BF16-out 8192-key MME Indexer (2x less SRAM traffic!)
     bool use_pf_idx_fp8_ = false;        // G2M_PF_IDX_FP8: FP8_143 MME Indexer (2x MME peak & 2x less HBM read!)
+    bool use_route3b_ = false;           // W7.5 Route 3B: +8256-float bmax128 tail in DP idx_scores (HBM BF16 dense + compact idx_k only)
+    bool use_route1c_ = false;           // W7.5 Route 1C: persistent 132 B/row FP8_143 + F32 k_scale indexer sidecar pool
     bool use_pf_cand_l24_ = false;       // G2M_PF_CAND_L24: TPC Candidate-Block cross-layer sparse Indexer on L24..36 (default 0: MME 8192-key is 5x faster in prefill; L20 still emits cand_blocks!)
     bool use_pf_cand_mme_ = true;        // G2M_PF_CAND_MME: MME-accelerated L20->L24..36 Candidate-Block sparse Indexer (O(1) 16K keys above min_pos!)
     int pf_cand_mme_min_pos_ = 32768;    // G2M_PF_CAND_MME_MIN_POS: min chunk start_pos for MME candidate-block sparse Indexer on L24..36
@@ -1491,7 +1939,26 @@ private:
     int ep4_redundant_ = 0;
     int ep4_eplb_decode_coalesce_min_t_ = 12;  // G2M_EPLB_COALESCE_MIN_T: keep T<min_t (T=1,5,6) exact, coalesce T in [min_t..max_t]
     int ep4_eplb_decode_coalesce_max_t_ = 128;  // G2M_EPLB_DECODE_COALESCE: coalesces replicas onto balanced (ge+l) & rmask
-    std::unique_ptr<DeviceBuffer> ep4_eplb_lut_buf_;  // i32 [40, 384] packed rank-local EPLB mapping
+    std::unique_ptr<DeviceBuffer> ep4_eplb_lut_buf_[2];  // E7b double-buffered i32 [40, 384] packed rank-local EPLB LUT (+60 KiB)
+    EplbDoubleBufferController eplb_ctrl_{};
+    bool eplb_trickle_active_ = false;
+    std::vector<int> eplb_dirty_layers_;
+    std::vector<EplbCopyOp> eplb_pending_copies_;
+    size_t eplb_layer_copy_cursor_ = 0;
+    std::vector<int32_t> ep8_dyn_lut_staging_;
+    std::array<std::array<int8_t, 384>, 40> ep8_dyn_owner_staging_{};
+    std::array<std::array<int8_t, 384>, 40> ep8_dyn_split_peer_staging_{};
+    std::array<std::array<std::array<int16_t, 64>, 40>, 8> ep8_dyn_slot_ge_staging_{};
+    // P0-2: Snapshot of previous active routing shadow tables (for O(1) rollback without rewinding slot_ge_).
+    std::vector<int32_t> ep8_dyn_lut_prev_;
+    std::array<std::array<int8_t, 384>, 40> ep8_dyn_owner_prev_{};
+    std::array<std::array<int8_t, 384>, 40> ep8_dyn_split_peer_prev_{};
+    bool ep8_dyn_has_prev_snapshot_ = false;
+    // P0-1: Rank-0 synchronized monotonic clock (ns) for 8-rank lockstep guard/cooldown boundaries.
+    uint64_t eplb_last_synced_ns_ = 0ull;
+    bool eplb_trickle_enabled() const noexcept {
+        return eplb_trickle_effective(ep8_dyn_rep_active_, cfg_.eplb_trickle, eplb_ctrl_.partition());
+    }
     // Phase 9C-3: 48+8 Identity-Primary + Online Augmenting-Path Dynamic Hot Replicas (8c Track B only; C<=8 strict freeze!)
     bool ep8_dyn_rep_active_ = false;
     int ep8_dyn_rep_slots_ = 0;        // 0, 4, or 8 replica slots [48..48+R-1] per layer
@@ -1519,10 +1986,13 @@ private:
     // (when hbmL < 7, layers [hbmL..6] run MXFP4 vMoE at 0 B HBM cost, preserving 0% accuracy loss!).
     // Under Full TP4-MoE (F_loc=576), all non-HBM layers use TP4 batched SRAM PP (MXFP4 vMoE hardcodes F=2304).
     int c1_zb_sram_start() const {
-        return cfg_.c1_exact_moe ? 40 : std::min(40, std::max(hbm_fp8_layers_, use_tp4_moe_ ? 0 : 7));
+        if (cfg_.c1_exact_moe) return 40;
+        if (any_wht64_sram()) return std::min(40, hbm_fp8_layers_);
+        return std::min(40, std::max(hbm_fp8_layers_, use_tp4_moe_ ? 0 : 7));
     }
     uint64_t eplb_lut_addr(int l) const {
-        return ep4_eplb_lut_buf_ ? (ep4_eplb_lut_buf_->address() + uint64_t(l) * 384ull * 4ull) : 0ull;
+        const auto& buf = ep4_eplb_lut_buf_[eplb_ctrl_.active_buf()];
+        return buf ? (buf->address() + uint64_t(l) * 384ull * 4ull) : 0ull;
     }
     uint32_t eplb_route_e_start(int l, int T_tokens, uint32_t default_e_start, bool allow_dyn_rep = false) const {
         if (ep8_dyn_rep_active_) {
@@ -1537,11 +2007,12 @@ private:
                    : default_e_start;
     }
     int pf_macro_T_ = 256;
+    uint64_t tp4_flat_min_rows_ = 18432ull;
     int cur_prefill_total_hint_ = 0;  // Active prefill_slot_range total length so in-flight stage_upgrade never undersizes PrefillStage
     int moe_mme_min_tg_ = 64;
     std::unique_ptr<DeviceBuffer> shared_bf16_arena_;
-    std::unique_ptr<DeviceBuffer> f8_wqkv_arena_;       // Boost Wave 3: v41f merged [K=5120, N=1792] FP8 Wq.A+Wkv (L0..19)
-    uint64_t f8_wqkv_addr_[40] = {};
+    uint64_t f8_wqkv_addr_[40] = {};  // Wave 1.5 R1-2: 40L in-place [K=5120, N=1792] FP8 Wq.A+Wkv (+0 B HBM; f8_wqkv_arena_ deleted!)
+    bool use_comp_pair_ = false;      // Wave 1.5 R1-2: L2/L8/L14 adjacent comp.wkv+comp.wgate merged N=1024 GEMM (+0 B HBM)
     std::unique_ptr<DeviceBuffer> dense_f8_scale_arena_;
     uint64_t f8_wqb_scale_addr_[40] = {};
     uint64_t f8_woa_scale_addr_[40] = {};
@@ -1609,18 +2080,43 @@ private:
     MmeTemplate mme_woa_t4_, mme_woa_t5_, mme_woa_t6_, mme_woa_t8_, mme_woa_t12_, mme_woa_t16_, mme_woa_t24_, mme_woa_t40_, mme_woa_t48_, mme_woa_t80_, mme_woa_t96_;
     MmeTemplate mme_woa_s8_t4_, mme_woa_s8_t5_, mme_woa_s8_t6_, mme_woa_s8_t8_, mme_woa_s8_t12_, mme_woa_s8_t16_, mme_woa_s8_t24_, mme_woa_s8_t40_, mme_woa_s8_t48_, mme_woa_s8_t80_, mme_woa_s8_t96_;
     MmeTemplate mme_woa_s8_p128_, mme_woa_s8_p256_, mme_woa_s8_p512_;
+    // Track S S4: Synthesized BF16 row-interleaved V4B (dual_io_ldc, G=tp4_woa_grps()) & V4A (out_ldc, G=8 DFly2)
+    // eliminating dsv41_woa_transpose + per-group MME loop on M<=128 (verified -64..-83 us/40L at 50 MHz).
+    static MmeTemplate synth_woa_bf16_v4(uint32_t M, uint32_t G, bool dual_io);
+    MmeTemplate mme_woa_v4b_t1_, mme_woa_v4b_t4_, mme_woa_v4b_t5_, mme_woa_v4b_t6_, mme_woa_v4b_t8_;
+    MmeTemplate mme_woa_v4b_t12_, mme_woa_v4b_t16_, mme_woa_v4b_t24_, mme_woa_v4b_t40_, mme_woa_v4b_t48_;
+    MmeTemplate mme_woa_v4b_t80_, mme_woa_v4b_t96_, mme_woa_v4b_p128_;
+    MmeTemplate mme_woa_v4a_g8_t1_, mme_woa_v4a_g8_t2_, mme_woa_v4a_g8_t4_, mme_woa_v4a_g8_t6_, mme_woa_v4a_g8_t8_;
+    MmeTemplate mme_woa_v4a_g8_t12_, mme_woa_v4a_g8_t16_, mme_woa_v4a_g8_t24_, mme_woa_v4a_g8_t48_, mme_woa_v4a_g8_t96_;
     MmeTemplate mme_wob_t4_, mme_wob_t5_, mme_wob_t6_, mme_wob_t8_, mme_wob_t12_, mme_wob_t16_, mme_wob_t24_, mme_wob_t40_, mme_wob_t48_, mme_wob_t80_, mme_wob_t96_;
     MmeTemplate mme_sh13_t4_, mme_sh13_t5_, mme_sh13_t6_, mme_sh13_t8_, mme_sh13_t12_, mme_sh13_t16_, mme_sh13_t24_, mme_sh13_t40_, mme_sh13_t48_, mme_sh13_t80_, mme_sh13_t96_;
     MmeTemplate mme_sh2_t4_, mme_sh2_t5_, mme_sh2_t6_, mme_sh2_t8_, mme_sh2_t12_, mme_sh2_t16_, mme_sh2_t24_, mme_sh2_t40_, mme_sh2_t48_, mme_sh2_t80_, mme_sh2_t96_;
     MmeTemplate mme_comp_t4_, mme_comp_t6_, mme_comp_t8_, mme_comp_t12_, mme_comp_t16_, mme_comp_t24_, mme_comp_t48_, mme_comp_t96_;
+    MmeTemplate mme_comp_pair_t4_, mme_comp_pair_t6_, mme_comp_pair_t8_, mme_comp_pair_t12_, mme_comp_pair_t16_, mme_comp_pair_t24_, mme_comp_pair_t48_, mme_comp_pair_t96_;
+    MmeTemplate mme_p_comp_pair_128_, mme_p_comp_pair_256_, mme_p_comp_pair_512_, mme_p_comp_pair_1024_, mme_p_comp_pair_2048_;
+    MmeTemplate mme_hcmix_sk2_t6_, mme_hcmix_sk2_t8_, mme_hcmix_sk2_t12_, mme_hcmix_sk2_t16_, mme_hcmix_sk2_t24_, mme_hcmix_sk2_t48_, mme_hcmix_sk2_t96_, mme_p_hcmix_sk2_128_;
+    MmeTemplate mme_gate_sk2_t6_, mme_gate_sk2_t8_, mme_gate_sk2_t12_, mme_gate_sk2_t16_, mme_gate_sk2_t24_, mme_gate_sk2_t32_, mme_gate_sk2_t48_, mme_gate_sk2_t64_, mme_gate_sk2_t96_, mme_p_gate_sk2_128_;
     MmeTemplate mme_mainproj_t6_, mme_mainproj_t12_, mme_mainproj_t24_, mme_mainproj_t48_, mme_mainproj_t96_;
     MmeTemplate mme_wqa_t5_, mme_wqa_t6_, mme_wqa_t12_, mme_wqa_t16_, mme_wqa_t24_, mme_wqa_t40_, mme_wqa_t48_, mme_wqa_t80_, mme_wqa_t96_;
     MmeTemplate mme_wkv_t5_, mme_wkv_t6_, mme_wkv_t12_, mme_wkv_t16_, mme_wkv_t24_, mme_wkv_t40_, mme_wkv_t48_, mme_wkv_t80_, mme_wkv_t96_;
+    // Phase 4A W4.8 (E8-a): synthesized 4c BF16 merged wq_a+wkv [K=5120, N=1792] (G_4w1h, M>=24 decode/verify)
+    // + 0-ULP strided wqa/wkv (ldb=1792, force_k_chunk=2560 for C1/B2/pf48 & Auto for M>=128 prefill/YOCO).
+    static MmeTemplate synth_bf16_wqkv(uint32_t M);
+    static MmeTemplate synth_bf16_wqa_strided(uint32_t M, MmeGeometry geo = MmeGeometry::Auto,
+                                              uint32_t force_k_chunk = 0u);
+    static MmeTemplate synth_bf16_wkv_strided(uint32_t M);
+    MmeTemplate mme_wqkv_t6_, mme_wqkv_t12_, mme_wqkv_t16_, mme_wqkv_t24_, mme_wqkv_t48_, mme_wqkv_t96_;
+    MmeTemplate mme_p_wqkv_128_;
+    MmeTemplate mme_wqa_s1792_t6_, mme_wqa_s1792_t12_, mme_wqa_s1792_t48_;
+    MmeTemplate mme_wkv_s1792_t6_, mme_wkv_s1792_t12_, mme_wkv_s1792_t48_;
+    MmeTemplate mme_p_wqa_s1792_128_, mme_p_wqa_s1792_256_, mme_p_wqa_s1792_512_;
+    MmeTemplate mme_p_wkv_s1792_128_, mme_p_wkv_s1792_256_, mme_p_wkv_s1792_512_;
     MmeTemplate mme_engwkv_t6_, mme_engwkv_t12_, mme_engwkv_t16_, mme_engwkv_t24_, mme_engwkv_t48_, mme_engwkv_t96_;
     MmeTemplate mme_idxqb_t6_, mme_idxqb_t12_, mme_idxqb_t16_, mme_idxqb_t24_, mme_idxqb_t48_, mme_idxqb_t96_;
     MmeTemplate mme_moe13_fp8_t8_, mme_moe13_fp8_t16_, mme_moe13_fp8_t32_, mme_moe13_fp8_t64_, mme_moe13_fp8_t128_, mme_moe13_fp8_t256_;
     MmeTemplate mme_moe2_fp8_t8_, mme_moe2_fp8_t16_, mme_moe2_fp8_t32_, mme_moe2_fp8_t64_, mme_moe2_fp8_t128_, mme_moe2_fp8_t256_;
     MmeTemplate mme_moe13_f8_t8_, mme_moe13_f8_t16_, mme_moe13_f8_t32_, mme_moe13_f8_t64_, mme_moe13_f8_t128_, mme_moe13_f8_t256_, mme_moe13_f8_t512_;
+    MmeTemplate mme_mtp_moe13_f8_t16_, mme_mtp_moe2_f8_t16_;
     MmeTemplate mme_moe2_f8_t8_, mme_moe2_f8_t16_, mme_moe2_f8_t32_, mme_moe2_f8_t64_, mme_moe2_f8_t128_, mme_moe2_f8_t256_, mme_moe2_f8_t512_;
     MmeTemplate mme_att_qk_384_256_, mme_att_pv_384_256_;
     MmeTemplate mme_att_qk_384_640_, mme_att_pv_384_640_;
@@ -1648,6 +2144,9 @@ private:
     MmeTemplate mme_p_idx_dot_t8_1024_, mme_p_idx_dot_t8_2048_;
     MmeTemplate mme_d_idx_dot_t6_4096_, mme_d_idx_dot_t6_8192_, mme_d_idx_dot_t1_8192_;
     MmeTemplate mme_d_idx_dot_t3_8192_, mme_d_idx_dot_t2_8192_;
+    MmeTemplate mme_d_idx_dot_f8_bf16_t6_4096_, mme_d_idx_dot_f8_bf16_t6_8192_, mme_d_idx_dot_f8_bf16_t1_8192_;
+    MmeTemplate mme_d_idx_dot_f8_bf16_t3_8192_, mme_d_idx_dot_f8_bf16_t2_8192_;
+    MmeTemplate mme_d_idx_dot_f8_bf16_t16_4096_, mme_d_idx_dot_f8_bf16_t16_8192_;
     // EAT Iter 4: T=256 Direct MME Prefill templates
     MmeTemplate mme_p_wqa_256_, mme_p_wkv_256_, mme_p_wqb_256_, mme_p_woa_256_, mme_p_wob_256_;
     MmeTemplate mme_p_sh13_256_, mme_p_sh2_256_, mme_p_engwkv_256_, mme_p_idxqb_256_, mme_p_hcmix_256_;
@@ -1664,11 +2163,16 @@ private:
     MmeTemplate mme_p_idx_dot_bf16_t16_8192_, mme_p_idx_dot_bf16_t16_4096_;
     MmeTemplate mme_p_idx_dot_f8_bf16_t32_8192_, mme_p_idx_dot_f8_bf16_t16_8192_;
     MmeTemplate mme_p_idx_dot_f8_bf16_t32_4096_, mme_p_idx_dot_f8_bf16_t16_4096_, mme_p_idx_dot_f8_bf16_t8_4096_;
+    MmeTemplate mme_p_idx_dot_f8_152_t32_8192_, mme_p_idx_dot_f8_152_t16_8192_;
+    MmeTemplate mme_p_idx_dot_f8_152_t32_4096_, mme_p_idx_dot_f8_152_t16_4096_, mme_p_idx_dot_f8_152_t8_4096_;
     MmeTemplate mme_p_att_qk_512_512_, mme_p_att_pv_512_512_, mme_p_att_qk_512_1024_, mme_p_att_pv_512_1024_;
     MmeTemplate mme_p_att_qk_1024_512_, mme_p_att_pv_1024_512_;
     MmeTemplate mme_p_att_bgemm_qk_16_64_512_, mme_p_att_bgemm_pv_16_64_512_;
     MmeTemplate mme_p_att_bgemm_qk_8_64_512_, mme_p_att_bgemm_pv_8_64_512_;
     MmeTemplate mme_p_att_bgemm_qk_4_64_512_, mme_p_att_bgemm_pv_4_64_512_;
+    MmeTemplate mme_p_att_qk_f8_b16_, mme_p_att_qk_f8_b32_;
+    MmeTemplate mme_p_att_pv_f8_b16_, mme_p_att_pv_f8_b32_;
+    MmeTemplate mme_p_att_qk_f8_win_, mme_p_att_pv_f8_win_;
     struct DenseF8Mmes {
         MmeTemplate t1, t2, t4, t6, t8, t12, t16, t24, t32, t48, t96, t192;
         MmeTemplate p128, p256, p512, p1024, p2048;
@@ -1709,19 +2213,23 @@ private:
     // - max_slots > 33 (S == 128, FB128): extends exact-FP32 AllGather+reduce to T<=128 (+0 B extra HBM) to avoid
     //   4-card hcclBfloat16 AllReduce cyclic ring non-associative BF16 rounding drift at T=128.
     int tp4_ag_max_t() const {
-        return use_tp4_moe_ ? std::max(128, tp4_ag_max_tokens(cfg_.max_slots)) : tp4_ag_max_tokens(cfg_.max_slots);
+        return (use_tp4_dense_ && !is_dp2_tp4()) ? std::max(128, tp4_ag_max_tokens(cfg_.max_slots))
+                                                 : tp4_ag_max_tokens(cfg_.max_slots);
     }
     bool tp4_use_ag(int T) const { return use_small_t_ag_ && !is_dp2_tp4() && (T <= tp4_ag_max_t()); }
     bool c1_use_ep8_ag() const { return use_small_t_ag_ && (cfg_.world_size > 1) && !use_hcl_fp32_; }
     bool dp2_tp4_att_ag(int T) const { return use_small_t_ag_ && (T <= tp4_ag_max_t()); }
     bool dp2_moe_f32() const { return is_dp2_tp4() && (cfg_.world_size > 1); }
-    bool dp2_ver_packed_ag(int T_loc) const { return is_dp2_tp4() && use_small_t_ag_ && (T_loc <= tp4_ag_max_t()); }
+    bool dp2_ver_packed_ag(int T_loc) const {
+        return dsv41_dp2_use_packed_ag(is_dp2_tp4(), use_small_t_ag_, T_loc, tp4_ag_max_t(), cfg_.comm_rs_fp32);
+    }
     bool tp4_sh_direct() const {
         return use_tp4_dense_ && use_hbm_bf16_dense_ && !use_fp8_shared_expert_ && !use_hcl_fp32_;
     }
     bool c1_direct_sh_owner() const { return tp4_sh_direct() && (!is_dp2_tp4() || dp_rank_ == 0); }
     int tp4_logits_base_ = 0;
     int tp4_logits_rows_ = 0;
+    int tp4_sparse_rows_ = 0;
     Scratch sc_;
 
     std::vector<std::vector<int32_t>> comp_hist_;  // size max_slots
@@ -1778,6 +2286,46 @@ private:
     std::unique_ptr<DirectPlan> idx_topk_stream_t1_;        // Shared T=1 streaming 64K-segment Top-K plan (~5 KiB code_pool!)
     std::unique_ptr<DirectPlan> idx_unpack_seg_[4];         // 4-buf balanced-24-TPC MXFP4->BF16 idx_k unpacker (~6 KiB total!)
     std::unique_ptr<DirectPlan> idx_page_scatter_pl_;       // Phase 4A W3: 24-TPC SP4 cross-page idx_k scatter (~1.5 KiB!)
+    // W7.5 Route 1C persistent 132 B/row (FP8_143 + F32 k_scale) sidecar pool (+0 B when route1c=0).
+    std::unique_ptr<DeviceBuffer> r1c_pool_;
+    int r1c_pool_frames_ = 0;
+    uint64_t r1c_dummy_page_ = 0;
+    R1cPageCacheTracker r1c_cache_{};
+    std::unique_ptr<DirectPlan> r1c_iq_pl_;
+    int r1c_iq_pl_t_ = 0;
+    std::unique_ptr<DirectPlan> r1c_iq_c1_pl_;
+    std::unique_ptr<DirectPlan> r1c_unpack_pl_;
+    std::unique_ptr<DirectPlan> r1c_unpack_c1_pl_[4];
+    DirectPlan* r1c_prepare_unpack_c1_plan(int kv_owner, int slot, uint32_t k_base,
+                                           int n_rows, int phys, int ratio, uint64_t active_pos_buf);
+    uint64_t r1c_hits_ = 0, r1c_full_unpacks_ = 0, r1c_tail_unpacks_ = 0;
+    uint64_t r1c_dp_calls_ = 0, r1c_c1_calls_ = 0;
+    uint64_t r1c_f8_addr(int phys) const noexcept {
+        return (r1c_pool_ && phys >= 0 && phys < r1c_pool_frames_)
+                   ? (r1c_pool_->address() + uint64_t(phys) * kR1cFrameB)
+                   : r1c_dummy_page_;
+    }
+    uint64_t r1c_ksc_addr(int phys) const noexcept {
+        return (r1c_pool_ && phys >= 0 && phys < r1c_pool_frames_)
+                   ? (r1c_pool_->address() + uint64_t(phys) * kR1cFrameB + kR1cDataB)
+                   : (r1c_dummy_page_ + kR1cDataB);
+    }
+    void r1c_invalidate_slot_pages(int kv_owner, int slot, int row0, int row1) noexcept;
+    DirectPlan* r1c_ensure_iq_plan(int T_iq);
+    void r1c_ensure_pages(int kv_owner, const int* slots, const uint32_t* k_bases, const int* p_lo_per_job,
+                          const int* clen_per_job, int n_jobs, std::vector<int>& out_tail_idx);
+    void r1c_run_unpack_job(int kv_owner, int slot, uint32_t k_base, int n_rows, int phys, int ratio);
+    void r1c_run_c1_prepare(int kv_owner, int slot, uint32_t k_base, uint32_t n_tiles, int clen, int ratio, bool run_iq, int T_iq = 6);
+    struct DpIdxPageJob {
+        int slot_b = 0;
+        int t_base = 0;
+        uint32_t k_base = 0u;
+    };
+    void patch_dp_mme_seg_plan(int dp_k_idx, int bi, int k_ver, int kv_owner, int ratio,
+                               uint64_t active_pos_buf, const DpIdxPageJob* jobs, int n_tiles,
+                               int layer_l = -1);
+    void patch_dp_cand_mme_plan(DirectPlan& pl, int k_ver, int slot_base, uint64_t active_pos_buf,
+                                int t_off, int n_tok, int layer_l = -1);
     std::unique_ptr<DirectPlan> idx_unpack_f8_seg_;         // Shared balanced-24-TPC MXFP4->FP8_143+kscale unpacker (~1.5 KiB!)
     std::unique_ptr<DirectPlan> idx_cand_mme_t8_[4];        // Shared 4x 8-token SRAM ping-pong MME L24..36 candidate-block indexer (~44 KiB!)
     // Phase 4B W2 (#3) / Phase 9C-4B / Post-9 P10-B2: Shared multi-slot B>=2 SRAM-direct paged MME Indexer plans (K in {6,3,2,1,4})
@@ -1796,6 +2344,15 @@ private:
     bool dec_plans_built_ = false;
     bool dec_lc_built_ = false;
     std::unique_ptr<DirectPlan> dec_head_;
+    bool dec_head_is_two_stage_ = false;
+    std::atomic<uint64_t> cov_verify_b6_steps_{0};
+    std::atomic<uint64_t> cov_verify_b12_steps_{0};
+    std::atomic<uint64_t> cov_verify_t6_steps_{0};
+    std::atomic<uint64_t> cov_verify_t12_steps_{0};
+    std::atomic<uint64_t> cov_verify_t24p_steps_{0};
+    std::atomic<uint64_t> cov_pf_attn_fp8_sp_calls_{0};
+    std::atomic<uint64_t> cov_two_stage_lmhead_calls_{0};
+    std::atomic<uint64_t> cov_bf16_full_lmhead_calls_{0};
 
     // Lazily pre-built DPxEP multi-stream buckets: idx 0=B1, 1=B2, 2=B4, 3=B8, 4=B16 (C64 on 4 cards!)
     DpBucket dp_buckets_[5];
@@ -1812,18 +2369,37 @@ private:
         bool idx_mme_8k_bf16 = false;
         int n_sp640_plans = 1;
         int sp640_plan_uh = 128;
+        uint32_t sp640_wave_w = 16u;
         uint32_t sp640_q_h_loc = 64;
+        bool sp640_has_preunpack = false;
         std::unique_ptr<DirectPlan> embed;
         std::unique_ptr<DirectPlan> hmean;
         std::unique_ptr<DirectPlan> engram;
+        std::unique_ptr<DirectPlan> engram_var[2];    // Wave 2A R1-5: L1/L14 per-layer Engram HiLo variants (key = eng_hilo)
         std::unique_ptr<DirectPlan> qkv;
+        std::unique_ptr<DirectPlan> qkv_idx;          // Wave 1.5 R1-2: 8 index layers wq_b+idx.wq_b colocated in merged MME FIFO
         std::unique_ptr<DirectPlan> q_proj;
+        std::unique_ptr<DirectPlan> q_proj_idx;       // Wave 1.5 R1-2: 8c SP4 index layers wq_b+idx.wq_b colocated in merged MME FIFO
         std::unique_ptr<DirectPlan> qkv_kv_only;
+        // Wave 2A R1-5: Per-layer Dense HiLo variants (built ONLY when dense_hilo_var_bits_ != 0!)
+        std::unique_ptr<DirectPlan> qkv_var[4];       // key = (wqkv_hilo << 1) | wqb_hilo
+        std::unique_ptr<DirectPlan> qkv_idx_var[4];
+        std::unique_ptr<DirectPlan> q_proj_var[2];    // key = wqb_hilo
+        std::unique_ptr<DirectPlan> q_proj_idx_var[2];
+        std::unique_ptr<DirectPlan> idx_prep_var[2];
+        std::unique_ptr<DirectPlan> idx_prep_nomme_var[2];
+        std::unique_ptr<DirectPlan> post_attn_var[4]; // key = (woa_hilo << 1) | wob_hilo
+        std::unique_ptr<DirectPlan> shared_hilo[2][2];
+        std::unique_ptr<DirectPlan> shared_up_hilo[2][2];
+        bool shared_fused_epilogue = false;
         std::unique_ptr<DirectPlan> comp_r2;
         std::unique_ptr<DirectPlan> comp_r1;
         std::unique_ptr<DirectPlan> idx_score_r2;
         std::unique_ptr<DirectPlan> idx_score_r1;
+        std::unique_ptr<DirectPlan> idx_score_r2_var[2];
+        std::unique_ptr<DirectPlan> idx_score_r1_var[2];
         std::unique_ptr<DirectPlan> idx_prep;
+        std::unique_ptr<DirectPlan> idx_prep_nomme;   // Wave 1.5 R1-2: idx_prep skipping duplicate idx.wq_b MME when qkv_idx/q_proj_idx ran
         std::shared_ptr<DirectPlan> idx_mme_1024[2];
         std::shared_ptr<DirectPlan> idx_mme_2048[2];
         std::shared_ptr<DirectPlan> idx_mme_4096[4];
@@ -1878,6 +2454,12 @@ private:
         std::unique_ptr<DirectPlan> moe_reduce_flat_acc_c1;
         std::unique_ptr<DirectPlan> moe_reduce_flat_dp;
         std::unique_ptr<DirectPlan> moe_reduce_flat_acc_dp;
+        std::unique_ptr<DirectPlan> moe_gather_flat_c1_wht64;
+        std::unique_ptr<DirectPlan> moe_gather_flat_dp_wht64;
+        std::unique_ptr<DirectPlan> moe_reduce_flat_c1_wht64;
+        std::unique_ptr<DirectPlan> moe_reduce_flat_acc_c1_wht64;
+        std::unique_ptr<DirectPlan> moe_reduce_flat_dp_wht64;
+        std::unique_ptr<DirectPlan> moe_reduce_flat_acc_dp_wht64;
         std::unique_ptr<DirectPlan> moe_gather_ovf_c1;
         std::unique_ptr<DirectPlan> moe_gather_ovf_dp;
         std::unique_ptr<DirectDynMmeSet> dyn_moe_set;
@@ -1923,6 +2505,7 @@ private:
     Prefill128Plans pf1024_;
     Prefill128Plans pf2048_;
     std::unique_ptr<DirectPlan> sp4_unpack_wqb_;    // Shared zero-patch unpack sc_.sp4_w_wob [8192,1280,4] -> sc_.sp4_w_wqb [32768,1280]
+    std::unique_ptr<DirectPlan> pf_pack_cmp_kv_f8_; // Wave 3A Target 4: shared 24-TPC linear MXFP4->FP8_143 pre-unpack plan (~12 KiB)
 
     // Shared prefill Indexer MME/Top-K plans across pf2048_/pf1024_ (idx_sub_T=1024) and pf256_/pf256_dec_ (idx_sub_T=256)
     // -> reclaims ~2.3-3.3 MiB code_pool so 131K --max-slots 2 --drafter dspark stays comfortably < 105 MiB!
@@ -1966,9 +2549,13 @@ private:
     std::unique_ptr<DirectDynMmeSet> flat_sram_dyn_set_;
     std::unique_ptr<DirectPlan> flat_sram_w13_[4];
     std::unique_ptr<DirectPlan> flat_sram_w2_[4];
+    std::unique_ptr<DirectPlan> flat_sram_w13_wht64_[4];
+    std::unique_ptr<DirectPlan> flat_sram_w2_wht64_[4];
     std::unique_ptr<DirectDynMmeSet> flat_hbm_dyn_set_;
     std::unique_ptr<DirectPlan> flat_hbm_exec_2s_;
     std::unique_ptr<DirectPlan> flat_hbm_exec_4s_;
+    std::unique_ptr<DirectPlan> flat_hbm_exec_2s_wht64_;
+    std::unique_ptr<DirectPlan> flat_hbm_exec_4s_wht64_;
     void ensure_flat_moe_plans();
     std::unique_ptr<DeviceBuffer> zb_layer_w_buf_;  // Lazy 40x4 u32 {w13_lo,w13_hi,w2_lo,w2_hi} (DP2xTP4 only, 0 B on Track B/C!)
     void ensure_zb_layer_w_buf();
@@ -1979,6 +2566,7 @@ private:
     std::shared_ptr<DirectDynMmeSet> dp_shared_dyn_moe_set_;
     std::unique_ptr<DirectPlan> dp_shared_sram_w13_core_[4];
     std::unique_ptr<DirectPlan> dp_shared_sram_w2_[4];
+    std::unique_ptr<DirectPlan> dp_shared_sram_w2_wht64_[4];
     void ensure_dp_shared_sram_moe_plans();
 
     // Lazily pre-built DSpark (B=1,2,4,8,16/32,64) / DFly2 (frozen B=1,2,4,8,16) C1 + DPxEP buckets
@@ -1987,6 +2575,30 @@ private:
     DsparkC1Plans dspark_c1_;
     DsparkDpBucket dspark_dp_[kNumDsparkDpBuckets];
     DsparkDraftBucket dspark_draft_b32_;
+    // W7.1/W7.2 True Hybrid Batch plans (T_budget in {128, 256}; reuses pf128_/pf256_ Dense/MoE/Head plans, +0 B HBM!)
+    struct HybridPlans {
+        int t_budget = 0;
+        bool built = false;
+        bool dp_built = false;
+        bool fuse_o_f8 = false;
+        uint64_t hyb_pos_dec = 0ull;
+        uint64_t hyb_pos_pf = 0ull;
+        std::unique_ptr<DirectPlan> qkv;
+        std::unique_ptr<DirectPlan> comp_r2;
+        std::unique_ptr<DirectPlan> comp_r1;
+        std::unique_ptr<DirectPlan> idx_prep;
+        std::unique_ptr<DirectPlan> idx_mme_pf;
+        std::unique_ptr<DirectPlan> idx_cand_pf;
+        std::unique_ptr<DirectPlan> idx_topk_pf[2];    // [0]=r2, [1]=r1 (128-row streaming Top-K over [UT-128..UT-1])
+        std::unique_ptr<DirectPlan> idx_topk_dec[2];   // [0]=r2, [1]=r1 (128-row DP Top-K over [0..127], stride_dp)
+        std::unique_ptr<DirectPlan> idx_topk_dec1[2];  // [0]=r2, [1]=r1 (16-row B=1 streaming Top-K over [0..15])
+        std::unique_ptr<DirectPlan> attn_swa[2];       // [0]=rows [0..127], [1]=rows [128..255] when UT==256
+        std::unique_ptr<DirectPlan> attn_r2[2];
+        std::unique_ptr<DirectPlan> attn_r1[2];
+        void reset() { *this = HybridPlans{}; }
+    };
+    HybridPlans hyb_plans_[2];  // [0]=T=128 (4c Lite + 8c), [1]=T=256 (8c)
+
     uint64_t dp_lru_clock_ = 0;
     Dfly2C1Plans dfly2_c1_;
     Dfly2DpBucket dfly2_dp_[kNumDfly2DpBuckets];
@@ -1997,6 +2609,7 @@ private:
     void load_dfly2_templates();
     void init_predequant_fixed_weights();
     void init_promoted_ep_weights(double t0_predeq);
+    void verify_hbm_layout_invariants() const;
     uint64_t init_scratch_impl(bool dry_run, bool paged_idx, bool stream_idx_mirror);
     uint64_t calc_scratch_bytes(bool paged_idx, bool stream_idx_mirror) {
         return init_scratch_impl(/*dry_run=*/true, paged_idx, stream_idx_mirror);
@@ -2062,7 +2675,26 @@ private:
                                       int max_layers = 40,
                                       int replay_min_pos = 0,
                                       bool sp4_mode = false,
-                                      int sp4_win_sync_back = 0);
+                                      int sp4_win_sync_back = 0,
+                                      int valid_len_override = -1,
+                                      const int32_t* dp_chunk_valid_lens = nullptr,
+                                      int dp_groups_n = 0);
+
+    // Wave 3B-P2: 8-card Fence 59 2x1024 half-layer interleaved TBO macro pair executor.
+    // Reuses pf1024_ via patch_addr + flush_patches_fence63 + [db=0/1] (+0 MiB plan duplication).
+    void run_prefill_tbo_pair(Prefill128Plans& pf,
+                              int chunk_T,
+                              int kv_slot,
+                              const std::vector<int32_t>& mb0_tokens,
+                              int mb0_start_pos,
+                              const std::vector<int32_t>& mb1_tokens,
+                              int mb1_start_pos,
+                              int sp4_win_sync_back_mb1 = 0);
+
+    TboMicroBatchView make_tbo_mb_view(uint32_t lane, int start_pos) const noexcept;
+    void patch_tbo_plans_for_mb(Prefill128Plans& pf, const TboMicroBatchView& mb,
+                                std::vector<DirectPlan*>& dirty_out);
+    void restore_tbo_plans_to_mb0(Prefill128Plans& pf);
 
     static int index_source_ordinal(int l) {
         switch (l) {
@@ -2082,7 +2714,8 @@ private:
     void emit_layer_pre_moe(DirectPlan& pl, int l, int T, bool is_prefill, bool emit_r2_latent,
                             int prefill_cmp_new_r2, bool record_sublayers, int kv_slot = 0,
                             bool use_mme_attn_lc = false, int idx_split = 0,
-                            bool short_ctx_mme = false, int replay_min_pos = 0);
+                            bool short_ctx_mme = false, int replay_min_pos = 0,
+                            bool stop_after_attn = false);
     void emit_layer_post_attn(DirectPlan& pl, int l, int T, bool ag_reduce, bool include_moe = true,
                               int ag_w_override = 0, bool f32_moe_out = false);
     void emit_layer_dp_pre_attn(DirectPlan& pl, int l, int B_local, bool emit_r2_latent, int idx_split = 0);
@@ -2093,8 +2726,9 @@ private:
     void emit_layer_post_moe(DirectPlan& pl, int l, int T, bool f32_moe_sum = false,
                              bool fp8_sh2 = false, int c_scale_tag = -1, bool ag_reduce = false,
                              bool comb_tr = false, int sh_hilo_override = -1, bool deinter_sub = false,
-                             bool no_aux = false, uint64_t y_sum_override = 0ull);
-    void emit_lmhead_plan(DirectPlan& pl, int T, const MmeTemplate& bf16_tmpl, const MmeTemplate* f8_tmpl,
+                             bool no_aux = false, uint64_t y_sum_override = 0ull,
+                             bool add_tbo_tags = false);
+    bool emit_lmhead_plan(DirectPlan& pl, int T, const MmeTemplate& bf16_tmpl, const MmeTemplate* f8_tmpl,
                           const MmeTemplate* bf16_tmpl2 = nullptr, const MmeTemplate* f8_tmpl2 = nullptr,
                           int t_split = 0);
     const MmeTemplate& pick_f8_sh_mme(const DenseF8Mmes& g, int T) const;
@@ -2104,11 +2738,28 @@ private:
         return use_fp8_sh_hilo_ && !one_pass;
     }
     const MmeTemplate& pick_ver_f8_sh(const DenseF8Mmes& g, int T, bool sh_hilo) const {
-        if (T == 6) return sh_hilo ? g.t12 : g.t6;
-        return pick_f8_sh_mme(g, T);
+        const int M = sh_hilo ? (2 * T) : T;
+        switch (M) {
+            case 1:   return g.t1;
+            case 2:   return g.t2;
+            case 4:   return g.t4;
+            case 6:   return g.t6;
+            case 8:   return g.t8;
+            case 12:  return g.t12;
+            case 16:  return g.t16;
+            case 24:  return g.t24;
+            case 32:  return g.t32;
+            case 48:  return g.t48;
+            case 96:  return g.t96;
+            case 128: return g.p128;
+            case 192: return g.t192;
+            case 256: return g.p256;
+            case 512: return g.p512;
+            default:  return pick_f8_sh_mme(g, T);
+        }
     }
-    const MmeTemplate& pick_f8_dense_mme(const DenseF8Mmes& g, int T) const {
-        const int M = use_hbm_fp8_dense_hilo_ ? (2 * T) : T;
+    const MmeTemplate& pick_f8_dense_mme_h(const DenseF8Mmes& g, int T, bool hilo) const {
+        const int M = hilo ? (2 * T) : T;
         switch (M) {
             case 1:   return g.t1;
             case 2:   return g.t2;
@@ -2128,6 +2779,9 @@ private:
             default:
                 throw std::invalid_argument("dsv41: unsupported dense FP8 M=" + std::to_string(M));
         }
+    }
+    const MmeTemplate& pick_f8_dense_mme(const DenseF8Mmes& g, int T) const {
+        return pick_f8_dense_mme_h(g, T, use_hbm_fp8_dense_hilo_);
     }
     const MmeTemplate* pick_bf16_sh2_mme(int T) const {
         if (use_tp4_dense_) {
@@ -2177,6 +2831,9 @@ private:
                                    int keep_k_idx = -1);
     void evict_idle_dp_plans(int keep_bi);
     void dspark_seed_prefill_context(int kv_slot, int T);
+    void dspark_seed_prefill_context_range(int kv_slot, int t_off, int n_toks);
+    void prepare_hybrid_plans(int t_budget, bool need_dp);
+    void ensure_dspark_dp_l21_seam(DsparkDpBucket& bk, int T_ver);
     void ensure_t6_mme_idx_plans();
     void ensure_dspark_c1_ctx(int ctx_bucket);
     void prepare_dspark_c1_t12();
@@ -2185,7 +2842,8 @@ private:
                                                const uint8_t* active_mask, const int32_t* verify_lens,
                                                bool single_slot_t12, bool gather_sparse_topk, int slot_base = 0,
                                                const SpecTreeTopology* trees = nullptr,
-                                               int k_ver_override = 0);
+                                               int k_ver_override = 0,
+                                               int start_layer = 0);
     void ensure_c1_wide_mme_idx_plans(int wi, int K, bool need_long = true);
     void emit_verify_layer_pre(DirectPlan& pl, int l, int B_local, bool include_c1_moe, int ctx_bucket, int idx_split = 0,
                                bool pack_fp8_ag = false, bool include_c1_sram_prep = false, int c1_zb_mode = 0,
@@ -2197,9 +2855,11 @@ private:
                                      int dp_zb_mode = 0, uint32_t dp_zb_kcap = 0u, uint32_t dp_zb_mcap = 0u,
                                      bool db_patch = false, bool for_dp = false, bool defer_hc_ffn = false,
                                      bool c1_zb_mme = false, uint64_t c1_zb_qman_addr = 0ull, uint64_t c1_zb_cfg_addr = 0ull,
-                                     int k_ver_override = 0, uint64_t c1_zb_lw_addr = 0ull, uint32_t c1_zb_qman_bytes = 32768u);
+                                     int k_ver_override = 0, uint64_t c1_zb_lw_addr = 0ull, uint32_t c1_zb_qman_bytes = 32768u,
+                                     bool dp_w13_hilo = false);
     void emit_verify_layer_hc_ffn(DirectPlan& pl, int l, int T_loc, bool db_patch = false, bool with_sh13 = false);
-    void emit_verify_layer_pre_g1(DirectPlan& pl, int l, int T, bool fuse_prev_post_moe = false);
+    void emit_verify_layer_pre_g1(DirectPlan& pl, int l, int T, bool fuse_prev_post_moe = false,
+                                  bool single_slot_t12 = false);
     void emit_mtp_layer_pre_g1(DirectPlan& pl, int m, int T);
     void emit_mtp_layer_post_attn(DirectPlan& pl, int m, int B_local, bool fuse_moe_prep = false,
                                   bool include_c1_moe = true);
@@ -2215,17 +2875,19 @@ private:
                               DirectDynMmeSet* dyn_set,
                               std::unique_ptr<DirectPlan> w13[4], std::unique_ptr<DirectPlan> w2[4],
                               std::unique_ptr<DirectPlan>& reduce_pl, uint32_t k_chunk = 48u,
-                              int w2_hilo_override = -1, bool reduce_accum = false);
+                              int w2_hilo_override = -1, bool reduce_accum = false,
+                              bool use_wht64 = false);
     void emit_sram_moe_bucket_tails(int T_glob, uint32_t m_cap, uint64_t y_out_addr,
                                     std::unique_ptr<DirectPlan> swiglu[4],
                                     std::unique_ptr<DirectPlan>& reduce_pl, uint32_t k_chunk = 48u,
-                                    int w2_hilo_override = -1, bool reduce_accum = false);
+                                    int w2_hilo_override = -1, bool reduce_accum = false,
+                                    bool use_wht64 = false);
     void emit_sram_moe_overflow_plans(int T_glob, uint32_t m_cap, uint64_t y_out_addr,
                                       std::unique_ptr<DirectPlan>& gather_ovf,
                                       std::unique_ptr<DirectPlan>& exp_ovf,
                                       std::unique_ptr<DirectPlan>& red_ovf,
                                       uint64_t x_addr = 0, uint32_t x_row_stride = 0,
-                                      int w2_hilo_override = -1);
+                                      int w2_hilo_override = -1, bool use_wht64 = false);
     void emit_verify_layer_shared(DirectPlan& pl, int l, int T_loc, bool skip_sh13 = false);
     void emit_verify_layer_shared_up(DirectPlan& pl, int l, int T_loc);
     void emit_verify_layer_shared_up_gather(DirectPlan& pl, int l, int T_loc, bool direct_to_ymoe = false,
@@ -2279,6 +2941,8 @@ private:
     void profile_dfly2_breakdown();
 
     // Run one forward pass (prefill chunk or debug-stepped decode) with full sublayer dump support.
+    void run_tp8_wht_moe_dynamic(int l, int T_in, uint64_t x_in_addr, uint64_t y_out_addr,
+                                 bool f32_moe_out, bool do_tp4_sh, int T_sh = 0, uint64_t sh_dst = 0ull);
     Dsv41StepResult run_forward_dynamic(int kv_slot,
                                         const std::vector<int32_t>& token_ids,
                                         int start_pos,
@@ -2292,16 +2956,43 @@ private:
                                         int score_n = 0,
                                         std::vector<PromptTokenLogprob>* out_prompt_logprobs = nullptr,
                                         int max_layers = 40,
-                                        int replay_min_pos = 0);
+                                        int replay_min_pos = 0,
+                                        int valid_len_override = -1);
 
     void compute_chunk_prompt_logprobs(int T, const int32_t* targets, int score_n,
                                        std::vector<PromptTokenLogprob>& out);
+    void resolve_bounded_lmhead_fallbacks(int n_rows, std::vector<int32_t>& target_tokens);
 
     void dump_bf16_last(const std::string& key, uint64_t addr, int T, int elems_per_tok, Dsv41StepDebug& dbg);
     void dump_f32_last(const std::string& key, uint64_t addr, int T, int elems_per_tok, Dsv41StepDebug& dbg);
     void dump_i32_last(const std::string& key, uint64_t addr, int T, int elems_per_tok, Dsv41StepDebug& dbg);
 
+    // Native RDMA comm-buffer registration (sc_/kv_ arenas; no-op on HCL, lockstep collective on Native, 0 B HBM).
+    void register_comm_buffers();
     bool all_ranks_agree_and(bool local_val) const;
+    int dummy_sink_slot_ = -1;
+    uint64_t ephemeral_union_base_ = 0;
+    uint64_t ephemeral_union_len_ = 0;
+    bool pf_tbo_enabled_ = false;
+    std::unique_ptr<DeviceBuffer> tbo_arena_;
+    TboMbBoundaryBufs sc_mb1_{};
+    uint64_t ag_send_f8_[2] = {0, 0};
+    uint64_t ag_send_f8_bytes_ = 0;
+    std::unique_ptr<HostBuffer> h_engram_l1_mb1_;
+    std::unique_ptr<HostBuffer> h_engram_l14_mb1_;
+    mutable std::atomic<bool> in_llm_step_{false};
+};
+
+struct ScopedDummySinkSlot {
+    Dsv41Engine& eng;
+    int prev = -1;
+    ScopedDummySinkSlot(Dsv41Engine& e, int slot) noexcept
+        : eng(e), prev(e.dummy_sink_slot()) {
+        eng.set_dummy_sink_slot(slot);
+    }
+    ~ScopedDummySinkSlot() noexcept { eng.set_dummy_sink_slot(prev); }
+    ScopedDummySinkSlot(const ScopedDummySinkSlot&) = delete;
+    ScopedDummySinkSlot& operator=(const ScopedDummySinkSlot&) = delete;
 };
 
 struct ScopedVlSpans {

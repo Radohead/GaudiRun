@@ -1,13 +1,17 @@
 // DSV4.1f Mega-MHC: Fused Post-Sublayer Update + Next-Sublayer Pre-Mix + RMSNorm + Optional FP8_143 (Hi+Lo / 1-Pass PoT).
 // Eliminates Seam A (attn_out -> h -> ffn_norm) and Seam B (moe+sh_out -> h -> next.attn_norm) TPC grid barriers
 // and HBM round-trips for h[5120, 4, T] and x_in[5120, T].
+// Uses L2-cached vector partial gate loads (v_f32_ld_tnsr_partial_b) + dual-group broadcast + 1-cycle VPU shuffle
+// to eliminate all 25 blocking scalar s_f32_ld_g stalls (G2-BUG-29/73, 0 ld_g, 0 compiler VLM spills)
+// and finite_max + E=15 poison sanitization (G2-BUG-09/10/70).
+// @g2m-no-loop-ldg
 //
 // Tensors (TPC dim 0 fastest):
 //   0:  sub_out   bf16/f32 [5120, ...]   (attn_out [5120, hm*T] or y_moe_sum [5120, T] or y_moe_ag [5120, T, W])
 //   1:  aux_out   bf16     [5120, ...]   (s_out [5120, hm*T] when MM_AUX=1; pass dummy when MM_AUX=0)
 //   2:  residual  bf16     [5120, 4, T]  (in-place safe with h_out: all 4 streams loaded before h_out stores!)
 //   3:  post      f32      [4, T]
-//   4:  comb      f32      [16, T]       (or [T, 16] when MM_COMB_TR=1)
+//   4:  comb      f32      [16, T]
 //   5:  h_out     bf16     [5120, 4, T]
 //   6:  c_scale   f32      [5120]        (pass dummy when !(MM_SCALE_SUB | MM_SCALE_AUX))
 //   7:  in_scale  f32      [64, T]       (pass dummy when !(MM_SCALE_SUB | MM_SCALE_AUX))
@@ -19,14 +23,19 @@
 // Index space: [T] (token-parallel across TPCs).
 // Params:
 //   flags: bit0=MM_AUX, bit1=MM_SCALE_SUB, bit2=MM_SCALE_AUX, bit3=MM_SUB_HILO, bit4=MM_AG_REDUCE,
-//          bit5=MM_DO_NORM, bit6=MM_OUT_BF16, bit7=MM_OUT_F8, bit8=MM_OUT_HILO, bit9=MM_F32_SUB, bit10=MM_COMB_TR
+//          bit5=MM_DO_NORM, bit6=MM_OUT_BF16, bit7=MM_OUT_F8, bit8=MM_OUT_HILO, bit9=MM_F32_SUB, bit10=MM_AUX_AG
 //   eps:   1e-20f
 #include "g2m_math_gaudi2.h"
 
-__local__ float mm_p[4];
-__local__ float mm_c[16];
-__local__ float mm_pre[4];
-__local__ bfloat128 mm_buf[40];  // 10 KiB VLM -> 0 spills!
+__local__ bfloat128 mm_buf[40];  // 10 KiB VLM -> 0 compiler spills!
+
+static inline float64 mmf8_gate_mask(float64 values, uchar256 mask) {
+    return v_f32_shuffle_b(values, mask, 0, values);
+}
+
+static inline float64 mmf8_sanitize_nan(float64 x) {
+    return v_f32_sel_less_u32_b(as_uint64(x) & 0x7fffffffu, 0x7f800001u, x, 0.0f);
+}
 
 static inline float64_pair_t mm_rescale_bf16(tensor t_data, tensor c_scale, int d0, int t, int T_dim,
                                              int is_hilo, float64 sx) {
@@ -79,35 +88,22 @@ void main(tensor sub_out, tensor aux_out, tensor residual, tensor post, tensor c
     const float inv_d = g2m_srecip((float)D);
 
     for (int t = start[0]; t < end[0]; ++t) {
-#pragma loop_unroll(1)
-        for (int c = 0; c < 4; ++c) {
-            int5 pc = {c, t, 0, 0, 0};
-            mm_p[c] = s_f32_ld_g((__global__ float*)gen_addr(pc, post));
-        }
-#pragma loop_unroll(1)
-        for (int k = 0; k < 16; ++k) {
-            int5 cc = {k, t, 0, 0, 0};
-            mm_c[k] = s_f32_ld_g((__global__ float*)gen_addr(cc, comb));
-        }
+        const float64 p4  = v_f32_ld_tnsr_partial_b((int5){0, t, 0, 0, 0}, post, 3, 0);
+        const float64 c16 = v_f32_ld_tnsr_partial_b((int5){0, t, 0, 0, 0}, comb, 15, 0);
+        float64 n4 = 0.0f;
         if (do_norm) {
-#pragma loop_unroll(1)
-            for (int c = 0; c < 4; ++c) {
-                int5 prc = {c, t, 0, 0, 0};
-                mm_pre[c] = s_f32_ld_g((__global__ float*)gen_addr(prc, pre_next));
-            }
+            n4 = v_f32_ld_tnsr_partial_b((int5){0, t, 0, 0, 0}, pre_next, 3, 0);
         }
+        // Group 0 (0x80..0x83): post[0..3], Group 1 (0xA0..0xA3): pre_next[0..3]
+        const float64 pn0    = v_f32_mov_group_b(n4, 0xffffffff, SW_GROUP1_EN | SW_DUAL_GROUP0_EN, p4);
+        const float64 pn_v   = v_f32_mov_dual_group_all_b(pn0, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+        const float64 comb_v = v_f32_mov_dual_group_all_b(c16, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
 
-        float sx_val = 1.0f;
+        float64 sx = 1.0f;
         if (scale_sub || scale_aux) {
-            int5 sxc = {0, t, 0, 0, 0};
-            sx_val = s_f32_ld_g((__global__ float*)gen_addr(sxc, in_scale));
-        }
-        const float64 sx = (float64)sx_val;
-
-        const float p0 = mm_p[0], p1 = mm_p[1], p2 = mm_p[2], p3 = mm_p[3];
-        float n0 = 0.0f, n1 = 0.0f, n2 = 0.0f, n3 = 0.0f;
-        if (do_norm) {
-            n0 = mm_pre[0]; n1 = mm_pre[1]; n2 = mm_pre[2]; n3 = mm_pre[3];
+            const float64 s0 = v_f32_ld_tnsr_partial_b((int5){0, t, 0, 0, 0}, in_scale, 0, 0);
+            const float64 sd = v_f32_mov_dual_group_all_b(s0, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+            sx = mmf8_gate_mask(sd, (uchar256)(unsigned char)0x80);
         }
 
         const int NT_CH = NT >> 2;
@@ -119,112 +115,131 @@ void main(tensor sub_out, tensor aux_out, tensor residual, tensor post, tensor c
             float64 ss0 = 0.0f, ss1 = 0.0f;
 #pragma loop_unroll(1)
             for (int tile = tile_beg; tile < tile_end; ++tile) {
-            const int d0 = tile << 7;
-            int5 sc = {d0, t, 0, 0, 0};
-            float64_pair_t x;
-            float64_pair_t scaled = {(float64)0.0f, (float64)0.0f};
-            if (scale_sub || scale_aux) {
-                scaled = mm_rescale_bf16(scale_sub ? sub_out : aux_out, c_scale, d0, t, T_dim, sub_hilo, sx);
-            }
-            if (scale_sub) {
-                x = scaled;
-            } else {
-                if (f32_sub) {
-                    int5 sc1 = {d0 + 64, t, 0, 0, 0};
-                    x.v1 = v_f32_ld_tnsr_b(sc, sub_out, SW_L0CS);
-                    x.v2 = v_f32_ld_tnsr_b(sc1, sub_out, SW_L0CS);
+                const int d0 = tile << 7;
+                int5 sc = {d0, t, 0, 0, 0};
+                float64_pair_t x;
+                float64_pair_t scaled = {(float64)0.0f, (float64)0.0f};
+                if (scale_sub || scale_aux) {
+                    scaled = mm_rescale_bf16(scale_sub ? sub_out : aux_out, c_scale, d0, t, T_dim, sub_hilo, sx);
+                }
+                if (scale_sub) {
+                    x = scaled;
                 } else {
-                    x = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(sc, sub_out, SW_L0CS));
+                    if (f32_sub) {
+                        int5 sc1 = {d0 + 64, t, 0, 0, 0};
+                        x.v1 = v_f32_ld_tnsr_b(sc, sub_out, SW_L0CS);
+                        x.v2 = v_f32_ld_tnsr_b(sc1, sub_out, SW_L0CS);
+                    } else {
+                        x = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(sc, sub_out, SW_L0CS));
 #pragma loop_unroll(1)
-                    for (int r = 1; r < W; ++r) {
-                        sc[2] = r;
-                        const float64_pair_t xr = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(sc, sub_out, SW_L0CS));
-                        x.v1 = x.v1 + xr.v1;
-                        x.v2 = x.v2 + xr.v2;
+                        for (int r = 1; r < W; ++r) {
+                            sc[2] = r;
+                            const float64_pair_t xr = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(sc, sub_out, SW_L0CS));
+                            x.v1 = x.v1 + xr.v1;
+                            x.v2 = x.v2 + xr.v2;
+                        }
+                        if (ag_reduce) {
+                            x = v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(x));
+                        }
                     }
-                    if (ag_reduce) {
+                    if (use_aux) {
+                        float64_pair_t a;
+                        if (scale_aux) {
+                            a = scaled;
+                        } else {
+                            int5 ac = {d0, t, 0, 0, 0};
+                            a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(ac, aux_out, SW_L0CS));
+#pragma loop_unroll(1)
+                            for (int r = 1; r < W_aux; ++r) {
+                                ac[2] = r;
+                                const float64_pair_t ar = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(ac, aux_out, SW_L0CS));
+                                a.v1 = a.v1 + ar.v1;
+                                a.v2 = a.v2 + ar.v2;
+                            }
+                            if (aux_ag) {
+                                a = v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(a));
+                            }
+                        }
+                        x.v1 = x.v1 + a.v1;
+                        x.v2 = x.v2 + a.v2;
                         x = v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(x));
                     }
                 }
-                if (use_aux) {
-                    float64_pair_t a;
-                    if (scale_aux) {
-                        a = scaled;
-                    } else {
-                        int5 ac = {d0, t, 0, 0, 0};
-                        a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(ac, aux_out, SW_L0CS));
+
+                // All 4 residual streams loaded BEFORE any h_out store -> 100% IN-PLACE SAFE!
+                int5 rc0 = {d0, 0, t, 0, 0};
+                int5 rc1 = {d0, 1, t, 0, 0};
+                int5 rc2 = {d0, 2, t, 0, 0};
+                int5 rc3 = {d0, 3, t, 0, 0};
+                const bfloat128 br0 = v_bf16_ld_tnsr_b(rc0, residual, SW_L0CS);
+                const bfloat128 br1 = v_bf16_ld_tnsr_b(rc1, residual, SW_L0CS);
+                const bfloat128 br2 = v_bf16_ld_tnsr_b(rc2, residual, SW_L0CS);
+                const bfloat128 br3 = v_bf16_ld_tnsr_b(rc3, residual, SW_L0CS);
+                const float64_pair_t r0 = v_convert_bf16_to_f32_all_b(br0);
+                const float64_pair_t r1 = v_convert_bf16_to_f32_all_b(br1);
+                const float64_pair_t r2 = v_convert_bf16_to_f32_all_b(br2);
+                const float64_pair_t r3 = v_convert_bf16_to_f32_all_b(br3);
+
+                float64_pair_t s = {0.0f, 0.0f};
 #pragma loop_unroll(1)
-                        for (int r = 1; r < W_aux; ++r) {
-                            ac[2] = r;
-                            const float64_pair_t ar = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(ac, aux_out, SW_L0CS));
-                            a.v1 = a.v1 + ar.v1;
-                            a.v2 = a.v2 + ar.v2;
-                        }
-                        if (aux_ag) {
-                            a = v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(a));
-                        }
+                for (int cg = 0; cg < 4; cg += 2) {
+                    const uchar256 m0A = (uchar256)(unsigned char)(0x80 + cg);
+                    const uchar256 m0B = (uchar256)(unsigned char)(0x81 + cg);
+                    const float64 pvA = mmf8_gate_mask(pn_v, m0A);
+                    const float64 pvB = mmf8_gate_mask(pn_v, m0B);
+                    float64 yAe = x.v1 * pvA, yAo = x.v2 * pvA;
+                    float64 yBe = x.v1 * pvB, yBo = x.v2 * pvB;
+
+                    const float64 c0A = mmf8_gate_mask(comb_v, m0A);
+                    const float64 c0B = mmf8_gate_mask(comb_v, m0B);
+                    yAe = v_f32_mac_b(r0.v1, c0A, yAe); yAo = v_f32_mac_b(r0.v2, c0A, yAo);
+                    yBe = v_f32_mac_b(r0.v1, c0B, yBe); yBo = v_f32_mac_b(r0.v2, c0B, yBo);
+
+                    const uchar256 m1A = (uchar256)(unsigned char)(0x84 + cg);
+                    const uchar256 m1B = (uchar256)(unsigned char)(0x85 + cg);
+                    const float64 c1A = mmf8_gate_mask(comb_v, m1A);
+                    const float64 c1B = mmf8_gate_mask(comb_v, m1B);
+                    yAe = v_f32_mac_b(r1.v1, c1A, yAe); yAo = v_f32_mac_b(r1.v2, c1A, yAo);
+                    yBe = v_f32_mac_b(r1.v1, c1B, yBe); yBo = v_f32_mac_b(r1.v2, c1B, yBo);
+
+                    const uchar256 m2A = (uchar256)(unsigned char)(0xA0 + cg);
+                    const uchar256 m2B = (uchar256)(unsigned char)(0xA1 + cg);
+                    const float64 c2A = mmf8_gate_mask(comb_v, m2A);
+                    const float64 c2B = mmf8_gate_mask(comb_v, m2B);
+                    yAe = v_f32_mac_b(r2.v1, c2A, yAe); yAo = v_f32_mac_b(r2.v2, c2A, yAo);
+                    yBe = v_f32_mac_b(r2.v1, c2B, yBe); yBo = v_f32_mac_b(r2.v2, c2B, yBo);
+
+                    const uchar256 m3A = (uchar256)(unsigned char)(0xA4 + cg);
+                    const uchar256 m3B = (uchar256)(unsigned char)(0xA5 + cg);
+                    const float64 c3A = mmf8_gate_mask(comb_v, m3A);
+                    const float64 c3B = mmf8_gate_mask(comb_v, m3B);
+                    yAe = v_f32_mac_b(r3.v1, c3A, yAe); yAo = v_f32_mac_b(r3.v2, c3A, yAo);
+                    yBe = v_f32_mac_b(r3.v1, c3B, yBe); yBo = v_f32_mac_b(r3.v2, c3B, yBo);
+
+                    const bfloat128 ybA = v_convert_f32_to_bf16_all_b((float64_pair_t){yAe, yAo});
+                    const bfloat128 ybB = v_convert_f32_to_bf16_all_b((float64_pair_t){yBe, yBo});
+                    int5 ocA = {d0, cg,     t, 0, 0};
+                    int5 ocB = {d0, cg + 1, t, 0, 0};
+                    v_bf16_st_tnsr(ocA, h_out, ybA);
+                    v_bf16_st_tnsr(ocB, h_out, ybB);
+
+                    if (do_norm) {
+                        const float64_pair_t fA = v_convert_bf16_to_f32_all_b(ybA);
+                        const float64_pair_t fB = v_convert_bf16_to_f32_all_b(ybB);
+                        const float64 nvA = mmf8_gate_mask(pn_v, m2A);
+                        const float64 nvB = mmf8_gate_mask(pn_v, m2B);
+                        s.v1 = v_f32_mac_b(fA.v1, nvA, s.v1); s.v2 = v_f32_mac_b(fA.v2, nvA, s.v2);
+                        s.v1 = v_f32_mac_b(fB.v1, nvB, s.v1); s.v2 = v_f32_mac_b(fB.v2, nvB, s.v2);
                     }
-                    x.v1 = x.v1 + a.v1;
-                    x.v2 = x.v2 + a.v2;
-                    x = v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(x));
                 }
-            }
 
-            int5 rc0 = {d0, 0, t, 0, 0};
-            int5 rc1 = {d0, 1, t, 0, 0};
-            int5 rc2 = {d0, 2, t, 0, 0};
-            int5 rc3 = {d0, 3, t, 0, 0};
-            const bfloat128 br0 = v_bf16_ld_tnsr_b(rc0, residual, SW_L0CS);
-            const bfloat128 br1 = v_bf16_ld_tnsr_b(rc1, residual, SW_L0CS);
-            const bfloat128 br2 = v_bf16_ld_tnsr_b(rc2, residual, SW_L0CS);
-            const bfloat128 br3 = v_bf16_ld_tnsr_b(rc3, residual, SW_L0CS);
-
-            float64 y0e = x.v1 * p0, y1e = x.v1 * p1, y2e = x.v1 * p2, y3e = x.v1 * p3;
-            float64 y0o = x.v2 * p0, y1o = x.v2 * p1, y2o = x.v2 * p2, y3o = x.v2 * p3;
-            const float64_pair_t r0 = v_convert_bf16_to_f32_all_b(br0);
-            y0e = v_f32_mac_b(r0.v1, mm_c[0],  y0e);  y0o = v_f32_mac_b(r0.v2, mm_c[0],  y0o);
-            y1e = v_f32_mac_b(r0.v1, mm_c[1],  y1e);  y1o = v_f32_mac_b(r0.v2, mm_c[1],  y1o);
-            y2e = v_f32_mac_b(r0.v1, mm_c[2],  y2e);  y2o = v_f32_mac_b(r0.v2, mm_c[2],  y2o);
-            y3e = v_f32_mac_b(r0.v1, mm_c[3],  y3e);  y3o = v_f32_mac_b(r0.v2, mm_c[3],  y3o);
-            const float64_pair_t r1 = v_convert_bf16_to_f32_all_b(br1);
-            y0e = v_f32_mac_b(r1.v1, mm_c[4],  y0e);  y0o = v_f32_mac_b(r1.v2, mm_c[4],  y0o);
-            y1e = v_f32_mac_b(r1.v1, mm_c[5],  y1e);  y1o = v_f32_mac_b(r1.v2, mm_c[5],  y1o);
-            y2e = v_f32_mac_b(r1.v1, mm_c[6],  y2e);  y2o = v_f32_mac_b(r1.v2, mm_c[6],  y2o);
-            y3e = v_f32_mac_b(r1.v1, mm_c[7],  y3e);  y3o = v_f32_mac_b(r1.v2, mm_c[7],  y3o);
-            const float64_pair_t r2 = v_convert_bf16_to_f32_all_b(br2);
-            y0e = v_f32_mac_b(r2.v1, mm_c[8],  y0e);  y0o = v_f32_mac_b(r2.v2, mm_c[8],  y0o);
-            y1e = v_f32_mac_b(r2.v1, mm_c[9],  y1e);  y1o = v_f32_mac_b(r2.v2, mm_c[9],  y1o);
-            y2e = v_f32_mac_b(r2.v1, mm_c[10], y2e);  y2o = v_f32_mac_b(r2.v2, mm_c[10], y2o);
-            y3e = v_f32_mac_b(r2.v1, mm_c[11], y3e);  y3o = v_f32_mac_b(r2.v2, mm_c[11], y3o);
-            const float64_pair_t r3 = v_convert_bf16_to_f32_all_b(br3);
-            y0e = v_f32_mac_b(r3.v1, mm_c[12], y0e);  y0o = v_f32_mac_b(r3.v2, mm_c[12], y0o);
-            y1e = v_f32_mac_b(r3.v1, mm_c[13], y1e);  y1o = v_f32_mac_b(r3.v2, mm_c[13], y1o);
-            y2e = v_f32_mac_b(r3.v1, mm_c[14], y2e);  y2o = v_f32_mac_b(r3.v2, mm_c[14], y2o);
-            y3e = v_f32_mac_b(r3.v1, mm_c[15], y3e);  y3o = v_f32_mac_b(r3.v2, mm_c[15], y3o);
-
-            const bfloat128 yb0 = v_convert_f32_to_bf16_all_b((float64_pair_t){y0e, y0o});
-            const bfloat128 yb1 = v_convert_f32_to_bf16_all_b((float64_pair_t){y1e, y1o});
-            const bfloat128 yb2 = v_convert_f32_to_bf16_all_b((float64_pair_t){y2e, y2o});
-            const bfloat128 yb3 = v_convert_f32_to_bf16_all_b((float64_pair_t){y3e, y3o});
-            v_bf16_st_tnsr(rc0, h_out, yb0);
-            v_bf16_st_tnsr(rc1, h_out, yb1);
-            v_bf16_st_tnsr(rc2, h_out, yb2);
-            v_bf16_st_tnsr(rc3, h_out, yb3);
-
-            if (do_norm) {
-                const float64_pair_t f0 = v_convert_bf16_to_f32_all_b(yb0);
-                const float64_pair_t f1 = v_convert_bf16_to_f32_all_b(yb1);
-                const float64_pair_t f2 = v_convert_bf16_to_f32_all_b(yb2);
-                const float64_pair_t f3 = v_convert_bf16_to_f32_all_b(yb3);
-                float64_pair_t s;
-                s.v1 = v_f32_mac_b(f3.v1, n3, v_f32_mac_b(f2.v1, n2, v_f32_mac_b(f1.v1, n1, f0.v1 * n0)));
-                s.v2 = v_f32_mac_b(f3.v2, n3, v_f32_mac_b(f2.v2, n2, v_f32_mac_b(f1.v2, n1, f0.v2 * n0)));
-                const bfloat128 xb = v_convert_f32_to_bf16_all_b(s);
-                mm_buf[tile] = xb;
-                const float64_pair_t xf = v_convert_bf16_to_f32_all_b(xb);
-                ss0 = v_f32_mac_b(xf.v1, xf.v1, ss0);
-                ss1 = v_f32_mac_b(xf.v2, xf.v2, ss1);
-            }
+                if (do_norm) {
+                    const bfloat128 xb = v_convert_f32_to_bf16_all_b(s);
+                    mm_buf[tile] = xb;
+                    const float64_pair_t xf = v_convert_bf16_to_f32_all_b(xb);
+                    ss0 = v_f32_mac_b(xf.v1, xf.v1, ss0);
+                    ss1 = v_f32_mac_b(xf.v2, xf.v2, ss1);
+                }
             }
             if (do_norm) ss_tot = ss_tot + (ss0 + ss1);
         }
@@ -249,8 +264,8 @@ void main(tensor sub_out, tensor aux_out, tensor residual, tensor post, tensor c
             if (out_f8) {
                 mm_buf[tile] = yb;
                 const float64_pair_t yf = v_convert_bf16_to_f32_all_b(yb);
-                vmax0 = v_f32_max_b(vmax0, v_f32_abs_b(yf.v1));
-                vmax1 = v_f32_max_b(vmax1, v_f32_abs_b(yf.v2));
+                vmax0 = g2m_finite_max_f32(vmax0, yf.v1);
+                vmax1 = g2m_finite_max_f32(vmax1, yf.v2);
             }
         }
         if (!out_f8) continue;
@@ -268,8 +283,9 @@ void main(tensor sub_out, tensor aux_out, tensor residual, tensor post, tensor c
             for (int kb = 0; kb < NK; ++kb) {
                 const float64_pair_t f0 = v_convert_bf16_to_f32_all_b(mm_buf[(kb << 1) + 0]);
                 const float64_pair_t f1 = v_convert_bf16_to_f32_all_b(mm_buf[(kb << 1) + 1]);
-                const g2m_u8_pair_t p = g2m_f32_quad_to_f8_143_hilo(f0.v1 * inv, f0.v2 * inv,
-                                                                   f1.v1 * inv, f1.v2 * inv);
+                const g2m_u8_pair_t p = g2m_f32_quad_to_f8_143_hilo(
+                    mmf8_sanitize_nan(f0.v1 * inv), mmf8_sanitize_nan(f0.v2 * inv),
+                    mmf8_sanitize_nan(f1.v1 * inv), mmf8_sanitize_nan(f1.v2 * inv));
                 oc[0] = kb << 8;
                 oc[1] = t;
                 v_u8_st_tnsr(oc, x_f8, p.hi);
@@ -286,7 +302,7 @@ void main(tensor sub_out, tensor aux_out, tensor residual, tensor post, tensor c
                 oc[0] = kb << 8;
                 const bfloat128 x0 = mm_buf[(kb << 1) + 0] * ps.inv_bf16;
                 const bfloat128 x1 = mm_buf[(kb << 1) + 1] * ps.inv_bf16;
-                v_u8_st_tnsr(oc, x_f8, g2m_bf16_pair_to_f8_143_fast_sub(x0, x1));
+                v_u8_st_tnsr(oc, x_f8, g2m_f8_143_sanitize_e15(g2m_bf16_pair_to_f8_143_fast_sub(x0, x1)));
             }
         }
     }

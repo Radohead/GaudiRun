@@ -16,7 +16,7 @@ ExecStart=/opt/g2m/tools/vision_sidecar/.venv/bin/python \
     --unix-socket /run/g2m/vision.sock \
     --host 127.0.0.1 \
     --port 8091 \
-    --cache-mb 1024
+    --cache-mb 512
 
 KillSignal=SIGTERM
 TimeoutStopSec=15

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -29,6 +30,7 @@ constexpr int kPixtralPatchKPad = 640;
 constexpr int kPixtralHeadDim = 128;
 constexpr int kPixtralRopeHalf = kPixtralHeadDim / 2;  // 64
 constexpr double kPixtralRopeTheta = 10000.0;
+constexpr int kGrid3x3RopeDim = 32;
 constexpr float kClipMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
 constexpr float kClipStd[3] = {0.26862954f, 0.26130258f, 0.27577711f};
 
@@ -336,10 +338,13 @@ bool decode_png(const uint8_t* data, size_t len, VisionDecodedImage& out, std::s
                 d[0] = plte[idx]; d[1] = plte[idx + 1]; d[2] = plte[idx + 2];
             }
         } else if (color_type == 4) {
-            const uint8_t g = p[0];
+            const uint8_t g = vision_blend_over_white(p[0], p[bps]);
             d[0] = g; d[1] = g; d[2] = g;
         } else if (color_type == 6) {
-            d[0] = p[0]; d[1] = p[bps]; d[2] = p[2 * bps];
+            const uint8_t a = p[3 * bps];
+            d[0] = vision_blend_over_white(p[0], a);
+            d[1] = vision_blend_over_white(p[bps], a);
+            d[2] = vision_blend_over_white(p[2 * bps], a);
         }
     };
 
@@ -531,6 +536,7 @@ bool decode_jpeg(const uint8_t* data, size_t len, VisionDecodedImage& out,
     int w = 0, h = 0, ncomp = 0;
     int max_h = 1, max_v = 1;
     int restart_interval = 0;
+    int exif_orientation = 1;
     JpegComp comps[4]{};
     bool got_sof = false;
 
@@ -560,7 +566,31 @@ bool decode_jpeg(const uint8_t* data, size_t len, VisionDecodedImage& out,
         const size_t dlen = size_t(mlen - 2);
         pos += mlen;
 
-        if (marker == 0xdb) {  // DQT
+        if (marker == 0xe1 && dlen >= 14 && std::memcmp(mdata, "Exif\0\0", 6) == 0) {  // APP1 EXIF orientation
+            const uint8_t* tiff = mdata + 6;
+            const size_t tlen = dlen - 6;
+            const bool is_le = (tiff[0] == 'I' && tiff[1] == 'I');
+            const bool is_be = (tiff[0] == 'M' && tiff[1] == 'M');
+            if (is_le || is_be) {
+                auto u16 = [&](size_t o) -> uint16_t { return is_le ? read_le16(tiff + o) : read_be16(tiff + o); };
+                auto u32 = [&](size_t o) -> uint32_t { return is_le ? read_le32(tiff + o) : read_be32(tiff + o); };
+                if (u16(2) == 0x002au) {
+                    const uint32_t ifd_off = u32(4);
+                    if (size_t(ifd_off) + 2 <= tlen) {
+                        const uint16_t n_ent = u16(ifd_off);
+                        for (uint16_t ei = 0; ei < n_ent; ++ei) {
+                            const size_t eoff = size_t(ifd_off) + 2u + size_t(ei) * 12u;
+                            if (eoff + 12u > tlen) break;
+                            if (u16(eoff) == 0x0112u && u16(eoff + 2u) == 3u && u32(eoff + 4u) == 1u) {
+                                const uint16_t ori = u16(eoff + 8u);
+                                if (ori >= 1u && ori <= 8u) exif_orientation = int(ori);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (marker == 0xdb) {  // DQT
             size_t off = 0;
             while (off < dlen) {
                 const uint8_t pq_tq = mdata[off++];
@@ -867,6 +897,9 @@ bool decode_jpeg(const uint8_t* data, size_t len, VisionDecodedImage& out,
                     }
                 }
             }
+            if (exif_orientation >= 2 && exif_orientation <= 8) {
+                vision_apply_exif_orientation(out, exif_orientation);
+            }
             return true;
         }
     }
@@ -928,9 +961,19 @@ bool decode_bmp(const uint8_t* data, size_t len, VisionDecodedImage& out, std::s
         const uint8_t* src = data + size_t(pix_off) + size_t(sy) * row_stride;
         uint8_t* dst = out.rgb.data() + size_t(y) * size_t(w) * 3u;
         for (int x = 0; x < w; ++x) {
-            dst[x * 3 + 0] = src[size_t(x) * bytes_px + 2];
-            dst[x * 3 + 1] = src[size_t(x) * bytes_px + 1];
-            dst[x * 3 + 2] = src[size_t(x) * bytes_px + 0];
+            const uint8_t b = src[size_t(x) * bytes_px + 0];
+            const uint8_t g = src[size_t(x) * bytes_px + 1];
+            const uint8_t r = src[size_t(x) * bytes_px + 2];
+            if (bpp == 32) {
+                const uint8_t a = src[size_t(x) * bytes_px + 3];
+                dst[x * 3 + 0] = vision_blend_over_white(r, a);
+                dst[x * 3 + 1] = vision_blend_over_white(g, a);
+                dst[x * 3 + 2] = vision_blend_over_white(b, a);
+            } else {
+                dst[x * 3 + 0] = r;
+                dst[x * 3 + 1] = g;
+                dst[x * 3 + 2] = b;
+            }
         }
     }
     return true;
@@ -967,10 +1010,19 @@ bool decode_pnm(const uint8_t* data, size_t len, VisionDecodedImage& out, std::s
         return false;
     }
     if (pos < len && std::isspace(data[pos])) ++pos;
-    const int w = std::atoi(tw.c_str());
-    const int h = std::atoi(th.c_str());
-    const int maxv = std::atoi(tm.c_str());
-    if (w <= 0 || h <= 0 || maxv != 255 || uint64_t(w) * uint64_t(h) > kMaxImagePixels) {
+    auto parse_pos_int_strict = [](const std::string& s, int& out) noexcept -> bool {
+        if (s.empty()) return false;
+        int v = 0;
+        const char* begin = s.data();
+        const char* end = s.data() + s.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, v, 10);
+        if (ec != std::errc{} || ptr != end || v <= 0) return false;
+        out = v;
+        return true;
+    };
+    int w = 0, h = 0, maxv = 0;
+    if (!parse_pos_int_strict(tw, w) || !parse_pos_int_strict(th, h) || !parse_pos_int_strict(tm, maxv) ||
+        maxv != 255 || uint64_t(w) * uint64_t(h) > kMaxImagePixels) {
         err = "PNM invalid header or exceeds 32M pixel limit";
         http_status = 400;
         return false;
@@ -998,98 +1050,176 @@ bool decode_pnm(const uint8_t* data, size_t len, VisionDecodedImage& out, std::s
 }
 
 // ---------------------------------------------------------------------------
-// PIL-compatible separable BICUBIC resize (Keys a=-0.5 + downscale antialias)
+// OpenCV INTER_AREA 3-branch float32 resize (no intermediate uint8 clamp)
 // ---------------------------------------------------------------------------
 
-inline double bicubic_kernel(double x) noexcept {
-    if (x < 0.0) x = -x;
-    if (x < 1.0) return (1.5 * x - 2.5) * x * x + 1.0;
-    if (x < 2.0) return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
-    return 0.0;
-}
-
-struct ResampleTap {
-    int start = 0;
-    std::vector<float> weights;
+struct AreaTap {
+    int dst = 0;
+    int src = 0;
+    float alpha = 0.0f;
 };
 
-std::vector<ResampleTap> build_bicubic_taps(int in_size, int out_size) {
-    const double scale = double(in_size) / double(out_size);
-    const double fscale = std::max(1.0, scale);
-    const double support = 2.0 * fscale;
-    std::vector<ResampleTap> taps;
-    taps.resize(size_t(out_size));
-    for (int ox = 0; ox < out_size; ++ox) {
-        const double center = (double(ox) + 0.5) * scale;
-        int xmin = std::max(0, int(std::floor(center - support + 0.5)));
-        int xmax = std::min(in_size, int(std::floor(center + support + 0.5)));
-        if (xmax <= xmin) {
-            xmin = std::clamp(int(std::floor(center)), 0, in_size - 1);
-            xmax = xmin + 1;
+std::vector<AreaTap> build_area_table(int ssize, int dsize, double scale) {
+    std::vector<AreaTap> tab;
+    tab.reserve(size_t(dsize) * size_t(std::ceil(scale) + 2.0));
+    for (int dx = 0; dx < dsize; ++dx) {
+        const double fsx1 = double(dx) * scale;
+        const double fsx2 = fsx1 + scale;
+        const double cell = std::min(scale, double(ssize) - fsx1);
+        int sx1 = int(std::ceil(fsx1));
+        int sx2 = int(std::floor(fsx2));
+        sx2 = std::min(sx2, ssize - 1);
+        sx1 = std::min(sx1, sx2);
+        if (sx1 > 0 && double(sx1) - fsx1 > 1e-3) {
+            tab.push_back({dx, sx1 - 1, float((double(sx1) - fsx1) / cell)});
         }
-        ResampleTap t;
-        t.start = xmin;
-        t.weights.resize(size_t(xmax - xmin));
-        double sum = 0.0;
-        for (int ix = xmin; ix < xmax; ++ix) {
-            const double w = bicubic_kernel((double(ix) + 0.5 - center) / fscale);
-            t.weights[size_t(ix - xmin)] = float(w);
-            sum += w;
+        for (int sx = sx1; sx < sx2; ++sx) {
+            tab.push_back({dx, sx, float(1.0 / cell)});
         }
-        if (sum != 0.0) {
-            const float inv = float(1.0 / sum);
-            for (float& w : t.weights) w *= inv;
+        if (fsx2 - double(sx2) > 1e-3) {
+            tab.push_back({dx, sx2, float(std::min(std::min(fsx2 - double(sx2), 1.0), cell) / cell)});
         }
-        taps[size_t(ox)] = std::move(t);
     }
-    return taps;
+    return tab;
 }
 
-std::vector<uint8_t> resize_rgb_bicubic_pil(const VisionDecodedImage& src, int dst_w, int dst_h) {
-    if (src.width == dst_w && src.height == dst_h) return src.rgb;
-    const auto xtaps = build_bicubic_taps(src.width, dst_w);
-    const auto ytaps = build_bicubic_taps(src.height, dst_h);
+void resize_area_fast_f32(const float* src, int w, int dw, int dh, int sx, int sy, float* out) {
+    const int area = sx * sy;
+    const float inv_area = 1.0f / float(area);
+    std::vector<float> block(static_cast<size_t>(area), 0.0f);
+    for (int dy = 0; dy < dh; ++dy) {
+        for (int dx = 0; dx < dw; ++dx) {
+            for (int c = 0; c < 3; ++c) {
+                for (int k = 0; k < area; ++k) {
+                    const int ky = k / sx;
+                    const int kx = k % sx;
+                    block[size_t(k)] = src[(size_t(dy * sy + ky) * size_t(w) + size_t(dx * sx + kx)) * 3u + size_t(c)];
+                }
+                float sum = 0.0f;
+                int i = 0;
+                for (; i + 4 <= area; i += 4) {
+                    sum += block[size_t(i)] + block[size_t(i + 1)] + block[size_t(i + 2)] + block[size_t(i + 3)];
+                }
+                for (; i < area; ++i) sum += block[size_t(i)];
+                out[(size_t(dy) * size_t(dw) + size_t(dx)) * 3u + size_t(c)] = sum * inv_area;
+            }
+        }
+    }
+}
 
-    // Horizontal pass (uint8 -> float32 [src.height, dst_w, 3])
-    std::vector<float> tmp(size_t(src.height) * size_t(dst_w) * 3u);
-    for (int y = 0; y < src.height; ++y) {
-        const uint8_t* sr = src.rgb.data() + size_t(y) * size_t(src.width) * 3u;
-        float* dr = tmp.data() + size_t(y) * size_t(dst_w) * 3u;
-        for (int x = 0; x < dst_w; ++x) {
-            const auto& tp = xtaps[size_t(x)];
-            float r = 0.0f, g = 0.0f, b = 0.0f;
-            for (size_t k = 0; k < tp.weights.size(); ++k) {
-                const uint8_t* px = sr + size_t(tp.start + int(k)) * 3u;
-                const float w = tp.weights[k];
-                r += w * float(px[0]);
-                g += w * float(px[1]);
-                b += w * float(px[2]);
-            }
-            dr[x * 3 + 0] = r;
-            dr[x * 3 + 1] = g;
-            dr[x * 3 + 2] = b;
+void resize_area_exact_f32(const float* src, int w, int h, int dw, int dh,
+                           double scale_x, double scale_y, float* out) {
+    const auto xtab = build_area_table(w, dw, scale_x);
+    const auto ytab = build_area_table(h, dh, scale_y);
+    std::vector<float> buf(size_t(dw) * 3u, 0.0f);
+    int previous = -1;
+    for (const auto& ty : ytab) {
+        const float* row = src + size_t(ty.src) * size_t(w) * 3u;
+        std::fill(buf.begin(), buf.end(), 0.0f);
+        for (const auto& tx : xtab) {
+            const float* sp = row + size_t(tx.src) * 3u;
+            float* bp = buf.data() + size_t(tx.dst) * 3u;
+            bp[0] += sp[0] * tx.alpha;
+            bp[1] += sp[1] * tx.alpha;
+            bp[2] += sp[2] * tx.alpha;
+        }
+        float* sum = out + size_t(ty.dst) * size_t(dw) * 3u;
+        const size_t row_elems = size_t(dw) * 3u;
+        if (ty.dst != previous) {
+            for (size_t i = 0; i < row_elems; ++i) sum[i] = ty.alpha * buf[i];
+            previous = ty.dst;
+        } else {
+            for (size_t i = 0; i < row_elems; ++i) sum[i] += ty.alpha * buf[i];
         }
     }
-    // Vertical pass (float32 -> clamped uint8 [dst_h, dst_w, 3])
-    std::vector<uint8_t> dst(size_t(dst_h) * size_t(dst_w) * 3u);
-    for (int y = 0; y < dst_h; ++y) {
-        const auto& tp = ytaps[size_t(y)];
-        uint8_t* dr = dst.data() + size_t(y) * size_t(dst_w) * 3u;
-        for (int x = 0; x < dst_w; ++x) {
-            float r = 0.0f, g = 0.0f, b = 0.0f;
-            for (size_t k = 0; k < tp.weights.size(); ++k) {
-                const float* px = tmp.data() + (size_t(tp.start + int(k)) * size_t(dst_w) + size_t(x)) * 3u;
-                const float w = tp.weights[k];
-                r += w * px[0];
-                g += w * px[1];
-                b += w * px[2];
+}
+
+std::vector<std::pair<int, float>> build_area_linear_table(int ssize, int dsize, double scale, double inv_scale) {
+    std::vector<std::pair<int, float>> tab;
+    tab.reserve(size_t(dsize));
+    for (int d = 0; d < dsize; ++d) {
+        const int s = int(std::floor(double(d) * scale));
+        float f = float(double(d + 1) - double(s + 1) * inv_scale);
+        f = (f <= 0.0f) ? 0.0f : (f - std::floor(f));
+        if (s >= ssize - 1) tab.emplace_back(ssize - 1, 0.0f);
+        else tab.emplace_back(std::max(0, s), f);
+    }
+    return tab;
+}
+
+void resize_area_linear_f32(const float* src, int w, int h, int dw, int dh,
+                            double scale_x, double scale_y, double inv_x, double inv_y, float* out) {
+    const auto xtab = build_area_linear_table(w, dw, scale_x, inv_x);
+    const auto ytab = build_area_linear_table(h, dh, scale_y, inv_y);
+    auto horizontal = [&](int sy, std::vector<float>& dst_row) {
+        const float* row = src + size_t(sy) * size_t(w) * 3u;
+        dst_row.resize(static_cast<size_t>(dw) * 3u);
+        for (int dx = 0; dx < dw; ++dx) {
+            const int sx = xtab[size_t(dx)].first;
+            const float fx = xtab[size_t(dx)].second;
+            const float* p0 = row + size_t(sx) * 3u;
+            float* dp = dst_row.data() + size_t(dx) * 3u;
+            if (sx + 1 < w) {
+                const float* p1 = p0 + 3;
+                const float w0 = 1.0f - fx;
+                dp[0] = p0[0] * w0 + p1[0] * fx;
+                dp[1] = p0[1] * w0 + p1[1] * fx;
+                dp[2] = p0[2] * w0 + p1[2] * fx;
+            } else {
+                dp[0] = p0[0];
+                dp[1] = p0[1];
+                dp[2] = p0[2];
             }
-            dr[x * 3 + 0] = clamp_u8_f(r);
-            dr[x * 3 + 1] = clamp_u8_f(g);
-            dr[x * 3 + 2] = clamp_u8_f(b);
+        }
+    };
+
+    int cached_y[2] = {-1, -1};
+    std::vector<float> cached_row[2];
+    const size_t row_elems = size_t(dw) * 3u;
+    for (int dy = 0; dy < dh; ++dy) {
+        const int sy = ytab[size_t(dy)].first;
+        const float fy = ytab[size_t(dy)].second;
+        const int want[2] = {sy, std::min(sy + 1, h - 1)};
+        for (int k = 0; k < 2; ++k) {
+            if (cached_y[k] != want[k]) {
+                if (k == 1 && cached_y[0] == want[1]) {
+                    cached_y[1] = want[1];
+                    cached_row[1] = cached_row[0];
+                } else if (k == 0 && cached_y[1] == want[0]) {
+                    cached_y[0] = want[0];
+                    cached_row[0] = cached_row[1];
+                } else {
+                    cached_y[k] = want[k];
+                    horizontal(want[k], cached_row[k]);
+                }
+            }
+        }
+        const float b0 = 1.0f - fy;
+        const float b1 = fy;
+        float* dst = out + size_t(dy) * row_elems;
+        for (size_t i = 0; i < row_elems; ++i) {
+            dst[i] = cached_row[0][i] * b0 + cached_row[1][i] * b1;
         }
     }
-    return dst;
+}
+
+int solve_resize_ratio_h(int h, int w, int patch_size, int r, int max_n_token, int& out_w) {
+    const double ar = double(h) / double(w);
+    const double max_w_float = std::sqrt(double(max_n_token - 2) / ar + 0.25) - 0.5;
+    const double max_h_float = max_w_float * ar;
+    const int cell = patch_size * r;
+    if (max_w_float < 1.0) {
+        out_w = cell;
+        return std::max(1, ((max_n_token - 2) / 2)) * cell;
+    }
+    if (max_h_float < 1.0) {
+        out_w = std::max(1, (max_n_token - 3)) * cell;
+        return cell;
+    }
+    const double beta = std::min(std::floor(max_w_float) * double(cell) / double(w),
+                                 std::floor(max_h_float) * double(cell) / double(h));
+    out_w = std::max(patch_size, int(std::floor(double(w) * beta / double(patch_size))) * patch_size);
+    return std::max(patch_size, int(std::floor(double(h) * beta / double(patch_size))) * patch_size);
 }
 
 }  // namespace
@@ -1134,16 +1264,91 @@ std::string vision_sha256_hex(const uint8_t digest[32]) {
     return s;
 }
 
+double vision_round_ties_even(double x) noexcept {
+    const double f = std::floor(x);
+    const double d = x - f;
+    if (d < 0.5) return f;
+    if (d > 0.5) return f + 1.0;
+    return (std::fmod(f, 2.0) == 0.0) ? f : (f + 1.0);
+}
+
+uint8_t vision_muldiv255(uint32_t a, uint32_t b) noexcept {
+    const uint32_t t = a * b + 128u;
+    return uint8_t(((t >> 8) + t) >> 8);
+}
+
+uint8_t vision_blend_over_white(uint8_t c, uint8_t a) noexcept {
+    const uint32_t alpha = uint32_t(a);
+    return uint8_t(uint32_t(vision_muldiv255(255u, 255u - alpha)) +
+                   uint32_t(vision_muldiv255(uint32_t(c), alpha)));
+}
+
+void vision_apply_exif_orientation(VisionDecodedImage& img, int orientation) {
+    if (orientation <= 1 || orientation > 8 || img.width <= 0 || img.height <= 0) return;
+    const int w = img.width;
+    const int h = img.height;
+    const bool swap_wh = (orientation >= 5 && orientation <= 8);
+    const int dw = swap_wh ? h : w;
+    const int dh = swap_wh ? w : h;
+    std::vector<uint8_t> out(size_t(dw) * size_t(dh) * 3u);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            int dx = x, dy = y;
+            switch (orientation) {
+                case 2: dx = w - 1 - x; dy = y; break;              // flip H
+                case 3: dx = w - 1 - x; dy = h - 1 - y; break;      // rot 180
+                case 4: dx = x;         dy = h - 1 - y; break;      // flip V
+                case 5: dx = y;         dy = x; break;              // transpose
+                case 6: dx = h - 1 - y; dy = x; break;              // rot 90 CW
+                case 7: dx = h - 1 - y; dy = w - 1 - x; break;      // transverse
+                case 8: dx = y;         dy = w - 1 - x; break;      // rot 270 CW
+                default: break;
+            }
+            const uint8_t* sp = img.rgb.data() + (size_t(y) * size_t(w) + size_t(x)) * 3u;
+            uint8_t* dp = out.data() + (size_t(dy) * size_t(dw) + size_t(dx)) * 3u;
+            dp[0] = sp[0];
+            dp[1] = sp[1];
+            dp[2] = sp[2];
+        }
+    }
+    img.width = dw;
+    img.height = dh;
+    img.rgb = std::move(out);
+}
+
+void vision_resize_area_f32(const float* src, int w, int h, int dw, int dh, float* dst) {
+    if (!src || !dst || w <= 0 || h <= 0 || dw <= 0 || dh <= 0) return;
+    if (dw == w && dh == h) {
+        std::memcpy(dst, src, size_t(w) * size_t(h) * 3u * sizeof(float));
+        return;
+    }
+    const double inv_x = double(dw) / double(w);
+    const double inv_y = double(dh) / double(h);
+    const double scale_x = 1.0 / inv_x;
+    const double scale_y = 1.0 / inv_y;
+    if (scale_x >= 1.0 && scale_y >= 1.0) {
+        const double ix = vision_round_ties_even(scale_x);
+        const double iy = vision_round_ties_even(scale_y);
+        if (std::fabs(scale_x - ix) < std::numeric_limits<double>::epsilon() &&
+            std::fabs(scale_y - iy) < std::numeric_limits<double>::epsilon()) {
+            resize_area_fast_f32(src, w, dw, dh, int(ix), int(iy), dst);
+        } else {
+            resize_area_exact_f32(src, w, h, dw, dh, scale_x, scale_y, dst);
+        }
+    } else {
+        resize_area_linear_f32(src, w, h, dw, dh, scale_x, scale_y, inv_x, inv_y, dst);
+    }
+}
+
 VisionImageGridPlan plan_pixtral_grid(int width, int height, int max_n_token) {
     VisionImageGridPlan p{};
     if (max_n_token < 2 || width <= 0 || height <= 0) return p;
     int w = width;
     int h = height;
-    const int longest = std::max(w, h);
-    if (longest > kPixtralMaxSize) {
-        const double scale = double(kPixtralMaxSize) / double(longest);
-        w = std::max(1, int(std::floor(double(w) * scale)));
-        h = std::max(1, int(std::floor(double(h) * scale)));
+    const double ratio = std::max(double(h) / double(kPixtralMaxSize), double(w) / double(kPixtralMaxSize));
+    if (ratio > 1.0) {
+        w = std::max(1, int(vision_round_ties_even(double(w) / ratio)));
+        h = std::max(1, int(vision_round_ties_even(double(h) / ratio)));
     }
     int n_llm_h = std::max(1, std::min(kPixtralMaxCells, int(std::ceil(double(h) / double(kPixtralCell)))));
     int n_llm_w = std::max(1, std::min(kPixtralMaxCells, int(std::ceil(double(w) / double(kPixtralCell)))));
@@ -1172,6 +1377,45 @@ VisionImageGridPlan plan_pixtral_grid(int width, int height, int max_n_token) {
     p.n_vit_h = n_llm_h * kPixtralMerge;
     p.n_vit_w = n_llm_w * kPixtralMerge;
     p.n_tokens = n_llm_h * (n_llm_w + 1);
+    return p;
+}
+
+VisionImageGridPlan plan_grid_3x3_delim(int width, int height, int max_n_token,
+                                        int min_pixels, int patch_size,
+                                        int downsample_ratio, int max_wh_ratio) {
+    VisionImageGridPlan p{};
+    if (max_n_token < 6 || width <= 0 || height <= 0 || patch_size <= 0 || downsample_ratio <= 0) {
+        return p;
+    }
+    int w = width;
+    int h = height;
+    if (max_wh_ratio > 0 && w > h * max_wh_ratio) {
+        w = h * max_wh_ratio;
+    }
+    if (min_pixels > 0 && int64_t(w) * int64_t(h) < int64_t(min_pixels)) {
+        const double ratio = std::sqrt(double(min_pixels) / double(int64_t(w) * int64_t(h)));
+        w = std::max(1, int(double(w) * ratio));
+        h = std::max(1, int(double(h) * ratio));
+    }
+    int best_w = int(std::ceil(double(w) / double(patch_size))) * patch_size;
+    int best_h = int(std::ceil(double(h) / double(patch_size))) * patch_size;
+    auto calc_llm = [&](int bh, int bw, int& lh, int& lw) {
+        lh = std::max(1, int(std::ceil(double(bh / patch_size) / double(downsample_ratio))));
+        lw = std::max(1, int(std::ceil(double(bw / patch_size) / double(downsample_ratio))));
+    };
+    int n_llm_h = 0, n_llm_w = 0;
+    calc_llm(best_h, best_w, n_llm_h, n_llm_w);
+    if (n_llm_h * (n_llm_w + 1) + 2 > max_n_token) {
+        best_h = solve_resize_ratio_h(h, w, patch_size, downsample_ratio, max_n_token, best_w);
+        calc_llm(best_h, best_w, n_llm_h, n_llm_w);
+    }
+    p.n_llm_h = n_llm_h;
+    p.n_llm_w = n_llm_w;
+    p.best_height = best_h;
+    p.best_width = best_w;
+    p.n_vit_h = best_h / patch_size;
+    p.n_vit_w = best_w / patch_size;
+    p.n_tokens = n_llm_h * (n_llm_w + 1) + 2;
     return p;
 }
 
@@ -1332,12 +1576,18 @@ bool preprocess_pixtral_rgb(const VisionDecodedImage& img, const uint8_t input_s
     }
     const int n_pad = (n_vit <= 128) ? 128 : (((n_vit + 255) / 256) * 256);
 
-    const std::vector<uint8_t> resized = resize_rgb_bicubic_pil(img, plan.best_width, plan.best_height);
+    // Convert RGB uint8 -> float32 and run OpenCV INTER_AREA 3-branch resize WITHOUT uint8 clamp.
+    std::vector<float> src_f32(img.rgb.size());
+    for (size_t i = 0; i < img.rgb.size(); ++i) src_f32[i] = float(img.rgb[i]);
+    std::vector<float> resized(size_t(plan.best_width) * size_t(plan.best_height) * 3u);
+    vision_resize_area_f32(src_f32.data(), img.width, img.height,
+                           plan.best_width, plan.best_height, resized.data());
 
     out = VisionPreprocessedImage{};
     out.plan = plan;
     out.n_vit = n_vit;
     out.n_pad = n_pad;
+    out.rope_dim = kPixtralRopeHalf;
     std::memcpy(out.input_sha256, input_sha256, 32u);
     out.patches_bf16.assign(size_t(n_pad) * size_t(kPixtralPatchKPad), 0u);
     out.cos_f32.assign(size_t(n_pad) * size_t(kPixtralRopeHalf), 1.0f);
@@ -1354,11 +1604,11 @@ bool preprocess_pixtral_rgb(const VisionDecodedImage& img, const uint8_t input_s
                 const float istd_c = inv_std[c];
                 for (int kh = 0; kh < kPixtralPatch; ++kh) {
                     const int y = pi * kPixtralPatch + kh;
-                    const uint8_t* row = resized.data() + size_t(y) * size_t(plan.best_width) * 3u;
+                    const float* row = resized.data() + size_t(y) * size_t(plan.best_width) * 3u;
                     const size_t base = size_t(c * kPixtralPatch * kPixtralPatch + kh * kPixtralPatch);
                     for (int kw = 0; kw < kPixtralPatch; ++kw) {
                         const int x = pj * kPixtralPatch + kw;
-                        const float v = (float(row[size_t(x) * 3u + size_t(c)]) * kInv255 - mean_c) * istd_c;
+                        const float v = (row[size_t(x) * 3u + size_t(c)] * kInv255 - mean_c) * istd_c;
                         dst[base + size_t(kw)] = f32_to_bf16_rne(v);
                     }
                 }
@@ -1390,6 +1640,233 @@ bool preprocess_pixtral_rgb(const VisionDecodedImage& img, const uint8_t input_s
         }
     }
     (void)kPixtralPatchK;
+    return true;
+}
+
+namespace {
+
+double pil_bicubic_filter(double x) noexcept {
+    constexpr double a = -0.5;
+    if (x < 0.0) x = -x;
+    if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+    if (x < 2.0) return (((x - 5.0) * x + 8.0) * x - 4.0) * a;
+    return 0.0;
+}
+
+struct Resample1DRow {
+    int start = 0;
+    int count = 0;
+    std::vector<float> weights;
+};
+
+std::vector<Resample1DRow> build_pil_bicubic_table(int in_size, int out_size) {
+    std::vector<Resample1DRow> rows(static_cast<size_t>(out_size));
+    const double scale = double(in_size) / double(out_size);
+    const double filterscale = (scale < 1.0) ? 1.0 : scale;
+    const double support = 2.0 * filterscale;
+    for (int i = 0; i < out_size; ++i) {
+        const double center = (double(i) + 0.5) * scale;
+        int xmin = std::max(0, int(center - support + 0.5));
+        int xmax = std::min(in_size, int(center + support + 0.5));
+        if (xmin >= xmax) {
+            xmin = std::max(0, std::min(in_size - 1, int(center)));
+            xmax = xmin + 1;
+        }
+        Resample1DRow r;
+        r.start = xmin;
+        r.count = xmax - xmin;
+        r.weights.resize(static_cast<size_t>(r.count));
+        double sum = 0.0;
+        for (int k = 0; k < r.count; ++k) {
+            const double w = pil_bicubic_filter((double(xmin + k) - center + 0.5) / filterscale);
+            r.weights[static_cast<size_t>(k)] = float(w);
+            sum += w;
+        }
+        if (sum != 0.0) {
+            const float inv = float(1.0 / sum);
+            for (float& w : r.weights) w *= inv;
+        } else {
+            r.weights[0] = 1.0f;
+        }
+        rows[static_cast<size_t>(i)] = std::move(r);
+    }
+    return rows;
+}
+
+inline float clamp_u8_round(float v) noexcept {
+    if (v <= 0.0f) return 0.0f;
+    if (v >= 255.0f) return 255.0f;
+    return std::floor(v + 0.5f);
+}
+
+// Matches PIL.Image.resize(..., Image.Resampling.BICUBIC) (Catmull-Rom a=-0.5, antialias on downsample).
+void resize_bicubic_pil_f32(const float* src, int w, int h, int dw, int dh, float* dst) {
+    if (!src || !dst || w <= 0 || h <= 0 || dw <= 0 || dh <= 0) return;
+    if (dw == w && dh == h) {
+        std::memcpy(dst, src, size_t(w) * size_t(h) * 3u * sizeof(float));
+        return;
+    }
+    std::vector<float> tmp;
+    const float* vsrc = src;
+    if (dw != w) {
+        const auto xtab = build_pil_bicubic_table(w, dw);
+        tmp.resize(size_t(h) * size_t(dw) * 3u);
+        for (int y = 0; y < h; ++y) {
+            const float* srow = src + size_t(y) * size_t(w) * 3u;
+            float* drow = tmp.data() + size_t(y) * size_t(dw) * 3u;
+            for (int dx = 0; dx < dw; ++dx) {
+                const auto& r = xtab[static_cast<size_t>(dx)];
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f;
+                for (int k = 0; k < r.count; ++k) {
+                    const float wk = r.weights[static_cast<size_t>(k)];
+                    const float* sp = srow + size_t(r.start + k) * 3u;
+                    c0 += sp[0] * wk;
+                    c1 += sp[1] * wk;
+                    c2 += sp[2] * wk;
+                }
+                float* dp = drow + size_t(dx) * 3u;
+                dp[0] = clamp_u8_round(c0);
+                dp[1] = clamp_u8_round(c1);
+                dp[2] = clamp_u8_round(c2);
+            }
+        }
+        vsrc = tmp.data();
+    }
+    if (dh == h) {
+        std::memcpy(dst, vsrc, size_t(h) * size_t(dw) * 3u * sizeof(float));
+        return;
+    }
+    const auto ytab = build_pil_bicubic_table(h, dh);
+    for (int dy = 0; dy < dh; ++dy) {
+        const auto& r = ytab[static_cast<size_t>(dy)];
+        float* drow = dst + size_t(dy) * size_t(dw) * 3u;
+        for (int dx = 0; dx < dw; ++dx) {
+            float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f;
+            for (int k = 0; k < r.count; ++k) {
+                const float wk = r.weights[static_cast<size_t>(k)];
+                const float* sp = vsrc + (size_t(r.start + k) * size_t(dw) + size_t(dx)) * 3u;
+                c0 += sp[0] * wk;
+                c1 += sp[1] * wk;
+                c2 += sp[2] * wk;
+            }
+            float* dp = drow + size_t(dx) * 3u;
+            dp[0] = clamp_u8_round(c0);
+            dp[1] = clamp_u8_round(c1);
+            dp[2] = clamp_u8_round(c2);
+        }
+    }
+}
+
+}  // namespace
+
+bool preprocess_norm_centered_rgb(const VisionDecodedImage& img, const uint8_t input_sha256[32],
+                                  int max_n_token, VisionPreprocessedImage& out,
+                                  std::string& err, int& out_http_status,
+                                  int min_pixels, int max_vit_tokens, int pad_value) {
+    if (img.width <= 0 || img.height <= 0 || img.rgb.size() != size_t(img.width) * size_t(img.height) * 3u) {
+        err = "invalid decoded RGB image";
+        out_http_status = 400;
+        return false;
+    }
+    const int eff_max = (max_n_token >= 6) ? max_n_token : 1024;
+    const VisionImageGridPlan plan = plan_grid_3x3_delim(img.width, img.height, eff_max, min_pixels);
+    if (plan.n_tokens <= 0) {
+        err = "invalid 3x3 grid plan";
+        out_http_status = 400;
+        return false;
+    }
+    const int n_vit = plan.n_vit_h * plan.n_vit_w;
+    if (max_vit_tokens > 0 && n_vit > max_vit_tokens) {
+        err = "image patch count exceeds configured ViT limit (" + std::to_string(max_vit_tokens) + " patches)";
+        out_http_status = 400;
+        return false;
+    }
+    const int n_pad = (n_vit <= 128) ? 128 : (((n_vit + 255) / 256) * 256);
+
+    // Exact match to PIL.ImageOps.pad(..., method=BICUBIC, color=(pad_value,...), centering=(0.5, 0.5)).
+    const double im_ratio = double(img.width) / double(img.height);
+    const double dest_ratio = double(plan.best_width) / double(plan.best_height);
+    int new_w = plan.best_width;
+    int new_h = plan.best_height;
+    if (im_ratio != dest_ratio) {
+        if (im_ratio > dest_ratio) {
+            new_h = std::max(1, std::min(plan.best_height,
+                                         int(vision_round_ties_even(double(img.height) / double(img.width) * double(plan.best_width)))));
+        } else {
+            new_w = std::max(1, std::min(plan.best_width,
+                                         int(vision_round_ties_even(double(img.width) / double(img.height) * double(plan.best_height)))));
+        }
+    }
+    const int pad_x = (new_w != plan.best_width)
+                          ? int(vision_round_ties_even(double(plan.best_width - new_w) * 0.5))
+                          : 0;
+    const int pad_y = (new_h != plan.best_height)
+                          ? int(vision_round_ties_even(double(plan.best_height - new_h) * 0.5))
+                          : 0;
+
+    std::vector<float> src_f32(img.rgb.size());
+    for (size_t i = 0; i < img.rgb.size(); ++i) src_f32[i] = float(img.rgb[i]);
+    std::vector<float> inner(size_t(new_w) * size_t(new_h) * 3u);
+    resize_bicubic_pil_f32(src_f32.data(), img.width, img.height, new_w, new_h, inner.data());
+
+    const float pad_f = float(std::clamp(pad_value, 0, 255));
+    std::vector<float> canvas(size_t(plan.best_width) * size_t(plan.best_height) * 3u, pad_f);
+    for (int y = 0; y < new_h; ++y) {
+        std::memcpy(canvas.data() + (size_t(pad_y + y) * size_t(plan.best_width) + size_t(pad_x)) * 3u,
+                    inner.data() + size_t(y) * size_t(new_w) * 3u,
+                    size_t(new_w) * 3u * sizeof(float));
+    }
+
+    out = VisionPreprocessedImage{};
+    out.plan = plan;
+    out.n_vit = n_vit;
+    out.n_pad = n_pad;
+    out.rope_dim = kGrid3x3RopeDim;
+    std::memcpy(out.input_sha256, input_sha256, 32u);
+    out.patches_bf16.assign(size_t(n_pad) * size_t(kPixtralPatchKPad), 0u);
+    out.cos_f32.assign(size_t(n_pad) * size_t(kGrid3x3RopeDim), 1.0f);
+    out.sin_f32.assign(size_t(n_pad) * size_t(kGrid3x3RopeDim), 0.0f);
+
+    // Centered normalize: (x / 255.0 - 0.5) / 0.5 -> BF16, zero-padded to K=640.
+    constexpr float kInv255 = 1.0f / 255.0f;
+    for (int pi = 0; pi < plan.n_vit_h; ++pi) {
+        for (int pj = 0; pj < plan.n_vit_w; ++pj) {
+            uint16_t* dst = out.patches_bf16.data() + size_t(pi * plan.n_vit_w + pj) * size_t(kPixtralPatchKPad);
+            for (int c = 0; c < 3; ++c) {
+                for (int kh = 0; kh < kPixtralPatch; ++kh) {
+                    const int y = pi * kPixtralPatch + kh;
+                    const float* row = canvas.data() + size_t(y) * size_t(plan.best_width) * 3u;
+                    const size_t base = size_t(c * kPixtralPatch * kPixtralPatch + kh * kPixtralPatch);
+                    for (int kw = 0; kw < kPixtralPatch; ++kw) {
+                        const int x = pj * kPixtralPatch + kw;
+                        const float v = (row[size_t(x) * 3u + size_t(c)] * kInv255 - 0.5f) * 2.0f;
+                        dst[base + size_t(kw)] = f32_to_bf16_rne(v);
+                    }
+                }
+            }
+        }
+    }
+
+    // Axial 2D RoPE [n_pad, 32]: inv_freq = 1 / 10000^(arange(0, 32, 2) / 32) -> 16 h freqs + 16 w freqs.
+    float inv_freq[16];
+    for (int i = 0; i < 16; ++i) {
+        inv_freq[i] = float(1.0 / std::pow(kPixtralRopeTheta, double(2 * i) / double(kGrid3x3RopeDim)));
+    }
+    for (int hp = 0; hp < plan.n_vit_h; ++hp) {
+        for (int wp = 0; wp < plan.n_vit_w; ++wp) {
+            const size_t r = size_t(hp * plan.n_vit_w + wp);
+            float* cp = out.cos_f32.data() + r * size_t(kGrid3x3RopeDim);
+            float* sp = out.sin_f32.data() + r * size_t(kGrid3x3RopeDim);
+            for (int i = 0; i < 16; ++i) {
+                const float ah = float(hp) * inv_freq[i];
+                const float aw = float(wp) * inv_freq[i];
+                cp[i] = std::cos(ah);
+                sp[i] = std::sin(ah);
+                cp[16 + i] = std::cos(aw);
+                sp[16 + i] = std::sin(aw);
+            }
+        }
+    }
     return true;
 }
 

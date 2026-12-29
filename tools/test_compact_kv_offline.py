@@ -619,7 +619,7 @@ def estimate_kv_arena_bytes(
     return align_up(off)
 
 
-def test_a2_kv_compression_hbm_and_kernels() -> None:
+def test_kv_compression_hbm_and_kernels() -> None:
     import os
     import glob
     import re
@@ -721,7 +721,7 @@ def main() -> int:
     test_yarn_rope_512k()
     test_sinkhorn_equivalence()
     test_sse_batch_flush_parity()
-    test_a2_kv_compression_hbm_and_kernels()
+    test_kv_compression_hbm_and_kernels()
     print("ALL TESTS PASSED")
     return 0
 

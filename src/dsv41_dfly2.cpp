@@ -230,6 +230,17 @@ void Dsv41Engine::load_dfly2_templates() {
         mme_hcmix_t24_= ld("d_hcmix_t24");    mme_hcmix_t48_= ld("d_hcmix_t48");
         ld_opt("d_hcmix_t96", mme_hcmix_t96_);
     }
+    // Track S S4: Synthesized V4A (G=8, ldc=8192, stride_c=1024) eliminates woa_transpose + 8-group loop in DFly2.
+    mme_woa_v4a_g8_t1_  = synth_woa_bf16_v4(1u,  uint32_t(kOGroups), /*dual_io=*/false);
+    mme_woa_v4a_g8_t2_  = synth_woa_bf16_v4(2u,  uint32_t(kOGroups), /*dual_io=*/false);
+    mme_woa_v4a_g8_t4_  = synth_woa_bf16_v4(4u,  uint32_t(kOGroups), /*dual_io=*/false);
+    mme_woa_v4a_g8_t6_  = synth_woa_bf16_v4(6u,  uint32_t(kOGroups), /*dual_io=*/false);
+    mme_woa_v4a_g8_t8_  = synth_woa_bf16_v4(8u,  uint32_t(kOGroups), /*dual_io=*/false);
+    mme_woa_v4a_g8_t12_ = synth_woa_bf16_v4(12u, uint32_t(kOGroups), /*dual_io=*/false);
+    mme_woa_v4a_g8_t16_ = synth_woa_bf16_v4(16u, uint32_t(kOGroups), /*dual_io=*/false);
+    mme_woa_v4a_g8_t24_ = synth_woa_bf16_v4(24u, uint32_t(kOGroups), /*dual_io=*/false);
+    mme_woa_v4a_g8_t48_ = synth_woa_bf16_v4(48u, uint32_t(kOGroups), /*dual_io=*/false);
+    mme_woa_v4a_g8_t96_ = synth_woa_bf16_v4(96u, uint32_t(kOGroups), /*dual_io=*/false);
 }
 
 // =================================================================================================
@@ -483,28 +494,10 @@ void Dsv41Engine::emit_dfly_layer_pre(DirectPlan& pl, int m, int B_local, bool i
         };
         sob.add_tpc(pl, k_.o_invrope_tr, t_ir, {}, uint32_t(kNumHeads) * UT);
 
-        // 3f. 8x Grouped Direct MME wo_a -> woa_transpose -> Direct MME wo_b -> sc_.attn_out
-        const MmeTemplate& tmpl_woa = pick_mme(mme_woa_t6_, mme_woa_t12_, mme_woa_t24_, mme_woa_t48_, mme_woa_t96_);
-        const int s_woa = sob.next_sob++;
-        constexpr uint64_t kWoaGrpW = uint64_t(kOLora) * 4096 * 2;
-        const uint64_t a_grp_bytes = uint64_t(T) * 4096 * 2;
-        const uint64_t c_grp_bytes = uint64_t(T) * kOLora * 2;
-        const uint64_t woa_base = dfly2_shared_w_->addr(dp + ".attn.wo_a");
-        for (int gr = 0; gr < kOGroups; ++gr) {
-            pl.add_mme(tmpl_woa,
-                       sc_.o_grp + uint64_t(gr) * a_grp_bytes,
-                       woa_base  + uint64_t(gr) * kWoaGrpW,
-                       sc_.o_proj_grp + uint64_t(gr) * c_grp_bytes,
-                       0, (gr == 0) ? sob.last_sob : -1, (gr == 0) ? sob.last_credits : 0u, s_woa);
-        }
-        sob.last_sob = s_woa;
-        sob.last_credits = tmpl_woa.signal_count * uint32_t(kOGroups);
-
-        DirectTpcTensor t_tr1[2] = {
-            t3(sc_.o_proj_grp, DType::BF16, kOLora, UT, kOGroups),
-            t3(sc_.o_proj, DType::BF16, kOLora, kOGroups, UT),
-        };
-        sob.add_tpc(pl, k_.woa_transpose, t_tr1, {}, uint32_t((kOLora / 128) * kOGroups) * UT);
+        // 3f. Track S S4: Single batched V4A (ldc=8192, stride_c=1024) Direct MME wo_a -> Direct MME wo_b (0 woa_transpose).
+        const MmeTemplate& tmpl_woa = pick_mme(
+            mme_woa_v4a_g8_t6_, mme_woa_v4a_g8_t12_, mme_woa_v4a_g8_t24_, mme_woa_v4a_g8_t48_, mme_woa_v4a_g8_t96_);
+        sob.add_mme(pl, tmpl_woa, sc_.o_grp, dfly2_shared_w_->addr(dp + ".attn.wo_a"), sc_.o_proj);
 
         const MmeTemplate& tmpl_wob = pick_mme(mme_wob_t6_, mme_wob_t12_, mme_wob_t24_, mme_wob_t48_, mme_wob_t96_);
         sob.add_mme(pl, tmpl_wob, sc_.o_proj, dfly2_shared_w_->addr(dp + ".attn.wo_b"), sc_.attn_out);
@@ -1288,38 +1281,14 @@ void Dsv41Engine::emit_dfly_hc_step(DirectPlan& pl, int B_local, int ctx_bucket,
     const uint32_t s_ba[2] = {uint32_t(slot_k), f32_bits(kAttnScale)};
     sob.add_tpc(pl, k_.dfly_blk_attn, t_ba, s_ba, uint32_t(kNumHeads) * UB);
 
-    // 7. 8x Grouped Direct MME ac.wo_a -> optional woa_transpose (skip no-op when B_local==1!) -> Direct MME ac.wo_b!
+    // 7. Track S S4: Single batched V4A (ldc=8192, stride_c=1024) Direct MME ac.wo_a -> Direct MME ac.wo_b (0 woa_transpose)!
     {
-        const MmeTemplate& tmpl_woa = pick_b(mme_woa_t1_, mme_woa_t2_, mme_woa_t4_, mme_woa_t8_, mme_woa_t16_);
-        const int s_woa = sob.next_sob++;
-        constexpr uint64_t kWoaGrpW = uint64_t(kOLora) * 4096 * 2;
-        const uint64_t a_grp_bytes = uint64_t(B_local) * 4096 * 2;
-        const uint64_t c_grp_bytes = uint64_t(B_local) * kOLora * 2;
-        const uint64_t woa_base = dfly2_shared_w_->addr("dfly.ac.wo_a");
-        for (int gr = 0; gr < kOGroups; ++gr) {
-            pl.add_mme(tmpl_woa,
-                       sc_.o_grp + uint64_t(gr) * a_grp_bytes,
-                       woa_base  + uint64_t(gr) * kWoaGrpW,
-                       sc_.o_proj_grp + uint64_t(gr) * c_grp_bytes,
-                       0, (gr == 0) ? sob.last_sob : -1, (gr == 0) ? sob.last_credits : 0u, s_woa);
-        }
-        sob.last_sob = s_woa;
-        sob.last_credits = tmpl_woa.signal_count * uint32_t(kOGroups);
-
-        uint64_t wob_in = sc_.o_proj_grp;
-        if (B_local > 1) {
-            DirectTpcTensor t_tr1[2] = {
-                t3(sc_.o_proj_grp, DType::BF16, kOLora, UB, kOGroups),
-                t3(sc_.o_proj, DType::BF16, kOLora, kOGroups, UB),
-            };
-            sob.add_tpc(pl, k_.woa_transpose, t_tr1, {}, uint32_t((kOLora / 128) * kOGroups) * UB);
-            wob_in = sc_.o_proj;
-        } else {
-            pl.end_mme_stage();
-        }
+        const MmeTemplate& tmpl_woa = pick_b(
+            mme_woa_v4a_g8_t1_, mme_woa_v4a_g8_t2_, mme_woa_v4a_g8_t4_, mme_woa_v4a_g8_t8_, mme_woa_v4a_g8_t16_);
+        sob.add_mme(pl, tmpl_woa, sc_.o_grp, dfly2_shared_w_->addr("dfly.ac.wo_a"), sc_.o_proj);
 
         const MmeTemplate& tmpl_wob = pick_b(mme_wob_t1_, mme_wob_t2_, mme_wob_t4_, mme_wob_t8_, mme_wob_t16_);
-        cred_add_in += sob.add_mme_into(pl, tmpl_wob, wob_in, dfly2_shared_w_->addr("dfly.ac.wo_b"), sc_.attn_out,
+        cred_add_in += sob.add_mme_into(pl, tmpl_wob, sc_.o_proj, dfly2_shared_w_->addr("dfly.ac.wo_b"), sc_.attn_out,
                                         sob.last_sob, sob.last_credits, s_add_in);
         sob.last_sob = s_add_in;
         sob.last_credits = cred_add_in;

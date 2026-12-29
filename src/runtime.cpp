@@ -1,5 +1,7 @@
 #include "g2m/runtime.hpp"
+#include "g2m/pmmu_guards.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -18,16 +20,6 @@ void check(synStatus status, const char* operation) {
                              std::to_string(status) + ")");
 }
 
-uint64_t dtype_bytes(DType type) {
-    switch (type) {
-        case DType::F32: case DType::I32: return 4;
-        case DType::BF16: case DType::F16: case DType::I16: return 2;
-        case DType::F8: case DType::F8_152: case DType::I8: case DType::U8: return 1;
-        case DType::I64: return 8;
-    }
-    throw std::invalid_argument("unknown dtype");
-}
-
 synDataType sdk_type(DType type) {
     switch (type) {
         case DType::F32: return syn_type_single;
@@ -42,15 +34,6 @@ synDataType sdk_type(DType type) {
         case DType::U8: return syn_type_uint8;
     }
     throw std::invalid_argument("unknown dtype");
-}
-
-const char* dtype_name(DType type) {
-    switch (type) {
-        case DType::F32: return "f32"; case DType::BF16: return "bf16"; case DType::F16: return "f16";
-        case DType::F8: return "f8"; case DType::F8_152: return "f8_152"; case DType::I32: return "i32"; case DType::I64: return "i64";
-        case DType::I16: return "i16"; case DType::I8: return "i8"; case DType::U8: return "u8";
-    }
-    return "?";
 }
 
 namespace {
@@ -71,6 +54,9 @@ namespace detail {
 struct DeviceState {
     synDeviceId id = 0;
     uint32_t module_id = 0;
+    std::mutex ws_mu;
+    uint64_t ws_addr = 0;
+    uint64_t ws_bytes = 0;
     explicit DeviceState(int req_module_id, bool init_hccl) {
         std::lock_guard lock(lifecycle_mutex);
         if (acquired) throw std::logic_error("g2m: one Device per process; copy the existing Device");
@@ -102,6 +88,14 @@ struct DeviceState {
     ~DeviceState() {
         std::lock_guard lock(lifecycle_mutex);
         cleanup(synDeviceSynchronize(id), "synDeviceSynchronize");
+        {
+            std::lock_guard wlock(ws_mu);
+            if (ws_addr) {
+                cleanup(synDeviceFree(id, ws_addr, 0), "synDeviceFree(shared_workspace)");
+                ws_addr = 0;
+                ws_bytes = 0;
+            }
+        }
         cleanup(synDeviceRelease(id), "synDeviceRelease");
         cleanup(synDestroy(), "synDestroy");
         acquired = false;
@@ -127,6 +121,23 @@ DeviceInfo Device::info() const {
 }
 
 void Device::synchronize() const { check(synDeviceSynchronize(state_->id), "synDeviceSynchronize"); }
+
+uint64_t Device::shared_workspace(uint64_t bytes) const {
+    if (!bytes) return 0;
+    std::lock_guard lock(state_->ws_mu);
+    if (!state_->ws_addr || state_->ws_bytes < bytes) {
+        if (state_->ws_addr) {
+            check(synDeviceSynchronize(state_->id), "synchronize before shared_workspace resize");
+            check(synDeviceFree(state_->id, state_->ws_addr, 0), "synDeviceFree(shared_workspace)");
+            state_->ws_addr = 0;
+            state_->ws_bytes = 0;
+        }
+        const uint64_t alloc_bytes = std::max<uint64_t>(bytes, 1u << 20);
+        check(synDeviceMalloc(state_->id, alloc_bytes, 0, 0, &state_->ws_addr), "synDeviceMalloc(shared_workspace)");
+        state_->ws_bytes = alloc_bytes;
+    }
+    return state_->ws_addr;
+}
 
 namespace {
 std::atomic<uint64_t> g_live{0}, g_peak{0};
@@ -202,6 +213,7 @@ void Stream::download(const DeviceBuffer& src, uint64_t so, const HostBuffer& ds
 void Stream::copy(const DeviceBuffer& src, uint64_t so, const DeviceBuffer& dst, uint64_t dof, uint64_t bytes) const {
     range(src.size(), so, bytes, "device source");
     range(dst.size(), dof, bytes, "device target");
+    require_edma_non_host_pmmu(src.address() + so, dst.address() + dof, bytes, "Stream::copy(D2D)");
     check(synMemCopyAsync(handle_, src.address() + so, bytes, dst.address() + dof, DRAM_TO_DRAM),
           "synMemCopyAsync(D2D)");
     // Gaudi2 Synapse generic streams can overlap consecutive DRAM_TO_DRAM EDMA copies; synchronize so
@@ -211,6 +223,9 @@ void Stream::copy(const DeviceBuffer& src, uint64_t so, const DeviceBuffer& dst,
 void Stream::copy_d2d_multi(const uint64_t* src_addrs, const uint64_t* dst_addrs, const uint64_t* sizes,
                             size_t count) const {
     if (count == 0) return;
+    for (size_t i = 0; i < count; ++i) {
+        require_edma_non_host_pmmu(src_addrs[i], dst_addrs[i], sizes[i], "Stream::copy_d2d_multi");
+    }
     check(synMemCopyAsyncMultiple(handle_, src_addrs, sizes, dst_addrs, DRAM_TO_DRAM, uint64_t(count)),
           "synMemCopyAsyncMultiple(D2D)");
     check(synStreamSynchronize(handle_), "synStreamSynchronize(D2D_multi)");

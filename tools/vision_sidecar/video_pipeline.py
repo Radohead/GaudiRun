@@ -53,6 +53,71 @@ class ExtractedVideoPlan:
     frames: List[ExtractedFrame]
 
 
+@dataclass
+class ExtractedRawFrame:
+    index: int            # 1-based chronological frame index
+    timestamp_sec: float
+    label: str            # "[Frame 01 | t=00:00.0]"
+    width: int
+    height: int
+    rgb24: bytes          # contiguous H * W * 3 uint8 RGB bytes (no PNG re-encode)
+    is_scene_cut: bool
+    diff_score: float
+
+
+@dataclass
+class ExtractedRawVideoPlan:
+    duration_sec: float
+    source_fps: float
+    total_candidates_scanned: int
+    per_frame_max_tokens: int
+    target_total_tokens: int
+    frames: List[ExtractedRawFrame]
+
+
+def extract_video_frames_raw(
+    raw_bytes: bytes,
+    max_frames: int = 20,
+    target_total_tokens: int | None = None,
+    max_duration_sec: float = MAX_VIDEO_DURATION_SEC,
+) -> ExtractedRawVideoPlan:
+    """Extracts raw RGB24 frame buffers in-memory without PNG re-encoding (for HPU ViT)."""
+    plan = extract_video_frames(
+        raw_bytes,
+        max_frames=max_frames,
+        target_total_tokens=target_total_tokens,
+        max_duration_sec=max_duration_sec,
+    )
+    raw_frames: List[ExtractedRawFrame] = []
+    for fr in plan.frames:
+        rgb = fr.image.convert("RGB") if fr.image.mode != "RGB" else fr.image
+        w, h = rgb.size
+        buf = rgb.tobytes()
+        if rgb is not fr.image:
+            rgb.close()
+        fr.image.close()
+        raw_frames.append(
+            ExtractedRawFrame(
+                index=fr.index,
+                timestamp_sec=fr.timestamp_sec,
+                label=fr.label,
+                width=w,
+                height=h,
+                rgb24=buf,
+                is_scene_cut=fr.is_scene_cut,
+                diff_score=fr.diff_score,
+            )
+        )
+    return ExtractedRawVideoPlan(
+        duration_sec=plan.duration_sec,
+        source_fps=plan.source_fps,
+        total_candidates_scanned=plan.total_candidates_scanned,
+        per_frame_max_tokens=plan.per_frame_max_tokens,
+        target_total_tokens=plan.target_total_tokens,
+        frames=raw_frames,
+    )
+
+
 def format_frame_label(index_1based: int, timestamp_sec: float) -> str:
     t = max(0.0, float(timestamp_sec))
     mins = int(t // 60)

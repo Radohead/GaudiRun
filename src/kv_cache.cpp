@@ -140,12 +140,22 @@ void RopeTables::init(const Device& dev, const Stream& st, int max_seq_len, bool
 IdxPagePool::IdxPagePool() = default;
 IdxPagePool::~IdxPagePool() = default;
 
-void IdxPagePool::init(const Device& dev, const Stream& st, int n_phys_slots, int num_frames) {
+void IdxPagePool::init(const Device& dev, const Stream& st, int n_phys_slots, int num_frames,
+                       bool reserve_dummy_sink) {
     if (num_frames <= 0) {
         throw std::invalid_argument("IdxPagePool::init: num_frames must be > 0");
     }
-    const int clamped_frames = std::min(num_frames, KvGeometry::kMaxSingleBankFrames);
-    const uint64_t pool_bytes = uint64_t(clamped_frames) * uint64_t(KvGeometry::kFrameB);
+    int phys_frames = std::min(num_frames, KvGeometry::kMaxSingleBankFrames);
+    int user_frames = phys_frames;
+    int32_t sink_frame = -1;
+    if (reserve_dummy_sink) {
+        phys_frames = std::min(num_frames + 1, KvGeometry::kMaxSingleBankFrames);
+        if (phys_frames >= 2) {
+            user_frames = phys_frames - 1;
+            sink_frame = int32_t(user_frames);
+        }
+    }
+    const uint64_t pool_bytes = uint64_t(phys_frames) * uint64_t(KvGeometry::kFrameB);
     pt_src_stride_bytes_ = align_up(uint64_t(n_phys_slots) * uint64_t(KvGeometry::kMaxPages) * sizeof(int32_t));
     const uint64_t pt_total_bytes = 4ull * pt_src_stride_bytes_;
 
@@ -155,7 +165,7 @@ void IdxPagePool::init(const Device& dev, const Stream& st, int n_phys_slots, in
     for (int s = 0; s < 4; ++s) {
         pt_dev_addrs_[size_t(s)] = pt_arena_->address() + uint64_t(s) * pt_src_stride_bytes_;
     }
-    alloc_.init(n_phys_slots, clamped_frames, pool_arena_->address(), /*enforce_single_bank=*/true);
+    alloc_.init(n_phys_slots, user_frames, pool_arena_->address(), /*enforce_single_bank=*/true, sink_frame);
     reset(st);
 }
 
@@ -281,6 +291,16 @@ bool IdxPagePool::ensure_mapped_for_tokens(DirectRuntime& rt, const Stream& st, 
     return try_ensure_mapped_for_tokens(rt, st, slot, tokens);
 }
 
+bool IdxPagePool::map_slot_to_sink_for_tokens(DirectRuntime& rt, int slot, int tokens) {
+    if (!active() || tokens <= 0) return true;
+    std::vector<std::pair<int, int>> dirty;
+    if (!alloc_.map_slot_to_sink_for_tokens(slot, tokens, &dirty)) {
+        return false;
+    }
+    sync_dirty_pt(rt, dirty);
+    return true;
+}
+
 bool IdxPagePool::try_ensure_mapped_src(DirectRuntime& rt, const Stream& st, int src, int slot, int rows_hi) {
     if (!active() || rows_hi <= 0) return true;
     std::vector<int> new_frames;
@@ -321,6 +341,9 @@ void IdxPagePool::swap_slots(DirectRuntime& rt, int a, int b) {
 
 bool IdxPagePool::copy_slot_pages(DirectRuntime& rt, const Stream& st, int src_slot, int dst_slot, int seq_len) {
     if (!active() || src_slot == dst_slot) return true;
+    if (alloc_.slot_has_sink_pages(src_slot)) {
+        throw std::logic_error("IdxPagePool::copy_slot_pages: refusing to copy from a slot containing dummy sink_frame");
+    }
     const int saved_res = alloc_.reserved_pages_of(dst_slot);
     release_slot(&rt, st, dst_slot);
     if (saved_res > 0) {
@@ -372,6 +395,7 @@ bool IdxPagePool::copy_slot_pages(DirectRuntime& rt, const Stream& st, int src_s
     if (!src_a.empty()) {
         st.copy_d2d_multi(src_a.data(), dst_a.data(), sz_a.data(), src_a.size());
     }
+    alloc_.bump_frame_gen_for_tokens(dst_slot, 0, seq_len);
     return true;
 }
 
@@ -407,7 +431,10 @@ bool IdxPagePool::cow_ensure_writable_tokens(DirectRuntime& rt, const Stream& st
             }
         }
     }
-    if (!any_needed) return true;
+    if (!any_needed) {
+        alloc_.bump_frame_gen_for_tokens(slot, lo, tok_hi);
+        return true;
+    }
     // Atomic OOM pre-check: never half-split pages across sources if insufficient free frames remain!
     if (need_new_frames > alloc_.free_frames()) return false;
 
@@ -439,6 +466,7 @@ bool IdxPagePool::cow_ensure_writable_tokens(DirectRuntime& rt, const Stream& st
         st.copy_d2d_multi(src_a.data(), dst_a.data(), sz_a.data(), src_a.size());
     }
     sync_dirty_pt(rt, dirty);
+    alloc_.bump_frame_gen_for_tokens(slot, lo, tok_hi);
     return true;
 }
 
@@ -609,9 +637,10 @@ void CompressedKvCache::init(const Device& dev, const Stream& st, int max_seq, i
     reset(dev, st);
 }
 
-void CompressedKvCache::init_paged_pool(const Device& dev, const Stream& st, int num_frames) {
+void CompressedKvCache::init_paged_pool(const Device& dev, const Stream& st, int num_frames,
+                                        bool reserve_dummy_sink) {
     if (!paged_idx) return;
-    idx_pool.init(dev, st, max_slots, num_frames);
+    idx_pool.init(dev, st, max_slots, num_frames, reserve_dummy_sink);
     const int P = idx_pool.num_frames();
 
     // SoloRegion capability: anchored at fixed top-of-pool [P - 34 .. P) when dynamically leased!

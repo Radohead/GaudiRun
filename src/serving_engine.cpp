@@ -1,22 +1,44 @@
 // SPDX-License-Identifier: Apache-2.0
 // Layer 2: Model-agnostic unified ServingEngine implementation.
 #include "g2m/serving_engine.hpp"
+#include "serving_cluster_core.hpp"
 #include "g2m/serving_dp_router.hpp"
 #include "g2m/serving_supervisor.hpp"
+#include "g2m/spec_sampling.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
 namespace g2m {
 namespace {
+
+// Case-insensitive classification of a backend exception message as a KV-capacity exhaustion
+// (paged KV pool / out-of-KV) so the engine can propagate HTTP 503 instead of a silent abort.
+bool is_kv_exhausted_error(std::string_view msg) noexcept {
+    std::string lower;
+    lower.reserve(msg.size());
+    for (char c : msg) {
+        lower.push_back(char(std::tolower(static_cast<unsigned char>(c))));
+    }
+    const bool has_kv = (lower.find("kv") != std::string::npos);
+    if (has_kv && lower.find("exhaust") != std::string::npos) return true;
+    if (lower.find("out of kv") != std::string::npos) return true;
+    if (has_kv && lower.find("kv pool") != std::string::npos &&
+        lower.find("full") != std::string::npos) {
+        return true;
+    }
+    return false;
+}
 
 uint64_t srv_splitmix64(uint64_t& state) noexcept {
     state += 0x9e3779b97f4a7c15ull;
@@ -99,8 +121,22 @@ int32_t serving_sample_logits(float* logits, size_t n, const SamplingParams& sp,
 
     const bool use_guided = (guided != nullptr && guided->active() && !guided->is_unconstrained());
 
-    // Fast path: greedy without penalties under guided grammar skips mutating full logit array.
+    // Fast path 1: greedy without penalties under guided grammar verifies the raw argmax against
+    // the grammar in O(1) (~0.1-0.5 us) instead of building the 16 KiB allowed-token bitset.
+    // An allowed argmax is returned untouched (fast-accept); only a disallowed argmax falls back
+    // to the exact masked argmax.
     if (use_guided && sp.temperature <= 1e-4f && !sp.has_penalties()) {
+        const bool sparse_mask = guided->is_thinking_specials_only();
+        const int32_t raw_best = serving_argmax(logits, n);
+        if (guided->is_token_allowed(raw_best)) {
+            if (guided_stats && (sparse_mask || out_lp == nullptr)) ++guided_stats->fast_accepts;
+            if (out_lp) {
+                // `is_thinking_specials_only()` is an O(|specials|) sparse mask (zero 16 KiB build).
+                guided->apply_mask_to_logits(logits, n, guided_stats);
+                *out_lp = serving_log_softmax_prob(logits, n, raw_best);
+            }
+            return raw_best;
+        }
         const int32_t best = guided->argmax_allowed_logits(logits, n, guided_stats);
         if (out_lp) {
             guided->apply_mask_to_logits(logits, n, guided_stats);
@@ -137,9 +173,28 @@ int32_t serving_sample_logits(float* logits, size_t n, const SamplingParams& sp,
         }
     }
 
-    // 2. Optional Guided JSON / Grammar mask.
+    // 2. Optional Guided JSON / Grammar mask (or zero-bitset stochastic fast candidate collection).
+    std::vector<std::pair<float, int32_t>> fast_probs;
+    double fast_sum = 0.0;
+    bool have_fast_probs = false;
     if (use_guided) {
-        guided->apply_mask_to_logits(logits, n, guided_stats);
+        if (guided->is_thinking_specials_only()) {
+            // `[THINK]` with structured output required: only specials/stop/empty tokens are
+            // disallowed, so the O(|specials|) sparse mask replaces the 16 KiB bitset build.
+            guided->apply_mask_to_logits(logits, n, guided_stats);
+            if (guided_stats) ++guided_stats->fast_accepts;
+        } else if (sp.temperature > 1e-4f && !sp.has_penalties() && out_lp == nullptr &&
+                   (sp.min_p <= 0.0f || sp.min_p >= 1.0e-6f)) {
+            const GuidedSampleFilterResult fres = guided->try_collect_sampling_candidates(
+                logits, n, sp.temperature, sp.top_p, fast_probs, fast_sum, guided_stats);
+            if (fres == GuidedSampleFilterResult::FastCandidatesReady) {
+                have_fast_probs = true;
+            } else if (fres == GuidedSampleFilterResult::NeedFullMask) {
+                guided->apply_mask_to_logits(logits, n, guided_stats);
+            }
+        } else {
+            guided->apply_mask_to_logits(logits, n, guided_stats);
+        }
     }
 
     // 3. Greedy fast path.
@@ -149,97 +204,36 @@ int32_t serving_sample_logits(float* logits, size_t n, const SamplingParams& sp,
         return best;
     }
 
-    // 4. Temperature + top_k + top_p sampling (raw-logit-first, pre-exp nth_element cap).
-    float mx = -std::numeric_limits<float>::infinity();
-    for (size_t i = 0; i < n; ++i) {
-        const float v = logits[i];
-        if (v > mx && v < std::numeric_limits<float>::infinity()) mx = v;
-    }
-    if (!std::isfinite(mx)) {
-        const int32_t best = use_guided ? guided->argmax_allowed_logits(logits, n, guided_stats)
-                                        : serving_argmax(logits, n);
-        if (out_lp) *out_lp = 0.0f;
-        return best;
-    }
-
-    const float inv_t = 1.0f / sp.temperature;
-    const float cut = mx - 12.0f * sp.temperature;
-    std::vector<std::pair<float, int32_t>> probs;
-    probs.reserve(2048);
-    for (size_t i = 0; i < n; ++i) {
-        const float v = logits[i];
-        if (v >= cut && v < std::numeric_limits<float>::infinity()) {
-            probs.emplace_back(v, int32_t(i));
+    // 3b. Guided stochastic fast path: `try_collect_sampling_candidates` already produced the exact
+    // allowed-token top-support probabilities without building the 16 KiB bitset.
+    if (have_fast_probs) {
+        double sum = 0.0;
+        size_t keep = 0;
+        finish_filtered_dist(fast_probs, fast_sum, sp.top_k, sp.top_p, sum, keep, sp.min_p);
+        if (keep == 0u || sum <= 0.0) {
+            const int32_t best = serving_argmax(logits, n);
+            if (out_lp) *out_lp = serving_log_softmax_prob(logits, n, best);
+            return best;
         }
-    }
-    if (probs.empty()) {
-        const int32_t best = serving_argmax(logits, n);
-        if (out_lp) *out_lp = serving_log_softmax_prob(logits, n, best);
-        return best;
-    }
-
-    auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
-        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
-    };
-    const size_t pre_cap = (sp.top_k > 0) ? size_t(sp.top_k) : 2048u;
-    if (probs.size() > pre_cap) {
-        std::nth_element(probs.begin(), probs.begin() + ptrdiff_t(pre_cap), probs.end(), cmp);
-        probs.resize(pre_cap);
-    }
-    double sum = 0.0;
-    size_t out_n = 0;
-    for (size_t i = 0; i < probs.size(); ++i) {
-        const float p = std::exp((probs[i].first - mx) * inv_t);
-        if (p > 0.0f) {
-            probs[out_n++] = {p, probs[i].second};
-            sum += double(p);
-        }
-    }
-    probs.resize(out_n);
-    if (probs.empty() || sum <= 0.0) {
-        const int32_t best = serving_argmax(logits, n);
-        if (out_lp) *out_lp = serving_log_softmax_prob(logits, n, best);
-        return best;
-    }
-
-    size_t keep = probs.size();
-    std::sort(probs.begin(), probs.begin() + ptrdiff_t(keep), cmp);
-    if (sp.min_p > 0.0f && sum > 0.0 && keep > 1) {
-        const double min_thr = double(sp.min_p) * double(probs[0].first);
-        size_t new_keep = 1;
-        double new_sum = double(probs[0].first);
-        for (size_t i = 1; i < keep; ++i) {
-            if (double(probs[i].first) < min_thr) break;
-            new_sum += double(probs[i].first);
-            new_keep = i + 1;
-        }
-        keep = new_keep;
-        sum = new_sum;
-    }
-    if (sp.top_p > 0.0f && sp.top_p < 1.0f && sum > 0.0 && keep > 1) {
-        double cum = 0.0;
-        const double thr = double(sp.top_p) * sum;
-        size_t new_keep = keep;
+        uint64_t rng = seed;
+        const double u = double(srv_splitmix64(rng) >> 11) * (1.0 / 9007199254740992.0);
+        double target = u * sum;
+        int32_t picked = fast_probs[0].second;
         for (size_t i = 0; i < keep; ++i) {
-            cum += double(probs[i].first);
-            if (cum >= thr) {
-                new_keep = i + 1;
-                break;
-            }
+            picked = fast_probs[i].second;
+            target -= double(fast_probs[i].first);
+            if (target <= 0.0) break;
         }
-        keep = new_keep;
-        sum = cum;
+        if (out_lp) *out_lp = serving_log_softmax_prob(logits, n, picked);
+        return picked;
     }
 
+    // 4. NC-4 exact two-pass sampling (`penalties -> T -> min_p -> top_k -> top_p`, FLOOR=1e-5 + Pick::Unsure retry).
     uint64_t rng = seed;
     const double u = double(srv_splitmix64(rng) >> 11) * (1.0 / 9007199254740992.0);
-    double target = u * sum;
-    int32_t picked = probs[0].second;
-    for (size_t i = 0; i < keep; ++i) {
-        picked = probs[i].second;
-        target -= double(probs[i].first);
-        if (target <= 0.0) break;
-    }
+    thread_local std::vector<std::pair<float, int32_t>> tls_sample_cands;
+    const int32_t picked = ExactTwoPassSampler::sample(
+        logits, n, sp.temperature, sp.min_p, sp.top_k, sp.top_p, u, tls_sample_cands);
     if (out_lp) *out_lp = serving_log_softmax_prob(logits, n, picked);
     return picked;
 }
@@ -259,6 +253,9 @@ ServingEngine::ServingEngine(ModelBackend& backend,
     if (vision_) {
         vision_client_ = vision_->client();
     }
+    if (!vision_client_ && cfg_.cluster.vision_client) {
+        vision_client_ = cfg_.cluster.vision_client;
+    }
     if (!vision_client_) {
         vision_client_ = std::make_shared<VisionSidecarClient>(
             std::string{}, std::string{}, 5000, codec_.vision_hidden_dim());
@@ -271,9 +268,23 @@ ServingEngine::ServingEngine(ModelBackend& backend,
     cfg_.kv_cap = std::max(1, cfg_.kv_cap);
     cfg_.prefill_share_pct = std::clamp(cfg_.prefill_share_pct, 0, 95);
     cfg_.frontend.guided_decoding_enabled = (guided_vocab_ != nullptr && guided_vocab_->ready());
+    if (cfg_.cluster.enable_cluster_scheduler && backend_.supports_cluster_frames()) {
+        cluster_rt_ = std::make_unique<ClusterServingRuntime>(
+            backend_, tok_, codec_, guided_vocab_, cfg_, counters_, flight_recorder_);
+        return;
+    }
     spec_hyst_.reset();
     spec_hyst_.max_mtp_batch = SpecBatchHysteresis::kMaxMtpBatch;
     spec_hyst_.configure_for_tp(cfg_.tp_size);
+    if (cfg_.code_pool_soft_bytes > 0u && cfg_.code_pool_hard_bytes > 0u) {
+        code_pool_hyst_ = CodePoolHysteresis::with_watermarks(cfg_.code_pool_soft_bytes,
+                                                             cfg_.code_pool_hard_bytes);
+    }
+    if (!cfg_.roce_sysfs_dir.empty() && cfg_.roce_sysfs_dir != "off") {
+        roce_monitor_ = std::make_unique<RoceHealthMonitor>(
+            cfg_.roce_sysfs_dir, RoceHealthMonitor::kDefaultRefreshIntervalMs, cfg_.roce_modules);
+        roce_monitor_->start_background();
+    }
     slots_.resize(size_t(cfg_.max_slots));
     sched_thread_ = std::thread([this]() { sched_loop(); });
 }
@@ -291,7 +302,19 @@ bool ServingEngine::validate_guided_spec(const std::string& wire_spec, std::stri
     return grammar_cache_.get_or_compile(wire_spec, *guided_vocab_, check, err_msg);
 }
 
+bool ServingEngine::has_active_work() const {
+    if (cluster_rt_) return cluster_rt_->has_active_work();
+    return counters_.active_gauge.load(std::memory_order_relaxed) > 0 ||
+           counters_.pending_gauge.load(std::memory_order_relaxed) > 0;
+}
+
+std::shared_ptr<FrontendRequest> ServingEngine::create_request() const {
+    if (cluster_rt_) return cluster_rt_->create_request();
+    return std::make_shared<FrontendRequest>();
+}
+
 bool ServingEngine::submit_request(std::shared_ptr<FrontendRequest> req, std::string& err_msg, int& http_status) {
+    if (cluster_rt_) return cluster_rt_->submit_request(std::move(req), err_msg, http_status);
     if (draining_.load(std::memory_order_acquire) || stop_sched_.load(std::memory_order_acquire)) {
         err_msg = "Server is shutting down";
         http_status = 503;
@@ -310,6 +333,14 @@ bool ServingEngine::submit_request(std::shared_ptr<FrontendRequest> req, std::st
             http_status = 503;
             return false;
         }
+        prune_cancelled_pending_locked();
+        if (counters_.active_gauge.load(std::memory_order_acquire) == 0 && pending_q_.empty() &&
+            !backend_.can_admit_slot_tokens(std::min<size_t>(size_t(cfg_.kv_cap),
+                                                             req->prompt_ids.size() + 1u))) {
+            err_msg = "KV cache capacity temporarily exhausted";
+            http_status = 503;
+            return false;
+        }
         if (cfg_.frontend.max_queue > 0 && int(pending_q_.size()) >= cfg_.frontend.max_queue) {
             counters_.req_rejected_429.fetch_add(1, std::memory_order_relaxed);
             err_msg = "server queue full (" + std::to_string(pending_q_.size()) + "/" +
@@ -322,6 +353,7 @@ bool ServingEngine::submit_request(std::shared_ptr<FrontendRequest> req, std::st
         req->rng_state ^= (rid * 0x9e3779b97f4a7c15ull);
         pending_q_.push_back(std::move(req));
         counters_.pending_gauge.fetch_add(1, std::memory_order_relaxed);
+        counters_.note_work_active(steady_now_ns());
     }
     q_cv_.notify_one();
     http_status = 200;
@@ -329,6 +361,7 @@ bool ServingEngine::submit_request(std::shared_ptr<FrontendRequest> req, std::st
 }
 
 ModelsMetadata ServingEngine::models_metadata() const {
+    if (cluster_rt_) return cluster_rt_->models_metadata();
     const PrefixCacheTelemetry pcs = backend_.prefix_cache_telemetry();
     const ModelCapabilities caps = backend_.capabilities();
     ModelsMetadata m;
@@ -351,9 +384,15 @@ ModelsMetadata ServingEngine::models_metadata() const {
 }
 
 void ServingEngine::populate_health(ojson& j) const {
+    if (cluster_rt_) {
+        cluster_rt_->populate_health(j);
+        return;
+    }
     const HbmBudgetSnapshot hb = backend_.hbm_budget_snapshot();
     const ModelCapabilities& caps = backend_.capabilities();
     const PrefixCacheTelemetry pcs = backend_.prefix_cache_telemetry();
+    const uint64_t cp_cap_eff =
+        (hb.code_pool_cap_bytes > 0u) ? hb.code_pool_cap_bytes : cfg_.code_pool_hard_bytes;
     const uint64_t spec_steps = spec_steps_total_.load(std::memory_order_relaxed);
     const uint64_t spec_drafted = spec_drafted_total_.load(std::memory_order_relaxed);
     const uint64_t spec_accepted = spec_accepted_total_.load(std::memory_order_relaxed);
@@ -362,6 +401,7 @@ void ServingEngine::populate_health(ojson& j) const {
 
     j["status"] = "ok";
     j["arch"] = cfg_.arch_name;
+    j["comm_backend"] = backend_.comm_backend_name();
     j["world_size"] = cfg_.dp_size * cfg_.tp_size;
     j["topology"] = cfg_.topology_label;
     j["profile"] = cfg_.profile_name;
@@ -371,6 +411,9 @@ void ServingEngine::populate_health(ojson& j) const {
     j["max_concurrency"] = cfg_.max_slots;
     j["active_requests"] = counters_.active_gauge.load(std::memory_order_relaxed);
     j["pending_requests"] = counters_.pending_gauge.load(std::memory_order_relaxed);
+    j["prefilling_requests"] = prefilling_requests_gauge_.load(std::memory_order_relaxed);
+    j["active_prefill_tokens_done"] = active_prefill_tokens_done_gauge_.load(std::memory_order_relaxed);
+    j["active_prefill_tokens_total"] = active_prefill_tokens_total_gauge_.load(std::memory_order_relaxed);
     j["total_requests"] = counters_.req_counter.load(std::memory_order_relaxed);
     j["total_gen_tokens"] = gen_tokens_total_.load(std::memory_order_relaxed);
     j["total_decode_steps"] = decode_steps_total_.load(std::memory_order_relaxed);
@@ -391,12 +434,19 @@ void ServingEngine::populate_health(ojson& j) const {
     j["code_pool_used_mib"] = double(hb.code_pool_used_bytes) / double(1ull << 20);
     j["code_pool_cap_mib"] = double(hb.code_pool_cap_bytes) / double(1ull << 20);
     j["code_pool_evictions"] = hb.code_pool_evictions;
+    j["code_pool_used_bytes"] = hb.code_pool_used_bytes;
+    j["code_pool_cap_bytes"] = cp_cap_eff;
+    j["code_pool_soft_mib"] = double(cfg_.code_pool_soft_bytes) / double(1ull << 20);
+    j["code_pool_hard_mib"] = double(cfg_.code_pool_hard_bytes) / double(1ull << 20);
+    j["kv_pages_used"] = hb.kv_pages_used;
+    j["kv_pages_total"] = hb.kv_pages_total;
+    j["guided_steps_total"] = guided_steps_total_.load(std::memory_order_relaxed);
+    j["guided_fast_accepts_total"] = guided_fast_accepts_total_.load(std::memory_order_relaxed);
+    j["slot_release_errors"] = release_slot_errors_total_.load(std::memory_order_relaxed);
     j["model"] = cfg_.frontend.served_name;
     j["auth_enabled"] = !cfg_.frontend.api_key.empty();
     j["max_queue"] = cfg_.frontend.max_queue;
     j["default_max_tokens"] = cfg_.frontend.default_max_tokens;
-    j["default_temperature"] = clean_float_to_double(cfg_.frontend.default_temperature);
-    j["default_top_p"] = clean_float_to_double(cfg_.frontend.default_top_p);
     j["keepalive_sec"] = cfg_.frontend.keepalive_sec;
     j["draining"] = draining_.load(std::memory_order_acquire);
     j["vision_enabled"] = vision_client_->enabled();
@@ -419,10 +469,130 @@ void ServingEngine::populate_health(ojson& j) const {
     j["prefix_disk_hits"] = pcs.disk_hits;
     j["prefix_disk_writes"] = pcs.disk_writes;
     j["prefix_disk_corrupt_rejects"] = pcs.disk_corrupt_rejects;
+    {
+        ojson hbj;
+        hbj["weights_bytes"] = hb.weights_bytes;
+        hbj["kv_fix_bytes"] = hb.kv_fix_bytes;
+        hbj["synapse_free_bytes"] = hb.synapse_free_bytes;
+        hbj["code_pool_used_bytes"] = hb.code_pool_used_bytes;
+        hbj["code_pool_cap_bytes"] = cp_cap_eff;
+        hbj["code_pool_evictions"] = hb.code_pool_evictions;
+        j["hbm_breakdown"] = std::move(hbj);
+    }
+    const RoceHealthSnapshot roce = roce_monitor_ ? roce_monitor_->snapshot() : RoceHealthSnapshot{};
+    {
+        ojson rj;
+        rj["available"] = roce.available;
+        rj["devices_scanned"] = roce.devices_scanned;
+        rj["ports_scanned"] = roce.ports_scanned;
+        rj["unmapped_devices_skipped"] = roce.unmapped_devices_skipped;
+        {
+            ojson sm_arr = ojson::array();
+            for (int m : roce.scoped_modules) sm_arr.push_back(m);
+            rj["scoped_modules"] = std::move(sm_arr);
+            ojson dev_arr = ojson::array();
+            for (const auto& d : roce.devices) {
+                ojson dj;
+                dj["name"] = d.name;
+                dj["module_id"] = d.module_id;
+                dj["bdf"] = d.bdf;
+                dj["ports_scanned"] = d.ports_scanned;
+                dev_arr.push_back(std::move(dj));
+            }
+            rj["devices"] = std::move(dev_arr);
+        }
+        rj["baseline_uncorrectable"] = roce.baseline_uncorrectable;
+        rj["current_uncorrectable"] = roce.current_uncorrectable;
+        rj["roce_uncorrectable_delta"] = roce.uncorrectable_delta;
+        rj["baseline_corrected"] = roce.baseline_corrected;
+        rj["current_corrected"] = roce.current_corrected;
+        rj["roce_corrected_delta"] = roce.corrected_delta;
+        rj["baseline_link_toggles"] = roce.baseline_link_toggles;
+        rj["current_link_toggles"] = roce.current_link_toggles;
+        rj["roce_link_toggles_delta"] = roce.link_toggles_delta;
+        rj["roce_degraded"] = roce.degraded;
+        rj["last_refresh_unix_ms"] = roce.last_refresh_unix_ms;
+        {
+            ojson pd_arr = ojson::array();
+            for (const auto& pd : roce.port_deltas) {
+                ojson pj;
+                pj["id"] = pd.id;
+                pj["device"] = pd.device;
+                pj["module_id"] = pd.module_id;
+                pj["port"] = pd.port;
+                pj["uncorrectable_delta"] = pd.uncorrectable_delta;
+                pj["corrected_delta"] = pd.corrected_delta;
+                pj["link_toggles_delta"] = pd.link_toggles_delta;
+                pd_arr.push_back(std::move(pj));
+            }
+            rj["port_deltas"] = std::move(pd_arr);
+        }
+        j["roce"] = std::move(rj);
+        j["roce_uncorrectable_delta"] = roce.uncorrectable_delta;
+        j["roce_link_toggles_delta"] = roce.link_toggles_delta;
+        j["roce_degraded"] = roce.degraded;
+    }
+    {
+        const SlowPathAlertEval sp_eval = evaluate_engine_slowpath(hb, roce);
+        j["slowpath_degraded"] = sp_eval.degraded;
+        ojson sp_arr = ojson::array();
+        for (const auto& a : sp_eval.alerts) sp_arr.push_back(a);
+        j["slowpath_alerts"] = std::move(sp_arr);
+    }
     backend_.populate_backend_health(j);
 }
 
+// Layer-2 slow-path degradation evaluation shared by /health, /metrics and DP replica stats.
+SlowPathAlertEval ServingEngine::evaluate_engine_slowpath(const HbmBudgetSnapshot& hb,
+                                                         const RoceHealthSnapshot& roce) const {
+    SlowPathHealthInputs spi{};
+    spi.guided_enabled = cfg_.frontend.guided_decoding_enabled;
+    spi.guided_steps_total = guided_steps_total_.load(std::memory_order_relaxed);
+    spi.guided_fast_accepts_total = guided_fast_accepts_total_.load(std::memory_order_relaxed);
+    spi.code_pool_used_bytes = hb.code_pool_used_bytes;
+    spi.code_pool_cap_bytes =
+        (hb.code_pool_cap_bytes > 0u) ? hb.code_pool_cap_bytes : cfg_.code_pool_hard_bytes;
+    spi.code_pool_evictions = hb.code_pool_evictions;
+    spi.roce_degraded = roce.degraded;
+    spi.roce_uncorrectable_delta = roce.uncorrectable_delta;
+    spi.roce_link_toggles_delta = roce.link_toggles_delta;
+    SlowPathAlertThresholds thr{};
+    thr.code_pool_warn_ratio = (cfg_.code_pool_soft_bytes > 0u && cfg_.code_pool_hard_bytes > 0u)
+                                   ? code_pool_hyst_.warn_ratio()
+                                   : 0.90;
+    SlowPathAlertEval eval = evaluate_slowpath_alerts(spi, SlowPathAlertLabels{}, thr);
+    if (release_slot_errors_total_.load(std::memory_order_relaxed) > 0u) {
+        eval.alerts.emplace_back("slot_release_error");
+        eval.degraded = true;
+    }
+    return eval;
+}
+
+bool ServingEngine::slot_guided_fast_eligible(const ActiveSlot& a) noexcept {
+    // Fast-eligible guided states need no full 16 KiB logit mask: unconstrained free text, or
+    // `[THINK]` specials-only with structured output required (O(|specials|) sparse mask).
+    return !a.guided_active || a.guided.is_unconstrained() || a.guided.is_thinking_specials_only();
+}
+
+// Guided-step accounting entry point: `fast_accept_delta` carries the `guided_stats_.fast_accepts`
+// increments observed while sampling this token; when it is zero, `fast_accept` marks tokens that
+// were accepted without a full 16 KiB mask (unconstrained free text, or a grammar-allowed emit
+// during `[THINK]` specials-only).
+void ServingEngine::note_guided_token_sampled(bool fast_accept,
+                                             uint64_t fast_accept_delta) noexcept {
+    guided_steps_total_.fetch_add(1, std::memory_order_relaxed);
+    if (fast_accept_delta > 0u) {
+        guided_fast_accepts_total_.fetch_add(fast_accept_delta, std::memory_order_relaxed);
+    } else if (fast_accept) {
+        guided_fast_accepts_total_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 void ServingEngine::append_prometheus_metrics(std::string& out) const {
+    if (cluster_rt_) {
+        cluster_rt_->append_prometheus_metrics(out);
+        return;
+    }
     const HbmBudgetSnapshot hb = backend_.hbm_budget_snapshot();
     const ModelCapabilities& caps = backend_.capabilities();
     const PrefixCacheTelemetry pcs = backend_.prefix_cache_telemetry();
@@ -437,6 +607,12 @@ void ServingEngine::append_prometheus_metrics(std::string& out) const {
                uint64_t(std::max(0, counters_.active_gauge.load(std::memory_order_relaxed))));
     pw.add_u64("g2m_pending_requests", "Currently queued pending requests.", "gauge",
                uint64_t(std::max(0, counters_.pending_gauge.load(std::memory_order_relaxed))));
+    pw.add_u64("g2m_prefilling_requests", "Currently active requests in prefill phase.", "gauge",
+               uint64_t(std::max(0, prefilling_requests_gauge_.load(std::memory_order_relaxed))));
+    pw.add_u64("g2m_active_prefill_tokens_done", "Completed prompt tokens across active prefilling requests.", "gauge",
+               uint64_t(std::max(0, active_prefill_tokens_done_gauge_.load(std::memory_order_relaxed))));
+    pw.add_u64("g2m_active_prefill_tokens_total", "Total prompt tokens across active prefilling requests.", "gauge",
+               uint64_t(std::max(0, active_prefill_tokens_total_gauge_.load(std::memory_order_relaxed))));
     pw.add_u64("g2m_requests_total", "Total accepted requests.", "counter",
                counters_.req_counter.load(std::memory_order_relaxed));
     pw.add_u64("g2m_requests_rejected_total", "Total rejected requests (HTTP 429).", "counter",
@@ -458,6 +634,18 @@ void ServingEngine::append_prometheus_metrics(std::string& out) const {
     pw.add_u64("g2m_hbm_free_bytes", "Free HBM bytes reported by the device.", "gauge", hb.synapse_free_bytes);
     pw.add_u64("g2m_code_pool_used_bytes", "HBM bytes occupied by the TPC code pool.", "gauge",
                hb.code_pool_used_bytes);
+    pw.add_u64("g2m_code_pool_cap_bytes", "Effective TPC code pool hard cap in bytes.", "gauge",
+               (hb.code_pool_cap_bytes > 0u) ? hb.code_pool_cap_bytes : cfg_.code_pool_hard_bytes);
+    pw.add_u64("g2m_code_pool_evictions_total", "Total TPC code pool eviction events.", "counter",
+               hb.code_pool_evictions);
+    pw.add_u64("g2m_kv_pages_used", "Paged KV pool pages currently in use.", "gauge", hb.kv_pages_used);
+    pw.add_u64("g2m_kv_pages_total", "Paged KV pool total pages.", "gauge", hb.kv_pages_total);
+    pw.add_u64("g2m_guided_steps_total", "Total guided-decoding token sampling steps executed.", "counter",
+               guided_steps_total_.load(std::memory_order_relaxed));
+    pw.add_u64("g2m_guided_fast_accepts_total", "Total guided-decoding steps accepted without logit masking.",
+               "counter", guided_fast_accepts_total_.load(std::memory_order_relaxed));
+    pw.add_u64("g2m_slot_release_errors_total", "Total backend release_slot exceptions swallowed by finish_slot.",
+               "counter", release_slot_errors_total_.load(std::memory_order_relaxed));
     pw.add_u64("g2m_vision_requests_total", "Total vision sidecar encode requests issued.", "counter",
                vision_client_->request_count());
     pw.add_u64("g2m_vision_failovers_total", "Total vision sidecar failovers.", "counter",
@@ -480,6 +668,26 @@ void ServingEngine::append_prometheus_metrics(std::string& out) const {
     pw.add_u64("g2m_prefix_disk_writes_total", "Total NVMe L2 prefix cache writes.", "counter", pcs.disk_writes);
     pw.add_u64("g2m_prefix_disk_corrupt_rejects_total", "Total NVMe L2 corrupt rejects.", "counter",
                pcs.disk_corrupt_rejects);
+    const RoceHealthSnapshot roce = roce_monitor_ ? roce_monitor_->snapshot() : RoceHealthSnapshot{};
+    pw.add_u64("g2m_roce_degraded", "Whether the RoCE/HBL NIC fabric is degraded (1) or healthy (0).", "gauge",
+               roce.degraded ? 1ull : 0ull);
+    pw.add_u64("g2m_roce_uncorrectable_delta", "RoCE uncorrectable hw_counter delta since baseline.", "gauge",
+               roce.uncorrectable_delta);
+    {
+        const SlowPathAlertEval sp_eval = evaluate_engine_slowpath(hb, roce);
+        pw.add_u64("g2m_slowpath_degraded", "Whether any Layer-2 slow-path degradation alert is active.", "gauge",
+                   sp_eval.degraded ? 1ull : 0ull);
+        const auto alert_names = slowpath_alert_names();
+        out += "# TYPE g2m_slowpath_alert gauge\n";
+        for (size_t k = 0; k < kSlowPathAlertCount; ++k) {
+            out += "g2m_slowpath_alert{alert=\"";
+            out += alert_names[k];
+            out += "\"} ";
+            out += sp_eval.flags[k] ? "1\n" : "0\n";
+        }
+        out += "g2m_slowpath_alert{alert=\"slot_release_error\"} ";
+        out += (release_slot_errors_total_.load(std::memory_order_relaxed) > 0u) ? "1\n" : "0\n";
+    }
     backend_.append_backend_metrics(out);
 }
 
@@ -489,6 +697,13 @@ void ServingEngine::export_dp_stats(DpReplicaStats& out) const {
     const PrefixCacheTelemetry pcs = backend_.prefix_cache_telemetry();
     out.active_reqs.store(counters_.active_gauge.load(std::memory_order_relaxed), std::memory_order_relaxed);
     out.pending_reqs.store(counters_.pending_gauge.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    out.prefilling_reqs.store(prefilling_requests_gauge_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    out.active_prefill_tokens_done.store(
+        uint64_t(std::max(0, active_prefill_tokens_done_gauge_.load(std::memory_order_relaxed))),
+        std::memory_order_relaxed);
+    out.active_prefill_tokens_total.store(
+        uint64_t(std::max(0, active_prefill_tokens_total_gauge_.load(std::memory_order_relaxed))),
+        std::memory_order_relaxed);
     out.total_reqs.store(counters_.req_counter.load(std::memory_order_relaxed), std::memory_order_relaxed);
     out.gen_tokens.store(gen_tokens_total_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     out.decode_steps.store(decode_steps_total_.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -521,9 +736,31 @@ void ServingEngine::export_dp_stats(DpReplicaStats& out) const {
     out.vis_hpu_encodes.store(vision_ ? vision_->encode_count() : 0ull, std::memory_order_relaxed);
     out.vis_cache_hits.store(vision_ ? vision_->cache_hits() : 0ull, std::memory_order_relaxed);
     out.vis_cache_misses.store(vision_ ? vision_->cache_misses() : 0ull, std::memory_order_relaxed);
+    const uint64_t slot_rel_errs = release_slot_errors_total_.load(std::memory_order_relaxed);
+    out.guided_steps_total.store(guided_steps_total_.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+    out.guided_fast_accepts_total.store(guided_fast_accepts_total_.load(std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
+    out.slot_release_errors.store(slot_rel_errs, std::memory_order_relaxed);
+    const RoceHealthSnapshot roce = roce_monitor_ ? roce_monitor_->snapshot() : RoceHealthSnapshot{};
+    const SlowPathAlertEval sp_eval = evaluate_engine_slowpath(hb, roce);
+    out.slowpath_degraded.store(sp_eval.degraded ? 1u : 0u, std::memory_order_relaxed);
+    uint32_t sp_mask = 0u;
+    for (size_t k = 0; k < kSlowPathAlertCount; ++k) {
+        if (sp_eval.flags[k]) sp_mask |= (1u << k);
+    }
+    if (slot_rel_errs > 0u) sp_mask |= (1u << kSlowPathAlertCount);
+    out.slowpath_alert_mask.store(sp_mask, std::memory_order_relaxed);
+    out.roce_degraded.store(roce.degraded ? 1u : 0u, std::memory_order_relaxed);
+    out.roce_uncorrectable_delta.store(roce.uncorrectable_delta, std::memory_order_relaxed);
+    out.roce_link_toggles_delta.store(roce.link_toggles_delta, std::memory_order_relaxed);
 }
 
 void ServingEngine::wake_scheduler() {
+    if (cluster_rt_) {
+        cluster_rt_->wake_scheduler();
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(q_mu_);
         aux_wake_ = true;
@@ -533,6 +770,10 @@ void ServingEngine::wake_scheduler() {
 
 void ServingEngine::begin_drain() {
     draining_.store(true, std::memory_order_release);
+    if (cluster_rt_) {
+        cluster_rt_->begin_drain();
+        return;
+    }
     q_cv_.notify_all();
 }
 
@@ -540,9 +781,14 @@ void ServingEngine::shutdown() {
     if (shutdown_done_.exchange(true, std::memory_order_acq_rel)) return;
     draining_.store(true, std::memory_order_release);
     stop_sched_.store(true, std::memory_order_release);
+    if (cluster_rt_) {
+        cluster_rt_->shutdown();
+        return;
+    }
     if (vision_) vision_->begin_shutdown();
     q_cv_.notify_all();
     if (sched_thread_.joinable()) sched_thread_.join();
+    if (roce_monitor_) roce_monitor_->stop_background();
     backend_.shutdown();
 }
 
@@ -561,19 +807,35 @@ bool ServingEngine::encode_vision_rpc(const std::vector<VisionImageReqSpec>& spe
     return ok;
 }
 
-void ServingEngine::finish_slot(int s, int32_t tok, const char* reason, float lp) {
+void ServingEngine::sync_prefill_gauges() noexcept {
+    int n_pf = 0;
+    int done = 0;
+    int total = 0;
+    for (const auto& sl : slots_) {
+        if (sl.active && sl.prefilling) {
+            ++n_pf;
+            done += int(std::min<size_t>(sl.prefill_off, sl.prompt_len));
+            total += int(sl.prompt_len);
+        }
+    }
+    prefilling_requests_gauge_.store(n_pf, std::memory_order_relaxed);
+    active_prefill_tokens_done_gauge_.store(done, std::memory_order_relaxed);
+    active_prefill_tokens_total_gauge_.store(total, std::memory_order_relaxed);
+}
+
+void ServingEngine::finish_slot(int s, int32_t tok, const char* reason, float lp, int err_http_status,
+                               const std::string& err_msg) {
     auto& a = slots_[size_t(s)];
     if (!a.active) return;
     auto req = a.req;
     a.vl_mm.reset();
     req->release_vl_shm();
-    req->push_token(tok, /*done=*/true, reason, lp);
-    counters_.active_gauge.fetch_sub(1, std::memory_order_relaxed);
     a.active = false;
     a.prefilling = false;
     a.prefill_reset_done = false;
     a.prefill_off = 0;
     a.prefix_restored_len = 0;
+    a.short_batch_pfx_probe = -1;
     a.req.reset();
     a.gen_ids.clear();
     a.cur_tok = -1;
@@ -581,12 +843,48 @@ void ServingEngine::finish_slot(int s, int32_t tok, const char* reason, float lp
     a.decoded_tail.clear();
     a.guided = GuidedDecoder{};
     a.guided_active = false;
+    sync_prefill_gauges();
     if (!stop_sched_.load(std::memory_order_acquire)) {
         try {
             backend_.release_slot(s);
         } catch (const std::exception& e) {
+            release_slot_errors_total_.fetch_add(1, std::memory_order_relaxed);
             std::fprintf(stderr, "[serving_engine] finish_slot release_slot(%d) failed: %s\n", s, e.what());
+        } catch (...) {
+            release_slot_errors_total_.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(stderr, "[serving_engine] finish_slot release_slot(%d) failed: unknown exception\n", s);
         }
+    }
+    counters_.active_gauge.fetch_sub(1, std::memory_order_relaxed);
+    if (err_http_status >= 400) {
+        req->push_error(err_http_status, err_msg, reason);
+    } else {
+        req->push_token(tok, /*done=*/true, reason, lp);
+    }
+}
+
+// Drops cancelled requests sitting in `pending_q_` so a cancelled burst never pins queue capacity
+// and turns into false HTTP 429s. Caller must hold `q_mu_`.
+void ServingEngine::prune_cancelled_pending_locked() {
+    if (pending_q_.empty()) return;
+    std::deque<std::shared_ptr<FrontendRequest>> kept;
+    std::vector<std::shared_ptr<FrontendRequest>> cancelled;
+    for (auto& r : pending_q_) {
+        if (r && r->cancelled.load(std::memory_order_acquire)) {
+            cancelled.push_back(std::move(r));
+        } else {
+            kept.push_back(std::move(r));
+        }
+    }
+    if (cancelled.empty()) {
+        pending_q_.swap(kept);
+        return;
+    }
+    pending_q_.swap(kept);
+    for (auto& r : cancelled) {
+        counters_.pending_gauge.fetch_sub(1, std::memory_order_relaxed);
+        r->release_vl_shm();
+        r->push_token(-1, /*done=*/true, "abort", 0.0f);
     }
 }
 
@@ -595,8 +893,7 @@ void ServingEngine::deliver_token(int s, int32_t tok, float lp) {
     if (!a.active) return;
     auto req = a.req;
     if (!req->has_first_tok.load(std::memory_order_acquire)) {
-        req->t_first_tok = std::chrono::steady_clock::now();
-        req->has_first_tok.store(true, std::memory_order_release);
+        req->finalize_first_token_timing(std::chrono::steady_clock::now());
     }
     req->t_last_tok = std::chrono::steady_clock::now();
     req->has_last_tok = true;
@@ -659,6 +956,7 @@ bool ServingEngine::admit_slot(int s, std::shared_ptr<FrontendRequest> req) {
     a.prefill_reset_done = false;
     a.prefill_off = 0;
     a.prefix_restored_len = 0;
+    a.short_batch_pfx_probe = -1;
     a.vl_mm.reset();
     a.guided = GuidedDecoder{};
     a.guided_active = false;
@@ -702,6 +1000,7 @@ bool ServingEngine::admit_slot(int s, std::shared_ptr<FrontendRequest> req) {
     a.decoded_tail.clear();
     a.detok = req->stop_seqs.empty() ? nullptr : std::make_unique<Detokenizer>(tok_);
     counters_.active_gauge.fetch_add(1, std::memory_order_relaxed);
+    sync_prefill_gauges();
     return true;
 }
 
@@ -717,6 +1016,9 @@ double ServingEngine::step_prefill_slice(int s, size_t max_slice_toks) {
     const bool want_plp = (a.req->req_prompt_logprobs >= 0);
     const bool want_cache_save = cfg_.enable_prefix_cache_save && !want_plp && a.prompt_len >= 32u;
     const bool need_cpu = a.req->sp.need_cpu_logits() || a.guided_active;
+    if (!a.prefill_reset_done && a.prefill_off == 0u) {
+        a.req->record_queue_wait_at(t0);
+    }
     if (!a.prefill_reset_done && a.prefill_off == 0u && !want_plp && a.prompt_len >= 32u) {
         try {
             PrefixTransferRequest mr{};
@@ -743,6 +1045,7 @@ double ServingEngine::step_prefill_slice(int s, size_t max_slice_toks) {
                     a.req->cache_source.store(uint8_t(PromptCacheSource::Radix), std::memory_order_release);
                     a.req->restore_us.store(uint64_t(std::max(0.0, rres.elapsed_ms) * 1000.0),
                                             std::memory_order_release);
+                    sync_prefill_gauges();
                 }
             }
         } catch (const std::exception& e) {
@@ -751,18 +1054,24 @@ double ServingEngine::step_prefill_slice(int s, size_t max_slice_toks) {
     }
 
     const size_t remaining = a.prompt_len - a.prefill_off;
+    if (want_plp && cfg_.max_rpc_tokens_cap > 0u && remaining > cfg_.max_rpc_tokens_cap) {
+        // M5-S1.2: protect prompt_logprobs — never silently truncate across max_rpc_tokens_cap.
+        finish_slot(s, -1, "abort", 0.0f, 400,
+                    "prompt length exceeds max_rpc_tokens_cap for prompt_logprobs");
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
     size_t slice_n = want_plp ? remaining : std::min(remaining, max_slice_toks);
-    if (cfg_.max_rpc_tokens_cap > 0u) {
+    if (!want_plp && cfg_.max_rpc_tokens_cap > 0u) {
         slice_n = std::min(slice_n, cfg_.max_rpc_tokens_cap);
     }
-    if (want_cache_save && !want_plp && a.prefill_off + slice_n == a.prompt_len && remaining > 1u) {
-        // Split final token off so penultimate prompt checkpoint (prompt_len - 1) is saved cleanly.
-        slice_n = remaining - 1u;
-    } else if (want_cache_save && !want_plp && remaining > 1u) {
+    // M5-S1.2: snap intermediate slices down to `prefill_align_quantum` (default 256) instead of
+    // hard 2048/4096 cuts or `remaining - 1` tail fragmentation. Final slice runs intact without split.
+    if (!want_plp && a.prefill_off + slice_n < a.prompt_len && cfg_.prefill_align_quantum > 0u) {
+        const size_t q = cfg_.prefill_align_quantum;
         const size_t next_pos = a.prefill_off + slice_n;
-        const size_t boundary = (a.prefill_off < 2048u) ? 2048u : ((a.prefill_off / 4096u + 1u) * 4096u);
-        if (boundary > a.prefill_off && boundary < next_pos && boundary < a.prompt_len) {
-            slice_n = boundary - a.prefill_off;
+        const size_t aligned_end = (next_pos / q) * q;
+        if (aligned_end > a.prefill_off) {
+            slice_n = aligned_end - a.prefill_off;
         }
     }
     const bool is_last = (a.prefill_off + slice_n >= a.prompt_len);
@@ -786,10 +1095,15 @@ double ServingEngine::step_prefill_slice(int s, size_t max_slice_toks) {
     try {
         backend_.prefill_chunk(pr, pres);
         a.prefill_reset_done = true;
+        counters_.record_step_progress(steady_now_ns());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[serving_engine] prefill failed for req #%llu: %s\n",
                      static_cast<unsigned long long>(a.req->id), e.what());
-        finish_slot(s, -1, "abort", 0.0f);
+        if (is_kv_exhausted_error(e.what())) {
+            finish_slot(s, -1, "abort", 0.0f, 503, e.what());
+        } else {
+            finish_slot(s, -1, "abort", 0.0f);
+        }
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
     const auto pf_us = static_cast<uint64_t>(std::max<int64_t>(
@@ -797,14 +1111,22 @@ double ServingEngine::step_prefill_slice(int s, size_t max_slice_toks) {
                std::chrono::steady_clock::now() - t_pf0)
                .count()));
     a.req->tail_prefill_us.fetch_add(pf_us, std::memory_order_relaxed);
+    for (int os = 0; os < cfg_.max_slots; ++os) {
+        if (os == s) continue;
+        auto& oa = slots_[size_t(os)];
+        if (oa.active && !oa.prefilling && oa.req) {
+            oa.req->record_prefill_stolen_us(pf_us);
+        }
+    }
 
     a.prefill_off += slice_n;
-    if (want_cache_save && !is_last) {
+    sync_prefill_gauges();
+    if (want_cache_save) {
         const size_t pos = a.prefill_off;
-        const bool at_prompt_penult = (pos == a.prompt_len - 1u);
-        const bool at_periodic = (pos > a.prefix_restored_len) &&
+        const bool at_prompt_end = is_last && (pos == a.prompt_len);
+        const bool at_periodic = !is_last && (pos > a.prefix_restored_len) &&
                                  (pos == 2048u || (pos >= 4096u && (pos % 4096u) == 0u));
-        if ((at_prompt_penult || at_periodic) && pos > a.prefix_restored_len) {
+        if ((at_prompt_end || at_periodic) && pos > a.prefix_restored_len) {
             try {
                 PrefixTransferRequest sr{};
                 sr.mode = PrefixTransferMode::Save;
@@ -829,14 +1151,24 @@ double ServingEngine::step_prefill_slice(int s, size_t max_slice_toks) {
         int32_t next_tok = pres.next_token;
         float lp = 0.0f;
         if (need_cpu) {
+            const uint64_t gfast_before = guided_stats_.fast_accepts;
             next_tok = serving_sample_logits(
                 pres.logits.data(), pres.logits.size(), a.req->sp, a.req->prompt_ids, a.gen_ids,
                 a.req->next_seed(), a.req->sp.want_logprobs ? &lp : nullptr,
                 a.guided_active ? &a.guided : nullptr, &guided_stats_);
+            if (a.guided_active) {
+                // Fast-accept = unconstrained free text, or a grammar-allowed emit during `[THINK]`
+                // specials-only (sparse O(|specials|) mask) — checked before deliver_token().
+                const bool fast_accept =
+                    a.guided.is_unconstrained() ||
+                    (a.guided.is_thinking_specials_only() && a.guided.is_token_allowed(next_tok));
+                note_guided_token_sampled(fast_accept, guided_stats_.fast_accepts - gfast_before);
+            }
         }
         a.vl_mm.reset();
         a.req->release_vl_shm();
         a.prefilling = false;
+        sync_prefill_gauges();
         if (next_tok < 0) {
             finish_slot(s, -1, "abort", 0.0f);
         } else {
@@ -856,6 +1188,7 @@ double ServingEngine::step_prefill_short_batch(const std::vector<int>& short_slo
     pbr.want_logits.reserve(short_slots.size());
     for (int s : short_slots) {
         auto& a = slots_[size_t(s)];
+        a.req->record_queue_wait_at(t0);
         pbr.slots.push_back(s);
         pbr.token_ptrs.push_back(a.req->prompt_ids.data());
         pbr.token_lens.push_back(a.prompt_len);
@@ -864,10 +1197,32 @@ double ServingEngine::step_prefill_short_batch(const std::vector<int>& short_slo
     PrefillBatchResult pbres{};
     try {
         backend_.prefill_batch(pbr, pbres);
+        counters_.record_step_progress(steady_now_ns());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[serving_engine] prefill_batch failed: %s\n", e.what());
-        for (int s : short_slots) finish_slot(s, -1, "abort", 0.0f);
+        const bool kv_exhausted = is_kv_exhausted_error(e.what());
+        for (int s : short_slots) {
+            if (kv_exhausted) {
+                finish_slot(s, -1, "abort", 0.0f, 503, e.what());
+            } else {
+                finish_slot(s, -1, "abort", 0.0f);
+            }
+        }
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    const uint64_t pf_batch_us = static_cast<uint64_t>(std::max<int64_t>(
+        0, std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now() - t0)
+               .count()));
+    for (int s : short_slots) {
+        auto& a = slots_[size_t(s)];
+        if (a.req) a.req->tail_prefill_us.fetch_add(pf_batch_us, std::memory_order_relaxed);
+    }
+    for (int os = 0; os < cfg_.max_slots; ++os) {
+        auto& oa = slots_[size_t(os)];
+        if (oa.active && !oa.prefilling && oa.req) {
+            oa.req->record_prefill_stolen_us(pf_batch_us);
+        }
     }
     const size_t V = size_t(std::max(0, backend_.capabilities().vocab_size));
     for (size_t i = 0; i < short_slots.size(); ++i) {
@@ -879,6 +1234,7 @@ double ServingEngine::step_prefill_short_batch(const std::vector<int>& short_slo
         a.vl_mm.reset();
         a.req->release_vl_shm();
         a.prefilling = false;
+        sync_prefill_gauges();
         if (a.req->cancelled.load(std::memory_order_acquire)) {
             finish_slot(s, -1, "abort", 0.0f);
             continue;
@@ -890,10 +1246,17 @@ double ServingEngine::step_prefill_short_batch(const std::vector<int>& short_slo
                 finish_slot(s, -1, "abort", 0.0f);
                 continue;
             }
+            const uint64_t gfast_before = guided_stats_.fast_accepts;
             next_tok = serving_sample_logits(
                 pbres.logits[i].data(), pbres.logits[i].size(), a.req->sp, a.req->prompt_ids, a.gen_ids,
                 a.req->next_seed(), a.req->sp.want_logprobs ? &lp : nullptr,
                 a.guided_active ? &a.guided : nullptr, &guided_stats_);
+            if (a.guided_active) {
+                const bool fast_accept =
+                    a.guided.is_unconstrained() ||
+                    (a.guided.is_thinking_specials_only() && a.guided.is_token_allowed(next_tok));
+                note_guided_token_sampled(fast_accept, guided_stats_.fast_accepts - gfast_before);
+            }
         } else {
             if (i >= pbres.next_tokens.size()) {
                 finish_slot(s, -1, "abort", 0.0f);
@@ -912,150 +1275,314 @@ double ServingEngine::step_prefill_short_batch(const std::vector<int>& short_slo
 
 void ServingEngine::decode_step_all() {
     std::vector<int> active_slots;
-    std::vector<int32_t> cur_toks;
     active_slots.reserve(size_t(cfg_.max_slots));
-    cur_toks.reserve(size_t(cfg_.max_slots));
-    bool any_cpu = false;
-    bool any_guided_constrained = false;
     for (int s = 0; s < cfg_.max_slots; ++s) {
         auto& a = slots_[size_t(s)];
         if (!a.active || a.prefilling || a.cur_tok < 0) continue;
         active_slots.push_back(s);
-        cur_toks.push_back(a.cur_tok);
-        if (a.req->sp.need_cpu_logits()) any_cpu = true;
-        if (a.guided_active && !a.guided.is_unconstrained()) {
-            any_guided_constrained = true;
-            any_cpu = true;
-        }
     }
     if (active_slots.empty()) return;
 
-    int max_pos = 0;
-    for (int s : active_slots) max_pos = std::max(max_pos, int(backend_.slot_position(s)));
-    const int gamma = spec_hyst_.select_gamma(int(active_slots.size()), max_pos);
+    // Commit-2 (M5-S1.1): Partition active decode slots into `mtp_slots` (speculative fast path,
+    // including `[THINK]` specials-only with `stop_burst_tok = </think>`) and `plain_slots`
+    // (constrained guided PDA, penalties, logprobs, rem<2, rem_kv tight, or !slot_spec_ready).
+    // A single constrained/penalty slot never disables MTP for sibling unconstrained/thinking slots.
     const bool spec_on = (backend_.capabilities().supports_speculative_decode || backend_.spec_depth() > 0);
-    if (gamma > 0 && spec_on && !any_guided_constrained) {
-        bool all_ok = true;
-        std::vector<uint32_t> rem_vec;
-        std::vector<BackendSamplingConfig> scfgs;
-        rem_vec.reserve(active_slots.size());
-        scfgs.reserve(active_slots.size());
-        for (int s : active_slots) {
-            auto& a = slots_[size_t(s)];
-            auto req = a.req;
-            const int rem_toks = a.max_tokens - a.gen_count;
-            const int sl_pos = int(backend_.slot_position(s));
-            const int rem_kv = cfg_.kv_cap - sl_pos;
-            const bool no_logprobs = req->sp.want_logprobs == 0 && req->req_logprobs == 0 &&
-                                     req->req_prompt_logprobs < 0;
-            if (req->sp.has_penalties() || !no_logprobs || rem_toks < 2 ||
-                rem_kv < (gamma + 2) || !backend_.slot_spec_ready(s)) {
-                all_ok = false;
-                break;
-            }
-            rem_vec.push_back(uint32_t(rem_toks));
-            scfgs.push_back(BackendSamplingConfig{req->sp.temperature, req->sp.top_k, req->sp.top_p,
-                                                  req->next_seed(), req->sp.min_p});
-        }
-        if (all_ok) {
-            DecodeBatchRequest dbr{};
-            dbr.slots = active_slots;
-            dbr.cur_tokens = cur_toks;
-            dbr.rem_tokens = std::move(rem_vec);
-            dbr.sampling = std::move(scfgs);
-            dbr.want_logits = false;
-            dbr.spec_gamma = gamma;
-            DecodeBatchResult dbres{};
-            try {
-                backend_.decode_batch(dbr, dbres);
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "[serving_engine] speculative decode_batch failed: %s\n", e.what());
-                for (int s : active_slots) finish_slot(s, -1, "abort", 0.0f);
-                return;
-            }
-            if (dbres.used_spec) {
-                const size_t B = active_slots.size();
-                uint64_t total_emitted = 0;
-                for (size_t i = 0; i < B && i < dbres.bursts.size(); ++i) {
-                    total_emitted += uint64_t(dbres.bursts[i].size());
-                }
-                const double acc_rate =
-                    (dbres.drafted > 0u) ? (double(dbres.accepted) / double(dbres.drafted)) : 0.0;
-                spec_hyst_.record_accept_v2(double(total_emitted) / double(B), acc_rate, gamma);
-                decode_steps_total_.fetch_add(1, std::memory_order_relaxed);
-                spec_steps_total_.fetch_add(uint64_t(B), std::memory_order_relaxed);
-                spec_drafted_total_.fetch_add(uint64_t(dbres.drafted), std::memory_order_relaxed);
-                spec_accepted_total_.fetch_add(total_emitted > B ? (total_emitted - B) : 0u,
-                                               std::memory_order_relaxed);
-                spec_emitted_tokens_total_.fetch_add(total_emitted, std::memory_order_relaxed);
-                for (size_t i = 0; i < B; ++i) {
-                    const int s = active_slots[i];
-                    auto& a = slots_[size_t(s)];
-                    if (!a.active) continue;
-                    if (i >= dbres.bursts.size() || dbres.bursts[i].empty()) {
-                        finish_slot(s, -1, "abort", 0.0f);
-                        continue;
-                    }
-                    const size_t n_emit = std::min<size_t>(dbres.bursts[i].size(), size_t(dbr.rem_tokens[i]));
-                    for (size_t j = 0; j < n_emit; ++j) {
-                        if (!a.active) break;
-                        if (a.req->cancelled.load(std::memory_order_acquire)) {
-                            finish_slot(s, -1, "abort", 0.0f);
-                            break;
-                        }
-                        deliver_token(s, dbres.bursts[i][j], 0.0f);
-                    }
-                }
-                return;
-            }
+    const bool dev_penalties = backend_.capabilities().supports_on_device_penalties;
+    std::vector<int> mtp_candidates;
+    std::vector<int> plain_slots;
+    mtp_candidates.reserve(active_slots.size());
+    plain_slots.reserve(active_slots.size());
+    bool plain_has_nontransient = false;
+
+    for (int s : active_slots) {
+        const auto& a = slots_[size_t(s)];
+        const auto& req = a.req;
+        const int rem_toks = a.max_tokens - a.gen_count;
+        const bool no_logprobs = (req->sp.want_logprobs == 0u && req->req_logprobs == 0 &&
+                                  req->req_prompt_logprobs < 0);
+        const bool guided_fast = slot_guided_fast_eligible(a);
+        const bool need_host_penalties = req->sp.has_penalties() && !dev_penalties;
+        const bool non_transient_block = (!guided_fast || need_host_penalties || !no_logprobs ||
+                                          !backend_.slot_spec_ready(s));
+        const bool can_mtp_base = spec_on && !non_transient_block && rem_toks >= 2;
+        if (can_mtp_base) {
+            mtp_candidates.push_back(s);
+        } else {
+            if (non_transient_block) plain_has_nontransient = true;
+            plain_slots.push_back(s);
         }
     }
 
-    // Wave M5-P0.2: on-device sampling hook. When the backend supports on-device sampling
-    // and every active slot needs no host-side logits (no penalties, no logprobs, no prompt
-    // logprobs, no guided constraint), ship the per-slot sampling config + seed with the
-    // decode batch and consume dbres.next_tokens directly instead of downloading logits.
-    bool use_dev_sample = any_cpu && !any_guided_constrained &&
-                          backend_.capabilities().supports_on_device_sampling;
-    if (use_dev_sample) {
-        for (int s : active_slots) {
-            const auto& req = slots_[size_t(s)].req;
-            if (req->sp.has_penalties() || req->sp.want_logprobs != 0u ||
-                req->req_logprobs != 0 || req->req_prompt_logprobs >= 0) {
-                use_dev_sample = false;
-                break;
+    std::vector<int> mtp_slots;
+    int gamma = 0;
+    const int hyst_batch_cap = std::max(spec_hyst_.max_gamma3_batch, spec_hyst_.max_gamma1_batch);
+    bool kv_ok_sent_to_plain_by_hyst = false;
+    bool kv_ok_sent_to_plain_by_bypass = false;
+    bool kv_ok_sent_to_plain_by_high_batch = false;
+    if (!mtp_candidates.empty()) {
+        // M5-S1.3: evaluate the cost-model split gate BEFORE calling `spec_hyst_.select_gamma` so
+        // merged/skipped MTP steps never mutate or pollute `SpecBatchHysteresis` cooldown/bypass state.
+        bool allow_spec_attempt = true;
+        if (!plain_slots.empty()) {
+            bool mtp_any_stochastic = false;
+            for (int s : mtp_candidates) {
+                if (slots_[size_t(s)].req->sp.temperature > 1e-4f) {
+                    mtp_any_stochastic = true;
+                    break;
+                }
+            }
+            if (!SpecBatchHysteresis::should_split_mtp_plain(
+                    int(mtp_candidates.size()), int(plain_slots.size()), spec_hyst_.accept_ema,
+                    mtp_any_stochastic, !plain_has_nontransient)) {
+                allow_spec_attempt = false;
             }
         }
+        if (allow_spec_attempt) {
+            // Check minimal KV headroom (gamma>=1 requires >=3) before advancing hysteresis state.
+            std::vector<int> kv_ok;
+            kv_ok.reserve(mtp_candidates.size());
+            for (int s : mtp_candidates) {
+                const int rem_kv = cfg_.kv_cap - int(backend_.slot_position(s));
+                if (rem_kv >= 5) {
+                    kv_ok.push_back(s);
+                } else {
+                    plain_slots.push_back(s);
+                }
+            }
+            if (!kv_ok.empty()) {
+                int mtp_max_pos = 0;
+                for (int s : kv_ok) mtp_max_pos = std::max(mtp_max_pos, int(backend_.slot_position(s)));
+                const int prev_bypass = spec_hyst_.bypass_remaining;
+                const bool prev_in_high = spec_hyst_.v2_in_high_batch;
+                gamma = spec_hyst_.select_gamma(int(kv_ok.size()), mtp_max_pos);
+                if (gamma > 0) {
+                    mtp_slots = std::move(kv_ok);
+                } else {
+                    kv_ok_sent_to_plain_by_hyst = true;
+                    kv_ok_sent_to_plain_by_bypass = (prev_bypass > 0);
+                    kv_ok_sent_to_plain_by_high_batch = (prev_in_high || int(kv_ok.size()) > hyst_batch_cap);
+                    plain_slots.insert(plain_slots.end(), kv_ok.begin(), kv_ok.end());
+                }
+            }
+        } else {
+            plain_slots.insert(plain_slots.end(), mtp_candidates.begin(), mtp_candidates.end());
+        }
     }
+
+    // Group A: Speculative MTP decode batch.
+    if (!mtp_slots.empty() && gamma > 0) {
+        DecodeBatchRequest dbr{};
+        dbr.slots = mtp_slots;
+        dbr.cur_tokens.reserve(mtp_slots.size());
+        dbr.rem_tokens.reserve(mtp_slots.size());
+        dbr.sampling.reserve(mtp_slots.size());
+        const int32_t think_end_id = codec_.think_end_token_id();
+        for (int s : mtp_slots) {
+            const auto& a = slots_[size_t(s)];
+            const auto& req = a.req;
+            dbr.cur_tokens.push_back(a.cur_tok);
+            dbr.rem_tokens.push_back(uint32_t(a.max_tokens - a.gen_count));
+            const int32_t stop_burst_tok =
+                (a.guided_active && a.guided.is_thinking_specials_only()) ? think_end_id : -1;
+            dbr.sampling.push_back(BackendSamplingConfig{req->sp.temperature, req->sp.top_k,
+                                                         req->sp.top_p, req->next_seed(),
+                                                         stop_burst_tok, req->sp.min_p,
+                                                         req->sp.repetition_penalty,
+                                                         req->sp.presence_penalty,
+                                                         req->sp.frequency_penalty});
+        }
+        dbr.want_logits = false;
+        dbr.spec_gamma = gamma;
+        DecodeBatchResult dbres{};
+        bool mtp_failed = false;
+        try {
+            backend_.decode_batch(dbr, dbres);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[serving_engine] speculative decode_batch failed: %s\n", e.what());
+            const bool kv_exhausted = is_kv_exhausted_error(e.what());
+            for (int s : mtp_slots) {
+                if (kv_exhausted) {
+                    finish_slot(s, -1, "abort", 0.0f, 503, e.what());
+                } else {
+                    finish_slot(s, -1, "abort", 0.0f);
+                }
+            }
+            mtp_failed = true;
+        }
+        if (!mtp_failed && dbres.used_spec) {
+            counters_.record_step_progress(steady_now_ns());
+            const size_t B = mtp_slots.size();
+            uint64_t total_emitted = 0;
+            for (size_t i = 0; i < B && i < dbres.bursts.size(); ++i) {
+                total_emitted += uint64_t(dbres.bursts[i].size());
+            }
+            const double acc_rate =
+                (dbres.drafted > 0u) ? (double(dbres.accepted) / double(dbres.drafted)) : 0.0;
+            spec_hyst_.record_accept_v2(double(total_emitted) / double(B), acc_rate, gamma);
+            decode_steps_total_.fetch_add(1, std::memory_order_relaxed);
+            for (int s : mtp_slots) {
+                if (slots_[size_t(s)].active && slots_[size_t(s)].req) {
+                    slots_[size_t(s)].req->record_decode_step_concurrency(int(B));
+                }
+            }
+            spec_steps_total_.fetch_add(uint64_t(B), std::memory_order_relaxed);
+            spec_drafted_total_.fetch_add(uint64_t(dbres.drafted), std::memory_order_relaxed);
+            spec_accepted_total_.fetch_add(total_emitted > B ? (total_emitted - B) : 0u,
+                                           std::memory_order_relaxed);
+            spec_emitted_tokens_total_.fetch_add(total_emitted, std::memory_order_relaxed);
+            for (size_t i = 0; i < B; ++i) {
+                const int s = mtp_slots[i];
+                auto& a = slots_[size_t(s)];
+                if (!a.active) continue;
+                if (i >= dbres.bursts.size() || dbres.bursts[i].empty()) {
+                    finish_slot(s, -1, "abort", 0.0f);
+                    continue;
+                }
+                const size_t n_emit = std::min<size_t>(dbres.bursts[i].size(), size_t(dbr.rem_tokens[i]));
+                for (size_t j = 0; j < n_emit; ++j) {
+                    if (!a.active) break;
+                    if (a.req->cancelled.load(std::memory_order_acquire)) {
+                        finish_slot(s, -1, "abort", 0.0f);
+                        break;
+                    }
+                    const int32_t tok = dbres.bursts[i][j];
+                    if (a.guided_active) {
+                        const bool fast_ok =
+                            a.guided.is_unconstrained() ||
+                            (a.guided.is_thinking_specials_only() && a.guided.is_token_allowed(tok));
+                        note_guided_token_sampled(fast_ok, 0u);
+                    }
+                    deliver_token(s, tok, 0.0f);
+                }
+            }
+        } else if (!mtp_failed) {
+            // Backend declined speculative execution: fall back to Group B in the same step.
+            plain_slots.insert(plain_slots.end(), mtp_slots.begin(), mtp_slots.end());
+        }
+    }
+
+    if (plain_slots.empty()) return;
+    if (plain_slots.size() > 1u) {
+        std::sort(plain_slots.begin(), plain_slots.end());
+    }
+
+    // Group B: Plain 1-token decode batch (on-device sampling when no slot needs host logits).
+    bool plain_any_cpu = false;
+    bool plain_any_host_logits = false;
+    std::vector<int32_t> plain_cur_toks;
+    plain_cur_toks.reserve(plain_slots.size());
+    for (int s : plain_slots) {
+        const auto& a = slots_[size_t(s)];
+        const auto& req = a.req;
+        plain_cur_toks.push_back(a.cur_tok);
+        const bool guided_constrained = a.guided_active && !slot_guided_fast_eligible(a);
+        if (req->sp.need_cpu_logits() || guided_constrained) plain_any_cpu = true;
+        const bool need_host_penalties = req->sp.has_penalties() && !dev_penalties;
+        if (guided_constrained || need_host_penalties || req->sp.want_logprobs != 0u ||
+            req->req_logprobs != 0 || req->req_prompt_logprobs >= 0) {
+            plain_any_host_logits = true;
+        }
+    }
+
+    // Wave M5-P0.2 + M5-S1.1 + NC-4: on-device sampling hook. `[THINK]` specials-only slots and
+    // native-penalty backends stay on device without downloading 1 MiB/slot logits.
+    const bool use_dev_sample = plain_any_cpu && !plain_any_host_logits &&
+                                backend_.capabilities().supports_on_device_sampling;
 
     DecodeBatchRequest dbr{};
-    dbr.slots = active_slots;
-    dbr.cur_tokens = cur_toks;
+    dbr.slots = plain_slots;
+    dbr.cur_tokens = std::move(plain_cur_toks);
     if (use_dev_sample) {
-        dbr.sampling.reserve(active_slots.size());
-        for (int s : active_slots) {
+        dbr.sampling.reserve(plain_slots.size());
+        for (int s : plain_slots) {
             const auto& req = slots_[size_t(s)].req;
             dbr.sampling.push_back(BackendSamplingConfig{req->sp.temperature, req->sp.top_k,
-                                                         req->sp.top_p, req->next_seed(), req->sp.min_p});
+                                                         req->sp.top_p, req->next_seed(), -1,
+                                                         req->sp.min_p, req->sp.repetition_penalty,
+                                                         req->sp.presence_penalty,
+                                                         req->sp.frequency_penalty});
         }
         dbr.want_logits = false;
     } else {
-        dbr.want_logits = any_cpu;
+        dbr.want_logits = plain_any_cpu;
     }
     dbr.spec_gamma = 0;
+    std::vector<int> was_spec_ready_plain;
+    was_spec_ready_plain.reserve(plain_slots.size());
+    for (int s : plain_slots) {
+        if (backend_.slot_spec_ready(s)) was_spec_ready_plain.push_back(s);
+    }
+
     DecodeBatchResult dbres{};
     try {
         backend_.decode_batch(dbr, dbres);
+        counters_.record_step_progress(steady_now_ns());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[serving_engine] decode_batch failed: %s\n", e.what());
-        for (int s : active_slots) finish_slot(s, -1, "abort", 0.0f);
+        const bool kv_exhausted = is_kv_exhausted_error(e.what());
+        for (int s : plain_slots) {
+            if (kv_exhausted) {
+                finish_slot(s, -1, "abort", 0.0f, 503, e.what());
+            } else {
+                finish_slot(s, -1, "abort", 0.0f);
+            }
+        }
         return;
     }
+
+    // M5-Serve P2: Backends whose plain decode clears `has_last_h` (e.g. skipping MTP KV catch-up)
+    // drop `slot_spec_ready(s)` from true -> false after a single plain step. If `SpecBatchHysteresis`
+    // kept `bypass_remaining=7` / `in_probe=true` / `v2_in_high_batch=true` frozen with no spec-ready
+    // slots left, every subsequent fresh high-accept request would be poisoned off MTP on step 1.
+    // Self-heal only the bypass/cooldown/EMA fields here (never clobber TP `gamma1_enabled` settings).
+    bool dropped_spec_ready = false;
+    for (int s : was_spec_ready_plain) {
+        if (slots_[size_t(s)].active && !backend_.slot_spec_ready(s)) {
+            dropped_spec_ready = true;
+            break;
+        }
+    }
+    if (dropped_spec_ready && kv_ok_sent_to_plain_by_hyst) {
+        if (kv_ok_sent_to_plain_by_bypass) {
+            spec_hyst_.bypass_remaining = 0;
+            spec_hyst_.in_probe = false;
+            spec_hyst_.low_accept_streak = 0;
+            spec_hyst_.accept_ema = SpecBatchHysteresis::kInitAcceptEma;
+            spec_hyst_.accept_ema_init = false;
+            spec_hyst_.acc_rate_ema = SpecBatchHysteresis::kInitAccRateEma;
+            spec_hyst_.acc_rate_ema_init = false;
+        }
+        if (kv_ok_sent_to_plain_by_high_batch) {
+            spec_hyst_.v2_in_high_batch = false;
+            spec_hyst_.v2_high_batch_cooldown = 0;
+        }
+    } else if (mtp_candidates.empty()) {
+        if (spec_hyst_.bypass_remaining > 0) {
+            --spec_hyst_.bypass_remaining;
+            if (spec_hyst_.bypass_remaining == 0) {
+                spec_hyst_.in_probe = false;
+                spec_hyst_.low_accept_streak = 0;
+            }
+        }
+        if (spec_hyst_.v2_in_high_batch && int(plain_slots.size()) <= hyst_batch_cap) {
+            ++spec_hyst_.v2_high_batch_cooldown;
+            if (spec_hyst_.v2_high_batch_cooldown >= std::max(1, spec_hyst_.v2_down_cooldown_steps)) {
+                spec_hyst_.v2_in_high_batch = false;
+                spec_hyst_.v2_high_batch_cooldown = 0;
+            }
+        }
+    }
     decode_steps_total_.fetch_add(1, std::memory_order_relaxed);
+    for (int s : plain_slots) {
+        if (slots_[size_t(s)].active && slots_[size_t(s)].req) {
+            slots_[size_t(s)].req->record_decode_step_concurrency(int(plain_slots.size()));
+        }
+    }
 
     const size_t V = size_t(std::max(0, backend_.capabilities().vocab_size));
-    for (size_t i = 0; i < active_slots.size(); ++i) {
-        const int s = active_slots[i];
+    for (size_t i = 0; i < plain_slots.size(); ++i) {
+        const int s = plain_slots[i];
         auto& a = slots_[size_t(s)];
         if (!a.active) continue;
         if (a.req->cancelled.load(std::memory_order_acquire)) {
@@ -1064,18 +1591,24 @@ void ServingEngine::decode_step_all() {
         }
         int32_t tok = -1;
         float lp = 0.0f;
-        if (any_cpu && !use_dev_sample) {
+        uint64_t guided_fast_delta = 0u;
+        const bool slot_guided_active = a.guided_active;
+        const bool slot_guided_unconstrained = slot_guided_active && a.guided.is_unconstrained();
+        const bool slot_guided_thinking = slot_guided_active && a.guided.is_thinking_specials_only();
+        const bool slot_guided = slot_guided_active && !slot_guided_unconstrained;
+        if (plain_any_cpu && !use_dev_sample) {
             if (V == 0u || dbres.logits.size() < (i + 1) * V) {
                 finish_slot(s, -1, "abort", 0.0f);
                 continue;
             }
             float* row = dbres.logits.data() + i * V;
-            const bool slot_guided = a.guided_active && !a.guided.is_unconstrained();
             if (a.req->sp.need_cpu_logits() || slot_guided) {
+                const uint64_t gfast_before = guided_stats_.fast_accepts;
                 tok = serving_sample_logits(row, V, a.req->sp, a.req->prompt_ids, a.gen_ids,
                                             a.req->next_seed(),
                                             a.req->sp.want_logprobs ? &lp : nullptr,
                                             slot_guided ? &a.guided : nullptr, &guided_stats_);
+                guided_fast_delta = guided_stats_.fast_accepts - gfast_before;
             } else {
                 tok = serving_argmax(row, V);
             }
@@ -1089,6 +1622,11 @@ void ServingEngine::decode_step_all() {
         if (tok < 0) {
             finish_slot(s, -1, "abort", 0.0f);
             continue;
+        }
+        if (slot_guided_active) {
+            const bool fast_ok =
+                slot_guided_unconstrained || (slot_guided_thinking && a.guided.is_token_allowed(tok));
+            note_guided_token_sampled(fast_ok, guided_fast_delta);
         }
         deliver_token(s, tok, lp);
     }
@@ -1119,6 +1657,7 @@ void ServingEngine::sched_loop() {
         if (!any_active()) {
             std::unique_lock<std::mutex> ul(q_mu_);
             if (pending_q_.empty() && !aux_wake_ && !stop_sched_.load(std::memory_order_acquire)) {
+                counters_.clear_active_work_if_idle();
                 q_cv_.wait_for(ul, std::chrono::milliseconds(5), [&]() {
                     return !pending_q_.empty() || aux_wake_ || stop_sched_.load(std::memory_order_acquire);
                 });
@@ -1146,6 +1685,7 @@ void ServingEngine::sched_loop() {
             std::shared_ptr<FrontendRequest> req;
             {
                 std::lock_guard<std::mutex> lk(q_mu_);
+                prune_cancelled_pending_locked();
                 if (pending_q_.empty()) break;
                 const size_t est_toks = std::min<size_t>(
                     size_t(cfg_.kv_cap), pending_q_.front()->prompt_ids.size() + 256u);
@@ -1169,7 +1709,8 @@ void ServingEngine::sched_loop() {
             if (!a.active) continue;
             if (a.prefilling) {
                 if (pf_slot < 0) pf_slot = s;
-                if (a.prefill_off == 0u && a.prompt_len <= 256u) has_short_waiting = true;
+                const size_t rem_pf = (a.prompt_len > a.prefill_off) ? (a.prompt_len - a.prefill_off) : 0u;
+                if (rem_pf <= 512u) has_short_waiting = true;
             } else if (a.cur_tok >= 0) {
                 ++n_decoding;
             }
@@ -1180,27 +1721,33 @@ void ServingEngine::sched_loop() {
             size_t short_batch_toks = 0u;
             for (int off = 0; off < cfg_.max_slots && short_batch.size() < cfg_.short_batch_max_slots; ++off) {
                 const int s = (pf_rr_ + off) % cfg_.max_slots;
-                const auto& a = slots_[size_t(s)];
+                auto& a = slots_[size_t(s)];
                 if (!a.active || !a.prefilling) continue;
                 if (a.prefill_reset_done || a.prefill_off != 0u) continue;
                 if (a.prompt_len < 1u || a.prompt_len > cfg_.short_batch_max_prompt) continue;
                 if (a.vl_mm || a.req->req_prompt_logprobs >= 0) continue;
                 bool pfx_hit = false;
                 if (a.prompt_len >= 32u) {
-                    try {
-                        PrefixTransferRequest mr{};
-                        mr.mode = PrefixTransferMode::Match;
-                        mr.slot = s;
-                        mr.prompt_ids = a.req->prompt_ids.data();
-                        mr.n_prompt_ids = a.prompt_len - 1u;
-                        mr.vl_prefix_spans = a.req->vl_prefix_spans.empty() ? nullptr : a.req->vl_prefix_spans.data();
-                        mr.n_vl_prefix_spans = a.req->vl_prefix_spans.size();
-                        PrefixTransferResult mres{};
-                        backend_.prefix_capture_restore(mr, mres);
-                        pfx_hit = (mres.ok && mres.matched_len > 0u);
-                    } catch (const std::exception&) {
-                        pfx_hit = false;
+                    if (a.short_batch_pfx_probe < 0) {
+                        bool probed_hit = false;
+                        try {
+                            PrefixTransferRequest mr{};
+                            mr.mode = PrefixTransferMode::Match;
+                            mr.slot = s;
+                            mr.prompt_ids = a.req->prompt_ids.data();
+                            mr.n_prompt_ids = a.prompt_len - 1u;
+                            mr.vl_prefix_spans =
+                                a.req->vl_prefix_spans.empty() ? nullptr : a.req->vl_prefix_spans.data();
+                            mr.n_vl_prefix_spans = a.req->vl_prefix_spans.size();
+                            PrefixTransferResult mres{};
+                            backend_.prefix_capture_restore(mr, mres);
+                            probed_hit = (mres.ok && mres.matched_len > 0u);
+                        } catch (const std::exception&) {
+                            probed_hit = false;
+                        }
+                        a.short_batch_pfx_probe = probed_hit ? 1 : 0;
                     }
+                    pfx_hit = (a.short_batch_pfx_probe > 0);
                 }
                 if (pfx_hit) continue;
                 if (cfg_.max_rpc_tokens_cap > 0u &&
@@ -1226,9 +1773,14 @@ void ServingEngine::sched_loop() {
             decode_step_all();
             const double dec_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - td0).count();
-            if (pf_slot >= 0 && cfg_.prefill_share_pct > 0) {
-                const double ratio =
-                    double(cfg_.prefill_share_pct) / double(100 - cfg_.prefill_share_pct);
+            if (pf_slot >= 0) {
+                // M5-S1.2: 1% anti-starvation floor when G2M_PREFILL_SHARE_PCT=0 + immediate -50 ms
+                // debt cap upon short/short-tail arrival so a prior long prefill cannot cause 2s HoL.
+                const int eff_share = std::clamp(cfg_.prefill_share_pct, 1, 95);
+                const double ratio = double(eff_share) / double(100 - eff_share);
+                if (has_short_waiting && pf_credit_ms_ < -50.0) {
+                    pf_credit_ms_ = -50.0;
+                }
                 pf_credit_ms_ = std::min(500.0, pf_credit_ms_ + dec_ms * ratio);
                 if (pf_credit_ms_ >= 0.0) {
                     double pf_ms = 0.0;

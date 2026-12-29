@@ -13,13 +13,19 @@
 #include "g2m_math_gaudi2.h"
 
 static inline bfloat128 f8_swiglu_v(float128 g, float128 u, float64_pair_t cs_g, float64_pair_t cs_u, float limit, float tw_s) {
-    const float64 ge = v_f32_min_b(g.v1 * cs_g.v1, limit);
-    const float64 go = v_f32_min_b(g.v2 * cs_g.v2, limit);
-    const float64 ue = v_f32_min_b(v_f32_max_b(u.v1 * cs_u.v1, -limit), limit);
-    const float64 uo = v_f32_min_b(v_f32_max_b(u.v2 * cs_u.v2, -limit), limit);
+    const int use_wht64 = (limit < 0.0f) ? 1 : 0;
+    const float lim = use_wht64 ? -limit : limit;
+    const float64 ge = v_f32_min_b(g.v1 * cs_g.v1, lim);
+    const float64 go = v_f32_min_b(g.v2 * cs_g.v2, lim);
+    const float64 ue = v_f32_min_b(v_f32_max_b(u.v1 * cs_u.v1, -lim), lim);
+    const float64 uo = v_f32_min_b(v_f32_max_b(u.v2 * cs_u.v2, -lim), lim);
     float64_pair_t p;
     p.v1 = ((ge * g2m_sigmoid(ge)) * ue) * tw_s;
     p.v2 = ((go * g2m_sigmoid(go)) * uo) * tw_s;
+    if (use_wht64) {
+        const float64_pair_t nat = g2m_eo_to_nat(p.v1, p.v2);
+        return g2m_f32_pair_to_bf16_fast(g2m_wht64_f32(nat.v1), g2m_wht64_f32(nat.v2));
+    }
     return v_convert_f32_to_bf16_all_b(p);
 }
 
@@ -53,17 +59,11 @@ void main(tensor x, tensor grp, tensor meta, tensor top_w, tensor w, tensor c_sc
             const int p1  = s_i32_ld_g((__global__ int*)gen_addr(gc, grp));
             if (e < 0 || cnt <= 0) continue;
 
-            int5 csc = {n0, e, 0, 0, 0};
-            const float64_pair_t sa = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(csc, c_scale, SW_L0CS));
-            csc[0] = n0 + 128;
-            const float64_pair_t sb = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(csc, c_scale, SW_L0CS));
-            const float64_pair_t cs_g = g2m_nat_to_eo(sa.v1, sb.v1);
-            const float64_pair_t cs_u = g2m_nat_to_eo(sa.v2, sb.v2);
-
             const int c0 = p0 & 0xffff, c1 = (p0 >> 16) & 0xffff;
             const int c2 = p1 & 0xffff, c3 = (p1 >> 16) & 0xffff;
             const int t0 = c0 >> 3, j0 = c0 & 7;
             int5 wc = {n0, 0, e, 0, 0};
+            int5 csc = {n0, e, 0, 0, 0};
 
             if (cnt == 1) {
                 int5 twc = {j0, t0, 0, 0, 0};
@@ -104,6 +104,11 @@ void main(tensor x, tensor grp, tensor meta, tensor top_w, tensor w, tensor c_sc
                 }
                 FV1_STEP4(0, 0);
 #undef FV1_STEP4
+                const float64_pair_t sa = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(csc, c_scale, SW_L0CS));
+                csc[0] = n0 + 128;
+                const float64_pair_t sb = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(csc, c_scale, SW_L0CS));
+                const float64_pair_t cs_g = g2m_nat_to_eo(sa.v1, sb.v1);
+                const float64_pair_t cs_u = g2m_nat_to_eo(sa.v2, sb.v2);
                 int5 oc = {n0 >> 1, j0, t0, 0, 0};
                 v_bf16_st_tnsr(oc, act, f8_swiglu_v(g0, u0, cs_g, cs_u, limit, tw0));
             } else if (cnt == 2) {
@@ -149,6 +154,11 @@ void main(tensor x, tensor grp, tensor meta, tensor top_w, tensor w, tensor c_sc
                 FV2_STEP2(w0, w1, a00, a10, a01, a11, 0, 0, 0);
                 FV2_STEP2(w2, w3, a02, a12, a03, a13, 0, 0, 0);
 #undef FV2_STEP2
+                const float64_pair_t sa = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(csc, c_scale, SW_L0CS));
+                csc[0] = n0 + 128;
+                const float64_pair_t sb = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(csc, c_scale, SW_L0CS));
+                const float64_pair_t cs_g = g2m_nat_to_eo(sa.v1, sb.v1);
+                const float64_pair_t cs_u = g2m_nat_to_eo(sa.v2, sb.v2);
                 int5 oc = {n0 >> 1, j0, t0, 0, 0};
                 v_bf16_st_tnsr(oc, act, f8_swiglu_v(g0, u0, cs_g, cs_u, limit, tw0));
                 oc[1] = j1; oc[2] = t1;
@@ -208,6 +218,11 @@ void main(tensor x, tensor grp, tensor meta, tensor top_w, tensor w, tensor c_sc
                 FV4_STEP2(w0, w1, K - 3, K - 2, 0, 0, 0, 1, 1);
                 FV4_STEP2(w2, w3, K - 1, 0, 0, 0, 0, 1, 0);
 #undef FV4_STEP2
+                const float64_pair_t sa = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(csc, c_scale, SW_L0CS));
+                csc[0] = n0 + 128;
+                const float64_pair_t sb = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(csc, c_scale, SW_L0CS));
+                const float64_pair_t cs_g = g2m_nat_to_eo(sa.v1, sb.v1);
+                const float64_pair_t cs_u = g2m_nat_to_eo(sa.v2, sb.v2);
                 int5 oc = {n0 >> 1, j0, t0, 0, 0};
                 v_bf16_st_tnsr(oc, act, f8_swiglu_v(g0, u0, cs_g, cs_u, limit, tw0));
                 oc[1] = j1; oc[2] = t1;

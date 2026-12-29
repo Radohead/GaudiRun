@@ -6,13 +6,11 @@ using namespace dsv41_detail;
 Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, const int32_t* next_positions, int B_local,
                                                  int slot_base, int max_steps_override) {
     drain_c1_commit();
+    if (use_draft_tp_moe_) {
+        throw std::logic_error("dsv41: dspark_draft_batch requires EP MTP weights (incompatible with C1-only --draft-tp-moe 1)");
+    }
     if (dfly2_enabled_) return dfly2_draft_batch(anchor_toks, next_positions, B_local);
-    if (slot_base < 0 || (slot_base > 0 && B_local != 32)) {
-        throw std::invalid_argument("dsv41: dspark_draft_batch invalid slot_base=" + std::to_string(slot_base));
-    }
-    if (B_local > 16 && !use_tp4_dense_) {
-        throw std::runtime_error("dsv41: FB96/FB128 (B>16) draft requires TP4-Dense profile");
-    }
+    validate_dspark_draft_batch_bounds(B_local, slot_base, cfg_.max_slots, use_tp4_dense_);
     EpCommunicator* const tpc = tp_comm_eff();
     const bool use_t2 = (cfg_.world_size > 1 && comm_ && comm_->tier() == 2 && comm_->hw_chain_supported());
     const bool use_t2_tp = (tpc && tpc->tier() == 2 && tpc->hw_chain_supported());
@@ -62,6 +60,9 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
             sh13_credits = bk_sel.draft_sh13_credits;
         };
 
+        const int eff_max_steps = (max_steps_override > 0)
+                                      ? std::clamp(max_steps_override, 1, kBlockSize)
+                                      : ((B_local > 16) ? (k_fold_for_batch(B_local) - 1) : kBlockSize);
         bool selected = false;
         if (!is_dp2_tp4() && B_local == 64 && !cp_hyst_.fb128_degraded_to_f2) {
             prepare_dspark_dp(64);
@@ -70,7 +71,8 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
                 bind_dp_bucket(bk64);
                 selected = true;
             }
-        } else if (!is_dp2_tp4() && B_local == 32 && prepare_dspark_draft_b32()) {
+        } else if (!is_dp2_tp4() && B_local > 16 && B_local <= 48 && eff_max_steps <= 2 &&
+                   prepare_dspark_draft_b32()) {
             auto& b32 = dspark_draft_b32_;
             b32.last_used_seq = ++dp_lru_clock_;
             B_plan = 32;
@@ -94,15 +96,16 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
             selected = true;
         }
         if (!selected) {
-            const int B_draft_plan = (B_local > 16) ? 16 : B_local;
+            const int B_draft_plan = (B_local > 8) ? 16
+                                   : (B_local > 4) ? 8
+                                   : (B_local > 2) ? 4
+                                                   : B_local;
             prepare_dspark_dp(B_draft_plan);
             bind_dp_bucket(dspark_dp_[dp_bucket_index(B_draft_plan)]);
         }
 
-        const int n_halves = (B_local > B_plan) ? (B_local / B_plan) : 1;
-        const int max_steps = (max_steps_override > 0)
-                                  ? std::clamp(max_steps_override, 1, kBlockSize)
-                                  : ((B_local > 16) ? (k_fold_for_batch(B_local) - 1) : kBlockSize);
+        const int n_halves = (B_local + B_plan - 1) / B_plan;
+        const int max_steps = eff_max_steps;
         const int T_drf = kBlockSize * B_plan;
         const int TG_drf = dp_groups_ * T_drf;
         const uint64_t win_slot_bytes = uint64_t(kWinCap) * kHeadDim * 2ull;
@@ -149,10 +152,12 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
             for (int b = 0; b < B_plan; ++b) {
                 const int lb = local_off + b;
                 const int kv_b = kv_slot_base + b;
-                const int32_t np = (kv_b < cfg_.max_slots && next_positions[lb] > 0) ? next_positions[lb] : 0;
-                anchor_h[b] = anchor_toks[lb];
+                const bool valid_b = (lb < B_local) && (kv_b < cfg_.max_slots);
+                const int32_t np = (valid_b && next_positions[lb] > 0) ? next_positions[lb] : 0;
+                const int32_t atok = valid_b ? anchor_toks[lb] : 0;
+                anchor_h[b] = atok;
                 next_pos_h[b] = np;
-                draft_in[b * kBlockSize] = anchor_toks[lb];
+                draft_in[b * kBlockSize] = atok;
                 for (int k = 1; k < kBlockSize; ++k) draft_in[b * kBlockSize + k] = kNoiseTokenId;
                 for (int k = 0; k < kBlockSize; ++k) draft_pos[b * kBlockSize + k] = np + k;
             }
@@ -508,9 +513,12 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
                 }
             }
 
-            rt_.pdma_d2h_sync(sc_.dfly_out_toks,
-                              res.draft_tokens.data() + size_t(local_off) * kBlockSize,
-                              uint32_t(size_t(B_plan) * kBlockSize * 4));
+            const int copy_b = std::min(B_plan, std::max(0, B_local - local_off));
+            if (copy_b > 0) {
+                rt_.pdma_d2h_sync(sc_.dfly_out_toks,
+                                  res.draft_tokens.data() + size_t(local_off) * kBlockSize,
+                                  uint32_t(size_t(copy_b) * kBlockSize * 4));
+            }
         }
 
         if (B_local <= 16) {
@@ -526,241 +534,289 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_batch(const int32_t* anchor_toks, con
         return res;
     }
 
-    prepare_dspark_dp(B_local);
-    auto& bk = dspark_dp_[dp_bucket_index(B_local)];
+    // Wave 3A Target 5 (P0-7): Chunked 2x16 DSpark draft for DP4xEP4 / DP8xEP8 (B_local <= 32 -> true C128/C256!).
+    const int B_plan = (B_local > 16) ? 16 : B_local;
+    prepare_dspark_dp(B_plan);
+    auto& bk = dspark_dp_[dp_bucket_index(B_plan)];
     bk.last_used_seq = ++dp_lru_clock_;
     const double t0 = now_ms();
 
-    const int T_drf = kBlockSize * B_local;
+    const int n_halves = (B_local + B_plan - 1) / B_plan;
+    const int max_steps = (max_steps_override > 0)
+                              ? std::clamp(max_steps_override, 1, kBlockSize)
+                              : ((B_local > 16) ? (k_fold_for_batch(B_local) - 1) : kBlockSize);
+    const int T_drf = kBlockSize * B_plan;
     const int TG_drf = cfg_.world_size * T_drf;
+    const uint64_t win_slot_bytes = uint64_t(kWinCap) * kHeadDim * 2ull;
     int32_t draft_in[kDraftMicroBatchMax * kBlockSize];
     int32_t draft_pos[kDraftMicroBatchMax * kBlockSize];
-    for (int b = 0; b < B_local; ++b) {
-        draft_in[b * kBlockSize] = anchor_toks[b];
-        for (int k = 1; k < kBlockSize; ++k) draft_in[b * kBlockSize + k] = kNoiseTokenId;
-        for (int k = 0; k < kBlockSize; ++k) draft_pos[b * kBlockSize + k] = next_positions[b] + k;
-    }
-
-    DirectRuntime::PdmaH2D h2ds[4] = {
-        {draft_in, sc_.tok_ids, uint32_t(T_drf * 4)},
-        {draft_pos, sc_.pos_buf, uint32_t(T_drf * 4)},
-        {next_positions, sc_.next_pos_buf, uint32_t(B_local * 4)},
-        {anchor_toks, sc_.markov_prev, uint32_t(B_local * 4)},
-    };
-    rt_.pdma_h2d_scatter_sync(h2ds);
-
-    bk.draft_embed->run();
-
-    if (bk.draft_use_dyn_moe && use_t2) {
-        const int e_loc = kMtpExperts / cfg_.world_size;
-        const int e_half = e_loc / 2;
-        const uint32_t m_cap = (TG_drf <= 64) ? 64u : ((TG_drf <= 160) ? 128u : 256u);
-        const uint64_t x_stride = uint64_t(m_cap) * kDim;
-        const uint64_t w13_stride = uint64_t(2 * kInterDim) * kDim;
-        const uint64_t y13_stride = uint64_t(m_cap) * (2 * kInterDim) * 2ull;
-        const uint64_t a_stride = uint64_t(m_cap) * kInterDim;
-        const uint64_t w2_stride = uint64_t(kDim) * kInterDim;
-        const uint64_t y2_stride = uint64_t(m_cap) * kDim * 2ull;
-        const uint32_t gather_credits = std::min<uint32_t>(24u, uint32_t(e_loc));
-        DirectDynMmeSet* dset = bk.dyn_moe_set.get();
-        const MmeTemplate* m13_tab[6] = {&mme_moe13_fp8_t8_, &mme_moe13_fp8_t16_, &mme_moe13_fp8_t32_, &mme_moe13_fp8_t64_,
-                                         &mme_moe13_fp8_t128_, &mme_moe13_fp8_t256_};
-        const MmeTemplate* m2_tab[6]  = {&mme_moe2_fp8_t8_,  &mme_moe2_fp8_t16_,  &mme_moe2_fp8_t32_,  &mme_moe2_fp8_t64_,
-                                         &mme_moe2_fp8_t128_, &mme_moe2_fp8_t256_};
-        int32_t exp_cnts[64];
-        std::vector<DirectMmeJob> j13_a, j13_b, j2_a, j2_b;
-        j13_a.reserve(size_t(e_half)); j13_b.reserve(size_t(e_loc - e_half));
-        j2_a.reserve(size_t(e_half));  j2_b.reserve(size_t(e_loc - e_half));
-
-        for (int m = 0; m < 3; ++m) {
-            auto& dl = bk.draft_layers[m];
-            const bool is_last = (m == 2);
-            const uint64_t seq_ag = rt_.submit_plan_signal_hcl(*dl.pre_attn[0], /*also_fence63=*/true, /*also_host=*/false);
-            comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ag);
-            comm_->all_gather(sc_.x_norm, sc_.x_glob, size_t(T_drf) * kDim, hcclBfloat16);
-            const auto ev_ag = comm_->record_long_so();
-
-            DirectPlan& ov_ag = dl.shared_up ? *dl.shared_up : *dl.shared;
-            rt_.submit_overlap_then_route_rx_gather(ov_ag, uint32_t(ev_ag.long_so_index), ev_ag.target_value,
-                                                    *dl.moe_prep, sc_.moe_route_cnt, 64u * 24u * 4u, *bk.draft_moe_gather);
-            rt_.wait_host_credits(1);
-            const int32_t* rcnt = static_cast<const int32_t*>(rt_.pdma_rx_data());
-            for (int e = 0; e < e_loc; ++e) exp_cnts[e] = 0;
-            for (int p = 0; p < 24; ++p) {
-                const int32_t* row = rcnt + p * 64;
-                for (int e = 0; e < e_loc; ++e) exp_cnts[e] += row[e];
-            }
-            int max_raw_cnt = 0;
-            int raw_cnts_d[64];
-            for (int e = 0; e < e_loc; ++e) {
-                raw_cnts_d[e] = exp_cnts[e];
-                if (raw_cnts_d[e] > max_raw_cnt) max_raw_cnt = raw_cnts_d[e];
-                if (exp_cnts[e] > int(m_cap)) exp_cnts[e] = int(m_cap);
-            }
-            const bool overflow = (max_raw_cnt > int(m_cap));
-            const bool use_ovf_mp = overflow && bk.draft_moe_gather_ovf && bk.draft_moe_ovf_exp && bk.draft_moe_ovf_red;
-
-            DirectPlan* exec_pl = nullptr;
-            DirectDynMmeSet* upload_dset = nullptr;
-            if (overflow && !use_ovf_mp && dl.moe_glob) {
-                exec_pl = dl.moe_glob.get();
-            } else {
-                j13_a.clear(); j13_b.clear();
-                j2_a.clear();  j2_b.clear();
-                for (int tier = 0; tier < 6; ++tier) {
-                    for (int e = 0; e < e_loc; ++e) {
-                        const int c = exp_cnts[e];
-                        if (c <= 0) continue;
-                        const int et = (c <= 8) ? 0 : ((c <= 16) ? 1 : ((c <= 32) ? 2 : ((c <= 64) ? 3 : ((c <= 128) ? 4 : 5))));
-                        if (et != tier) continue;
-                        DirectMmeJob jm13{m13_tab[tier], sc_.moe_x_exp + uint64_t(e) * x_stride,
-                                          fp8_mtp_w13_addr_[m] + uint64_t(e) * w13_stride,
-                                          sc_.moe_y_w13 + uint64_t(e) * y13_stride, 0};
-                        DirectMmeJob jm2{m2_tab[tier], sc_.moe_act_exp + uint64_t(e) * a_stride,
-                                         fp8_mtp_w2_addr_[m] + uint64_t(e) * w2_stride,
-                                         sc_.moe_y_w2 + uint64_t(e) * y2_stride, 0};
-                        if (e < e_half) { j13_a.push_back(jm13); j2_a.push_back(jm2); }
-                        else            { j13_b.push_back(jm13); j2_b.push_back(jm2); }
-                    }
-                }
-                dset->reset();
-                if (bk.draft_dyn_moe_exec_pipe && !j13_a.empty() && !j13_b.empty()) {
-                    const uint32_t c13_a = dset->set_stage(0u, j13_a, /*has_wait=*/false, 0u, 3u, rt_.sob_base() + 0u);
-                    const uint32_t c13_b = dset->set_stage(1u, j13_b, /*has_wait=*/false, 0u, 2u, rt_.sob_base() + 1u);
-                    const uint32_t c2_a  = dset->set_stage(2u, j2_a,  /*has_wait=*/true, 24u, 3u, rt_.sob_base() + 4u);
-                    const uint32_t c2_b  = dset->set_stage(3u, j2_b,  /*has_wait=*/true, 24u, 2u, rt_.sob_base() + 4u);
-                    bk.draft_dyn_moe_exec_pipe->set_dyn_wait(0, c13_a);
-                    bk.draft_dyn_moe_exec_pipe->set_dyn_wait(1, c13_b);
-                    bk.draft_dyn_moe_exec_pipe->set_dyn_wait(2, c2_a + c2_b);
-                    exec_pl = bk.draft_dyn_moe_exec_pipe.get();
-                } else {
-                    std::vector<DirectMmeJob>& j13_all = j13_a.empty() ? j13_b : j13_a;
-                    std::vector<DirectMmeJob>& j2_all  = j2_a.empty()  ? j2_b  : j2_a;
-                    if (j13_all.empty()) {
-                        j13_all.push_back({&mme_moe13_fp8_t8_, sc_.moe_x_exp, fp8_mtp_w13_addr_[m], sc_.moe_y_w13, 0});
-                        j2_all.push_back({&mme_moe2_fp8_t8_, sc_.moe_act_exp, fp8_mtp_w2_addr_[m], sc_.moe_y_w2, 0});
-                    }
-                    const uint32_t sw_tpcs = std::min<uint32_t>(24u, 3u * uint32_t(e_loc));
-                    const uint32_t c13 = dset->set_stage(0u, j13_all, /*has_wait=*/false, 0u, 3u, rt_.sob_base() + 0u);
-                    const uint32_t c2  = dset->set_stage(1u, j2_all,  /*has_wait=*/true, sw_tpcs, 3u, rt_.sob_base() + 2u);
-                    bk.draft_dyn_moe_exec->set_dyn_wait(0, c13);
-                    bk.draft_dyn_moe_exec->set_dyn_wait(1, c2);
-                    exec_pl = bk.draft_dyn_moe_exec.get();
-                }
-                upload_dset = dset;
-            }
-
-            const bool has_sh_dn = (dl.shared_dn != nullptr);
-            uint64_t seq_rs = 0;
-            if (use_ovf_mp) {
-                rt_.submit_dyn_upload_join_gather_chain_sync(
-                    upload_dset, nullptr, 0ull, 0u, gather_credits,
-                    std::span<DirectPlan* const>(&exec_pl, 1));
-                for (uint32_t m_start = m_cap; m_start < uint32_t(max_raw_cnt); m_start += m_cap) {
-                    const bool is_last_pass = (m_start + m_cap >= uint32_t(max_raw_cnt));
-                    bk.draft_moe_gather_ovf->patch_srf(0, m_cap | ((m_start >> 4) << 24));
-                    bk.draft_moe_gather_ovf->run();
-                    for (int e = 0; e < e_loc; ++e) {
-                        if (raw_cnts_d[e] <= int(m_start)) continue;
-                        bk.draft_moe_ovf_exp->patch_addr(0, sc_.moe_x_exp + uint64_t(e) * x_stride);
-                        bk.draft_moe_ovf_exp->patch_addr(1, fp8_mtp_w13_addr_[m] + uint64_t(e) * w13_stride);
-                        bk.draft_moe_ovf_exp->patch_addr(2, sc_.moe_exp_cnt + uint64_t(e) * 64ull * 4ull);
-                        bk.draft_moe_ovf_exp->patch_addr(3, sc_.moe_exp_tw + uint64_t(e) * 256ull * 4ull);
-                        bk.draft_moe_ovf_exp->patch_addr(4, sc_.moe_act_exp + uint64_t(e) * a_stride);
-                        bk.draft_moe_ovf_exp->patch_addr(5, fp8_mtp_w2_addr_[m] + uint64_t(e) * w2_stride);
-                        bk.draft_moe_ovf_exp->patch_addr(6, sc_.moe_y_w2 + uint64_t(e) * y2_stride);
-                        bk.draft_moe_ovf_exp->run();
-                    }
-                    if (is_last_pass) {
-                        seq_rs = rt_.submit_plan_signal_hcl(*bk.draft_moe_ovf_red, /*also_fence63=*/has_sh_dn, /*also_host=*/false);
-                    } else {
-                        bk.draft_moe_ovf_red->run();
-                    }
-                }
-            } else {
-                seq_rs = rt_.submit_dyn_upload_join_gather_signal_hcl(
-                    upload_dset, gather_credits, *exec_pl, /*also_fence63=*/has_sh_dn, /*also_host=*/false);
-            }
-            comm_->wait_long_so(rt_.hcl_out_long_so(), seq_rs);
-            comm_->reduce_scatter(sc_.y_moe_glob, sc_.y_moe_sum, size_t(T_drf) * kDim, hcclBfloat16, hcclSum);
-            const auto ev_rs = comm_->record_long_so();
-
-            if (has_sh_dn) {
-                rt_.submit_overlap_then_join_hcl(*dl.shared_dn, uint32_t(ev_rs.long_so_index), ev_rs.target_value,
-                                                 *bk.draft_post_moe, /*signal_host=*/is_last, nullptr, /*also_fence63=*/true);
-            } else {
-                rt_.submit_plan_after_hcl(uint32_t(ev_rs.long_so_index), ev_rs.target_value,
-                                          *bk.draft_post_moe, /*signal_host=*/is_last, nullptr, /*also_fence63=*/true);
-            }
-            if (is_last) rt_.wait_host_credits(1);
-        }
-    } else if (use_t2) {
-        for (int m = 0; m < 3; ++m) {
-            auto& dl = bk.draft_layers[m];
-            const bool is_last = (m == 2);
-            const uint64_t seq_ag = rt_.submit_plan_signal_hcl(*dl.pre_attn[0], /*also_fence63=*/true, /*also_host=*/false);
-            comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ag);
-            comm_->all_gather(sc_.x_norm, sc_.x_glob, size_t(T_drf) * kDim, hcclBfloat16);
-            const auto ev_ag = comm_->record_long_so();
-
-            uint64_t seq_rs = 0;
-            if (dl.shared_up && dl.shared_dn) {
-                rt_.submit_overlap_then_join_hcl(*dl.shared_up, uint32_t(ev_ag.long_so_index), ev_ag.target_value,
-                                                 *dl.moe_glob, /*signal_host=*/false, &seq_rs, /*also_fence63=*/true);
-
-                comm_->wait_long_so(rt_.hcl_out_long_so(), seq_rs);
-                comm_->reduce_scatter(sc_.y_moe_glob, sc_.y_moe_sum, size_t(T_drf) * kDim, hcclBfloat16, hcclSum);
-                const auto ev_rs = comm_->record_long_so();
-
-                rt_.submit_overlap_then_join_hcl(*dl.shared_dn, uint32_t(ev_rs.long_so_index), ev_rs.target_value,
-                                                 *bk.draft_post_moe, /*signal_host=*/is_last, nullptr, /*also_fence63=*/true);
-            } else {
-                rt_.submit_overlap_then_join_hcl(*dl.shared, uint32_t(ev_ag.long_so_index), ev_ag.target_value,
-                                                 *dl.moe_glob, /*signal_host=*/false, &seq_rs, /*also_fence63=*/false);
-
-                comm_->wait_long_so(rt_.hcl_out_long_so(), seq_rs);
-                comm_->reduce_scatter(sc_.y_moe_glob, sc_.y_moe_sum, size_t(T_drf) * kDim, hcclBfloat16, hcclSum);
-                const auto ev_rs = comm_->record_long_so();
-
-                rt_.submit_plan_after_hcl(uint32_t(ev_rs.long_so_index), ev_rs.target_value,
-                                          *bk.draft_post_moe, /*signal_host=*/is_last, nullptr, /*also_fence63=*/true);
-            }
-        }
-        rt_.wait_host_credits(1);
-    } else {
-        for (int m = 0; m < 3; ++m) {
-            auto& dl = bk.draft_layers[m];
-            dl.pre_attn[0]->run();
-            if (cfg_.world_size > 1 && comm_) {
-                comm_->all_gather(sc_.x_norm, sc_.x_glob, size_t(T_drf) * kDim, hcclBfloat16);
-                dl.shared->run();
-                comm_->synchronize();
-                dl.moe_glob->run();
-                comm_->reduce_scatter(sc_.y_moe_glob, sc_.y_moe_sum, size_t(T_drf) * kDim, hcclBfloat16, hcclSum);
-                comm_->synchronize();
-            } else {
-                dl.shared->run();
-                dl.moe_glob->run();
-            }
-            bk.draft_post_moe->run();
-        }
-    }
-
-    // Hardware-chained base LM head + max_steps sequential batched Markov steps (ZERO host syncs + 1 tiny PDMA D2H!)
-    const int max_steps = (max_steps_override > 0) ? std::clamp(max_steps_override, 1, kBlockSize) : kBlockSize;
-    DirectPlan* mk_chain[6] = {
-        bk.draft_head_base.get(),
-        bk.draft_markov[0].get(), bk.draft_markov[1].get(), bk.draft_markov[2].get(),
-        bk.draft_markov[3].get(), bk.draft_markov[4].get(),
-    };
-    rt_.run_chain(std::span<DirectPlan* const>(mk_chain, size_t(1 + max_steps)));
+    int32_t next_pos_h[kDraftMicroBatchMax];
+    int32_t anchor_h[kDraftMicroBatchMax];
 
     Dsv41DraftResult res;
-    res.draft_tokens.resize(size_t(B_local) * kBlockSize);
-    rt_.pdma_d2h_sync(sc_.dfly_out_toks, res.draft_tokens.data(), uint32_t(res.draft_tokens.size() * 4));
-    finish_draft_conf(rt_, sc_.mtp_conf, ((use_mtp_varlen_ || smart_dyn_k_conf_) && B_local >= (use_tp4_dense_ ? 2 : 4)),
-                      (mtp2_conf_proj_addr_ != 0 && k_.conf_head != 0),
-                      mtp_conf_debug_, cfg_.rank, B_local, res.conf_probs);
+    res.draft_tokens.assign(size_t(B_local) * kBlockSize, 0);
+
+    for (int half = 0; half < n_halves; ++half) {
+        const int local_off = half * B_plan;
+        const int kv_slot_base = slot_base + local_off;
+        if (kv_slot_base >= cfg_.max_slots) continue;
+        if (B_plan == 16 && bk.cur_draft_slot_base != kv_slot_base) {
+            const int64_t delta = int64_t(kv_slot_base) * int64_t(win_slot_bytes);
+            DirectPlan* p_arr[3] = {
+                bk.draft_layers[0].pre_attn[0].get(),
+                bk.draft_layers[1].pre_attn[0].get(),
+                bk.draft_layers[2].pre_attn[0].get(),
+            };
+            for (int m = 0; m < 3; ++m) p_arr[m]->patch_addr_delta(0, delta);
+            rt_.flush_patches(p_arr);
+            bk.cur_draft_slot_base = kv_slot_base;
+        }
+        for (int b = 0; b < B_plan; ++b) {
+            const int lb = local_off + b;
+            const int kv_b = kv_slot_base + b;
+            const bool valid_b = (lb < B_local) && (kv_b < cfg_.max_slots);
+            const int32_t np = (valid_b && next_positions[lb] > 0) ? next_positions[lb] : 0;
+            const int32_t atok = valid_b ? anchor_toks[lb] : 0;
+            anchor_h[b] = atok;
+            next_pos_h[b] = np;
+            draft_in[b * kBlockSize] = atok;
+            for (int k = 1; k < kBlockSize; ++k) draft_in[b * kBlockSize + k] = kNoiseTokenId;
+            for (int k = 0; k < kBlockSize; ++k) draft_pos[b * kBlockSize + k] = np + k;
+        }
+
+        DirectRuntime::PdmaH2D h2ds[4] = {
+            {draft_in, sc_.tok_ids, uint32_t(T_drf * 4)},
+            {draft_pos, sc_.pos_buf, uint32_t(T_drf * 4)},
+            {next_pos_h, sc_.next_pos_buf, uint32_t(B_plan * 4)},
+            {anchor_h, sc_.markov_prev, uint32_t(B_plan * 4)},
+        };
+        rt_.pdma_h2d_scatter_sync(h2ds);
+
+        bk.draft_embed->run();
+
+        if (bk.draft_use_dyn_moe && use_t2) {
+            const int e_loc = kMtpExperts / cfg_.world_size;
+            const int e_half = e_loc / 2;
+            const uint32_t m_cap = (TG_drf <= 64) ? 64u : ((TG_drf <= 160) ? 128u : 256u);
+            const uint64_t x_stride = uint64_t(m_cap) * kDim;
+            const uint64_t w13_stride = uint64_t(2 * kInterDim) * kDim;
+            const uint64_t y13_stride = uint64_t(m_cap) * (2 * kInterDim) * 2ull;
+            const uint64_t a_stride = uint64_t(m_cap) * kInterDim;
+            const uint64_t w2_stride = uint64_t(kDim) * kInterDim;
+            const uint64_t y2_stride = uint64_t(m_cap) * kDim * 2ull;
+            const uint32_t gather_credits = std::min<uint32_t>(24u, uint32_t(e_loc));
+            DirectDynMmeSet* dset = bk.dyn_moe_set.get();
+            const MmeTemplate* m13_tab[6] = {&mme_moe13_fp8_t8_, &mme_moe13_fp8_t16_, &mme_moe13_fp8_t32_, &mme_moe13_fp8_t64_,
+                                             &mme_moe13_fp8_t128_, &mme_moe13_fp8_t256_};
+            const MmeTemplate* m2_tab[6]  = {&mme_moe2_fp8_t8_,  &mme_moe2_fp8_t16_,  &mme_moe2_fp8_t32_,  &mme_moe2_fp8_t64_,
+                                             &mme_moe2_fp8_t128_, &mme_moe2_fp8_t256_};
+            int32_t exp_cnts[64];
+            std::vector<DirectMmeJob> j13_a, j13_b, j2_a, j2_b;
+            j13_a.reserve(size_t(e_half)); j13_b.reserve(size_t(e_loc - e_half));
+            j2_a.reserve(size_t(e_half));  j2_b.reserve(size_t(e_loc - e_half));
+
+            for (int m = 0; m < 3; ++m) {
+                auto& dl = bk.draft_layers[m];
+                const bool is_last = (m == 2);
+                const uint64_t seq_ag = rt_.submit_plan_signal_hcl(*dl.pre_attn[0], /*also_fence63=*/true, /*also_host=*/false);
+                comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ag);
+                {
+                    CommStreamDesc ag_desc{};
+                    ag_desc.allow_rtr_elision = true;
+                    (void)comm_->all_gather_async(sc_.x_norm, sc_.x_glob, size_t(T_drf) * kDim, hcclBfloat16, ag_desc);
+                }
+                const auto ev_ag = comm_->record_long_so();
+
+                DirectPlan& ov_ag = dl.shared_up ? *dl.shared_up : *dl.shared;
+                rt_.submit_overlap_then_route_rx_gather(ov_ag, uint32_t(ev_ag.long_so_index), ev_ag.target_value,
+                                                        *dl.moe_prep, sc_.moe_route_cnt, 64u * 24u * 4u, *bk.draft_moe_gather);
+                rt_.wait_host_credits(1);
+                const int32_t* rcnt = static_cast<const int32_t*>(rt_.pdma_rx_data());
+                for (int e = 0; e < e_loc; ++e) exp_cnts[e] = 0;
+                for (int p = 0; p < 24; ++p) {
+                    const int32_t* row = rcnt + p * 64;
+                    for (int e = 0; e < e_loc; ++e) exp_cnts[e] += row[e];
+                }
+                int max_raw_cnt = 0;
+                int raw_cnts_d[64];
+                for (int e = 0; e < e_loc; ++e) {
+                    raw_cnts_d[e] = exp_cnts[e];
+                    if (raw_cnts_d[e] > max_raw_cnt) max_raw_cnt = raw_cnts_d[e];
+                    if (exp_cnts[e] > int(m_cap)) exp_cnts[e] = int(m_cap);
+                }
+                const bool overflow = (max_raw_cnt > int(m_cap));
+                const bool use_ovf_mp = overflow && bk.draft_moe_gather_ovf && bk.draft_moe_ovf_exp && bk.draft_moe_ovf_red;
+
+                DirectPlan* exec_pl = nullptr;
+                DirectDynMmeSet* upload_dset = nullptr;
+                if (overflow && !use_ovf_mp && dl.moe_glob) {
+                    exec_pl = dl.moe_glob.get();
+                } else {
+                    j13_a.clear(); j13_b.clear();
+                    j2_a.clear();  j2_b.clear();
+                    for (int tier = 0; tier < 6; ++tier) {
+                        for (int e = 0; e < e_loc; ++e) {
+                            const int c = exp_cnts[e];
+                            if (c <= 0) continue;
+                            const int et = (c <= 8) ? 0 : ((c <= 16) ? 1 : ((c <= 32) ? 2 : ((c <= 64) ? 3 : ((c <= 128) ? 4 : 5))));
+                            if (et != tier) continue;
+                            DirectMmeJob jm13{m13_tab[tier], sc_.moe_x_exp + uint64_t(e) * x_stride,
+                                              fp8_mtp_w13_addr_[m] + uint64_t(e) * w13_stride,
+                                              sc_.moe_y_w13 + uint64_t(e) * y13_stride, 0};
+                            DirectMmeJob jm2{m2_tab[tier], sc_.moe_act_exp + uint64_t(e) * a_stride,
+                                             fp8_mtp_w2_addr_[m] + uint64_t(e) * w2_stride,
+                                             sc_.moe_y_w2 + uint64_t(e) * y2_stride, 0};
+                            if (e < e_half) { j13_a.push_back(jm13); j2_a.push_back(jm2); }
+                            else            { j13_b.push_back(jm13); j2_b.push_back(jm2); }
+                        }
+                    }
+                    dset->reset();
+                    if (bk.draft_dyn_moe_exec_pipe && !j13_a.empty() && !j13_b.empty()) {
+                        const uint32_t c13_a = dset->set_stage(0u, j13_a, /*has_wait=*/false, 0u, 3u, rt_.sob_base() + 0u);
+                        const uint32_t c13_b = dset->set_stage(1u, j13_b, /*has_wait=*/false, 0u, 2u, rt_.sob_base() + 1u);
+                        const uint32_t c2_a  = dset->set_stage(2u, j2_a,  /*has_wait=*/true, 24u, 3u, rt_.sob_base() + 4u);
+                        const uint32_t c2_b  = dset->set_stage(3u, j2_b,  /*has_wait=*/true, 24u, 2u, rt_.sob_base() + 4u);
+                        bk.draft_dyn_moe_exec_pipe->set_dyn_wait(0, c13_a);
+                        bk.draft_dyn_moe_exec_pipe->set_dyn_wait(1, c13_b);
+                        bk.draft_dyn_moe_exec_pipe->set_dyn_wait(2, c2_a + c2_b);
+                        exec_pl = bk.draft_dyn_moe_exec_pipe.get();
+                    } else {
+                        std::vector<DirectMmeJob>& j13_all = j13_a.empty() ? j13_b : j13_a;
+                        std::vector<DirectMmeJob>& j2_all  = j2_a.empty()  ? j2_b  : j2_a;
+                        if (j13_all.empty()) {
+                            j13_all.push_back({&mme_moe13_fp8_t8_, sc_.moe_x_exp, fp8_mtp_w13_addr_[m], sc_.moe_y_w13, 0});
+                            j2_all.push_back({&mme_moe2_fp8_t8_, sc_.moe_act_exp, fp8_mtp_w2_addr_[m], sc_.moe_y_w2, 0});
+                        }
+                        const uint32_t sw_tpcs = std::min<uint32_t>(24u, 3u * uint32_t(e_loc));
+                        const uint32_t c13 = dset->set_stage(0u, j13_all, /*has_wait=*/false, 0u, 3u, rt_.sob_base() + 0u);
+                        const uint32_t c2  = dset->set_stage(1u, j2_all,  /*has_wait=*/true, sw_tpcs, 3u, rt_.sob_base() + 2u);
+                        bk.draft_dyn_moe_exec->set_dyn_wait(0, c13);
+                        bk.draft_dyn_moe_exec->set_dyn_wait(1, c2);
+                        exec_pl = bk.draft_dyn_moe_exec.get();
+                    }
+                    upload_dset = dset;
+                }
+
+                const bool has_sh_dn = (dl.shared_dn != nullptr);
+                uint64_t seq_rs = 0;
+                if (use_ovf_mp) {
+                    rt_.submit_dyn_upload_join_gather_chain_sync(
+                        upload_dset, nullptr, 0ull, 0u, gather_credits,
+                        std::span<DirectPlan* const>(&exec_pl, 1));
+                    for (uint32_t m_start = m_cap; m_start < uint32_t(max_raw_cnt); m_start += m_cap) {
+                        const bool is_last_pass = (m_start + m_cap >= uint32_t(max_raw_cnt));
+                        bk.draft_moe_gather_ovf->patch_srf(0, m_cap | ((m_start >> 4) << 24));
+                        bk.draft_moe_gather_ovf->run();
+                        for (int e = 0; e < e_loc; ++e) {
+                            if (raw_cnts_d[e] <= int(m_start)) continue;
+                            bk.draft_moe_ovf_exp->patch_addr(0, sc_.moe_x_exp + uint64_t(e) * x_stride);
+                            bk.draft_moe_ovf_exp->patch_addr(1, fp8_mtp_w13_addr_[m] + uint64_t(e) * w13_stride);
+                            bk.draft_moe_ovf_exp->patch_addr(2, sc_.moe_exp_cnt + uint64_t(e) * 64ull * 4ull);
+                            bk.draft_moe_ovf_exp->patch_addr(3, sc_.moe_exp_tw + uint64_t(e) * 256ull * 4ull);
+                            bk.draft_moe_ovf_exp->patch_addr(4, sc_.moe_act_exp + uint64_t(e) * a_stride);
+                            bk.draft_moe_ovf_exp->patch_addr(5, fp8_mtp_w2_addr_[m] + uint64_t(e) * w2_stride);
+                            bk.draft_moe_ovf_exp->patch_addr(6, sc_.moe_y_w2 + uint64_t(e) * y2_stride);
+                            bk.draft_moe_ovf_exp->run();
+                        }
+                        if (is_last_pass) {
+                            seq_rs = rt_.submit_plan_signal_hcl(*bk.draft_moe_ovf_red, /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                        } else {
+                            bk.draft_moe_ovf_red->run();
+                        }
+                    }
+                } else {
+                    seq_rs = rt_.submit_dyn_upload_join_gather_signal_hcl(
+                        upload_dset, gather_credits, *exec_pl, /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                }
+                comm_->wait_long_so(rt_.hcl_out_long_so(), seq_rs);
+                comm_->reduce_scatter(sc_.y_moe_glob, sc_.y_moe_sum, size_t(T_drf) * kDim, hcclBfloat16, hcclSum);
+                const auto ev_rs = comm_->record_long_so();
+
+                if (has_sh_dn) {
+                    rt_.submit_overlap_then_join_hcl(*dl.shared_dn, uint32_t(ev_rs.long_so_index), ev_rs.target_value,
+                                                     *bk.draft_post_moe, /*signal_host=*/is_last, nullptr, /*also_fence63=*/true);
+                } else {
+                    rt_.submit_plan_after_hcl(uint32_t(ev_rs.long_so_index), ev_rs.target_value,
+                                              *bk.draft_post_moe, /*signal_host=*/is_last, nullptr, /*also_fence63=*/true);
+                }
+                if (is_last) rt_.wait_host_credits(1);
+            }
+        } else if (use_t2) {
+            for (int m = 0; m < 3; ++m) {
+                auto& dl = bk.draft_layers[m];
+                const bool is_last = (m == 2);
+                const uint64_t seq_ag = rt_.submit_plan_signal_hcl(*dl.pre_attn[0], /*also_fence63=*/true, /*also_host=*/false);
+                comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ag);
+                {
+                    CommStreamDesc ag_desc{};
+                    ag_desc.allow_rtr_elision = true;
+                    (void)comm_->all_gather_async(sc_.x_norm, sc_.x_glob, size_t(T_drf) * kDim, hcclBfloat16, ag_desc);
+                }
+                const auto ev_ag = comm_->record_long_so();
+
+                uint64_t seq_rs = 0;
+                if (dl.shared_up && dl.shared_dn) {
+                    rt_.submit_overlap_then_join_hcl(*dl.shared_up, uint32_t(ev_ag.long_so_index), ev_ag.target_value,
+                                                     *dl.moe_glob, /*signal_host=*/false, &seq_rs, /*also_fence63=*/true);
+
+                    comm_->wait_long_so(rt_.hcl_out_long_so(), seq_rs);
+                    comm_->reduce_scatter(sc_.y_moe_glob, sc_.y_moe_sum, size_t(T_drf) * kDim, hcclBfloat16, hcclSum);
+                    const auto ev_rs = comm_->record_long_so();
+
+                    rt_.submit_overlap_then_join_hcl(*dl.shared_dn, uint32_t(ev_rs.long_so_index), ev_rs.target_value,
+                                                     *bk.draft_post_moe, /*signal_host=*/is_last, nullptr, /*also_fence63=*/true);
+                } else {
+                    rt_.submit_overlap_then_join_hcl(*dl.shared, uint32_t(ev_ag.long_so_index), ev_ag.target_value,
+                                                     *dl.moe_glob, /*signal_host=*/false, &seq_rs, /*also_fence63=*/false);
+
+                    comm_->wait_long_so(rt_.hcl_out_long_so(), seq_rs);
+                    comm_->reduce_scatter(sc_.y_moe_glob, sc_.y_moe_sum, size_t(T_drf) * kDim, hcclBfloat16, hcclSum);
+                    const auto ev_rs = comm_->record_long_so();
+
+                    rt_.submit_plan_after_hcl(uint32_t(ev_rs.long_so_index), ev_rs.target_value,
+                                              *bk.draft_post_moe, /*signal_host=*/is_last, nullptr, /*also_fence63=*/true);
+                }
+            }
+            rt_.wait_host_credits(1);
+        } else {
+            for (int m = 0; m < 3; ++m) {
+                auto& dl = bk.draft_layers[m];
+                dl.pre_attn[0]->run();
+                if (cfg_.world_size > 1 && comm_) {
+                    comm_->all_gather(sc_.x_norm, sc_.x_glob, size_t(T_drf) * kDim, hcclBfloat16);
+                    dl.shared->run();
+                    comm_->synchronize();
+                    dl.moe_glob->run();
+                    comm_->reduce_scatter(sc_.y_moe_glob, sc_.y_moe_sum, size_t(T_drf) * kDim, hcclBfloat16, hcclSum);
+                    comm_->synchronize();
+                } else {
+                    dl.shared->run();
+                    dl.moe_glob->run();
+                }
+                bk.draft_post_moe->run();
+            }
+        }
+
+        // Hardware-chained base LM head + max_steps sequential batched Markov steps (ZERO host syncs + 1 tiny PDMA D2H!)
+        DirectPlan* mk_chain[6] = {
+            bk.draft_head_base.get(),
+            bk.draft_markov[0].get(), bk.draft_markov[1].get(), bk.draft_markov[2].get(),
+            bk.draft_markov[3].get(), bk.draft_markov[4].get(),
+        };
+        rt_.run_chain(std::span<DirectPlan* const>(mk_chain, size_t(1 + max_steps)));
+
+        const int take_b = std::min(B_plan, B_local - local_off);
+        if (take_b > 0) {
+            rt_.pdma_d2h_sync(sc_.dfly_out_toks,
+                              res.draft_tokens.data() + size_t(local_off) * kBlockSize,
+                              uint32_t(size_t(take_b) * kBlockSize * 4u));
+        }
+    }
+    if (B_local <= 16) {
+        finish_draft_conf(rt_, sc_.mtp_conf, ((use_mtp_varlen_ || smart_dyn_k_conf_) && B_local >= (use_tp4_dense_ ? 2 : 4)),
+                          (mtp2_conf_proj_addr_ != 0 && k_.conf_head != 0),
+                          mtp_conf_debug_, cfg_.rank, B_local, res.conf_probs);
+    }
     res.draft_ms = now_ms() - t0;
     return res;
 }
@@ -862,7 +918,11 @@ void Dsv41Engine::dspark_draft_batch_tree(const int32_t* anchor_toks, const int3
             const bool is_last = (m == 2);
             const uint64_t seq_ag = rt_.submit_plan_signal_hcl(*dl.pre_attn[0], /*also_fence63=*/true, /*also_host=*/false);
             comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ag);
-            comm_->all_gather(sc_.x_norm, sc_.x_glob, size_t(T_drf) * kDim, hcclBfloat16);
+            {
+                CommStreamDesc ag_desc{};
+                ag_desc.allow_rtr_elision = true;
+                (void)comm_->all_gather_async(sc_.x_norm, sc_.x_glob, size_t(T_drf) * kDim, hcclBfloat16, ag_desc);
+            }
             const auto ev_ag = comm_->record_long_so();
 
             DirectPlan& ov_ag = dl.shared_up ? *dl.shared_up : *dl.shared;
@@ -1082,13 +1142,25 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch(const int32_t* toks6_batch, c
                                                   int slot_base, bool gather_sparse_topk, int k_ver_override) {
     return dspark_verify_batch_impl(toks6_batch, start_positions, B_local, active_mask, verify_lens,
                                     /*single_slot_t12=*/false, gather_sparse_topk, slot_base, nullptr,
-                                    k_ver_override);
+                                    k_ver_override, /*start_layer=*/0);
+}
+
+Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_from_layer(int start_layer,
+                                                              const int32_t* toks6_batch, const int32_t* start_positions,
+                                                              int B_local,
+                                                              const uint8_t* active_mask, const int32_t* verify_lens,
+                                                              int slot_base, bool gather_sparse_topk, int k_ver_override) {
+    return dspark_verify_batch_impl(toks6_batch, start_positions, B_local, active_mask, verify_lens,
+                                    /*single_slot_t12=*/false, gather_sparse_topk, slot_base, nullptr,
+                                    k_ver_override, start_layer);
 }
 
 Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_batch, const int32_t* start_positions, int B_local,
                                                        const uint8_t* active_mask, const int32_t* verify_lens,
                                                        bool single_slot_t12, bool gather_sparse_topk, int slot_base,
-                                                       const SpecTreeTopology* trees, int k_ver_override) {
+                                                       const SpecTreeTopology* trees, int k_ver_override,
+                                                       int start_layer) {
+    drain_c1_engram_prelaunch();
     drain_c1_commit();
     drain_pf_lookahead();
     c1_deferred_ingest_pending_ = false;
@@ -1103,6 +1175,11 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
     if (B_local <= 0 || B_local > kMaxVerifyBatch || T_ver > kMaxVerifyTokens || T_act > T_ver) {
         throw std::runtime_error("dspark_verify_batch_impl: B_local/T_ver exceeds kMaxVerifyTokens");
     }
+    if (!single_slot_t12 && B_local == 6) cov_verify_b6_steps_.fetch_add(1, std::memory_order_relaxed);
+    else if (!single_slot_t12 && B_local == 12) cov_verify_b12_steps_.fetch_add(1, std::memory_order_relaxed);
+    if (T_ver == 6) cov_verify_t6_steps_.fetch_add(1, std::memory_order_relaxed);
+    else if (T_ver == 12) cov_verify_t12_steps_.fetch_add(1, std::memory_order_relaxed);
+    else if (T_ver >= 24) cov_verify_t24p_steps_.fetch_add(1, std::memory_order_relaxed);
     if ((B_local > 16 || folded_call) && (!kv_.compact_cmp || !kv_.compact_idx)) {
         throw std::runtime_error("dsv41: folded/FB verify requires compact_cmp and compact_idx (KV-ABI v2)");
     }
@@ -1191,72 +1268,13 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             }
         }
     }
-    // Phase 6 W2.0 + Phase 8 W3.2: On 4-card host_offload (1M C64), 4-card Full TP4-MoE (128K), and 8-card Form A,
-    // unify B1_t12 & B2..B64 onto cb=3 (exact superset for all pos>=0, identical to FB96/FB128), reclaiming ~15.5-20 MiB
-    // code_pool headroom so mixed prefill (pf48..pf2048) + B2/B4/B8 stays strictly <= 84.0 MiB (0 evictions!).
-    int cb = single_slot_t12
-        ? ((cfg_.world_size == 8 || use_tp4_moe_ || (use_tp4_dense_ && kv_.host_offload))
-               ? 3
-               : ((max_p <= 116) ? 0 : ((max_p <= 222) ? 1 : ((max_p <= 488) ? 2 : 3))))
-        : ((cfg_.world_size == 8 || !use_tp4_dense_ || use_tp4_moe_ || kv_.host_offload || folded_call)
-               ? 3
-               : ((max_p <= 116) ? 0 : ((max_p <= 240) ? 1 : ((max_p <= 500) ? 2 : 3))));
+    // W7.0 FG3b: Unify DP/t12 verify onto canonical cb=3 bounded joint plan (0 redundant cb0..cb2 builds).
+    int cb = 3;
     auto& bk = dspark_dp_[dp_bucket_index(B_plan)];
     bk.last_used_seq = ++dp_lru_clock_;
     if (single_slot_t12) {
-        const bool t12_pre_db = bk.use_sram_moe && use_tp4_dense_ && use_hbm_bf16_dense_ && use_p4_fused_path_ &&
-                                (rt_.sram_usable() >= (45ull << 20)) && kv_.compact_cmp && (tp4_woa_grps() == 2);
-        const uint64_t t12_need = t12_pre_db ? ((cb == 3) ? (3072ull << 10) : (2560ull << 10))
-                                             : ((cb == 3) ? (6656ull << 10) : (5376ull << 10));
-        cb = CodePoolHysteresis::select_ctx_bucket_or_reuse(cb, dspark_c1_.t12_ctx_built,
-                                                            rt_.code_pool_used_bytes(), t12_need);
         ensure_dspark_c1_t12_ctx(cb);
     } else {
-        // Phase 4B W1.3 (#2A) / Phase 6 W2.0 / Post-9 P10-B2: FB96/FB128 & any folded dynamic-K call MUST ALWAYS
-        // use cb=3 (att_mode=0u is incompatible with folded K<6). Under host_offload for non-folded B_plan in {2..16},
-        // prune redundant cb=1/cb=2 and unlock short-context cb=0 (<=116) with dual guard.
-        if (B_local > 16 || folded_call) {
-            cb = 3;
-        } else if (B_plan >= 2 && kv_.host_offload) {
-            bool all_id = (slot_base == 0);
-            for (int b = 0; all_id && b < B_local; ++b) {
-                if (active_mask && !active_mask[b]) continue;
-                for (int s = 0; s < 4; ++s) {
-                    if (!host_kv_.identity_resident(s, slot_base + b)) {
-                        all_id = false;
-                        break;
-                    }
-                }
-            }
-            const bool pre_db_short = (bk.use_sram_moe || bk.use_dyn_moe) && use_tp4_dense_ && use_hbm_bf16_dense_ && use_p4_fused_path_ &&
-                                      (rt_.sram_usable() >= (45ull << 20)) && kv_.compact_cmp && (tp4_woa_grps() == 2);
-            const uint64_t ctx_need_short = pre_db_short
-                                                ? ((B_plan >= 16) ? (3840ull << 10)
-                                                                  : ((B_plan >= 4) ? (3584ull << 10) : (2816ull << 10)))
-                                                : ((B_plan >= 16) ? (12288ull << 10)
-                                                                  : ((B_plan >= 4) ? (8704ull << 10) : (7680ull << 10)));
-            cb = select_dp_host_offload_cb(B_plan, cb, all_id, kv_trace_.enabled(), bk.ctx_built,
-                                           rt_.code_pool_used_bytes(), ctx_need_short,
-                                           CodePoolHysteresis::kTargetBytes);
-        } else {
-            const bool pre_db_ok_tp4 = (B_plan >= (is_dp2_tp4() ? 1 : 2)) && (bk.use_sram_moe || bk.use_dyn_moe) &&
-                                       use_tp4_dense_ && use_hbm_bf16_dense_ &&
-                                       use_p4_fused_path_ && (rt_.sram_usable() >= (45ull << 20)) &&
-                                       kv_.compact_cmp && (tp4_woa_grps() == 2);
-            const bool pre_db_ok_ep8 = (B_plan >= 1) && !use_tp4_dense_ && !bk.use_sram_moe && use_hbm_bf16_dense_ &&
-                                       use_hbm_fp8_dense_ && use_p4_fused_path_ && (rt_.sram_usable() >= (45ull << 20)) &&
-                                       kv_.compact_cmp && !dfly2_enabled_ && (tp4_woa_grps() == 8);
-            const bool pre_db_ok = pre_db_ok_tp4 || pre_db_ok_ep8;
-            const uint64_t ctx_need = pre_db_ok
-                                          ? ((cb < 3)
-                                                 ? ((B_plan >= 16) ? (3840ull << 10)
-                                                                   : ((B_plan >= 4) ? (3584ull << 10) : (2816ull << 10)))
-                                                 : ((B_plan >= 16) ? (6656ull << 10)
-                                                                   : ((B_plan >= 4) ? (5120ull << 10) : (4096ull << 10))))
-                                          : ((B_plan >= 16) ? (12288ull << 10)
-                                                            : ((B_plan >= 4) ? (8704ull << 10) : (7680ull << 10)));
-            cb = CodePoolHysteresis::select_ctx_bucket_or_reuse(cb, bk.ctx_built, rt_.code_pool_used_bytes(), ctx_need);
-        }
         ensure_dspark_dp_ctx(B_plan, cb, k_ver);
         // Phase 6 W2.1 (Topic 2A): Build shared-page Indexer plans BEFORE launching any layer work
         // (when device is idle and no layer plan pointers are live, avoiding mid-layer code_pool mutations).
@@ -1283,6 +1301,9 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             for (int db = 0; db < 2; ++db) {
                 patch_v(bk.verify_pre_r2_db[3][db].get());
                 patch_v(bk.verify_pre_r1_db[3][db].get());
+                patch_v(bk.verify_pre_idx_a_r1_db[db].get());
+                patch_v(bk.verify_pre_idx_b_r2_db[db].get());
+                patch_v(bk.verify_pre_idx_b_r1_db[db].get());
             }
             for (int ii = 0; ii < 8; ++ii) {
                 patch_v(bk.verify_pre_idx_a[ii].get());
@@ -1306,10 +1327,24 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
 
     // 1. Compute hashes (~20 us) and launch L1 Engram ASYNC overlapping with verify_embed + L0!
     //    L14 Engram launches right before L1 and overlaps 100% behind L1..L13 (~20 ms >> 1.3 ms)!
+    //    When start_layer > 0 (W7-Hybrid YOCO shrink at L21 or L40), L0..start_layer-1 + Engram already ran!
     int64_t h_l1[kMaxVerifyTokens * 24], h_l14[kMaxVerifyTokens * 24];
     int32_t pos_flat[kMaxVerifyTokens];
     int32_t ta_flat[kMaxVerifyTokens];
-    if (single_slot_t12) {
+    if (start_layer > 0) {
+        for (int b = 0; b < B_local; ++b) {
+            const int32_t act = (!active_mask || active_mask[b]) ? 1 : 0;
+            const int32_t vlen = verify_lens ? std::clamp(int(verify_lens[b]), 1, k_ver) : k_ver;
+            for (int k = 0; k < k_ver; ++k) {
+                pos_flat[b * k_ver + k] = act ? (start_positions[b] + k) : -6;
+                ta_flat[b * k_ver + k] = (act && k < vlen) ? 1 : 0;
+            }
+        }
+        for (int t = T_act; t < T_ver; ++t) {
+            pos_flat[t] = -6;
+            ta_flat[t] = 0;
+        }
+    } else if (single_slot_t12) {
         if (use_c6_journal_) c6_journal_.begin(0, start_positions[0], comp_hist_[0].size(), toks6_batch, 12);
         auto& hist = comp_hist_[0];
         engram_->push_tokens(hist, start_positions[0], toks6_batch, 12);
@@ -1391,23 +1426,19 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             ta_flat[t] = 0;
         }
     }
-    auto fut_l1 = std::async(std::launch::async, [&]() {
-        engram_->prefetch_bf16(0, h_l1, T_ver);
-        engram_->gather_bf16(0, h_l1, T_ver, h_engram_l1_->as<uint16_t>());
-    });
+    std::future<void> fut_l1;
+    if (start_layer == 0) {
+        fut_l1 = std::async(std::launch::async, [&]() {
+            engram_->prefetch_bf16(0, h_l1, T_ver);
+            engram_->gather_bf16(0, h_l1, T_ver, h_engram_l1_->as<uint16_t>());
+        });
+    }
 
-    int32_t pos_c1_pad[64] = {};
     int32_t pos_mtree_pad[256] = {};
-    const bool pad_pos_c1 = (B_plan == 1 && T_ver <= 16);
     const bool use_pos_mtree = (trees != nullptr) && !single_slot_t12;
-    const bool clear_mtree_magic = !use_pos_mtree && !single_slot_t12 && !pad_pos_c1 && batch_tree_supported(B_plan);
     const void* pos_src = pos_flat;
     uint32_t pos_bytes = uint32_t(T_ver * 4);
-    if (pad_pos_c1) {
-        for (int k = 0; k < T_ver; ++k) pos_c1_pad[k] = pos_flat[k];
-        pos_src = pos_c1_pad;
-        pos_bytes = uint32_t(sizeof(pos_c1_pad));
-    } else if (use_pos_mtree) {
+    if (use_pos_mtree) {
         for (int k = 0; k < T_ver; ++k) pos_mtree_pad[k] = pos_flat[k];
         pos_mtree_pad[64] = SpecTreeTopology::kMultiTreePosMagic;
         pos_mtree_pad[65] = (B_local & 0xff) | (6 << 8);
@@ -1419,19 +1450,76 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         }
         pos_src = pos_mtree_pad;
         pos_bytes = uint32_t(sizeof(pos_mtree_pad));
-    } else if (clear_mtree_magic) {
-        for (int k = 0; k < T_ver; ++k) pos_mtree_pad[k] = pos_flat[k];
-        pos_mtree_pad[64] = 0;
-        pos_src = pos_mtree_pad;
-        pos_bytes = 65u * 4u;
     }
-    DirectRuntime::PdmaH2D h2ds[3] = {
-        {toks_upload, sc_.tok_ids, uint32_t(T_ver * 4)},
-        {pos_src, sc_.pos_buf, pos_bytes},
-        {ta_flat, sc_.tok_active, uint32_t(T_ver * 4)},
-    };
-    rt_.pdma_h2d_scatter_sync(h2ds);
-    bk.verify_embed->run();
+    const uint64_t active_pos_buf = use_pos_mtree ? sc_.tree_pos_buf : sc_.pos_buf;
+    if (start_layer == 0) {
+        DirectRuntime::PdmaH2D h2ds[3] = {
+            {toks_upload, sc_.tok_ids, uint32_t(T_ver * 4)},
+            {pos_src, active_pos_buf, pos_bytes},
+            {ta_flat, sc_.tok_active, uint32_t(T_ver * 4)},
+        };
+        rt_.pdma_h2d_scatter_sync(h2ds);
+        bk.verify_embed->run();
+    } else if (start_layer < 40) {
+        DirectRuntime::PdmaH2D h2ds[2] = {
+            {pos_src, active_pos_buf, pos_bytes},
+            {ta_flat, sc_.tok_active, uint32_t(T_ver * 4)},
+        };
+        rt_.pdma_h2d_scatter_sync(h2ds);
+        if (start_layer == 21 && bk.verify_post_moe_db[0] != nullptr) {
+            ensure_dspark_dp_l21_seam(bk, T_ver);
+            bk.l21_seam->run();
+        }
+    }
+    // P0-1: Patch kTagPosBuf (and wave-offset tags) onto every plan executable in this verify call.
+    // Idempotent no-op in steady state (zero ECB dirty, zero flush, +0 B code_pool).
+    {
+        for (int l = 0; l < 40; ++l) {
+            if (single_slot_t12) {
+                patch_plan_pos_buf(dspark_c1_.verify_pre_t12[l][cb].get(), active_pos_buf);
+            } else {
+                patch_plan_pos_buf(bk.verify_pre[l][cb].get(), active_pos_buf);
+            }
+        }
+        for (int p = 0; p < 2; ++p) {
+            if (single_slot_t12) {
+                patch_plan_pos_buf(dspark_c1_.verify_pre_t12_r2_db[cb][p].get(), active_pos_buf);
+                patch_plan_pos_buf(dspark_c1_.verify_pre_t12_r1_db[cb][p].get(), active_pos_buf);
+            } else {
+                patch_plan_pos_buf(bk.verify_pre_r2_db[cb][p].get(), active_pos_buf);
+                patch_plan_pos_buf(bk.verify_pre_r1_db[cb][p].get(), active_pos_buf);
+                patch_plan_pos_buf(bk.verify_pre_idx_a_r1_db[p].get(), active_pos_buf);
+                patch_plan_pos_buf(bk.verify_pre_idx_b_r2_db[p].get(), active_pos_buf);
+                patch_plan_pos_buf(bk.verify_pre_idx_b_r1_db[p].get(), active_pos_buf);
+            }
+        }
+        for (int ii = 0; ii < 8; ++ii) {
+            if (single_slot_t12) {
+                patch_plan_pos_buf(dspark_c1_.verify_pre_t12_idx_topk[ii].get(), active_pos_buf);
+                patch_plan_pos_buf(dspark_c1_.verify_pre_t12_idx_b[ii].get(), active_pos_buf);
+            } else {
+                patch_plan_pos_buf(bk.verify_pre_idx_a[ii].get(), active_pos_buf);
+                patch_plan_pos_buf(bk.verify_pre_idx_topk[ii].get(), active_pos_buf);
+                patch_plan_pos_buf(bk.verify_pre_idx_b[ii].get(), active_pos_buf);
+            }
+            patch_plan_pos_buf(dspark_c1_.idx_mme_t6_4096[ii].get(), active_pos_buf);
+        }
+        patch_plan_pos_buf(dspark_c1_.idx_mme_t6_pruned.get(), active_pos_buf);
+        for (int bi = 0; bi < 2; ++bi) {
+            patch_plan_pos_buf(dspark_c1_.idx_mme_t6_64k[bi].get(), active_pos_buf);
+            patch_plan_pos_buf(dspark_c1_.idx_tail_t6[bi].get(), active_pos_buf);
+            patch_plan_pos_buf(dspark_c1_.idx_topk_stream_t6[bi].get(), active_pos_buf);
+            patch_plan_pos_buf(dp_idx_cand_mme_t8_[bi].get(), active_pos_buf);
+        }
+        patch_plan_pos_buf(dp_idx_cand_mme_t4_.get(), active_pos_buf);
+        patch_plan_pos_buf(idx_mme_dp_sh_multi_.get(), active_pos_buf);
+        patch_plan_pos_buf(idx_mme_dp_sh_reuse_.get(), active_pos_buf);
+        for (int ki = 0; ki < kNumDpIdxK; ++ki) {
+            for (int bi = 0; bi < 3; ++bi) {
+                patch_plan_pos_buf(idx_mme_dp_seg_[ki][bi].get(), active_pos_buf);
+            }
+        }
+    }
 
     std::future<void> fut_l14;
     EpCommunicator* const tpc = tp_comm_eff();
@@ -1450,11 +1538,15 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
     } else if (!single_slot_t12 && B_local > 1 && kv_.index_mirror) {
         idx_mirror_slot_ = -1;
     }
-    const bool fast_4k_mme = use_t6_mme && !kv_.stream_idx_mirror && (start_pos0 + kVerifyK <= 4096);
+    const uint32_t c1_isc_st = dsv41_c1_idx_scores_stride(use_route3b_, sc_.idx_scores_stride, sc_.idx_scores_stride_dp);
+    const bool c1_has_r3b = dsv41_c1_has_r3b_tail(use_route3b_, sc_.idx_scores_stride_dp);
+    const uint32_t c1_strm_cap = dsv41_c1_stream_idx_seg_cap(kv_.stream_idx_mirror, c1_isc_st, c1_has_r3b);
+    const bool fast_4k_mme = use_t6_mme && !kv_.stream_idx_mirror && !use_route1c_ && (start_pos0 + kVerifyK <= 4096);
     bool pre_patched_t6_scorer[4] = {false, false, false, false};
     bool all_t6_prepatched = fast_4k_mme;
     auto patch_t6_128k = [&](int slot, uint64_t ik_base, int ratio, uint32_t base_k, uint32_t n_tiles, uint32_t max_cmp_l,
-                             bool local_mir = false) {
+                             bool local_mir = false, int kv_owner = 3, int kv_slot = 0, int layer_l = 20,
+                             bool do_stream = false) {
         auto& pl = *dspark_c1_.idx_mme_t6_64k[slot];
         uint64_t mask = (n_tiles >= 64u) ? ~uint64_t(0) : ((1ull << n_tiles) - 1ull);
         const uint32_t lim = std::min<uint32_t>(n_tiles, 14u);
@@ -1463,6 +1555,20 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             else                   mask |= (1ull << (32u + ti));
         }
         pl.set_opt_mask(mask);
+        pl.patch_srf(66, dsv41_c1_idx_reduce_flags(use_route3b_, use_route1c_, cfg_.route3b_l20_only,
+                                                   sc_.idx_scores_stride_dp, layer_l, do_stream));
+        if (use_route1c_) {
+            for (uint32_t ti = 0; ti < n_tiles; ++ti) {
+                const uint32_t ko = base_k + ti * 8192u;
+                const int phys = kv_.idx_pool.phys_frame(kv_owner, kv_slot, int(ko >> 13));
+                pl.patch_addr(int(ti), r1c_f8_addr(phys));
+                pl.patch_addr(16 + int(ti), r1c_ksc_addr(phys));
+                pl.patch_srf(int(ti), ko);
+            }
+            pl.patch_addr(32, kv_.idx_pool.pt_dev_addr(kv_owner));
+            pl.patch_srf(16, uint32_t(ratio));
+            return;
+        }
         for (uint32_t ti = 0; ti < n_tiles; ++ti) {
             const uint32_t k_loc = ti * 8192u;
             const uint32_t ko = base_k + k_loc;
@@ -1480,8 +1586,18 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         pl.patch_srf(0, uint32_t(ratio));
         pl.patch_srf(2, j_start << 2);
     };
+    auto patch_dp_r1c_4096 = [&](int ii, int kv_owner, int phys, int l) {
+        DirectPlan* p4k = dspark_c1_.idx_mme_t6_4096[ii].get();
+        p4k->patch_addr(0, r1c_f8_addr(phys));
+        p4k->patch_addr(1, r1c_ksc_addr(phys));
+        if (kv_.paged_idx) p4k->patch_addr(2, kv_.idx_pool.pt_dev_addr(kv_owner));
+        p4k->patch_srf(66, dsv41_c1_idx_reduce_flags(
+                               use_route3b_, /*use_route1c=*/true, cfg_.route3b_l20_only,
+                               sc_.idx_scores_stride_dp, l, /*do_stream=*/false));
+    };
+    int dp_r1c_l20_1p_phys = -1, dp_r1c_l20_1p_clen = -1;
     // Phase 7 W2.1-A: Mirror dspark_verify_c1's pre-patched 4x4 MiB stream_idx_mirror slices into B_local=1 verify!
-    if (use_t6_mme && !host_kv_.enabled()) {
+    if (use_t6_mme && !host_kv_.enabled() && !use_route1c_) {
         DirectPlan* pre_flush[10];
         int n_pf = 0;
         uint32_t pre_mme_m = 0u, pre_tail_m = 0u;
@@ -1494,8 +1610,8 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             const int kv_owner = Dsv41KvCache::kv_owner_slot(sl);
             const int clen = (ratio == 2) ? ((start_pos0 + kVerifyK) >> 1) : (start_pos0 + kVerifyK);
             if (clen <= kIdxTopK) continue;
-            const bool use_mir_slice = kv_.stream_idx_mirror && (clen <= Dsv41KvCache::kStreamMirSliceRows);
-            const bool need_mir_stream = (use_pf_stream_idx_ && clen > 65536) || (kv_.stream_idx_mirror && !use_mir_slice);
+            const bool use_mir_slice = !use_route1c_ && kv_.stream_idx_mirror && (clen <= Dsv41KvCache::kStreamMirSliceRows);
+            const bool need_mir_stream = use_route1c_ || (use_pf_stream_idx_ && clen > int(c1_strm_cap)) || (kv_.stream_idx_mirror && !use_mir_slice);
             if (need_mir_stream) { all_ok = false; continue; }
             const uint64_t ik_base = kv_.index_mirror
                                          ? (use_mir_slice ? kv_.idx_mirror_slice(kv_owner) : kv_.idx_mirror(kv_owner))
@@ -1526,7 +1642,8 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 }
                 if (mme_end <= 131072u && ((pre_mme_m & (1u << slot)) == 0u) &&
                     (rem == 0u || (pre_tail_m & (1u << slot)) == 0u)) {
-                    patch_t6_128k(slot, ik_base, ratio, 0u, mme_end / 8192u, max_cmp_l, /*local_mir=*/use_mir_slice);
+                    patch_t6_128k(slot, ik_base, ratio, 0u, mme_end / 8192u, max_cmp_l, /*local_mir=*/use_mir_slice,
+                                  kv_owner, 0, sl, /*do_stream=*/false);
                     pre_flush[n_pf++] = dspark_c1_.idx_mme_t6_64k[slot].get();
                     pre_mme_m |= (1u << slot);
                     if (rem > 0u) {
@@ -1548,18 +1665,78 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
     const bool big_mme = use_t6_mme && !all_t6_prepatched;
     auto run_dp_t6_stream_idx = [&](DirectPlan* pl_a, int l, int kv_owner, int ratio, int clen,
                                     uint64_t ik_base, uint32_t max_cmp_l) -> bool {
-        const bool do_stream = use_pf_stream_idx_ && (clen > 65536);
+        const bool do_stream = use_pf_stream_idx_ && (clen > int(c1_strm_cap));
+        const uint32_t seg_sz = do_stream ? 65536u : c1_strm_cap;
         const uint32_t n_segs = do_stream ? ((uint32_t(clen) + 65535u) >> 16) : 1u;
         for (uint32_t seg = 0u; seg < n_segs; ++seg) {
             const uint32_t k_seg = seg << 16;
-            const uint32_t seg_len = std::min<uint32_t>(65536u, uint32_t(clen) - k_seg);
+            const uint32_t seg_len = std::min<uint32_t>(seg_sz, uint32_t(clen) - k_seg);
             uint32_t mme_end_loc = (seg_len / 8192u) * 8192u;
             uint32_t rem_loc = seg_len - mme_end_loc;
             if (do_stream || kv_.stream_idx_mirror || rem_loc > 512u || mme_end_loc == 0u) {
                 mme_end_loc = ((seg_len + 8191u) / 8192u) * 8192u;
                 rem_loc = 0u;
             }
-            patch_t6_128k(0, ik_base, ratio, k_seg, mme_end_loc / 8192u, max_cmp_l, kv_.stream_idx_mirror);
+            if (use_route1c_) {
+                const int ii_r1c = index_source_ordinal(l);
+                const bool use_4k = (seg == 0u) && (n_segs == 1u) && (ii_r1c >= 0) &&
+                                    dsv41_c1_route1c_use_4k_fast_path(use_route1c_, clen,
+                                                                      dspark_c1_.idx_mme_t6_4096[ii_r1c] != nullptr);
+                if (use_4k || (seg == 0u && n_segs == 1u && clen <= 8192)) {
+                    DirectPlan* iq_p = r1c_ensure_iq_plan(kVerifyK);
+                    DirectPlan* unp_p = nullptr;
+                    const int phys = kv_.idx_pool.phys_frame(kv_owner, 0, 0);
+                    const bool need_unpack = (l <= 20) || (phys < 0) || (phys != dp_r1c_l20_1p_phys) || (clen != dp_r1c_l20_1p_clen);
+                    if (need_unpack) {
+                        unp_p = r1c_prepare_unpack_c1_plan(kv_owner, 0, 0u, clen, phys, ratio, active_pos_buf);
+                        if (unp_p != nullptr) {
+                            r1c_cache_.mark_invalid(phys);
+                            ++r1c_tail_unpacks_;
+                            ++r1c_c1_calls_;
+                            if (l == 20 && phys >= 0) {
+                                dp_r1c_l20_1p_phys = phys;
+                                dp_r1c_l20_1p_clen = clen;
+                            }
+                        }
+                    }
+                    DirectPlan* dirty[2];
+                    size_t nd = 0;
+                    if (unp_p) dirty[nd++] = unp_p;
+                    if (use_4k) {
+                        patch_dp_r1c_4096(ii_r1c, kv_owner, phys, l);
+                        dirty[nd++] = dspark_c1_.idx_mme_t6_4096[ii_r1c].get();
+                    } else {
+                        patch_t6_128k(0, ik_base, ratio, 0u, 1u, max_cmp_l, true, kv_owner, 0, l, /*do_stream=*/false);
+                        dirty[nd++] = dspark_c1_.idx_mme_t6_64k[0].get();
+                    }
+                    if (nd > 0) rt_.flush_patches(std::span<DirectPlan* const>(dirty, nd));
+                    DirectPlan* arr[5];
+                    int na = 0;
+                    if (pl_a) arr[na++] = pl_a;
+                    if (iq_p) arr[na++] = iq_p;
+                    if (unp_p) arr[na++] = unp_p;
+                    arr[na++] = use_4k ? dspark_c1_.idx_mme_t6_4096[ii_r1c].get() : dspark_c1_.idx_mme_t6_64k[0].get();
+                    rt_.run_chain(std::span<DirectPlan* const>(arr, size_t(na)));
+                    continue;
+                }
+                const uint32_t n_tiles = (seg_len + 8191u) / 8192u;
+                if (seg == 0u && pl_a) pl_a->run();
+                r1c_run_c1_prepare(kv_owner, 0, k_seg, n_tiles, clen, ratio, /*run_iq=*/(seg == 0u));
+                patch_t6_128k(0, ik_base, ratio, k_seg, n_tiles, max_cmp_l, true, kv_owner, 0, l, do_stream);
+                DirectPlan* arr[4];
+                int na = 0;
+                arr[na++] = dspark_c1_.idx_mme_t6_64k[0].get();
+                if (do_stream) {
+                    const uint32_t nf_flag = (seg + 1u == n_segs && n_segs > 1u) ? 0x400u : 0u;
+                    dspark_c1_.idx_topk_stream_t6[0]->patch_srf(0, uint32_t(ratio));
+                    dspark_c1_.idx_topk_stream_t6[0]->patch_srf(1, ((l == 20) ? 1u : 0u) | 0x200u | nf_flag | (seg << 16));
+                    arr[na++] = dspark_c1_.idx_topk_stream_t6[0].get();
+                }
+                rt_.run_chain(std::span<DirectPlan* const>(arr, size_t(na)));
+                continue;
+            }
+            patch_t6_128k(0, ik_base, ratio, k_seg, mme_end_loc / 8192u, max_cmp_l, kv_.stream_idx_mirror,
+                          kv_owner, 0, l, do_stream);
             DirectPlan* arr[6];
             int na = 0;
             if (seg == 0u) arr[na++] = pl_a;
@@ -1582,24 +1759,20 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         }
         return do_stream;
     };
-    auto ingest_dp_positions = [&](int l) {
-        if (!host_kv_.enabled()) return;
+    auto ingest_dp_positions_async = [&](int l) -> uint32_t {
+        if (!host_kv_.enabled()) return 0u;
         const int kv_src_l = Dsv41KvCache::kv_src_slot(l);
-        if (kv_src_l < 0) return;
+        if (kv_src_l < 0) return 0u;
         const int ratio = Dsv41KvCache::compress_ratio(l);
         if (single_slot_t12) {
-            host_kv_.ingest_positions(rt_, kv_, kv_src_l, 0, pos_flat, 12, ratio);
-            return;
+            return host_kv_.ingest_positions_batch_async(rt_, kv_, kv_src_l, 0, nullptr, pos_flat, 1, 12, ratio);
         }
-        for (int b = 0; b < B_local; ++b) {
-            if (active_mask && !active_mask[b]) continue;
-            host_kv_.ingest_positions(rt_, kv_, kv_src_l, slot_base + b, pos_flat + b * k_ver, k_ver, ratio);
-        }
+        return host_kv_.ingest_positions_batch_async(rt_, kv_, kv_src_l, slot_base, active_mask, pos_flat, B_local,
+                                                     k_ver, ratio);
     };
-    struct DpIdxPageJob {
-        int slot_b;
-        int t_base;
-        uint32_t k_base;
+    auto ingest_dp_positions = [&](int l) {
+        const uint32_t c = ingest_dp_positions_async(l);
+        if (c > 0u) rt_.wait_host_credits(c);
     };
     struct DpSharedPageGrp {
         int phys_pg = -1;
@@ -1646,31 +1819,12 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             out[g] = (out[g] & ~(0xffu << sh)) | (v << sh);
         }
     };
-    auto patch_dp_mme_seg = [&](int bi, int kv_owner, int ratio, const DpIdxPageJob* jobs, int n_tiles) {
-        auto& pl = *idx_mme_dp_seg_[dp_k_idx][bi];
-        const uint64_t iq_tok_bytes = uint64_t(kIdxHeads) * kIdxDim * 2ull;
-        if (bi == 0) {
-            pl.set_opt_mask(make_flex_opt_mask(n_tiles, dp_idx_seg_flex_tiles_[dp_k_idx]));
-        }
-        if (kv_.paged_idx) {
-            pl.patch_addr(96, kv_.idx_pool.pt_dev_addr(kv_owner));
-        }
-        pl.patch_srf(64, (uint32_t(k_ver) << 8) | uint32_t(ratio));
-        pl.patch_srf(65, uint32_t(ratio));
-        pl.patch_srf(66, 0u);
-        for (int ti = 0; ti < n_tiles; ++ti) {
-            const auto& jb = jobs[ti];
-            pl.patch_addr(ti, sc_.iq + uint64_t(jb.t_base) * iq_tok_bytes);
-            if (!kv_.paged_idx) {
-                pl.patch_addr(32 + ti, kv_.idx_addr(kv_owner, jb.slot_b));
-                pl.patch_addr(64 + ti, kv_.idx_sc_addr(kv_owner, jb.slot_b));
-            }
-            pl.patch_srf(ti, jb.k_base);
-            pl.patch_srf(32 + ti, (uint32_t(jb.slot_b & 0xffff) << 16) | uint32_t(jb.t_base & 0xffff));
-        }
+    auto patch_dp_mme_seg = [&](int bi, int kv_owner, int ratio, const DpIdxPageJob* jobs, int n_tiles, int layer_l = -1) {
+        patch_dp_mme_seg_plan(dp_k_idx, bi, k_ver, kv_owner, ratio, active_pos_buf, jobs, n_tiles, layer_l);
     };
-    auto patch_dp_sh_multi = [&](int kv_owner, int ratio, const int* grp_ids, int n_tiles) {
+    auto patch_dp_sh_multi = [&](int kv_owner, int ratio, const int* grp_ids, int n_tiles, int layer_l = -1) {
         auto& pl = *idx_mme_dp_sh_multi_;
+        patch_plan_pos_buf(&pl, active_pos_buf);
         pl.set_opt_mask(make_flex_opt_mask(n_tiles));
         pl.patch_addr(8, kv_.idx_pool.pt_dev_addr(kv_owner));
         pl.patch_srf(16, uint32_t(ratio));  // k_cnt = 0 (unconditional 8192-row unpack)
@@ -1684,9 +1838,13 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             pack_tmap16(g.toks, g.n_toks, tm);
             for (int w = 0; w < 4; ++w) pl.patch_srf(32 + 4 * ti + w, tm[w]);
         }
+        if (rt_.device_tick_enabled() && layer_l >= 0) {
+            pl.rebind_tick_slots("dp_idx_sh_L" + std::to_string(layer_l));
+        }
     };
-    auto patch_dp_sh_reuse = [&](int kv_owner, int ratio, const DpSharedPageGrp& g, int tok_off, int n_tok) {
+    auto patch_dp_sh_reuse = [&](int kv_owner, int ratio, const DpSharedPageGrp& g, int tok_off, int n_tok, int layer_l = -1) {
         auto& pl = *idx_mme_dp_sh_reuse_;
+        patch_plan_pos_buf(&pl, active_pos_buf);
         const int n_rounds = (n_tok + 15) / 16;
         pl.set_opt_mask(make_flex_opt_mask(n_rounds));
         pl.patch_addr(8, kv_.idx_pool.pt_dev_addr(kv_owner));
@@ -1701,16 +1859,12 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             pack_tmap16(g.toks + tok_off + ri * 16, cnt, tm);
             for (int w = 0; w < 4; ++w) pl.patch_srf(32 + 4 * ri + w, tm[w]);
         }
-    };
-    auto patch_dp_cand_mme = [&](DirectPlan& pl, int t_off, int n_tok) {
-        const uint64_t iq_tok_bytes = uint64_t(kIdxHeads) * kIdxDim * 2ull;
-        pl.patch_srf(0, uint32_t(t_off) << 8);
-        for (int k = 0; k < n_tok; ++k) {
-            const int t_cur = t_off + k;
-            const int kv_b = std::min(slot_base + (t_cur / k_ver), std::max(0, kv_.max_slots - 1));
-            pl.patch_addr(k, sc_.iq + uint64_t(t_cur) * iq_tok_bytes);
-            pl.patch_srf(1 + k, slot_fold_const(kv_b));
+        if (rt_.device_tick_enabled() && layer_l >= 0) {
+            pl.rebind_tick_slots("dp_idx_sh_L" + std::to_string(layer_l));
         }
+    };
+    auto patch_dp_cand_mme = [&](DirectPlan& pl, int t_off, int n_tok, int layer_l = -1) {
+        patch_dp_cand_mme_plan(pl, k_ver, slot_base, active_pos_buf, t_off, n_tok, layer_l);
     };
     struct DpIdxProf {
         double pre_a_ms = 0.0;
@@ -1721,7 +1875,8 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
     };
     auto run_dp_mme_idx_stage = [&](int l, DirectPlan* pl_a, DirectPlan* tail_pl, bool signal_hcl,
                                     DpIdxProf* prof_out = nullptr,
-                                    std::span<DirectPlan* const> extra_flush = {}) -> uint64_t {
+                                    std::span<DirectPlan* const> extra_flush = {},
+                                    uint32_t* out_pending_chain = nullptr) -> uint64_t {
         const int ratio = Dsv41KvCache::compress_ratio(l);
         const int kv_owner = Dsv41KvCache::kv_owner_slot(l);
         dp_dense_jobs.clear();
@@ -1776,7 +1931,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         const bool try_shared = kv_.paged_idx && dp_shared_idx_supported() &&
                                 (T_ver <= 128) && (dp_dense_jobs.size() >= 2u) &&
                                 (kv_.idx_pool.allocator().shared_page_refs() > 0) &&
-                                !dp_phys_to_grp.empty();
+                                !dp_phys_to_grp.empty() && !use_route3b_ && !use_route1c_;
         if (try_shared) {
             const auto& alloc = kv_.idx_pool.allocator();
             dp_touched_phys.clear();
@@ -1884,12 +2039,51 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             }
         };
 
+        std::vector<int> r1c_tail_idx;
+        std::vector<int> r1c_clens;
+        if (use_route1c_ && !dp_solo_jobs.empty()) {
+            const size_t nj = dp_solo_jobs.size();
+            std::vector<int> r1c_slots(nj);
+            std::vector<uint32_t> r1c_kb(nj);
+            std::vector<int> r1c_plo(nj);
+            r1c_clens.resize(nj);
+            for (size_t i = 0; i < nj; ++i) {
+                const auto& jb = dp_solo_jobs[i];
+                const int b_loc = jb.slot_b - slot_base;
+                const int p0 = start_positions[b_loc];
+                const int p_hi = p0 + k_ver - 1;
+                r1c_slots[i] = jb.slot_b;
+                r1c_kb[i] = jb.k_base;
+                r1c_plo[i] = (ratio == 2) ? (p0 >> 1) : p0;
+                r1c_clens[i] = (trees && trees[b_loc].is_gen_tree)
+                                   ? ((ratio == 2) ? ((p0 >> 1) + trees[b_loc].n_r2) : (p0 + trees[b_loc].n_nodes))
+                                   : ((ratio == 2) ? ((p_hi + 1) >> 1) : (p_hi + 1));
+            }
+            r1c_ensure_pages(kv_owner, r1c_slots.data(), r1c_kb.data(), r1c_plo.data(), r1c_clens.data(),
+                             int(nj), r1c_tail_idx);
+        }
+        auto run_r1c_post_a = [&]() {
+            if (!use_route1c_) return;
+            if (DirectPlan* iq_p = r1c_ensure_iq_plan(T_ver)) iq_p->run();
+            for (int ti : r1c_tail_idx) {
+                const auto& jb = dp_solo_jobs[size_t(ti)];
+                const int phys = kv_.idx_pool.phys_frame(kv_owner, jb.slot_b, int(jb.k_base >> 13));
+                const int n_rows = std::min(8192, std::max(0, r1c_clens[size_t(ti)] - int(jb.k_base)));
+                if (n_rows > 0 && phys >= 0) {
+                    r1c_run_unpack_job(kv_owner, jb.slot_b, jb.k_base, n_rows, phys, ratio);
+                    ++r1c_tail_unpacks_;
+                }
+            }
+            ++r1c_dp_calls_;
+        };
+
         if (prof_out) {
             prof_out->dense_pages = int(dp_dense_jobs.size());
             prof_out->pruned_toks = pruned_tok_cnt;
             const double ta0 = now_ms();
             flush_with_extra(&pl_a, 1);
             pl_a->run();
+            run_r1c_post_a();
             const double tm0 = now_ms();
             prof_out->pre_a_ms = tm0 - ta0;
             run_shared_groups_prof();
@@ -1960,7 +2154,8 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         }
 
         auto exec_chain = [&](DirectPlan** arr, int na, bool is_final_all) -> uint64_t {
-            flush_with_extra(arr, na);
+            if (!extra_flushed) flush_with_extra(arr, na);
+            else rt_.flush_patches_fence63(std::span<DirectPlan* const>(arr, size_t(na)));
             if (is_final_all && signal_hcl) {
                 return rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(arr, size_t(na)),
                                                    /*also_fence63=*/true, /*also_host=*/false);
@@ -1975,6 +2170,12 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             return exec_chain(arr, 2, true);
         }
         bool need_a = true;
+        if (use_route1c_) {
+            flush_with_extra(&pl_a, 1);
+            pl_a->run();
+            run_r1c_post_a();
+            need_a = false;
+        }
         uint64_t seq = 0ull;
         size_t ri = 0;
         while (ri < dp_sh_reuse_idx.size()) {
@@ -1982,7 +2183,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             int na = 0;
             if (need_a) { arr[na++] = pl_a; need_a = false; }
             const auto& g0 = dp_sh_grps[size_t(dp_sh_reuse_idx[ri++])];
-            patch_dp_sh_reuse(kv_owner, ratio, g0, 0, g0.n_toks);
+            patch_dp_sh_reuse(kv_owner, ratio, g0, 0, g0.n_toks, l);
             arr[na++] = idx_mme_dp_sh_reuse_.get();
             ++shared_idx_stats_.reuse_plan_runs;
             const bool is_last_all = (ri >= dp_sh_reuse_idx.size()) && dp_sh_multi_idx.empty() &&
@@ -1996,7 +2197,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             int na = 0;
             if (need_a) { arr[na++] = pl_a; need_a = false; }
             const int take = int(std::min<size_t>(8u, dp_sh_multi_idx.size() - mi));
-            patch_dp_sh_multi(kv_owner, ratio, dp_sh_multi_idx.data() + mi, take);
+            patch_dp_sh_multi(kv_owner, ratio, dp_sh_multi_idx.data() + mi, take, l);
             arr[na++] = idx_mme_dp_sh_multi_.get();
             ++shared_idx_stats_.multi_plan_runs;
             mi += size_t(take);
@@ -2004,59 +2205,150 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             if (is_last_all) arr[na++] = tail_pl;
             seq = exec_chain(arr, na, is_last_all);
         }
-        size_t di = 0;
-        uint32_t seg_in_flight = 0u;
-        const int f_full = dp_idx_seg_full_tiles_[dp_k_idx];
-        const int f_flex = dp_idx_seg_flex_tiles_[dp_k_idx];
-        const bool has_full_b = (idx_mme_dp_seg_[dp_k_idx][2] != nullptr);
-        int seg_bi = 1;
-        int in_flight_bi = -1;
-        while (di < dp_solo_jobs.size()) {
-            const size_t rem = dp_solo_jobs.size() - di;
-            DirectPlan* arr[4];
-            int na = 0;
-            if (need_a) { arr[na++] = pl_a; need_a = false; }
-            int take = 0;
-            int bi = 0;
-            if (rem >= size_t(f_full)) {
-                take = f_full;
-                if (has_full_b) {
+        // P1.3-1: Pre-plan solo MME segments + cand MME steps and pipeline PDMA_TX patches of
+        // step k+1 concurrently behind step k's compute (and step 0 behind pl_a!) via submit_chain(next_flush).
+        struct DpSegStep { size_t di; int take; int bi; };
+        std::vector<DpSegStep> segs;
+        if (!dp_solo_jobs.empty()) {
+            segs.reserve((dp_solo_jobs.size() / 8u) + 4u);
+            size_t di = 0;
+            const int f_full = dp_idx_seg_full_tiles_[dp_k_idx];
+            const int f_flex = dp_idx_seg_flex_tiles_[dp_k_idx];
+            const bool has_full_b = (idx_mme_dp_seg_[dp_k_idx][2] != nullptr);
+            int seg_bi = 1;
+            while (di < dp_solo_jobs.size()) {
+                const size_t rem = dp_solo_jobs.size() - di;
+                int take = 0;
+                int bi = 0;
+                if (rem >= size_t(f_full)) {
+                    take = f_full;
                     bi = seg_bi;
-                    seg_bi = (seg_bi == 1) ? 2 : 1;
+                    seg_bi = has_full_b ? ((seg_bi == 1) ? 2 : 1) : (seg_bi ^ 1);
                 } else {
-                    bi = seg_bi;
-                    seg_bi ^= 1;
+                    take = int(std::min<size_t>(size_t(f_flex), rem));
+                    bi = 0;
                 }
+                segs.push_back({di, take, bi});
+                di += size_t(take);
+            }
+        }
+        struct DpCandStep { int t_off; int n_tok; DirectPlan* pl; };
+        DpCandStep cand_steps[17];
+        int n_cand = 0;
+        for (int pi = 0; pi < n_p8; ++pi) {
+            cand_steps[n_cand++] = {pruned_t8_offs[pi], 8, dp_idx_cand_mme_t8_[pi & 1].get()};
+        }
+        if (has_p4_tail) {
+            cand_steps[n_cand++] = {8, 4, dp_idx_cand_mme_t4_.get()};
+            has_p4_tail = false;
+        }
+
+        uint32_t seg_in_flight = 0u;
+        bool prepatched_seg0 = false;
+        bool prepatched_cand0 = false;
+        if (need_a && (!segs.empty() || n_cand > 0)) {
+            DirectPlan* nf0[10];
+            size_t n_nf0 = 0;
+            if (!segs.empty()) {
+                patch_dp_mme_seg(segs[0].bi, kv_owner, ratio, dp_solo_jobs.data() + segs[0].di, segs[0].take, l);
+                nf0[n_nf0++] = idx_mme_dp_seg_[dp_k_idx][segs[0].bi].get();
+                prepatched_seg0 = true;
             } else {
-                take = int(std::min<size_t>(size_t(f_flex), rem));
-                bi = 0;
+                patch_dp_cand_mme(*cand_steps[0].pl, cand_steps[0].t_off, cand_steps[0].n_tok, l);
+                nf0[n_nf0++] = cand_steps[0].pl;
+                prepatched_cand0 = true;
             }
-            if (seg_in_flight > 0u && bi == in_flight_bi) {
-                rt_.wait_chain(seg_in_flight);
-                seg_in_flight = 0u;
-                in_flight_bi = -1;
-            }
-            patch_dp_mme_seg(bi, kv_owner, ratio, dp_solo_jobs.data() + di, take);
-            arr[na++] = idx_mme_dp_seg_[dp_k_idx][bi].get();
-            di += size_t(take);
-            const bool is_last_all = (di >= dp_solo_jobs.size()) && !has_pruned;
-            if (is_last_all) arr[na++] = tail_pl;
             if (!extra_flushed) {
-                flush_with_extra(arr, na);
-            } else {
-                rt_.flush_patches_fence63(std::span<DirectPlan* const>(arr, size_t(na)));
+                for (DirectPlan* ep : extra_flush) {
+                    if (ep && n_nf0 < 10) nf0[n_nf0++] = ep;
+                }
+                extra_flushed = true;
             }
-            if (is_last_all && signal_hcl) {
-                seq = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(arr, size_t(na)),
-                                                  /*also_fence63=*/true, /*also_host=*/false);
-                if (seg_in_flight > 0u) {
-                    rt_.wait_chain(seg_in_flight);
-                    seg_in_flight = 0u;
-                    in_flight_bi = -1;
+            seg_in_flight += rt_.submit_chain(std::span<DirectPlan* const>(&pl_a, 1u), /*also_fence63=*/true,
+                                              std::span<DirectPlan* const>(nf0, n_nf0));
+            need_a = false;
+        }
+
+        bool prepatched_cur = prepatched_seg0;
+        for (size_t si = 0; si < segs.size(); ++si) {
+            if (!prepatched_cur) {
+                patch_dp_mme_seg(segs[si].bi, kv_owner, ratio, dp_solo_jobs.data() + segs[si].di, segs[si].take, l);
+            }
+            DirectPlan* cur_p = idx_mme_dp_seg_[dp_k_idx][segs[si].bi].get();
+            bool prepatched_next = false;
+            DirectPlan* nf[10];
+            size_t n_nf = 0;
+            if (si + 1 < segs.size()) {
+                if (segs[si + 1].bi != segs[si].bi) {
+                    patch_dp_mme_seg(segs[si + 1].bi, kv_owner, ratio,
+                                     dp_solo_jobs.data() + segs[si + 1].di, segs[si + 1].take, l);
+                    nf[n_nf++] = idx_mme_dp_seg_[dp_k_idx][segs[si + 1].bi].get();
+                    prepatched_next = true;
+                }
+            } else if (n_cand > 0) {
+                patch_dp_cand_mme(*cand_steps[0].pl, cand_steps[0].t_off, cand_steps[0].n_tok, l);
+                nf[n_nf++] = cand_steps[0].pl;
+                prepatched_cand0 = true;
+            }
+            const bool is_last_all = (si + 1 == segs.size()) && (n_cand == 0);
+            if (is_last_all) {
+                DirectPlan* arr[2] = {cur_p, tail_pl};
+                if (!extra_flushed) flush_with_extra(arr, 2);
+                else rt_.flush_patches_fence63(std::span<DirectPlan* const>(arr, 2u));
+                if (signal_hcl) {
+                    seq = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(arr, 2u),
+                                                      /*also_fence63=*/true, /*also_host=*/false);
+                } else {
+                    seg_in_flight += rt_.submit_chain(std::span<DirectPlan* const>(arr, 2u), /*also_fence63=*/true);
                 }
             } else {
-                seg_in_flight += rt_.submit_chain(std::span<DirectPlan* const>(arr, size_t(na)), /*also_fence63=*/true);
-                in_flight_bi = bi;
+                if (!extra_flushed) {
+                    for (DirectPlan* ep : extra_flush) {
+                        if (ep && n_nf < 10) nf[n_nf++] = ep;
+                    }
+                    extra_flushed = true;
+                }
+                seg_in_flight += rt_.submit_chain(std::span<DirectPlan* const>(&cur_p, 1u), /*also_fence63=*/true,
+                                                  std::span<DirectPlan* const>(nf, n_nf));
+                if (seg_in_flight >= 2u) {
+                    rt_.wait_chain(1u);
+                    --seg_in_flight;
+                }
+            }
+            prepatched_cur = prepatched_next;
+        }
+
+        for (int ci = 0; ci < n_cand; ++ci) {
+            if (ci == 0 && !prepatched_cand0) {
+                patch_dp_cand_mme(*cand_steps[0].pl, cand_steps[0].t_off, cand_steps[0].n_tok, l);
+            }
+            DirectPlan* cur_p = cand_steps[ci].pl;
+            DirectPlan* nf[10];
+            size_t n_nf = 0;
+            if (ci + 1 < n_cand) {
+                patch_dp_cand_mme(*cand_steps[ci + 1].pl, cand_steps[ci + 1].t_off, cand_steps[ci + 1].n_tok, l);
+                nf[n_nf++] = cand_steps[ci + 1].pl;
+            }
+            const bool is_last_all = (ci + 1 == n_cand);
+            if (is_last_all) {
+                DirectPlan* arr[2] = {cur_p, tail_pl};
+                if (!extra_flushed) flush_with_extra(arr, 2);
+                else rt_.flush_patches_fence63(std::span<DirectPlan* const>(arr, 2u));
+                if (signal_hcl) {
+                    seq = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(arr, 2u),
+                                                      /*also_fence63=*/true, /*also_host=*/false);
+                } else {
+                    seg_in_flight += rt_.submit_chain(std::span<DirectPlan* const>(arr, 2u), /*also_fence63=*/true);
+                }
+            } else {
+                if (!extra_flushed) {
+                    for (DirectPlan* ep : extra_flush) {
+                        if (ep && n_nf < 10) nf[n_nf++] = ep;
+                    }
+                    extra_flushed = true;
+                }
+                seg_in_flight += rt_.submit_chain(std::span<DirectPlan* const>(&cur_p, 1u), /*also_fence63=*/true,
+                                                  std::span<DirectPlan* const>(nf, n_nf));
                 if (seg_in_flight >= 2u) {
                     rt_.wait_chain(1u);
                     --seg_in_flight;
@@ -2064,37 +2356,12 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             }
         }
         if (seg_in_flight > 0u) {
-            rt_.wait_chain(seg_in_flight);
-            seg_in_flight = 0u;
-        }
-        int pi = 0;
-        while (pi < n_p8) {
-            DirectPlan* arr[5];
-            int na = 0;
-            if (need_a) { arr[na++] = pl_a; need_a = false; }
-            patch_dp_cand_mme(*dp_idx_cand_mme_t8_[0], pruned_t8_offs[pi++], 8);
-            arr[na++] = dp_idx_cand_mme_t8_[0].get();
-            if (pi < n_p8) {
-                patch_dp_cand_mme(*dp_idx_cand_mme_t8_[1], pruned_t8_offs[pi++], 8);
-                arr[na++] = dp_idx_cand_mme_t8_[1].get();
+            if (signal_hcl && out_pending_chain != nullptr) {
+                *out_pending_chain = seg_in_flight;
+            } else {
+                rt_.wait_chain(seg_in_flight);
+                seg_in_flight = 0u;
             }
-            if (pi >= n_p8 && has_p4_tail) {
-                patch_dp_cand_mme(*dp_idx_cand_mme_t4_, 8, 4);
-                arr[na++] = dp_idx_cand_mme_t4_.get();
-                has_p4_tail = false;
-            }
-            const bool is_last_all = (pi >= n_p8) && !has_p4_tail;
-            if (is_last_all) arr[na++] = tail_pl;
-            seq = exec_chain(arr, na, is_last_all);
-        }
-        if (has_p4_tail) {
-            DirectPlan* arr[4];
-            int na = 0;
-            if (need_a) { arr[na++] = pl_a; need_a = false; }
-            patch_dp_cand_mme(*dp_idx_cand_mme_t4_, 8, 4);
-            arr[na++] = dp_idx_cand_mme_t4_.get();
-            arr[na++] = tail_pl;
-            seq = exec_chain(arr, na, true);
         }
         return seq;
     };
@@ -2106,6 +2373,68 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                                   ? ((B_local << 20) | (k_ver << 16) | (max_p >> 12))
                                   : -1;
     const bool do_idx_split = (idx_split_key >= 0) && (idx_split_key != s_idx_split_key);
+    auto resolve_and_patch_idx_a = [&](int l, int ii) -> DirectPlan* {
+        if (bk.verify_pre_idx_a[ii]) return bk.verify_pre_idx_a[ii].get();
+        DirectPlan* p = bk.verify_pre_idx_a_r1_db[ii & 1].get();
+        if (p) {
+            const auto& la = laddr_[l];
+            const bool use_mme_hcmix_l = use_hbm_bf16_dense_ && (use_tp4_dense_ ? (T_ver >= 48) : (T_ver >= 24));
+            if (!bk.verify_post_moe_db[0]) p->patch_addr(0, la.attn_norm);
+            p->patch_addr(1, bf16_wqa_addr_[l]);
+            p->patch_addr(2, bf16_wkv_addr_[l]);
+            p->patch_addr(3, use_mme_hcmix_l ? bf16_hc_attn_fn_[l] : la.hc_attn_fn);
+            p->patch_addr(4, f8_wqa_scale_addr_[l]);
+            p->patch_addr(5, la.q_norm);
+            p->patch_addr(6, bf16_wqb_addr_[l]);
+            p->patch_addr(7, f8_wkv_scale_addr_[l]);
+            p->patch_addr(8, la.kv_norm);
+            p->patch_addr(9, kv_.win_kv_addr[l]);
+            if (kv_.compact_win) p->patch_addr(10, kv_.win_kv_sc_addr[l]);
+            p->patch_addr(11, la.hc_attn_scale);
+            p->patch_addr(12, la.hc_attn_base);
+            p->patch_addr(13, f8_wqb_scale_addr_[l]);
+            p->patch_addr(32, bf16_idxqb_addr_[l]);
+            p->patch_addr(33, f8_idxqb_scale_addr_[l]);
+            p->patch_addr(34, la.idx_wproj);
+            if (rt_.device_tick_enabled()) p->rebind_tick_slots("dp_pre_idx_a_L" + std::to_string(l));
+        }
+        return p;
+    };
+    auto resolve_and_patch_idx_b = [&](int l, int ii) -> DirectPlan* {
+        if (single_slot_t12) return dspark_c1_.verify_pre_t12_idx_b[ii].get();
+        if (bk.verify_pre_idx_b[ii]) return bk.verify_pre_idx_b[ii].get();
+        DirectPlan* p = (ii < 3) ? bk.verify_pre_idx_b_r2_db[ii & 1].get() : bk.verify_pre_idx_b_r1_db[ii & 1].get();
+        if (p) {
+            const auto& la = laddr_[l];
+            const int kv_owner = Dsv41KvCache::kv_owner_slot(l);
+            const uint64_t kWoaGrpW = uint64_t(kOLora) * 4096ull * (use_hbm_fp8_dense_ ? 1ull : 2ull);
+            const bool use_mme_hcmix_ffn_l = use_hbm_bf16_dense_ && (T_ver > (use_tp4_dense_ ? 128 : 24));
+            const bool defer_hc_l = !use_tp4_dense_ && (bk.verify_hc_ffn_db[0] != nullptr);
+            p->patch_addr(9, kv_.win_kv_addr[l]);
+            if (kv_.compact_win) p->patch_addr(10, kv_.win_kv_sc_addr[l]);
+            p->patch_addr(14, kv_.cmp_kv_addr[kv_owner]);
+            p->patch_addr(15, kv_.cmp_kv_sc_addr[kv_owner]);
+            p->patch_addr(16, la.attn_sink);
+            p->patch_addr(17, bf16_woa_addr_[l]);
+            p->patch_addr(18, bf16_woa_addr_[l] + kWoaGrpW);
+            p->patch_addr(19, f8_woa_scale_addr_[l]);
+            p->patch_addr(20, bf16_wob_addr_[l]);
+            p->patch_addr(21, f8_wob_scale_addr_[l]);
+            if (!use_tp4_dense_) {
+                for (int gr = 2; gr < tp4_woa_grps(); ++gr) {
+                    p->patch_addr(20 + gr, bf16_woa_addr_[l] + uint64_t(gr) * kWoaGrpW);
+                }
+                if (!defer_hc_l) {
+                    p->patch_addr(28, use_mme_hcmix_ffn_l ? bf16_hc_ffn_fn_[l] : la.hc_ffn_fn);
+                    p->patch_addr(29, la.hc_ffn_scale);
+                    p->patch_addr(30, la.hc_ffn_base);
+                }
+                p->patch_addr(31, la.ffn_norm);
+            }
+            if (rt_.device_tick_enabled()) p->rebind_tick_slots("dp_pre_idx_b_L" + std::to_string(l));
+        }
+        return p;
+    };
     auto run_dp_hk_cb3_stage = [&](int l, int ii_raw, std::span<DirectPlan* const> extra_flush = {}) {
         const int ratio = Dsv41KvCache::compress_ratio(l);
         const int kv_owner = Dsv41KvCache::kv_owner_slot(l);
@@ -2115,23 +2444,23 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         if (use_t6_mme) {
             const uint32_t max_cmp_l = uint32_t((ratio == 2) ? kv_.max_cmp_r2 : kv_.max_cmp_r1);
             const int clen = (ratio == 2) ? ((start_pos0 + kVerifyK) >> 1) : (start_pos0 + kVerifyK);
-            const bool use_mir_slice = kv_.stream_idx_mirror && (clen <= Dsv41KvCache::kStreamMirSliceRows);
-            const bool need_mir_stream = (use_pf_stream_idx_ && clen > 65536) || (kv_.stream_idx_mirror && !use_mir_slice);
+            const bool use_mir_slice = !use_route1c_ && kv_.stream_idx_mirror && (clen <= Dsv41KvCache::kStreamMirSliceRows);
+            const bool need_mir_stream = use_route1c_ || (use_pf_stream_idx_ && clen > int(c1_strm_cap)) || (kv_.stream_idx_mirror && !use_mir_slice);
             const uint64_t ik_base = kv_.index_mirror
                                          ? (use_mir_slice ? kv_.idx_mirror_slice(kv_owner) : kv_.idx_mirror(kv_owner))
                                          : (kv_.paged_idx ? kv_.idx_pool.pool_base_addr() : kv_.idx_addr(kv_owner, 0));
             const int tail4k_max = use_mir_slice ? (4096 + 64) : (4096 + 512);
             if (clen <= kIdxTopK) {
                 bk.verify_pre_idx_topk[ii_raw]->set_opt_mask(~uint64_t(0));
-                DirectPlan* arr[2] = {bk.verify_pre_idx_a[ii_raw].get(), bk.verify_pre_idx_topk[ii_raw].get()};
+                DirectPlan* arr[2] = {resolve_and_patch_idx_a(l, ii_raw), bk.verify_pre_idx_topk[ii_raw].get()};
                 rt_.run_chain(arr);
             } else if (l > 20 && clen > 16384) {
                 bk.verify_pre_idx_topk[ii_raw]->set_opt_mask(~uint64_t(0));
-                DirectPlan* arr[3] = {bk.verify_pre_idx_a[ii_raw].get(), dspark_c1_.idx_mme_t6_pruned.get(),
+                DirectPlan* arr[3] = {resolve_and_patch_idx_a(l, ii_raw), dspark_c1_.idx_mme_t6_pruned.get(),
                                       bk.verify_pre_idx_topk[ii_raw].get()};
                 rt_.run_chain(arr);
             } else if (need_mir_stream) {
-                const bool did_topk = run_dp_t6_stream_idx(bk.verify_pre_idx_a[ii_raw].get(), l, kv_owner, ratio, clen, ik_base, max_cmp_l);
+                const bool did_topk = run_dp_t6_stream_idx(resolve_and_patch_idx_a(l, ii_raw), l, kv_owner, ratio, clen, ik_base, max_cmp_l);
                 const bool need_dfly = dfly2_enabled_ && (l == 28 || l == 32 || l == 36);
                 if (!did_topk) {
                     bk.verify_pre_idx_topk[ii_raw]->set_opt_mask(~uint64_t(0));
@@ -2144,7 +2473,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 bk.verify_pre_idx_topk[ii_raw]->set_opt_mask(~uint64_t(0));
                 DirectPlan* arr[4];
                 int na = 0;
-                arr[na++] = bk.verify_pre_idx_a[ii_raw].get();
+                arr[na++] = resolve_and_patch_idx_a(l, ii_raw);
                 if (use_mir_slice && l <= 20) {
                     patch_idx_unpack_seg(kv_owner, 0, 0, clen, ratio, /*zero_base_dst=*/true, /*buf=*/kv_owner, ik_base);
                     arr[na++] = idx_unpack_seg_[kv_owner].get();
@@ -2157,7 +2486,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 patch_t6_tail(0, ik_base, ratio, 4096u);
                 DirectPlan* arr[5];
                 int na = 0;
-                arr[na++] = bk.verify_pre_idx_a[ii_raw].get();
+                arr[na++] = resolve_and_patch_idx_a(l, ii_raw);
                 if (use_mir_slice && l <= 20) {
                     patch_idx_unpack_seg(kv_owner, 0, 0, clen, ratio, /*zero_base_dst=*/true, /*buf=*/kv_owner, ik_base);
                     arr[na++] = idx_unpack_seg_[kv_owner].get();
@@ -2177,17 +2506,19 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 bool first_pair = true;
                 for (uint32_t bk_off = 0u; bk_off < mme_end; bk_off += 262144u) {
                     const uint32_t nt0 = std::min<uint32_t>(16u, (mme_end - bk_off) / 8192u);
-                    patch_t6_128k(0, ik_base, ratio, bk_off, nt0, max_cmp_l, /*local_mir=*/use_mir_slice);
+                    patch_t6_128k(0, ik_base, ratio, bk_off, nt0, max_cmp_l, /*local_mir=*/use_mir_slice,
+                                  kv_owner, 0, l, /*do_stream=*/false);
                     const bool has1 = (bk_off + 131072u < mme_end);
                     if (has1) {
                         const uint32_t nt1 = std::min<uint32_t>(16u, (mme_end - (bk_off + 131072u)) / 8192u);
-                        patch_t6_128k(1, ik_base, ratio, bk_off + 131072u, nt1, max_cmp_l, /*local_mir=*/use_mir_slice);
+                        patch_t6_128k(1, ik_base, ratio, bk_off + 131072u, nt1, max_cmp_l, /*local_mir=*/use_mir_slice,
+                                      kv_owner, 0, l, /*do_stream=*/false);
                     }
                     const bool is_last = (bk_off + 262144u >= mme_end);
                     DirectPlan* p_arr[6];
                     int pna = 0;
                     if (first_pair) {
-                        p_arr[pna++] = bk.verify_pre_idx_a[ii_raw].get();
+                        p_arr[pna++] = resolve_and_patch_idx_a(l, ii_raw);
                         if (use_mir_slice && l <= 20) {
                             patch_idx_unpack_seg(kv_owner, 0, 0, clen, ratio, /*zero_base_dst=*/true, /*buf=*/kv_owner, ik_base);
                             p_arr[pna++] = idx_unpack_seg_[kv_owner].get();
@@ -2211,8 +2542,16 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             DirectPlan* topk_p = bk.verify_pre_idx_topk[ii_raw]
                                      ? bk.verify_pre_idx_topk[ii_raw].get()
                                      : bk.verify_pre_idx_topk[(ii_raw < 3) ? 0 : 4].get();
-            (void)run_dp_mme_idx_stage(l, bk.verify_pre_idx_a[ii_raw].get(), topk_p,
-                                       /*signal_hcl=*/false, have_dp_prof ? &dp_prof : nullptr, extra_flush);
+            DirectPlan* idx_a_p = resolve_and_patch_idx_a(l, ii_raw);
+            DirectPlan* fl_with_a[8];
+            size_t n_fa = 0;
+            if (!bk.verify_pre_idx_a[ii_raw] && idx_a_p) fl_with_a[n_fa++] = idx_a_p;
+            for (DirectPlan* ep : extra_flush) {
+                if (ep && n_fa < 8) fl_with_a[n_fa++] = ep;
+            }
+            (void)run_dp_mme_idx_stage(l, idx_a_p, topk_p,
+                                       /*signal_hcl=*/false, have_dp_prof ? &dp_prof : nullptr,
+                                       std::span<DirectPlan* const>(fl_with_a, n_fa));
         } else {
             DirectPlan* topk_p = single_slot_t12 ? dspark_c1_.verify_pre_t12_idx_topk[ii_raw].get()
                                                  : bk.verify_pre_idx_topk[ii_raw].get();
@@ -2236,11 +2575,11 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                     t_idx_data_quad(kv_, kv_owner, 0, kv_sl),
                     t_idx_sc_quad(kv_, kv_owner, 0, kv_sl),
                     t2(sc_.iw, DType::F32, kIdxHeads, UT),
-                    t1(sc_.pos_buf, DType::I32, UT),
+                    t1(active_pos_buf, DType::I32, UT),
                     t2(sc_.cand_blocks, DType::I32, 2048u, UT),
                     t2(sc_.cand_cnt, DType::I32, 64u, UT),
                     t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride_dp, UT),
-                    t_idx_pt(kv_, kv_owner, sc_.pos_buf),
+                    t_idx_pt(kv_, kv_owner, active_pos_buf),
                 };
                 sbs.add_tpc(pl_sc, k_.indexer_score_f4, t_isc, s_isc_v2, 24u * UT, /*is_final=*/true);
                 pl_sc.prepare();
@@ -2250,7 +2589,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 SobTracker sbt;
                 DirectTpcTensor t_p1[8] = {
                     t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride_dp, UT),
-                    t1(sc_.pos_buf, DType::I32, UT),
+                    t1(active_pos_buf, DType::I32, UT),
                     t2(sc_.cand_blocks, DType::I32, 2048u, UT),
                     t2(sc_.cand_cnt, DType::I32, 64u, UT),
                     t2(sc_.cand_bmax, DType::F32, sc_.cand_bmax_stride_dp, UT),
@@ -2260,10 +2599,11 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 };
                 const uint32_t s_p1_0[6] = {uint32_t(ratio), 0u, cand_m, uint32_t(kIdxTopK), 2048u, 0u};
                 const uint32_t s_p1_1[6] = {uint32_t(ratio), 0u, cand_m, uint32_t(kIdxTopK), 2048u, 1u};
+                // Note: do_idx_split && !use_dp_mme just ran indexer_score_f4 (no bmax128 tail), so never run Route 3B filter here.
                 sbt.add_tpc(pl_tk, k_.indexer_topk_p1, t_p1, s_p1_0, 24u * UT);
                 sbt.add_tpc(pl_tk, k_.indexer_topk_p1, t_p1, s_p1_1, 24u * UT);
                 DirectTpcTensor t_p2[10] = {
-                    t1(sc_.pos_buf, DType::I32, UT),
+                    t1(active_pos_buf, DType::I32, UT),
                     t2(sc_.cand_blocks, DType::I32, 2048u, UT),
                     t2(sc_.cand_cnt, DType::I32, 64u, UT),
                     t2(sc_.cand_bmax, DType::F32, sc_.cand_bmax_stride_dp, UT),
@@ -2286,7 +2626,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             split_tk_ms = (now_ms() - ttk0) / 3.0;
         }
         const double thk2 = (prof_sram_lvl > 0) ? now_ms() : 0.0;
-        ingest_dp_positions(l);
+        const uint32_t ing_c = ingest_dp_positions_async(l);
         const double thk3 = (prof_sram_lvl > 0) ? now_ms() : 0.0;
         int slot_ver[kMaxVerifyTokens];
         if (single_slot_t12) {
@@ -2300,7 +2640,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             }
             for (int t = T_act; t < T_ver; ++t) slot_ver[t] = -1;
         }
-        host_kv_.sync_and_remap_c_idxs(rt_, syn_st_, kv_, kv_owner, slot_ver, T_ver, sc_.c_idxs, l);
+        host_kv_.sync_and_remap_c_idxs_fence63(rt_, syn_st_, kv_, kv_owner, slot_ver, T_ver, sc_.c_idxs, l, ing_c);
         if (prof_sram_lvl > 0) {
             const double thk4 = now_ms();
             t_hk_topk += (thk1 - thk0);
@@ -2369,7 +2709,8 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 const int kv_owner = Dsv41KvCache::kv_owner_slot(l);
                 const uint64_t kWoaGrpW = uint64_t(kOLora) * 4096ull * (use_hbm_fp8_dense_ ? 1ull : 2ull);
                 const bool use_solo_t12 = single_slot_t12 && kv_.has_solo_region();
-                const bool use_mme_hcmix_l = use_hbm_bf16_dense_ && (T_ver > (use_tp4_dense_ ? 128 : 48));
+                const bool use_mme_hcmix_l = use_hbm_bf16_dense_ && (use_tp4_dense_ ? (T_ver >= 48) : (T_ver >= 24));
+                const bool use_mme_hcmix_ffn_l = use_hbm_bf16_dense_ && (T_ver > (use_tp4_dense_ ? 128 : 24));
                 const bool defer_hc_l = !use_tp4_dense_ && (bk.verify_hc_ffn_db[0] != nullptr);
                 if (!bk.verify_post_moe_db[0]) pre_p->patch_addr(0, la.attn_norm);
                 pre_p->patch_addr(1, bf16_wqa_addr_[l]);
@@ -2398,7 +2739,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                         pre_p->patch_addr(20 + gr, bf16_woa_addr_[l] + uint64_t(gr) * kWoaGrpW);
                     }
                     if (!defer_hc_l) {
-                        pre_p->patch_addr(28, use_mme_hcmix_l ? bf16_hc_ffn_fn_[l] : la.hc_ffn_fn);
+                        pre_p->patch_addr(28, use_mme_hcmix_ffn_l ? bf16_hc_ffn_fn_[l] : la.hc_ffn_fn);
                         pre_p->patch_addr(29, la.hc_ffn_scale);
                         pre_p->patch_addr(30, la.hc_ffn_base);
                     }
@@ -2409,16 +2750,18 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         }
         return pre_p;
     };
-    auto submit_dp_verify_pre = [&](int l, std::span<DirectPlan* const> extra_flush = {}, DirectPlan* pre_already_patched = nullptr) -> uint64_t {
+    auto submit_dp_verify_pre = [&](int l, std::span<DirectPlan* const> extra_flush = {},
+                                    DirectPlan* pre_already_patched = nullptr,
+                                    uint32_t* out_pending_chain = nullptr) -> uint64_t {
         const int ii_raw = (cb == 3) ? index_source_ordinal(l) : -1;
         if (ii_raw >= 0 && host_kv_.enabled()) {
             run_dp_hk_cb3_stage(l, ii_raw, extra_flush);
-            DirectPlan* hk_b = single_slot_t12 ? dspark_c1_.verify_pre_t12_idx_b[ii_raw].get()
-                                               : bk.verify_pre_idx_b[ii_raw].get();
-            if (!extra_flush.empty()) {
+            DirectPlan* hk_b = resolve_and_patch_idx_b(l, ii_raw);
+            const bool hk_b_db = !single_slot_t12 && !bk.verify_pre_idx_b[ii_raw];
+            if (!extra_flush.empty() || hk_b_db) {
                 DirectPlan* fl[6];
                 size_t nf = 0;
-                fl[nf++] = hk_b;
+                if (hk_b) fl[nf++] = hk_b;
                 for (DirectPlan* ep : extra_flush) {
                     if (ep && nf < 6) fl[nf++] = ep;
                 }
@@ -2427,8 +2770,18 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             return rt_.submit_plan_signal_hcl(*hk_b, /*also_fence63=*/true, /*also_host=*/false);
         }
         if (ii_raw >= 0 && use_dp_mme) {
-            return run_dp_mme_idx_stage(l, bk.verify_pre_idx_a[ii_raw].get(), bk.verify_pre_idx_b[ii_raw].get(),
-                                        /*signal_hcl=*/true, nullptr, extra_flush);
+            DirectPlan* idx_a_p = resolve_and_patch_idx_a(l, ii_raw);
+            DirectPlan* idx_b_p = resolve_and_patch_idx_b(l, ii_raw);
+            DirectPlan* fl_ab[8];
+            size_t n_fab = 0;
+            if (!bk.verify_pre_idx_a[ii_raw] && idx_a_p) fl_ab[n_fab++] = idx_a_p;
+            if (!bk.verify_pre_idx_b[ii_raw] && idx_b_p) fl_ab[n_fab++] = idx_b_p;
+            for (DirectPlan* ep : extra_flush) {
+                if (ep && n_fab < 8) fl_ab[n_fab++] = ep;
+            }
+            return run_dp_mme_idx_stage(l, idx_a_p, idx_b_p,
+                                        /*signal_hcl=*/true, nullptr,
+                                        std::span<DirectPlan* const>(fl_ab, n_fab), out_pending_chain);
         }
         const int ii = use_t6_mme ? ii_raw : -1;
         if (ii >= 0) {
@@ -2437,8 +2790,8 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             const int kv_owner = Dsv41KvCache::kv_owner_slot(l);
             const uint32_t max_cmp_l = uint32_t((ratio == 2) ? kv_.max_cmp_r2 : kv_.max_cmp_r1);
             const int clen = (ratio == 2) ? ((start_pos0 + kVerifyK) >> 1) : (start_pos0 + kVerifyK);
-            const bool use_mir_slice = kv_.stream_idx_mirror && (clen <= Dsv41KvCache::kStreamMirSliceRows);
-            const bool need_mir_stream = (use_pf_stream_idx_ && clen > 65536) || (kv_.stream_idx_mirror && !use_mir_slice);
+            const bool use_mir_slice = !use_route1c_ && kv_.stream_idx_mirror && (clen <= Dsv41KvCache::kStreamMirSliceRows);
+            const bool need_mir_stream = use_route1c_ || (use_pf_stream_idx_ && clen > int(c1_strm_cap)) || (kv_.stream_idx_mirror && !use_mir_slice);
             const uint64_t ik_base = kv_.index_mirror
                                          ? (use_mir_slice ? kv_.idx_mirror_slice(kv_owner) : kv_.idx_mirror(kv_owner))
                                          : (kv_.paged_idx ? kv_.idx_pool.pool_base_addr() : kv_.idx_addr(kv_owner, 0));
@@ -2453,6 +2806,49 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 bk.verify_pre_idx_b[ii]->set_opt_mask(~uint64_t(0));
                 DirectPlan* arr[3] = {bk.verify_pre_idx_a[ii].get(), dspark_c1_.idx_mme_t6_pruned.get(), bk.verify_pre_idx_b[ii].get()};
                 return rt_.submit_chain_signal_hcl(arr, /*also_fence63=*/true, /*also_host=*/false);
+            }
+            if (use_route1c_ && clen <= 8192) {
+                const bool use_4k = dsv41_c1_route1c_use_4k_fast_path(use_route1c_, clen, dspark_c1_.idx_mme_t6_4096[ii] != nullptr);
+                const bool use_f63 = dsv41_c1_route1c_single_page_chain_eligible(use_route1c_, rt_.chain_enabled(), clen);
+                DirectPlan* iq_p = r1c_ensure_iq_plan(kVerifyK);
+                DirectPlan* unp_p = nullptr;
+                const int phys = kv_.idx_pool.phys_frame(kv_owner, 0, 0);
+                const bool need_unpack = (l <= 20) || (phys < 0) || (phys != dp_r1c_l20_1p_phys) || (clen != dp_r1c_l20_1p_clen);
+                if (need_unpack) {
+                    unp_p = r1c_prepare_unpack_c1_plan(kv_owner, 0, 0u, clen, phys, ratio, active_pos_buf);
+                    if (unp_p != nullptr) {
+                        r1c_cache_.mark_invalid(phys);
+                        ++r1c_tail_unpacks_;
+                        ++r1c_c1_calls_;
+                        if (l == 20 && phys >= 0) {
+                            dp_r1c_l20_1p_phys = phys;
+                            dp_r1c_l20_1p_clen = clen;
+                        }
+                    }
+                }
+                DirectPlan* dirty[2];
+                size_t nd = 0;
+                if (unp_p) dirty[nd++] = unp_p;
+                if (use_4k) {
+                    patch_dp_r1c_4096(ii, kv_owner, phys, l);
+                    dirty[nd++] = dspark_c1_.idx_mme_t6_4096[ii].get();
+                } else {
+                    patch_t6_128k(slot, ik_base, ratio, 0u, 1u, max_cmp_l, true, kv_owner, 0, l, /*do_stream=*/false);
+                    dirty[nd++] = dspark_c1_.idx_mme_t6_64k[slot].get();
+                }
+                if (nd > 0) {
+                    if (use_f63) rt_.flush_patches_fence63(std::span<DirectPlan* const>(dirty, nd));
+                    else         rt_.flush_patches(std::span<DirectPlan* const>(dirty, nd));
+                }
+                bk.verify_pre_idx_b[ii]->set_opt_mask(~uint64_t(0));
+                DirectPlan* arr[6];
+                int na = 0;
+                arr[na++] = bk.verify_pre_idx_a[ii].get();
+                if (iq_p) arr[na++] = iq_p;
+                if (unp_p) arr[na++] = unp_p;
+                arr[na++] = use_4k ? dspark_c1_.idx_mme_t6_4096[ii].get() : dspark_c1_.idx_mme_t6_64k[slot].get();
+                arr[na++] = bk.verify_pre_idx_b[ii].get();
+                return rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(arr, size_t(na)), /*also_fence63=*/true, /*also_host=*/false);
             }
             if (need_mir_stream) {
                 const bool did_topk = run_dp_t6_stream_idx(bk.verify_pre_idx_a[ii].get(), l, kv_owner, ratio, clen, ik_base, max_cmp_l);
@@ -2485,7 +2881,8 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             if (rem > 512u || mme_end == 0u) { mme_end = ((uint32_t(clen) + 8191u) / 8192u) * 8192u; rem = 0u; }
             if (mme_end <= 131072u) {
                 if (l <= 20 && !pre_patched_t6_scorer[kv_owner]) {
-                    patch_t6_128k(slot, ik_base, ratio, 0u, mme_end / 8192u, max_cmp_l, /*local_mir=*/use_mir_slice);
+                    patch_t6_128k(slot, ik_base, ratio, 0u, mme_end / 8192u, max_cmp_l, /*local_mir=*/use_mir_slice,
+                                  kv_owner, 0, l, /*do_stream=*/false);
                     if (rem > 0u) patch_t6_tail(slot, ik_base, ratio, mme_end);
                 }
                 DirectPlan* arr[5];
@@ -2501,11 +2898,11 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             bool first_pair = true;
             for (uint32_t bk_off = 0u; bk_off < mme_end; bk_off += 262144u) {
                 const uint32_t nt0 = std::min<uint32_t>(16u, (mme_end - bk_off) / 8192u);
-                patch_t6_128k(0, ik_base, ratio, bk_off, nt0, max_cmp_l);
+                patch_t6_128k(0, ik_base, ratio, bk_off, nt0, max_cmp_l, false, kv_owner, 0, l, /*do_stream=*/false);
                 const bool has1 = (bk_off + 131072u < mme_end);
                 if (has1) {
                     const uint32_t nt1 = std::min<uint32_t>(16u, (mme_end - (bk_off + 131072u)) / 8192u);
-                    patch_t6_128k(1, ik_base, ratio, bk_off + 131072u, nt1, max_cmp_l);
+                    patch_t6_128k(1, ik_base, ratio, bk_off + 131072u, nt1, max_cmp_l, false, kv_owner, 0, l, /*do_stream=*/false);
                 }
                 const bool is_last = (bk_off + 262144u >= mme_end);
                 DirectPlan* arr[5];
@@ -2525,7 +2922,9 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             return seq;
         }
         DirectPlan* pre_p = pre_already_patched ? pre_already_patched : resolve_and_patch_verify_pre(l);
-        if (!extra_flush.empty()) {
+        const bool pre_is_db = !pre_already_patched &&
+                               !(single_slot_t12 ? dspark_c1_.verify_pre_t12[l][cb] : bk.verify_pre[l][cb]);
+        if (!extra_flush.empty() || pre_is_db) {
             DirectPlan* fl[8];
             size_t nf = 0;
             if (!pre_already_patched) fl[nf++] = pre_p;
@@ -2537,22 +2936,23 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         return rt_.submit_plan_signal_hcl(*pre_p, /*also_fence63=*/true, /*also_host=*/false);
     };
     auto patch_post_attn_and_shg = [&](int l) {
-        if (!bk.verify_post_attn[l] && bk.verify_post_attn_db[l & 1]) {
-            DirectPlan* pa = bk.verify_post_attn_db[l & 1].get();
+        DirectPlan* pa = bk.verify_post_attn_for(l, hbm_fp8_layers_);
+        if (!bk.verify_post_attn[l] && pa) {
+            const bool use_mme_hcmix_pa = use_hbm_bf16_dense_ && (T_ver == 48 || T_ver == 96 || T_ver == 128);
             if (bk.fused_post_prep) {
                 const std::string lp = "l" + std::to_string(l);
                 const uint32_t e_start = uint32_t(ep_e_start_default());
                 pa->patch_addr(0, shared_w_->addr(lp + ".ffn_norm"));
                 pa->patch_addr(1, shared_w_->addr(lp + ".gate.w"));
                 pa->patch_addr(2, bf16_sh13_addr_[l]);
-                pa->patch_addr(3, shared_w_->addr(lp + ".hc_ffn.fn"));
+                pa->patch_addr(3, use_mme_hcmix_pa ? bf16_hc_ffn_fn_[l] : shared_w_->addr(lp + ".hc_ffn.fn"));
                 pa->patch_addr(4, shared_w_->addr(lp + ".gate.bias"));
                 if (ep4_eplb_active_) pa->patch_addr(5, eplb_lut_addr(l));
                 pa->patch_addr(6, shared_w_->addr(lp + ".hc_ffn.scale"));
                 pa->patch_addr(7, shared_w_->addr(lp + ".hc_ffn.base"));
                 pa->patch_srf(0, eplb_route_e_start(l, T_ver, e_start));
             } else {
-                pa->patch_addr(0, laddr_[l].hc_ffn_fn);
+                pa->patch_addr(0, use_mme_hcmix_pa ? bf16_hc_ffn_fn_[l] : laddr_[l].hc_ffn_fn);
                 pa->patch_addr(1, laddr_[l].hc_ffn_scale);
                 pa->patch_addr(2, laddr_[l].hc_ffn_base);
                 pa->patch_addr(3, laddr_[l].ffn_norm);
@@ -2587,28 +2987,26 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         const int e_half = e_loc / 2;
         const uint64_t F_loc = uint64_t(moe_inter_dim());
         const uint32_t rcnt_stride = use_tp_moe() ? 384u : 64u;
-        uint32_t m_cap = is_dp2_tp4()
-            ? ((TG_ver <= 12) ? 16u : ((TG_ver <= 24) ? 32u : ((TG_ver <= 64) ? 64u : 128u)))
-            : ((TG_ver <= 12) ? 16u : ((TG_ver <= 48) ? 32u : ((TG_ver <= 96) ? 64u : ((TG_ver <= 192) ? 128u : 256u))));
-        if (bk.use_w2_hilo && m_cap > 128u) m_cap = 128u;
+        const uint32_t m_cap = bk.dyn_m_cap;
         const uint32_t m_cap_w13 = bk.use_w13_hilo ? (2u * m_cap) : m_cap;
-        const uint32_t m_cap_w2 = bk.use_w2_hilo ? (2u * m_cap) : m_cap;
         const uint64_t x_stride = uint64_t(m_cap_w13) * kDim;
         const uint64_t w13_stride = (2ull * F_loc) * kDim;
         const uint64_t y13_stride = uint64_t(m_cap_w13) * (2ull * F_loc) * 2ull;
-        const uint64_t a_stride = uint64_t(m_cap_w2) * F_loc;
         const uint64_t w2_stride = uint64_t(kDim) * F_loc;
-        const uint64_t y2_stride = uint64_t(m_cap_w2) * kDim * 2;
         const bool async_gather = (bk.moe_gather != nullptr);
         const bool decouple_sh13 = async_gather;
         const DenseF8Mmes& g_s13_v = use_tp4_dense_ ? f8_sh13_tp4_ : f8_sh13_;
-        const MmeTemplate& t_s13_v = use_fp8_shared_expert_
-            ? pick_ver_f8_sh(g_s13_v, T_ver, c1_sh_hilo(T_ver))
-            : (use_tp4_dense_
-                ? pick_verify_mme_checked(T_ver, mme_sh13_tp4_t6_, mme_sh13_tp4_t12_, mme_sh13_tp4_t24_, mme_sh13_tp4_t48_, mme_sh13_tp4_t96_, mme_p_sh13_tp4_128_)
-                : pick_verify_mme_checked(T_ver, mme_sh13_t6_,     mme_sh13_t12_,     mme_sh13_t24_,     mme_sh13_t48_,     mme_sh13_t96_,     mme_p_sh13_128_));
+        const MmeTemplate& t_s13_bf16_v = use_tp4_dense_
+            ? pick_verify_mme_checked(T_ver, mme_sh13_tp4_t6_, mme_sh13_tp4_t12_, mme_sh13_tp4_t24_, mme_sh13_tp4_t48_, mme_sh13_tp4_t96_, mme_p_sh13_tp4_128_)
+            : pick_verify_mme_checked(T_ver, mme_sh13_t6_,     mme_sh13_t12_,     mme_sh13_t24_,     mme_sh13_t48_,     mme_sh13_t96_,     mme_p_sh13_128_);
         const MmeTemplate& t_s2_v = pick_verify_mme_checked(T_ver, mme_sh2_tp4_t6_, mme_sh2_tp4_t12_, mme_sh2_tp4_t24_, mme_sh2_tp4_t48_, mme_sh2_tp4_t96_, mme_p_sh2_tp4_128_);
-        const uint32_t sh13_credits = (bk.direct_shared || is_dp2_tp4()) ? t_s2_v.signal_count : t_s13_v.signal_count;
+        auto sh13_credits_for = [&](int l) -> uint32_t {
+            if (bk.direct_shared || is_dp2_tp4()) return t_s2_v.signal_count;
+            if (use_fp8_shared_expert_) {
+                return pick_ver_f8_sh(g_s13_v, T_ver, layer_sh_hilo(l, T_ver)).signal_count;
+            }
+            return t_s13_bf16_v.signal_count;
+        };
         const uint32_t gather_credits = std::min<uint32_t>(24u, uint32_t(e_loc));
         int32_t cnt_raw[384 * 64];
         int32_t raw_cnts[384];
@@ -2641,7 +3039,8 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 fl_out[n_fl++] = pa_x;
             }
             if ((is_dp2_tp4() || ep8_hc_sh13) && hc_x) {
-                hc_x->patch_addr(0, laddr_[ll].hc_ffn_fn);
+                const bool use_mme_hcmix_sh13 = ep8_hc_sh13 && use_hbm_bf16_dense_ && w55_mme_hcmix_sh13_t_allowed(T_ver);
+                hc_x->patch_addr(0, use_mme_hcmix_sh13 ? bf16_hc_ffn_fn_[ll] : laddr_[ll].hc_ffn_fn);
                 hc_x->patch_addr(1, laddr_[ll].hc_ffn_scale);
                 hc_x->patch_addr(2, laddr_[ll].hc_ffn_base);
                 if (ep8_hc_sh13) hc_x->patch_addr(3, bf16_sh13_addr_[ll]);
@@ -2675,7 +3074,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         int pre_flushed_l = -1;
         DirectPlan* pre_flushed_pre = nullptr;
 
-        for (int l = 0; l < 40; ++l) {
+        for (int l = start_layer; l < 40; ++l) {
             if (l == 1) {
                 fut_l1.get();
                 rt_.pdma_h2d_sync(h_engram_l1_->data(), sc_.engram_emb_l1, uint32_t(T_ver * 6144 * 2));
@@ -2721,8 +3120,14 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 if ((T_ver % 4) == 0) {
                     const size_t chunk_elems = size_t(T_ver / 4) * kDim;
                     comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ag);
-                    comm_->all_gather(sc_.x_norm + uint64_t(tp_rank_) * chunk_elems * 2ull,
-                                      sc_.x_glob, chunk_elems, hcclBfloat16);
+                    {
+                        // Pre-union sc_.x_glob (never aliased by u_a1/u_a2/u_b); separated every
+                        // layer by an intervening MoE all-to-all collective on comm_.
+                        CommStreamDesc ag_desc{};
+                        ag_desc.allow_rtr_elision = true;
+                        (void)comm_->all_gather_async(sc_.x_norm + uint64_t(tp_rank_) * chunk_elems * 2ull,
+                                                      sc_.x_glob, chunk_elems, hcclBfloat16, ag_desc);
+                    }
                     ev_ag = comm_->record_long_so();
                 } else {
                     dp_comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ag);
@@ -2731,10 +3136,17 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 }
             } else {
                 DirectPlan* pre_cached = (pre_flushed_l == l) ? pre_flushed_pre : nullptr;
-                const uint64_t seq_ag = submit_dp_verify_pre(l, std::span<DirectPlan* const>(db_fl, n_db_fl), pre_cached);
+                uint32_t pending_idx_chain = 0u;
+                const uint64_t seq_ag = submit_dp_verify_pre(l, std::span<DirectPlan* const>(db_fl, n_db_fl),
+                                                             pre_cached, &pending_idx_chain);
                 comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ag);
-                comm_->all_gather(sc_.x_norm, sc_.x_glob, size_t(T_ver) * kDim, hcclBfloat16);
+                {
+                    CommStreamDesc ag_desc{};
+                    ag_desc.allow_rtr_elision = true;
+                    (void)comm_->all_gather_async(sc_.x_norm, sc_.x_glob, size_t(T_ver) * kDim, hcclBfloat16, ag_desc);
+                }
                 ev_ag = comm_->record_long_so();
+                if (pending_idx_chain > 0u) rt_.wait_chain(pending_idx_chain);
             }
 
             const double t_rx0 = prof_dp_deep ? now_ms() : 0.0;
@@ -2742,6 +3154,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             DirectPlan* sh_ag = (dp2_split_sh || ep8_hc_sh13) ? hc_l : (dl.shared_up ? dl.shared_up.get() : dl.shared.get());
             const bool use_sh_g = !ep8_hc_sh13 && (dp2_split_sh || decouple_sh13) && (sg_l != nullptr);
             if (async_gather) {
+                if (rt_.device_tick_enabled()) bk.moe_gather->rebind_tick_slots("dp_moe_gather_L" + std::to_string(l));
                 const uint32_t rx_b = rcnt_stride * 24u * 4u;
                 if (dp2_split_sh) {
                     rt_.submit_overlap_then_route_rx_gather_sh(*hc_l, uint32_t(ev_ag.long_so_index), ev_ag.target_value,
@@ -2770,7 +3183,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 if (kv_trace_.enabled()) {
                     kv_trace_.record_moe_counts(l, raw_cnts, e_loc, T_ver, /*is_decode=*/true);
                 }
-                if (ep8_dyn_rep_active_ && B_plan >= 2 && TG_ver > 48) {
+                if (ep8_dyn_rep_active_ && !eplb_trickle_active_ && B_plan >= 2 && TG_ver > 48) {
                     for (int e = 0; e < e_loc; ++e) ep8_dyn_win_cnt_[size_t(l)][size_t(e)] += uint32_t(raw_cnts[e]);
                 }
                 for (int e = 0; e < e_loc; ++e)
@@ -2795,7 +3208,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             const double t_cpu2 = prof_dp_deep ? now_ms() : 0.0;
             j13_a.clear(); j13_b.clear();
             j2_a.clear();  j2_b.clear();
-            // Group active experts by template tier (t8..t256) within each half so mme_diff reuses 100% of regs!
+            // Group active experts by template tier (t8..t256 / t512) within each half so mme_diff reuses 100% of regs!
             const MmeTemplate* tm13_tab[6] = {
                 use_moe_fp8_143_ ? &mme_moe13_f8_t8_   : &mme_moe13_fp8_t8_,
                 use_moe_fp8_143_ ? &mme_moe13_f8_t16_  : &mme_moe13_fp8_t16_,
@@ -2804,61 +3217,130 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 use_moe_fp8_143_ ? &mme_moe13_f8_t128_ : &mme_moe13_fp8_t128_,
                 use_moe_fp8_143_ ? &mme_moe13_f8_t256_ : &mme_moe13_fp8_t256_,
             };
-            const MmeTemplate* tm2_tab[6]  = {
+            const MmeTemplate* tm2_tab[7]  = {
                 use_moe_fp8_143_ ? &mme_moe2_f8_t8_    : &mme_moe2_fp8_t8_,
                 use_moe_fp8_143_ ? &mme_moe2_f8_t16_   : &mme_moe2_fp8_t16_,
                 use_moe_fp8_143_ ? &mme_moe2_f8_t32_   : &mme_moe2_fp8_t32_,
                 use_moe_fp8_143_ ? &mme_moe2_f8_t64_   : &mme_moe2_fp8_t64_,
                 use_moe_fp8_143_ ? &mme_moe2_f8_t128_  : &mme_moe2_fp8_t128_,
                 use_moe_fp8_143_ ? &mme_moe2_f8_t256_  : &mme_moe2_fp8_t256_,
+                use_moe_fp8_143_ ? &mme_moe2_f8_t512_  : &mme_moe2_fp8_t256_,
             };
-            // Single-pass tier bucket sort (avoids 12x scan over 384 experts under Full TP8/TP4-MoE).
-            int t13_e[6][384]; int t13_n[6] = {0, 0, 0, 0, 0, 0};
-            int t2_e[6][384];  int t2_n[6]  = {0, 0, 0, 0, 0, 0};
-            for (int e = 0; e < e_loc; ++e) {
-                const int cnt = exp_cnts[e];
-                if (cnt <= 0) continue;
-                const int cnt_w13 = bk.use_w13_hilo ? (2 * cnt) : cnt;
-                const int et13 = (cnt_w13 <= 8) ? 0 : ((cnt_w13 <= 16) ? 1 : ((cnt_w13 <= 32) ? 2 : ((cnt_w13 <= 64) ? 3 : ((cnt_w13 <= 128) ? 4 : 5))));
-                t13_e[et13][t13_n[et13]++] = e;
-                const int cnt_w2 = bk.use_w2_hilo ? (2 * cnt) : cnt;
-                const int et2 = (cnt_w2 <= 8) ? 0 : ((cnt_w2 <= 16) ? 1 : ((cnt_w2 <= 32) ? 2 : ((cnt_w2 <= 64) ? 3 : ((cnt_w2 <= 128) ? 4 : 5))));
-                t2_e[et2][t2_n[et2]++] = e;
+            const bool layer_wht64 = layer_uses_wht64(l);
+            const bool layer_w2_hilo = !layer_wht64 && bk.use_w2_hilo;
+            const uint32_t m_cap_w2_l = layer_w2_hilo ? (2u * m_cap) : m_cap;
+            const uint64_t a_stride = uint64_t(m_cap_w2_l) * F_loc;
+            const uint64_t y2_stride = uint64_t(m_cap_w2_l) * kDim * 2ull;
+            DirectPlan* dyn_pipe_l = (layer_wht64 && bk.dyn_moe_exec_pipe_wht64) ? bk.dyn_moe_exec_pipe_wht64.get() : bk.dyn_moe_exec_pipe.get();
+            DirectPlan* dyn_exec_l = (layer_wht64 && bk.dyn_moe_exec_wht64) ? bk.dyn_moe_exec_wht64.get() : bk.dyn_moe_exec.get();
+            DirectPlan* dyn_ovf_l  = (layer_wht64 && bk.dyn_moe_ovf_exec_wht64) ? bk.dyn_moe_ovf_exec_wht64.get() : bk.dyn_moe_ovf_exec.get();
+            DirectPlan* ovf_exp_l  = (layer_wht64 && bk.hbm_ovf_exp_wht64) ? bk.hbm_ovf_exp_wht64.get() : bk.hbm_ovf_exp.get();
+            DirectPlan* ovf_red_l  = (layer_wht64 && bk.hbm_ovf_red_wht64) ? bk.hbm_ovf_red_wht64.get() : bk.hbm_ovf_red.get();
+            DirectPlan* ovf_init_l = (layer_wht64 && bk.hbm_ovf_red_init_wht64) ? bk.hbm_ovf_red_init_wht64.get() : bk.hbm_ovf_red_init.get();
+
+            int32_t meta_lpt[257];
+            bool use_lpt_this_layer = false;
+            std::vector<int> lpt_a, lpt_b;
+            if (bk.use_lpt_pipe && dyn_pipe_l) {
+                dsv41_lpt_assign_halves(exp_cnts, e_loc, e_half, lpt_a, lpt_b);
+                use_lpt_this_layer = (!lpt_a.empty() && !lpt_b.empty());
             }
-            for (int tier = 0; tier < 6; ++tier) {
-                const MmeTemplate* tm13 = tm13_tab[tier];
-                for (int i = 0; i < t13_n[tier]; ++i) {
-                    const int e = t13_e[tier][i];
-                    DirectMmeJob jm13{tm13, sc_.moe_x_exp + uint64_t(e) * x_stride, fp8_w13_addr_[l] + uint64_t(e) * w13_stride,
-                                      sc_.moe_y_w13 + uint64_t(e) * y13_stride, 0};
-                    if (e < e_half) j13_a.push_back(jm13);
-                    else            j13_b.push_back(jm13);
+            if (use_lpt_this_layer) {
+                for (int i = 0; i < 192; ++i) meta_lpt[i] = -1;
+                for (int i = 192; i < 256; ++i) meta_lpt[i] = 0;
+                meta_lpt[256] = l * e_loc;
+                auto fill_lpt_half = [&](const std::vector<int>& half, int slot_base,
+                                         std::vector<DirectMmeJob>& j13_out,
+                                         std::vector<DirectMmeJob>& j2_out) {
+                    int b13[6][96]; int n13[6] = {0, 0, 0, 0, 0, 0};
+                    int b2[7][96];  int n2[7]  = {0, 0, 0, 0, 0, 0, 0};
+                    for (int e : half) {
+                        const int cnt = exp_cnts[e];
+                        const int cnt_w13 = bk.use_w13_hilo ? (2 * cnt) : cnt;
+                        const int et13 = (cnt_w13 <= 8) ? 0 : ((cnt_w13 <= 16) ? 1 : ((cnt_w13 <= 32) ? 2 : ((cnt_w13 <= 64) ? 3 : ((cnt_w13 <= 128) ? 4 : 5))));
+                        b13[et13][n13[et13]++] = e;
+                        const int cnt_w2 = layer_w2_hilo ? (2 * cnt) : cnt;
+                        const int et2 = (cnt_w2 <= 8) ? 0 : ((cnt_w2 <= 16) ? 1 : ((cnt_w2 <= 32) ? 2 : ((cnt_w2 <= 64) ? 3 : ((cnt_w2 <= 128) ? 4 : ((cnt_w2 <= 256) ? 5 : 6)))));
+                        b2[et2][n2[et2]++] = e;
+                    }
+                    int slot_k = 0;
+                    for (int tier = 0; tier < 6; ++tier) {
+                        const MmeTemplate* tm13 = tm13_tab[tier];
+                        for (int i = 0; i < n13[tier]; ++i) {
+                            const int e = b13[tier][i];
+                            const int mk = slot_base + slot_k;
+                            meta_lpt[mk] = l * e_loc + e;
+                            meta_lpt[96 + mk] = e;
+                            j13_out.push_back({tm13,
+                                               sc_.moe_x_exp + uint64_t(e) * x_stride,
+                                               fp8_w13_addr_[l] + uint64_t(e) * w13_stride,
+                                               sc_.moe_y_w13 + uint64_t(mk) * y13_stride, 0});
+                            ++slot_k;
+                        }
+                    }
+                    for (int tier = 0; tier < 7; ++tier) {
+                        const MmeTemplate* tm2 = tm2_tab[tier];
+                        for (int i = 0; i < n2[tier]; ++i) {
+                            const int e = b2[tier][i];
+                            j2_out.push_back({tm2,
+                                              sc_.moe_act_exp + uint64_t(e) * a_stride,
+                                              fp8_w2_addr_[l] + uint64_t(e) * w2_stride,
+                                              sc_.moe_y_w2 + uint64_t(e) * y2_stride, 0});
+                        }
+                    }
+                };
+                fill_lpt_half(lpt_a, 0, j13_a, j2_a);
+                fill_lpt_half(lpt_b, e_half, j13_b, j2_b);
+            } else {
+                // Single-pass tier bucket sort (avoids 12x scan over 384 experts under Full TP8/TP4-MoE).
+                int t13_e[6][384]; int t13_n[6] = {0, 0, 0, 0, 0, 0};
+                int t2_e[7][384];  int t2_n[7]  = {0, 0, 0, 0, 0, 0, 0};
+                for (int e = 0; e < e_loc; ++e) {
+                    const int cnt = exp_cnts[e];
+                    if (cnt <= 0) continue;
+                    const int cnt_w13 = bk.use_w13_hilo ? (2 * cnt) : cnt;
+                    const int et13 = (cnt_w13 <= 8) ? 0 : ((cnt_w13 <= 16) ? 1 : ((cnt_w13 <= 32) ? 2 : ((cnt_w13 <= 64) ? 3 : ((cnt_w13 <= 128) ? 4 : 5))));
+                    t13_e[et13][t13_n[et13]++] = e;
+                    const int cnt_w2 = layer_w2_hilo ? (2 * cnt) : cnt;
+                    const int et2 = (cnt_w2 <= 8) ? 0 : ((cnt_w2 <= 16) ? 1 : ((cnt_w2 <= 32) ? 2 : ((cnt_w2 <= 64) ? 3 : ((cnt_w2 <= 128) ? 4 : ((cnt_w2 <= 256) ? 5 : 6)))));
+                    t2_e[et2][t2_n[et2]++] = e;
                 }
-            }
-            for (int tier = 0; tier < 6; ++tier) {
-                const MmeTemplate* tm2 = tm2_tab[tier];
-                for (int i = 0; i < t2_n[tier]; ++i) {
-                    const int e = t2_e[tier][i];
-                    DirectMmeJob jm2{tm2, sc_.moe_act_exp + uint64_t(e) * a_stride, fp8_w2_addr_[l] + uint64_t(e) * w2_stride,
-                                     sc_.moe_y_w2 + uint64_t(e) * y2_stride, 0};
-                    if (e < e_half) j2_a.push_back(jm2);
-                    else            j2_b.push_back(jm2);
+                for (int tier = 0; tier < 6; ++tier) {
+                    const MmeTemplate* tm13 = tm13_tab[tier];
+                    for (int i = 0; i < t13_n[tier]; ++i) {
+                        const int e = t13_e[tier][i];
+                        DirectMmeJob jm13{tm13, sc_.moe_x_exp + uint64_t(e) * x_stride, fp8_w13_addr_[l] + uint64_t(e) * w13_stride,
+                                          sc_.moe_y_w13 + uint64_t(e) * y13_stride, 0};
+                        if (e < e_half) j13_a.push_back(jm13);
+                        else            j13_b.push_back(jm13);
+                    }
+                }
+                for (int tier = 0; tier < 7; ++tier) {
+                    const MmeTemplate* tm2 = tm2_tab[tier];
+                    for (int i = 0; i < t2_n[tier]; ++i) {
+                        const int e = t2_e[tier][i];
+                        DirectMmeJob jm2{tm2, sc_.moe_act_exp + uint64_t(e) * a_stride, fp8_w2_addr_[l] + uint64_t(e) * w2_stride,
+                                         sc_.moe_y_w2 + uint64_t(e) * y2_stride, 0};
+                        if (e < e_half) j2_a.push_back(jm2);
+                        else            j2_b.push_back(jm2);
+                    }
                 }
             }
 
             DirectPlan* exec_pl = nullptr;
             bk.dyn_moe_set->reset();
             if (rt_.device_tick_enabled()) bk.dyn_moe_set->set_prof_tag("dp_dyn_mme_L" + std::to_string(l));
-            if (bk.dyn_moe_exec_pipe && !j13_a.empty() && !j13_b.empty()) {
+            if (dyn_pipe_l && !j13_a.empty() && !j13_b.empty() &&
+                (!bk.use_lpt_pipe || use_lpt_this_layer)) {
                 const uint32_t c13_a = bk.dyn_moe_set->set_stage(0u, j13_a, /*has_wait=*/false, 0u, 3u, rt_.sob_base() + 0u);
                 const uint32_t c13_b = bk.dyn_moe_set->set_stage(1u, j13_b, /*has_wait=*/false, 0u, 2u, rt_.sob_base() + 1u);
                 const uint32_t c2_a  = bk.dyn_moe_set->set_stage(2u, j2_a,  /*has_wait=*/true, 24u, 3u, rt_.sob_base() + 4u);
                 const uint32_t c2_b  = bk.dyn_moe_set->set_stage(3u, j2_b,  /*has_wait=*/true, 24u, 2u, rt_.sob_base() + 4u);
                 if (!async_gather) bk.dyn_moe_set->upload();
-                bk.dyn_moe_exec_pipe->set_dyn_wait(0, c13_a);
-                bk.dyn_moe_exec_pipe->set_dyn_wait(1, c13_b);
-                bk.dyn_moe_exec_pipe->set_dyn_wait(2, c2_a + c2_b);
-                exec_pl = bk.dyn_moe_exec_pipe.get();
+                dyn_pipe_l->set_dyn_wait(0, c13_a);
+                dyn_pipe_l->set_dyn_wait(1, c13_b);
+                dyn_pipe_l->set_dyn_wait(2, c2_a + c2_b);
+                exec_pl = dyn_pipe_l;
             } else {
                 std::vector<DirectMmeJob>& j13_all = j13_a.empty() ? j13_b : j13_a;
                 std::vector<DirectMmeJob>& j2_all  = j2_a.empty()  ? j2_b  : j2_a;
@@ -2869,9 +3351,12 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 const uint32_t c13 = bk.dyn_moe_set->set_stage(0u, j13_all, /*has_wait=*/false, 0u, 3u, rt_.sob_base() + 0u);
                 const uint32_t c2  = bk.dyn_moe_set->set_stage(1u, j2_all,  /*has_wait=*/true, 24u, 3u, rt_.sob_base() + 2u);
                 if (!async_gather) bk.dyn_moe_set->upload();
-                bk.dyn_moe_exec->set_dyn_wait(0, c13);
-                bk.dyn_moe_exec->set_dyn_wait(1, c2);
-                exec_pl = bk.dyn_moe_exec.get();
+                dyn_exec_l->set_dyn_wait(0, c13);
+                dyn_exec_l->set_dyn_wait(1, c2);
+                exec_pl = dyn_exec_l;
+            }
+            if (rt_.device_tick_enabled() && exec_pl) {
+                exec_pl->rebind_tick_slots("dp_dyn_moe_L" + std::to_string(l));
             }
 
             if (prof_dp_deep) {
@@ -2882,74 +3367,144 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 if (j13_a.empty() || j13_b.empty()) ++p_dp_empty_half;
             }
             const int32_t eb = l * e_loc;
-            const void* eb_ptr = use_moe_fp8_143_ ? static_cast<const void*>(&eb) : nullptr;
-            const uint64_t eb_addr = use_moe_fp8_143_ ? (sc_.moe_meta + 256ull * 4ull) : 0ull;
-            const uint32_t eb_bytes = use_moe_fp8_143_ ? 4u : 0u;
+            const void* eb_ptr = use_moe_fp8_143_
+                                     ? (use_lpt_this_layer ? static_cast<const void*>(meta_lpt)
+                                                           : static_cast<const void*>(&eb))
+                                     : nullptr;
+            const uint64_t eb_addr = use_moe_fp8_143_
+                                         ? (use_lpt_this_layer ? sc_.moe_meta
+                                                               : (sc_.moe_meta + 256ull * 4ull))
+                                         : 0ull;
+            const uint32_t eb_bytes = use_moe_fp8_143_ ? (use_lpt_this_layer ? (257u * 4u) : 4u) : 0u;
             if (!async_gather && use_moe_fp8_143_) {
                 rt_.pdma_h2d_sync(eb_ptr, eb_addr, eb_bytes);
             }
             const bool has_sh_dn = (sd_l != nullptr);
-            const uint32_t join_credits = gather_credits + (use_sh_g ? sh13_credits : 0u);
+            const uint32_t join_credits = gather_credits + (use_sh_g ? sh13_credits_for(l) : 0u);
             uint64_t seq_rs = 0;
             const double t_ex0 = prof_dp_deep ? now_ms() : 0.0;
-            if (async_gather && max_raw_cnt > int(m_cap) && bk.moe_gather_ovf && bk.hbm_ovf_exp && bk.hbm_ovf_red) {
-                // Phase 6 W1.3 + Phase 7 W1.3: Lossless multi-pass overflow when any local expert exceeds dyn_m_cap (0 dropped tokens!).
+            if (async_gather && max_raw_cnt > int(m_cap) && bk.moe_gather_ovf &&
+                ((cfg_.dyn_ovf_batch && dyn_ovf_l) || (ovf_exp_l && ovf_red_l))) {
+                // Phase 6 W1.3 + Phase 7 W1.3 + Wave 1.5 R1-3: Lossless multi-pass overflow (0 dropped tokens!).
                 rt_.submit_dyn_upload_join_gather_chain_sync(
                     bk.dyn_moe_set.get(), eb_ptr, eb_addr, eb_bytes, join_credits,
                     std::span<DirectPlan* const>(&exec_pl, 1));
-                const bool ovf_f32_stage = (bk.hbm_ovf_red_init != nullptr && bk.hbm_ovf_fin != nullptr);
+                const bool ovf_f32_stage = (ovf_init_l != nullptr && bk.hbm_ovf_fin != nullptr);
                 if (ovf_f32_stage) {
-                    bk.hbm_ovf_red_init->patch_srf(0, uint32_t(eb));
-                    DirectPlan* ifl[1] = {bk.hbm_ovf_red_init.get()};
+                    ovf_init_l->patch_srf(0, uint32_t(eb));
+                    DirectPlan* ifl[1] = {ovf_init_l};
                     rt_.flush_patches(ifl);
-                    bk.hbm_ovf_red_init->run();
+                    ovf_init_l->run();
                 }
                 for (uint32_t m_start = m_cap; m_start < uint32_t(max_raw_cnt); m_start += m_cap) {
                     const bool is_last_pass = (m_start + m_cap >= uint32_t(max_raw_cnt));
                     bk.moe_gather_ovf->patch_srf(0, m_cap | ((m_start >> 4) << 24));
+                    if (rt_.device_tick_enabled()) bk.moe_gather_ovf->rebind_tick_slots("dp_ovf_gather_L" + std::to_string(l));
                     bk.moe_gather_ovf->run();
-                    for (int e = 0; e < e_loc; ++e) {
-                        if (raw_cnts[e] <= int(m_start)) continue;
-                        bk.hbm_ovf_exp->patch_addr(0, sc_.moe_x_exp + uint64_t(e) * x_stride);
-                        bk.hbm_ovf_exp->patch_addr(1, fp8_w13_addr_[l] + uint64_t(e) * w13_stride);
-                        bk.hbm_ovf_exp->patch_addr(2, sc_.moe_exp_cnt + uint64_t(e) * 64ull * 4ull);
-                        bk.hbm_ovf_exp->patch_addr(3, sc_.moe_exp_tw + uint64_t(e) * 256ull * 4ull);
-                        if (use_moe_fp8_143_) {
-                            bk.hbm_ovf_exp->patch_addr(4, sc_.moe_exp_sx + uint64_t(e) * 256ull * 4ull);
-                            bk.hbm_ovf_exp->patch_addr(5, sc_.moe_act_exp + uint64_t(e) * a_stride);
-                            bk.hbm_ovf_exp->patch_addr(6, sc_.moe_exp_as + uint64_t(e) * 64ull * 256ull * 4ull);
-                            bk.hbm_ovf_exp->patch_addr(7, fp8_w2_addr_[l] + uint64_t(e) * w2_stride);
-                            bk.hbm_ovf_exp->patch_addr(8, sc_.moe_y_w2 + uint64_t(e) * y2_stride);
-                            bk.hbm_ovf_exp->patch_srf(0, uint32_t(e));
-                        } else {
-                            bk.hbm_ovf_exp->patch_addr(4, sc_.moe_act_exp + uint64_t(e) * a_stride);
-                            bk.hbm_ovf_exp->patch_addr(5, fp8_w2_addr_[l] + uint64_t(e) * w2_stride);
-                            bk.hbm_ovf_exp->patch_addr(6, sc_.moe_y_w2 + uint64_t(e) * y2_stride);
+                    if (cfg_.dyn_ovf_batch && dyn_ovf_l) {
+                        // Wave 1.5 R1-3: Batched dyn_mme_set overflow (0 serial per-expert host loops!).
+                        int o13_e[6][384]; int o13_n[6] = {0, 0, 0, 0, 0, 0};
+                        int o2_e[7][384];  int o2_n[7]  = {0, 0, 0, 0, 0, 0, 0};
+                        for (int e = 0; e < e_loc; ++e) {
+                            if (raw_cnts[e] <= int(m_start)) continue;
+                            const int ocnt = std::min(raw_cnts[e] - int(m_start), int(m_cap));
+                            const int oc13 = bk.use_w13_hilo ? (2 * ocnt) : ocnt;
+                            const int et13 = (oc13 <= 8) ? 0 : ((oc13 <= 16) ? 1 : ((oc13 <= 32) ? 2 : ((oc13 <= 64) ? 3 : ((oc13 <= 128) ? 4 : 5))));
+                            o13_e[et13][o13_n[et13]++] = e;
+                            const int oc2 = layer_w2_hilo ? (2 * ocnt) : ocnt;
+                            const int et2 = (oc2 <= 8) ? 0 : ((oc2 <= 16) ? 1 : ((oc2 <= 32) ? 2 : ((oc2 <= 64) ? 3 : ((oc2 <= 128) ? 4 : ((oc2 <= 256) ? 5 : 6)))));
+                            o2_e[et2][o2_n[et2]++] = e;
                         }
-                        bk.hbm_ovf_exp->run();
-                    }
-                    if (use_moe_fp8_143_) {
-                        bk.hbm_ovf_red->patch_srf(0, uint32_t(eb));
-                        DirectPlan* rfl[1] = {bk.hbm_ovf_red.get()};
-                        rt_.flush_patches(rfl);
-                    }
-                    if (is_last_pass) {
-                        if (ovf_f32_stage) {
-                            DirectPlan* ov_fin[3];
-                            size_t nov = 0;
-                            ov_fin[nov++] = bk.hbm_ovf_red.get();
-                            ov_fin[nov++] = bk.hbm_ovf_fin.get();
-                            if (is_dp2_tp4() && has_sh_dn) ov_fin[nov++] = sd_l;
-                            seq_rs = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(ov_fin, nov),
-                                                                 /*also_fence63=*/true, /*also_host=*/false);
-                        } else if (is_dp2_tp4() && has_sh_dn) {
-                            DirectPlan* ov_sh[2] = {bk.hbm_ovf_red.get(), sd_l};
-                            seq_rs = rt_.submit_chain_signal_hcl(ov_sh, /*also_fence63=*/true, /*also_host=*/false);
+                        j13_a.clear(); j2_a.clear();
+                        for (int tier = 0; tier < 6; ++tier) {
+                            const MmeTemplate* tm13 = tm13_tab[tier];
+                            for (int i = 0; i < o13_n[tier]; ++i) {
+                                const int e = o13_e[tier][i];
+                                j13_a.push_back({tm13, sc_.moe_x_exp + uint64_t(e) * x_stride,
+                                                 fp8_w13_addr_[l] + uint64_t(e) * w13_stride,
+                                                 sc_.moe_y_w13 + uint64_t(e) * y13_stride, 0});
+                            }
+                        }
+                        for (int tier = 0; tier < 7; ++tier) {
+                            const MmeTemplate* tm2 = tm2_tab[tier];
+                            for (int i = 0; i < o2_n[tier]; ++i) {
+                                const int e = o2_e[tier][i];
+                                j2_a.push_back({tm2, sc_.moe_act_exp + uint64_t(e) * a_stride,
+                                                fp8_w2_addr_[l] + uint64_t(e) * w2_stride,
+                                                sc_.moe_y_w2 + uint64_t(e) * y2_stride, 0});
+                            }
+                        }
+                        bk.dyn_moe_set->reset();
+                        const uint32_t c13_ovf = bk.dyn_moe_set->set_stage(0u, j13_a, /*has_wait=*/false, 0u, 3u, rt_.sob_base() + 0u);
+                        const uint32_t c2_ovf  = bk.dyn_moe_set->set_stage(1u, j2_a,  /*has_wait=*/true, 24u, 3u, rt_.sob_base() + 2u);
+                        bk.dyn_moe_set->upload();
+                        dyn_ovf_l->set_dyn_wait(0, c13_ovf);
+                        dyn_ovf_l->set_dyn_wait(1, c2_ovf);
+                        if (rt_.device_tick_enabled()) dyn_ovf_l->rebind_tick_slots("dp_dyn_ovf_L" + std::to_string(l));
+                        if (is_last_pass) {
+                            if (ovf_f32_stage) {
+                                DirectPlan* ov_fin[3];
+                                size_t nov = 0;
+                                ov_fin[nov++] = dyn_ovf_l;
+                                ov_fin[nov++] = bk.hbm_ovf_fin.get();
+                                if (is_dp2_tp4() && has_sh_dn) ov_fin[nov++] = sd_l;
+                                seq_rs = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(ov_fin, nov),
+                                                                     /*also_fence63=*/true, /*also_host=*/false);
+                            } else if (is_dp2_tp4() && has_sh_dn) {
+                                DirectPlan* ov_sh[2] = {dyn_ovf_l, sd_l};
+                                seq_rs = rt_.submit_chain_signal_hcl(ov_sh, /*also_fence63=*/true, /*also_host=*/false);
+                            } else {
+                                seq_rs = rt_.submit_plan_signal_hcl(*dyn_ovf_l, /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                            }
                         } else {
-                            seq_rs = rt_.submit_plan_signal_hcl(*bk.hbm_ovf_red, /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                            dyn_ovf_l->run();
                         }
                     } else {
-                        bk.hbm_ovf_red->run();
+                        if (rt_.device_tick_enabled()) ovf_exp_l->rebind_tick_slots("dp_ovf_exp_L" + std::to_string(l));
+                        for (int e = 0; e < e_loc; ++e) {
+                            if (raw_cnts[e] <= int(m_start)) continue;
+                            ovf_exp_l->patch_addr(0, sc_.moe_x_exp + uint64_t(e) * x_stride);
+                            ovf_exp_l->patch_addr(1, fp8_w13_addr_[l] + uint64_t(e) * w13_stride);
+                            ovf_exp_l->patch_addr(2, sc_.moe_exp_cnt + uint64_t(e) * 64ull * 4ull);
+                            ovf_exp_l->patch_addr(3, sc_.moe_exp_tw + uint64_t(e) * 256ull * 4ull);
+                            if (use_moe_fp8_143_) {
+                                ovf_exp_l->patch_addr(4, sc_.moe_exp_sx + uint64_t(e) * 256ull * 4ull);
+                                ovf_exp_l->patch_addr(5, sc_.moe_act_exp + uint64_t(e) * a_stride);
+                                ovf_exp_l->patch_addr(6, sc_.moe_exp_as + uint64_t(e) * 64ull * 256ull * 4ull);
+                                ovf_exp_l->patch_addr(7, fp8_w2_addr_[l] + uint64_t(e) * w2_stride);
+                                ovf_exp_l->patch_addr(8, sc_.moe_y_w2 + uint64_t(e) * y2_stride);
+                                ovf_exp_l->patch_srf(0, uint32_t(e));
+                            } else {
+                                ovf_exp_l->patch_addr(4, sc_.moe_act_exp + uint64_t(e) * a_stride);
+                                ovf_exp_l->patch_addr(5, fp8_w2_addr_[l] + uint64_t(e) * w2_stride);
+                                ovf_exp_l->patch_addr(6, sc_.moe_y_w2 + uint64_t(e) * y2_stride);
+                            }
+                            ovf_exp_l->run();
+                        }
+                        if (use_moe_fp8_143_) {
+                            ovf_red_l->patch_srf(0, uint32_t(eb));
+                            DirectPlan* rfl[1] = {ovf_red_l};
+                            rt_.flush_patches(rfl);
+                        }
+                        if (rt_.device_tick_enabled()) ovf_red_l->rebind_tick_slots("dp_ovf_red_L" + std::to_string(l));
+                        if (is_last_pass) {
+                            if (ovf_f32_stage) {
+                                DirectPlan* ov_fin[3];
+                                size_t nov = 0;
+                                ov_fin[nov++] = ovf_red_l;
+                                ov_fin[nov++] = bk.hbm_ovf_fin.get();
+                                if (is_dp2_tp4() && has_sh_dn) ov_fin[nov++] = sd_l;
+                                seq_rs = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(ov_fin, nov),
+                                                                     /*also_fence63=*/true, /*also_host=*/false);
+                            } else if (is_dp2_tp4() && has_sh_dn) {
+                                DirectPlan* ov_sh[2] = {ovf_red_l, sd_l};
+                                seq_rs = rt_.submit_chain_signal_hcl(ov_sh, /*also_fence63=*/true, /*also_host=*/false);
+                            } else {
+                                seq_rs = rt_.submit_plan_signal_hcl(*ovf_red_l, /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                            }
+                        } else {
+                            ovf_red_l->run();
+                        }
                     }
                 }
             } else if (is_dp2_tp4() && has_sh_dn) {
@@ -2979,7 +3534,11 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             comm_->wait_long_so(rt_.hcl_out_long_so(), seq_rs);
             if (is_dp2_tp4()) {
                 if (bk.dp2_packed_ag) {
-                    comm_->all_gather(sc_.y_moe_glob, sc_.y_moe_ag, size_t(3 * T_ver) * kDim, hcclBfloat16);
+                    // Pre-union sc_.y_moe_ag; DirectAgEpochTracker elides RTR when T_ver%4==0
+                    // (intervening comm_->all_gather on x_glob) and keeps RTR when T_ver%4!=0.
+                    CommStreamDesc ag_desc{};
+                    ag_desc.allow_rtr_elision = true;
+                    (void)comm_->all_gather_async(sc_.y_moe_glob, sc_.y_moe_ag, size_t(3 * T_ver) * kDim, hcclBfloat16, ag_desc);
                 } else {
                     comm_->all_reduce(sc_.y_moe_glob, sc_.y_moe_sum, size_t(TG_ver) * kDim,
                                       dp2_moe_f32() ? hcclFloat32 : hcclBfloat16, hcclSum);
@@ -2991,7 +3550,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             const auto ev_rs = comm_->record_long_so();
 
             const bool next_is_mme_idx =
-                (big_mme || use_dp_mme) && (l + 1 < 40) && (index_source_ordinal(l + 1) >= 0);
+                big_mme && (l + 1 < 40) && (index_source_ordinal(l + 1) >= 0);
             const bool need_host = prof_dp_deep || (l == 39) || next_is_mme_idx;
             patch_post_moe(l);
             if (!is_dp2_tp4() && has_sh_dn) {
@@ -3040,30 +3599,31 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         const int e_half = e_loc / 2;
         const uint64_t F_loc = uint64_t(moe_inter_dim());
         const uint32_t m_cap = bk.sram_m_cap;
-        const uint32_t m_cap_w2_hbm  = bk.use_w2_hilo      ? (2u * m_cap) : m_cap;
-        const uint32_t m_cap_w2_sram = bk.use_sram_w2_hilo ? (2u * m_cap) : m_cap;
+        const uint32_t m_cap_hbm = (bk.hbm_m_cap > 0u) ? bk.hbm_m_cap : m_cap;
+        const uint32_t m_cap_w13_hbm = bk.use_hbm_w13_hilo ? (2u * m_cap_hbm) : m_cap_hbm;
         const uint64_t sb = align4k_u(rt_.sram_base());
         const uint64_t w13_stride = uint64_t(2u * F_loc) * uint64_t(kDim);
         const uint64_t w2_stride  = uint64_t(kDim) * uint64_t(F_loc);
         const uint64_t s_w13[2]      = {sb, sb + (use_tp4_moe_ ? 4ull : 1ull) * w13_stride};
         const uint64_t s_w2_pair[2]  = {sb, sb + (use_tp4_moe_ ? 8ull : 2ull) * w2_stride};
-        const uint64_t x_stride      = uint64_t(m_cap) * uint64_t(kDim);
-        const uint64_t y13_stride    = uint64_t(m_cap) * uint64_t(2u * F_loc) * 2ull;
-        const uint64_t a_stride_hbm  = uint64_t(m_cap_w2_hbm)  * uint64_t(F_loc);
-        const uint64_t a_stride_sram = uint64_t(m_cap_w2_sram) * uint64_t(F_loc);
-        const uint64_t y2_stride_hbm  = uint64_t(m_cap_w2_hbm)  * uint64_t(kDim) * 2ull;
-        const uint64_t y2_stride_sram = uint64_t(m_cap_w2_sram) * uint64_t(kDim) * 2ull;
+        const uint64_t x_stride       = uint64_t(m_cap) * uint64_t(kDim);
+        const uint64_t y13_stride     = uint64_t(m_cap) * uint64_t(2u * F_loc) * 2ull;
+        const uint64_t x_stride_hbm   = uint64_t(m_cap_w13_hbm) * uint64_t(kDim);
+        const uint64_t y13_stride_hbm = uint64_t(m_cap_w13_hbm) * uint64_t(2u * F_loc) * 2ull;
         const bool async_prep = true;
-        const bool pair_fold = true;
         const bool decouple_sh13 = !(bk.B_local >= 8);
         const DenseF8Mmes& g_s13_v = use_tp4_dense_ ? f8_sh13_tp4_ : f8_sh13_;
-        const MmeTemplate& t_s13_v = use_fp8_shared_expert_
-            ? pick_ver_f8_sh(g_s13_v, T_ver, c1_sh_hilo(T_ver))
-            : (use_tp4_dense_
-                ? pick_verify_mme_checked(T_ver, mme_sh13_tp4_t6_, mme_sh13_tp4_t12_, mme_sh13_tp4_t24_, mme_sh13_tp4_t48_, mme_sh13_tp4_t96_, mme_p_sh13_tp4_128_)
-                : pick_verify_mme_checked(T_ver, mme_sh13_t6_,     mme_sh13_t12_,     mme_sh13_t24_,     mme_sh13_t48_,     mme_sh13_t96_,     mme_p_sh13_128_));
+        const MmeTemplate& t_s13_bf16_v = use_tp4_dense_
+            ? pick_verify_mme_checked(T_ver, mme_sh13_tp4_t6_, mme_sh13_tp4_t12_, mme_sh13_tp4_t24_, mme_sh13_tp4_t48_, mme_sh13_tp4_t96_, mme_p_sh13_tp4_128_)
+            : pick_verify_mme_checked(T_ver, mme_sh13_t6_,     mme_sh13_t12_,     mme_sh13_t24_,     mme_sh13_t48_,     mme_sh13_t96_,     mme_p_sh13_128_);
         const MmeTemplate& t_s2_v = pick_verify_mme_checked(T_ver, mme_sh2_tp4_t6_, mme_sh2_tp4_t12_, mme_sh2_tp4_t24_, mme_sh2_tp4_t48_, mme_sh2_tp4_t96_, mme_p_sh2_tp4_128_);
-        const uint32_t sh13_credits = (bk.direct_shared || is_dp2_tp4()) ? t_s2_v.signal_count : t_s13_v.signal_count;
+        auto sh13_credits_for = [&](int l) -> uint32_t {
+            if (bk.direct_shared || is_dp2_tp4()) return t_s2_v.signal_count;
+            if (use_fp8_shared_expert_) {
+                return pick_ver_f8_sh(g_s13_v, T_ver, layer_sh_hilo(l, T_ver)).signal_count;
+            }
+            return t_s13_bf16_v.signal_count;
+        };
         const uint32_t gather_credits = std::min<uint32_t>(24u, uint32_t(e_loc));
         const MmeTemplate* m13_tab[6] = {
             use_moe_fp8_143_ ? &mme_moe13_f8_t8_   : &mme_moe13_fp8_t8_,
@@ -3094,7 +3654,10 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         j2_a.reserve(size_t(e_half));
         j2_b.reserve(size_t(e_loc - e_half));
 
-        for (int l = 0; l < 40; ++l) {
+        int pre_flushed_l = -1;
+        DirectPlan* pre_flushed_pre = nullptr;
+
+        for (int l = start_layer; l < 40; ++l) {
             if (l == 1) {
                 fut_l1.get();
                 rt_.pdma_h2d_sync(h_engram_l1_->data(), sc_.engram_emb_l1, uint32_t(T_ver * 6144 * 2));
@@ -3109,35 +3672,47 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             const double tl0 = prof_sram ? now_ms() : 0.0;
             auto& dl = bk.verify_layers[l];
             const uint32_t rcnt_stride_u = use_tp_moe() ? 384u : 128u;
+            DirectPlan* pre_cached = (pre_flushed_l == l) ? pre_flushed_pre : nullptr;
+            uint32_t pending_idx_chain = 0u;
             if (use_tp4_dense_) {
-                const uint64_t seq_att = submit_dp_verify_pre(l);
+                const uint64_t seq_att = submit_dp_verify_pre(l, {}, pre_cached, &pending_idx_chain);
                 comm_->wait_long_so(rt_.hcl_out_long_so(), seq_att);
                 if (tp4_use_ag(T_ver)) comm_->all_gather(sc_.attn_out_part, sc_.attn_out, size_t(T_ver) * kDim, hcclBfloat16);
                 else                     comm_->all_reduce(sc_.attn_out_part, sc_.attn_out, size_t(T_ver) * kDim, hcclBfloat16, hcclSum);
                 const auto ev_att = comm_->record_long_so();
+                if (pending_idx_chain > 0u) rt_.wait_chain(pending_idx_chain);
                 if (bk.fused_post_prep) {
-                    patch_post_attn_and_shg(l);
+                    if (pre_flushed_l != l) patch_post_attn_and_shg(l);
+                    DirectPlan& g_pl = (bk.use_hbm_w13_hilo && (l < hbm_fp8_layers_) && bk.moe_gather_hilo)
+                                           ? *bk.moe_gather_hilo
+                                           : *bk.moe_gather;
                     rt_.submit_wait_hcl_then_route_rx_gather_sh(uint32_t(ev_att.long_so_index), ev_att.target_value,
-                                                                *bk.verify_post_attn_for(l), sc_.moe_route_cnt, rcnt_stride_u * 24u * 4u,
-                                                                *bk.moe_gather, *bk.shared_up_g_for(l));
+                                                                *bk.verify_post_attn_for(l, hbm_fp8_layers_), sc_.moe_route_cnt, rcnt_stride_u * 24u * 4u,
+                                                                g_pl, *bk.shared_up_g_for(l));
                 } else {
-                    patch_post_attn_and_shg(l);
+                    if (pre_flushed_l != l) patch_post_attn_and_shg(l);
                     rt_.submit_plan_after_hcl(uint32_t(ev_att.long_so_index), ev_att.target_value,
-                                              *bk.verify_post_attn_for(l), /*signal_host=*/false, nullptr, /*also_fence63=*/true);
+                                              *bk.verify_post_attn_for(l, hbm_fp8_layers_), /*signal_host=*/false, nullptr, /*also_fence63=*/true);
                     DirectPlan* prep_p = dl.moe_prep.get();
                     rt_.submit_chain_route_rx_gather_sh(std::span<DirectPlan* const>(&prep_p, 1),
                                                        sc_.moe_route_cnt, rcnt_stride_u * 24u * 4u,
                                                        *bk.moe_gather, *bk.shared_up_g_for(l));
                 }
             } else {
-                const uint64_t seq_ag = submit_dp_verify_pre(l);
+                const uint64_t seq_ag = submit_dp_verify_pre(l, {}, pre_cached, &pending_idx_chain);
                 comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ag);
-                if (bk.use_fp8_ag) {
-                    comm_->all_gather(sc_.act_f8, sc_.x_glob, size_t(T_ver) * 2688u, hcclBfloat16);
-                } else {
-                    comm_->all_gather(sc_.x_norm, sc_.x_glob, size_t(T_ver) * kDim, hcclBfloat16);
+                {
+                    // Pre-union sc_.x_glob; separated every layer by MoE reduce_scatter on comm_.
+                    CommStreamDesc ag_desc{};
+                    ag_desc.allow_rtr_elision = true;
+                    if (bk.use_fp8_ag) {
+                        (void)comm_->all_gather_async(sc_.act_f8, sc_.x_glob, size_t(T_ver) * 2688u, hcclBfloat16, ag_desc);
+                    } else {
+                        (void)comm_->all_gather_async(sc_.x_norm, sc_.x_glob, size_t(T_ver) * kDim, hcclBfloat16, ag_desc);
+                    }
                 }
                 const auto ev_ag = comm_->record_long_so();
+                if (pending_idx_chain > 0u) rt_.wait_chain(pending_idx_chain);
 
                 if (bk.use_fp8_ag && ep4_eplb_active_) {
                     bk.moe_prep_pkt->patch_addr(0, eplb_lut_addr(l));
@@ -3162,6 +3737,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             if (prof_sram) t_pre_ag += (tl1 - tl0);
 
             rt_.wait_host_credits(1);
+            host_kv_.mark_fence63_drained();
             if (cb < 3 && host_kv_.enabled()) ingest_dp_positions(l);
             const double tl2 = prof_sram ? now_ms() : 0.0;
             if (prof_sram) t_wait_rx += (tl2 - tl1);
@@ -3178,11 +3754,28 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             }
 
             const bool has_sh_dn = (dl.shared_dn != nullptr);
-            const uint32_t join_credits = gather_credits + (use_sh_g ? sh13_credits : 0u);
+            const uint32_t join_credits = gather_credits + (use_sh_g ? sh13_credits_for(l) : 0u);
             uint64_t seq_rs = 0;
+
+            const bool layer_wht64 = layer_uses_wht64(l);
+            const bool layer_hbm_w2_hilo = !layer_wht64 && bk.use_w2_hilo;
+            const bool layer_sram_w2_hilo = !layer_wht64 && bk.use_sram_w2_hilo;
+            const uint32_t m_cap_w2_hbm_l  = layer_hbm_w2_hilo  ? (2u * m_cap_hbm) : m_cap_hbm;
+            const uint32_t m_cap_w2_sram_l = layer_sram_w2_hilo ? (2u * m_cap) : m_cap;
+            const uint64_t a_stride_hbm    = uint64_t(m_cap_w2_hbm_l)  * uint64_t(F_loc);
+            const uint64_t a_stride_sram   = uint64_t(m_cap_w2_sram_l) * uint64_t(F_loc);
+            const uint64_t y2_stride_hbm   = uint64_t(m_cap_w2_hbm_l)  * uint64_t(kDim) * 2ull;
+            const uint64_t y2_stride_sram  = uint64_t(m_cap_w2_sram_l) * uint64_t(kDim) * 2ull;
 
             if (fp8_w13_addr_[l] != 0) {
                 // Promoted HBM FP8 layer: direct MME without SRAM MXFP4 dequant!
+                DirectPlan* dyn_pipe_l = (layer_wht64 && bk.dyn_moe_exec_pipe_wht64) ? bk.dyn_moe_exec_pipe_wht64.get() : bk.dyn_moe_exec_pipe.get();
+                DirectPlan* dyn_exec_l = (layer_wht64 && bk.dyn_moe_exec_wht64) ? bk.dyn_moe_exec_wht64.get() : bk.dyn_moe_exec.get();
+                DirectPlan* dyn_ovf_l  = (layer_wht64 && bk.dyn_moe_ovf_exec_wht64) ? bk.dyn_moe_ovf_exec_wht64.get() : bk.dyn_moe_ovf_exec.get();
+                DirectPlan* ovf_exp_l  = (layer_wht64 && bk.hbm_ovf_exp_wht64) ? bk.hbm_ovf_exp_wht64.get() : bk.hbm_ovf_exp.get();
+                DirectPlan* ovf_red_l  = (layer_wht64 && bk.hbm_ovf_red_wht64) ? bk.hbm_ovf_red_wht64.get()
+                                                                                : (bk.hbm_ovf_red ? bk.hbm_ovf_red.get() : bk.sram_ovf_red.get());
+                DirectPlan* ovf_init_l = (layer_wht64 && bk.hbm_ovf_red_init_wht64) ? bk.hbm_ovf_red_init_wht64.get() : bk.hbm_ovf_red_init.get();
                 j13_a.clear(); j13_b.clear();
                 j2_a.clear();  j2_b.clear();
                 for (int tier = 0; tier < 6; ++tier) {
@@ -3190,12 +3783,13 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                     for (int e = 0; e < e_loc; ++e) {
                         const int rc = raw_cnt[e];
                         if (rc <= 0) continue;
-                        const int cnt = std::min(rc, int(m_cap));
-                        const int et = (cnt <= 8) ? 0 : ((cnt <= 16) ? 1 : ((cnt <= 32) ? 2 : ((cnt <= 64) ? 3 : ((cnt <= 128) ? 4 : 5))));
+                        const int cnt = std::min(rc, int(m_cap_hbm));
+                        const int cnt_w13 = bk.use_hbm_w13_hilo ? (2 * cnt) : cnt;
+                        const int et = (cnt_w13 <= 8) ? 0 : ((cnt_w13 <= 16) ? 1 : ((cnt_w13 <= 32) ? 2 : ((cnt_w13 <= 64) ? 3 : ((cnt_w13 <= 128) ? 4 : 5))));
                         if (et != tier) continue;
-                        DirectMmeJob jm13{tm13, sc_.moe_x_exp + uint64_t(e) * x_stride,
+                        DirectMmeJob jm13{tm13, sc_.moe_x_exp + uint64_t(e) * x_stride_hbm,
                                           fp8_w13_addr_[l] + uint64_t(e) * w13_stride,
-                                          sc_.moe_y_w13 + uint64_t(e) * y13_stride, 0};
+                                          sc_.moe_y_w13 + uint64_t(e) * y13_stride_hbm, 0};
                         if (e < e_half) j13_a.push_back(jm13);
                         else            j13_b.push_back(jm13);
                     }
@@ -3205,8 +3799,8 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                     for (int e = 0; e < e_loc; ++e) {
                         const int rc = raw_cnt[e];
                         if (rc <= 0) continue;
-                        const int cnt = std::min(rc, int(m_cap));
-                        const int cnt_w2 = bk.use_w2_hilo ? (2 * cnt) : cnt;
+                        const int cnt = std::min(rc, int(m_cap_hbm));
+                        const int cnt_w2 = layer_hbm_w2_hilo ? (2 * cnt) : cnt;
                         const int et = (cnt_w2 <= 8) ? 0 : ((cnt_w2 <= 16) ? 1 : ((cnt_w2 <= 32) ? 2 : ((cnt_w2 <= 64) ? 3 : ((cnt_w2 <= 128) ? 4 : 5))));
                         if (et != tier) continue;
                         DirectMmeJob jm2{tm2, sc_.moe_act_exp + uint64_t(e) * a_stride_hbm,
@@ -3224,16 +3818,16 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
 
                 DirectPlan* exec_pl = nullptr;
                 bk.dyn_moe_set->reset();
-                if (bk.dyn_moe_exec_pipe && !j13_a.empty() && !j13_b.empty()) {
+                if (dyn_pipe_l && !j13_a.empty() && !j13_b.empty()) {
                     const uint32_t c13_a = bk.dyn_moe_set->set_stage(0u, j13_a, /*has_wait=*/false, 0u, 3u, rt_.sob_base() + 0u, async_prep);
                     const uint32_t c13_b = bk.dyn_moe_set->set_stage(1u, j13_b, /*has_wait=*/false, 0u, 2u, rt_.sob_base() + 1u, async_prep);
                     bk.dyn_moe_set->reset_diff_state();
                     const uint32_t c2_a  = bk.dyn_moe_set->set_stage(2u, j2_a,  /*has_wait=*/true, 24u, 3u, rt_.sob_base() + 4u, async_prep);
                     const uint32_t c2_b  = bk.dyn_moe_set->set_stage(3u, j2_b,  /*has_wait=*/true, 24u, 2u, rt_.sob_base() + 4u, async_prep);
-                    bk.dyn_moe_exec_pipe->set_dyn_wait(0, c13_a);
-                    bk.dyn_moe_exec_pipe->set_dyn_wait(1, c13_b);
-                    bk.dyn_moe_exec_pipe->set_dyn_wait(2, c2_a + c2_b);
-                    exec_pl = bk.dyn_moe_exec_pipe.get();
+                    dyn_pipe_l->set_dyn_wait(0, c13_a);
+                    dyn_pipe_l->set_dyn_wait(1, c13_b);
+                    dyn_pipe_l->set_dyn_wait(2, c2_a + c2_b);
+                    exec_pl = dyn_pipe_l;
                 } else {
                     std::vector<DirectMmeJob>& j13_all = j13_a.empty() ? j13_b : j13_a;
                     std::vector<DirectMmeJob>& j2_all  = j2_a.empty()  ? j2_b  : j2_a;
@@ -3243,9 +3837,9 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                     }
                     const uint32_t c13 = bk.dyn_moe_set->set_stage(0u, j13_all, /*has_wait=*/false, 0u, 3u, rt_.sob_base() + 0u);
                     const uint32_t c2  = bk.dyn_moe_set->set_stage(1u, j2_all,  /*has_wait=*/true, 24u, 3u, rt_.sob_base() + 2u);
-                    bk.dyn_moe_exec->set_dyn_wait(0, c13);
-                    bk.dyn_moe_exec->set_dyn_wait(1, c2);
-                    exec_pl = bk.dyn_moe_exec.get();
+                    dyn_exec_l->set_dyn_wait(0, c13);
+                    dyn_exec_l->set_dyn_wait(1, c2);
+                    exec_pl = dyn_exec_l;
                 }
                 const double tl3 = prof_sram ? now_ms() : 0.0;
                 if (prof_sram) t_build += (tl3 - tl2);
@@ -3255,23 +3849,23 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                 const uint64_t eb_addr = use_moe_fp8_143_ ? (sc_.moe_meta + 256ull * 4ull) : 0ull;
                 const uint32_t eb_bytes = use_moe_fp8_143_ ? 4u : 0u;
 
-                if (max_raw_cnt <= int(m_cap)) {
+                if (max_raw_cnt <= int(m_cap_hbm)) {
                     DirectPlan* exec_arr[2] = {exec_pl, dl.shared_dn.get()};
                     const int exec_n = (use_tp4_dense_ && dl.shared_dn) ? 2 : 1;
                     if (use_moe_fp8_143_ || use_tp4_dense_) {
                         seq_rs = rt_.submit_dyn_upload_join_gather_chain_signal_hcl(
                             bk.dyn_moe_set.get(), eb_ptr, eb_addr, eb_bytes,
                             join_credits, std::span<DirectPlan* const>(exec_arr, size_t(exec_n)),
-                            /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                            /*also_fence63=*/true, /*also_host=*/false);
                     } else {
                         seq_rs = rt_.submit_dyn_upload_join_gather_signal_hcl(
                             bk.dyn_moe_set.get(), join_credits, *exec_pl,
-                            /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                            /*also_fence63=*/true, /*also_host=*/false);
                     }
                     if (prof_sram) t_moe_sub += (now_ms() - tl3);
                 } else {
                     if (prof_sram) ++ovf_layers;
-                    const bool ovf_stage = (bk.hbm_ovf_red_init != nullptr && bk.hbm_ovf_fin != nullptr);
+                    const bool ovf_stage = (ovf_init_l != nullptr && bk.hbm_ovf_fin != nullptr);
                     if (ovf_stage && bk.sram_ovf_save_sh) {
                         DirectPlan* init_ch[2] = {bk.sram_ovf_save_sh.get(), exec_pl};
                         rt_.submit_dyn_upload_join_gather_chain_sync(
@@ -3283,100 +3877,160 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                             join_credits, std::span<DirectPlan* const>(&exec_pl, 1));
                     }
                     if (ovf_stage) {
-                        bk.hbm_ovf_red_init->patch_srf(0, uint32_t(eb));
-                        DirectPlan* ifl[1] = {bk.hbm_ovf_red_init.get()};
+                        ovf_init_l->patch_srf(0, uint32_t(eb));
+                        DirectPlan* ifl[1] = {ovf_init_l};
                         rt_.flush_patches(ifl);
-                        bk.hbm_ovf_red_init->run();
+                        ovf_init_l->run();
                     }
-                    for (uint32_t m_start = m_cap; m_start < uint32_t(max_raw_cnt); m_start += m_cap) {
-                        const bool is_last_pass = (m_start + m_cap >= uint32_t(max_raw_cnt));
-                        bk.moe_gather_ovf->patch_srf(0, m_cap | ((m_start >> 4) << 24));
-                        bk.moe_gather_ovf->run();
-                        for (int e = 0; e < e_loc; ++e) {
-                            if (raw_cnt[e] <= int(m_start)) continue;
-                            if (prof_sram) ++ovf_experts;
-                            bk.hbm_ovf_exp->patch_addr(0, sc_.moe_x_exp + uint64_t(e) * x_stride);
-                            bk.hbm_ovf_exp->patch_addr(1, fp8_w13_addr_[l] + uint64_t(e) * w13_stride);
-                            bk.hbm_ovf_exp->patch_addr(2, sc_.moe_exp_cnt + uint64_t(e) * 64ull * 4ull);
-                            bk.hbm_ovf_exp->patch_addr(3, sc_.moe_exp_tw + uint64_t(e) * 256ull * 4ull);
-                            if (use_moe_fp8_143_) {
-                                bk.hbm_ovf_exp->patch_addr(4, sc_.moe_exp_sx + uint64_t(e) * 256ull * 4ull);
-                                bk.hbm_ovf_exp->patch_addr(5, sc_.moe_act_exp + uint64_t(e) * a_stride_hbm);
-                                bk.hbm_ovf_exp->patch_addr(6, sc_.moe_exp_as + uint64_t(e) * 64ull * 256ull * 4ull);
-                                bk.hbm_ovf_exp->patch_addr(7, fp8_w2_addr_[l] + uint64_t(e) * w2_stride);
-                                bk.hbm_ovf_exp->patch_addr(8, sc_.moe_y_w2 + uint64_t(e) * y2_stride_hbm);
-                                bk.hbm_ovf_exp->patch_srf(0, uint32_t(e));
-                            } else {
-                                bk.hbm_ovf_exp->patch_addr(4, sc_.moe_act_exp + uint64_t(e) * a_stride_hbm);
-                                bk.hbm_ovf_exp->patch_addr(5, fp8_w2_addr_[l] + uint64_t(e) * w2_stride);
-                                bk.hbm_ovf_exp->patch_addr(6, sc_.moe_y_w2 + uint64_t(e) * y2_stride_hbm);
+                    DirectPlan* g_ovf_hbm = (bk.use_hbm_w13_hilo && bk.hbm_moe_gather_ovf_hilo)
+                                                ? bk.hbm_moe_gather_ovf_hilo.get()
+                                                : bk.moe_gather_ovf.get();
+                    for (uint32_t m_start = m_cap_hbm; m_start < uint32_t(max_raw_cnt); m_start += m_cap_hbm) {
+                        const bool is_last_pass = (m_start + m_cap_hbm >= uint32_t(max_raw_cnt));
+                        g_ovf_hbm->patch_srf(0, m_cap_hbm | ((m_start >> 4) << 24));
+                        g_ovf_hbm->run();
+                        if (cfg_.dyn_ovf_batch && dyn_ovf_l && use_moe_fp8_143_) {
+                            int o13_e[6][384]; int o13_n[6] = {0, 0, 0, 0, 0, 0};
+                            int o2_e[6][384];  int o2_n[6]  = {0, 0, 0, 0, 0, 0};
+                            for (int e = 0; e < e_loc; ++e) {
+                                if (raw_cnt[e] <= int(m_start)) continue;
+                                if (prof_sram) ++ovf_experts;
+                                const int ocnt = std::min(raw_cnt[e] - int(m_start), int(m_cap_hbm));
+                                const int oc13 = bk.use_hbm_w13_hilo ? (2 * ocnt) : ocnt;
+                                const int et13 = (oc13 <= 8) ? 0 : ((oc13 <= 16) ? 1 : ((oc13 <= 32) ? 2 : ((oc13 <= 64) ? 3 : ((oc13 <= 128) ? 4 : 5))));
+                                o13_e[et13][o13_n[et13]++] = e;
+                                const int oc2 = layer_hbm_w2_hilo ? (2 * ocnt) : ocnt;
+                                const int et2 = (oc2 <= 8) ? 0 : ((oc2 <= 16) ? 1 : ((oc2 <= 32) ? 2 : ((oc2 <= 64) ? 3 : ((oc2 <= 128) ? 4 : 5))));
+                                o2_e[et2][o2_n[et2]++] = e;
                             }
-                            bk.hbm_ovf_exp->run();
-                        }
-                        DirectPlan* hbm_red_pl = bk.hbm_ovf_red ? bk.hbm_ovf_red.get() : bk.sram_ovf_red.get();
-                        if (use_moe_fp8_143_) {
-                            hbm_red_pl->patch_srf(0, uint32_t(eb));
-                            if (ovf_stage) { DirectPlan* rfl[1] = {hbm_red_pl}; rt_.flush_patches(rfl); }
-                        }
-                        if (is_last_pass) {
-                            if (ovf_stage) {
-                                DirectPlan* ov_ch[4];
-                                size_t nov = 0;
-                                ov_ch[nov++] = hbm_red_pl;
-                                if (bk.sram_ovf_rest_sh) ov_ch[nov++] = bk.sram_ovf_rest_sh.get();
-                                ov_ch[nov++] = bk.hbm_ovf_fin.get();
-                                if (use_tp4_dense_ && dl.shared_dn) ov_ch[nov++] = dl.shared_dn.get();
-                                seq_rs = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(ov_ch, nov),
-                                                                     /*also_fence63=*/has_sh_dn, /*also_host=*/false);
-                            } else if (use_tp4_dense_ && dl.shared_dn) {
-                                DirectPlan* ov_ch[2] = {hbm_red_pl, dl.shared_dn.get()};
-                                seq_rs = rt_.submit_chain_signal_hcl(ov_ch, /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                            j13_a.clear(); j2_a.clear();
+                            for (int tier = 0; tier < 6; ++tier) {
+                                const MmeTemplate* tm13 = m13_tab[tier];
+                                for (int i = 0; i < o13_n[tier]; ++i) {
+                                    const int e = o13_e[tier][i];
+                                    j13_a.push_back({tm13, sc_.moe_x_exp + uint64_t(e) * x_stride_hbm,
+                                                     fp8_w13_addr_[l] + uint64_t(e) * w13_stride,
+                                                     sc_.moe_y_w13 + uint64_t(e) * y13_stride_hbm, 0});
+                                }
+                            }
+                            for (int tier = 0; tier < 6; ++tier) {
+                                const MmeTemplate* tm2 = m2_tab[tier];
+                                for (int i = 0; i < o2_n[tier]; ++i) {
+                                    const int e = o2_e[tier][i];
+                                    j2_a.push_back({tm2, sc_.moe_act_exp + uint64_t(e) * a_stride_hbm,
+                                                    fp8_w2_addr_[l] + uint64_t(e) * w2_stride,
+                                                    sc_.moe_y_w2 + uint64_t(e) * y2_stride_hbm, 0});
+                                }
+                            }
+                            bk.dyn_moe_set->reset();
+                            const uint32_t c13_ovf = bk.dyn_moe_set->set_stage(0u, j13_a, /*has_wait=*/false, 0u, 3u, rt_.sob_base() + 0u);
+                            const uint32_t c2_ovf  = bk.dyn_moe_set->set_stage(1u, j2_a,  /*has_wait=*/true, 24u, 3u, rt_.sob_base() + 2u);
+                            bk.dyn_moe_set->upload();
+                            dyn_ovf_l->set_dyn_wait(0, c13_ovf);
+                            dyn_ovf_l->set_dyn_wait(1, c2_ovf);
+                            if (is_last_pass) {
+                                if (ovf_stage) {
+                                    DirectPlan* ov_ch[4];
+                                    size_t nov = 0;
+                                    ov_ch[nov++] = dyn_ovf_l;
+                                    if (bk.sram_ovf_rest_sh) ov_ch[nov++] = bk.sram_ovf_rest_sh.get();
+                                    ov_ch[nov++] = bk.hbm_ovf_fin.get();
+                                    if (use_tp4_dense_ && dl.shared_dn) ov_ch[nov++] = dl.shared_dn.get();
+                                    seq_rs = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(ov_ch, nov),
+                                                                         /*also_fence63=*/true, /*also_host=*/false);
+                                } else if (use_tp4_dense_ && dl.shared_dn) {
+                                    DirectPlan* ov_ch[2] = {dyn_ovf_l, dl.shared_dn.get()};
+                                    seq_rs = rt_.submit_chain_signal_hcl(ov_ch, /*also_fence63=*/true, /*also_host=*/false);
+                                } else {
+                                    seq_rs = rt_.submit_plan_signal_hcl(*dyn_ovf_l,
+                                                                        /*also_fence63=*/true, /*also_host=*/false);
+                                }
                             } else {
-                                seq_rs = rt_.submit_plan_signal_hcl(*hbm_red_pl,
-                                                                    /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                                dyn_ovf_l->run();
                             }
                         } else {
-                            hbm_red_pl->run();
+                            for (int e = 0; e < e_loc; ++e) {
+                                if (raw_cnt[e] <= int(m_start)) continue;
+                                if (prof_sram) ++ovf_experts;
+                                ovf_exp_l->patch_addr(0, sc_.moe_x_exp + uint64_t(e) * x_stride_hbm);
+                                ovf_exp_l->patch_addr(1, fp8_w13_addr_[l] + uint64_t(e) * w13_stride);
+                                ovf_exp_l->patch_addr(2, sc_.moe_exp_cnt + uint64_t(e) * 64ull * 4ull);
+                                ovf_exp_l->patch_addr(3, sc_.moe_exp_tw + uint64_t(e) * 256ull * 4ull);
+                                if (use_moe_fp8_143_) {
+                                    ovf_exp_l->patch_addr(4, sc_.moe_exp_sx + uint64_t(e) * 256ull * 4ull);
+                                    ovf_exp_l->patch_addr(5, sc_.moe_act_exp + uint64_t(e) * a_stride_hbm);
+                                    ovf_exp_l->patch_addr(6, sc_.moe_exp_as + uint64_t(e) * 64ull * 256ull * 4ull);
+                                    ovf_exp_l->patch_addr(7, fp8_w2_addr_[l] + uint64_t(e) * w2_stride);
+                                    ovf_exp_l->patch_addr(8, sc_.moe_y_w2 + uint64_t(e) * y2_stride_hbm);
+                                    ovf_exp_l->patch_srf(0, uint32_t(e));
+                                } else {
+                                    ovf_exp_l->patch_addr(4, sc_.moe_act_exp + uint64_t(e) * a_stride_hbm);
+                                    ovf_exp_l->patch_addr(5, fp8_w2_addr_[l] + uint64_t(e) * w2_stride);
+                                    ovf_exp_l->patch_addr(6, sc_.moe_y_w2 + uint64_t(e) * y2_stride_hbm);
+                                }
+                                ovf_exp_l->run();
+                            }
+                            if (use_moe_fp8_143_) {
+                                ovf_red_l->patch_srf(0, uint32_t(eb));
+                                if (ovf_stage) { DirectPlan* rfl[1] = {ovf_red_l}; rt_.flush_patches(rfl); }
+                            }
+                            if (is_last_pass) {
+                                if (ovf_stage) {
+                                    DirectPlan* ov_ch[4];
+                                    size_t nov = 0;
+                                    ov_ch[nov++] = ovf_red_l;
+                                    if (bk.sram_ovf_rest_sh) ov_ch[nov++] = bk.sram_ovf_rest_sh.get();
+                                    ov_ch[nov++] = bk.hbm_ovf_fin.get();
+                                    if (use_tp4_dense_ && dl.shared_dn) ov_ch[nov++] = dl.shared_dn.get();
+                                    seq_rs = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(ov_ch, nov),
+                                                                         /*also_fence63=*/true, /*also_host=*/false);
+                                } else if (use_tp4_dense_ && dl.shared_dn) {
+                                    DirectPlan* ov_ch[2] = {ovf_red_l, dl.shared_dn.get()};
+                                    seq_rs = rt_.submit_chain_signal_hcl(ov_ch, /*also_fence63=*/true, /*also_host=*/false);
+                                } else {
+                                    seq_rs = rt_.submit_plan_signal_hcl(*ovf_red_l,
+                                                                        /*also_fence63=*/true, /*also_host=*/false);
+                                }
+                            } else {
+                                ovf_red_l->run();
+                            }
                         }
                     }
                     if (prof_sram) t_ovf += (now_ms() - tl3);
                 }
             } else {
+                const bool use_wht_sram_l = layer_wht64 && (bk.sram_reduce_wht64 != nullptr);
+                const uint32_t w2_deq_wait_sram = use_wht_sram_l ? (use_tp4_moe_ ? 192u : 48u) : 24u;
+                DirectPlan* sram_red_l  = use_wht_sram_l ? bk.sram_reduce_wht64.get() : bk.sram_reduce.get();
+                DirectPlan* sram_ovf_ex = (use_wht_sram_l && bk.sram_ovf_exp_wht64) ? bk.sram_ovf_exp_wht64.get() : bk.sram_ovf_exp.get();
+                DirectPlan* sram_ovf_rd = (use_wht_sram_l && bk.sram_ovf_red_wht64) ? bk.sram_ovf_red_wht64.get() : bk.sram_ovf_red.get();
+                DirectPlan* sram_ovf_in = (use_wht_sram_l && bk.hbm_ovf_red_init_wht64) ? bk.hbm_ovf_red_init_wht64.get() : bk.hbm_ovf_red_init.get();
                 int n_act = 0;
-                if (async_prep) {
-                    int tier_cnt[6] = {0, 0, 0, 0, 0, 0};
-                    int32_t tier_buf[6][384];
-                    for (int e = 0; e < e_loc; ++e) {
-                        const int c = raw_cnt[e];
-                        if (c > max_raw_cnt) max_raw_cnt = c;
-                        if (c > 0) {
-                            const int cnt = std::min(c, int(m_cap));
-                            const int t = (cnt <= 8) ? 0 : ((cnt <= 16) ? 1 : ((cnt <= 32) ? 2 : ((cnt <= 64) ? 3 : ((cnt <= 128) ? 4 : 5))));
-                            tier_buf[t][tier_cnt[t]++] = e;
-                        } else if (prof_sram) {
-                            ++zero_experts;
-                        }
+                int tier_cnt[6] = {0, 0, 0, 0, 0, 0};
+                int32_t tier_buf[6][384];
+                for (int e = 0; e < e_loc; ++e) {
+                    const int c = raw_cnt[e];
+                    if (c > max_raw_cnt) max_raw_cnt = c;
+                    if (c > 0) {
+                        const int cnt = std::min(c, int(m_cap));
+                        const int t = (cnt <= 8) ? 0 : ((cnt <= 16) ? 1 : ((cnt <= 32) ? 2 : ((cnt <= 64) ? 3 : ((cnt <= 128) ? 4 : 5))));
+                        tier_buf[t][tier_cnt[t]++] = e;
+                    } else if (prof_sram) {
+                        ++zero_experts;
                     }
-                    for (int t = 0; t < 6; ++t) {
-                        for (int i = 0; i < tier_cnt[t]; ++i) active_e[n_act++] = tier_buf[t][i];
+                }
+                for (int t = 0; t < 6; ++t) {
+                    for (int i = 0; i < tier_cnt[t]; ++i) active_e[n_act++] = tier_buf[t][i];
+                }
+                if (!use_tp4_moe_ && n_act > 2) {
+                    int32_t folded[384];
+                    int lo = 0, hi = n_act - 1, out_i = 0;
+                    while (lo < hi) {
+                        folded[out_i++] = active_e[lo++];
+                        folded[out_i++] = active_e[hi--];
                     }
-                    if (pair_fold && !use_tp4_moe_ && n_act > 2) {
-                        int32_t folded[384];
-                        int lo = 0, hi = n_act - 1, out_i = 0;
-                        while (lo < hi) {
-                            folded[out_i++] = active_e[lo++];
-                            folded[out_i++] = active_e[hi--];
-                        }
-                        if (lo == hi) folded[out_i++] = active_e[lo];
-                        for (int i = 0; i < n_act; ++i) active_e[i] = folded[i];
-                    }
-                } else {
-                    for (int e = 0; e < e_loc; ++e) {
-                        const int c = raw_cnt[e];
-                        if (c > max_raw_cnt) max_raw_cnt = c;
-                        if (c > 0) active_e[n_act++] = e;
-                        else if (prof_sram) ++zero_experts;
-                    }
+                    if (lo == hi) folded[out_i++] = active_e[lo];
+                    for (int i = 0; i < n_act; ++i) active_e[i] = folded[i];
                 }
                 if (prof_sram && max_raw_cnt > max_cnt_seen) max_cnt_seen = max_raw_cnt;
 
@@ -3412,7 +4066,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                     const uint32_t base = uint32_t(c * k_chunk_i);
                     const uint32_t n_c = uint32_t(std::min(k_chunk_i, n_act - c * k_chunk_i));
                     auto& p13 = *dp_shared_sram_w13_core_[c];
-                    auto& p2  = *dp_shared_sram_w2_[c];
+                    auto& p2  = *(use_wht_sram_l ? dp_shared_sram_w2_wht64_[c] : dp_shared_sram_w2_[c]);
 
                     if (use_tp4_moe_) {
                         const uint32_t n_b13 = (n_c + 3u) / 4u;
@@ -3461,7 +4115,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                                 if (k >= n_c) break;
                                 const uint32_t e = uint32_t(active_e[base + k]);
                                 const int cnt = std::min(raw_cnt[e], int(m_cap));
-                                const int cnt_w2 = bk.use_sram_w2_hilo ? (2 * cnt) : cnt;
+                                const int cnt_w2 = layer_sram_w2_hilo ? (2 * cnt) : cnt;
                                 const int tier = (cnt_w2 <= 8) ? 0 : ((cnt_w2 <= 16) ? 1 : ((cnt_w2 <= 32) ? 2 : ((cnt_w2 <= 64) ? 3 : ((cnt_w2 <= 128) ? 4 : 5))));
                                 jobs2[nj2++] = {m2_tab[tier],
                                                 sc_.moe_act_exp + uint64_t(e) * a_stride_sram,
@@ -3472,7 +4126,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                             const uint32_t sob2 = is_tail ? rt_.chain_sob() : (rt_.sob_base() + 12u + p);
                             const uint32_t sig2 = dset->set_stage(96u + uint32_t(c) * 12u + p,
                                                                   std::span<const DirectMmeJob>(jobs2, nj2),
-                                                                  /*has_wait=*/true, 24u, buf ? 2u : 3u, sob2, async_prep);
+                                                                  /*has_wait=*/true, w2_deq_wait_sram, buf ? 2u : 3u, sob2, async_prep);
                             if (is_tail) tail2_sigs += sig2;
                             else         p2.set_dyn_wait(int(p), sig2);
                         }
@@ -3511,7 +4165,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                             const uint32_t k0 = p * 2u;
                             const uint32_t e0 = uint32_t(active_e[base + k0]);
                             const int cnt0 = std::min(raw_cnt[e0], int(m_cap));
-                            const int cnt0_w2 = bk.use_sram_w2_hilo ? (2 * cnt0) : cnt0;
+                            const int cnt0_w2 = layer_sram_w2_hilo ? (2 * cnt0) : cnt0;
                             const int t0 = (cnt0_w2 <= 8) ? 0 : ((cnt0_w2 <= 16) ? 1 : ((cnt0_w2 <= 32) ? 2 : ((cnt0_w2 <= 64) ? 3 : ((cnt0_w2 <= 128) ? 4 : 5))));
                             const uint32_t buf = p & 1u;
                             const uint64_t sb_pair = s_w2_pair[buf];
@@ -3522,7 +4176,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                             if (k0 + 1u < n_c) {
                                 const uint32_t e1 = uint32_t(active_e[base + k0 + 1u]);
                                 const int cnt1 = std::min(raw_cnt[e1], int(m_cap));
-                                const int cnt1_w2 = bk.use_sram_w2_hilo ? (2 * cnt1) : cnt1;
+                                const int cnt1_w2 = layer_sram_w2_hilo ? (2 * cnt1) : cnt1;
                                 const int t1 = (cnt1_w2 <= 8) ? 0 : ((cnt1_w2 <= 16) ? 1 : ((cnt1_w2 <= 32) ? 2 : ((cnt1_w2 <= 64) ? 3 : ((cnt1_w2 <= 128) ? 4 : 5))));
                                 jobs2[1] = {m2_tab[t1], sc_.moe_act_exp + uint64_t(e1) * a_stride_sram,
                                             sb_pair + w2_stride, sc_.moe_y_w2 + uint64_t(e1) * y2_stride_sram, 0};
@@ -3532,17 +4186,18 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                             const uint32_t sob2 = is_tail ? rt_.chain_sob() : (rt_.sob_base() + 24u + p);
                             const uint32_t sig2 = dset->set_stage(uint32_t(e_loc) + uint32_t(c) * 24u + p,
                                                                   std::span<const DirectMmeJob>(jobs2, nj),
-                                                                  /*has_wait=*/true, 24u, buf ? 2u : 3u, sob2, async_prep);
+                                                                  /*has_wait=*/true, w2_deq_wait_sram, buf ? 2u : 3u, sob2, async_prep);
                             if (is_tail) tail2_sigs += sig2;
                             else         p2.set_dyn_wait(int(p), sig2);
                         }
                         p2.set_dyn_host_credits(tail2_sigs);
                     }
                     chain[n_plans++] = &p13;
-                    if (bk.sram_swiglu[c]) chain[n_plans++] = bk.sram_swiglu[c].get();
+                    DirectPlan* sw_c = (use_wht_sram_l && bk.sram_swiglu_wht64[c]) ? bk.sram_swiglu_wht64[c].get() : bk.sram_swiglu[c].get();
+                    if (sw_c) chain[n_plans++] = sw_c;
                     chain[n_plans++] = &p2;
                 }
-                chain[n_plans++] = bk.sram_reduce.get();
+                chain[n_plans++] = sram_red_l;
                 const double tl3 = prof_sram ? now_ms() : 0.0;
                 if (prof_sram) t_build += (tl3 - tl2);
 
@@ -3553,26 +4208,26 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                     seq_rs = rt_.submit_dyn_upload_join_gather_chain_signal_hcl(
                         (n_act > 0) ? dset : nullptr, meta_ptr, sc_.moe_meta, meta_nb,
                         join_credits, std::span<DirectPlan* const>(chain, size_t(n_plans)),
-                        /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                        /*also_fence63=*/true, /*also_host=*/false);
                     if (prof_sram) t_moe_sub += (now_ms() - tl3);
                 } else {
                     // Rare lossless overflow pass (only if >m_cap tokens hit a single expert!): high-SRAM s_cnt/s_hits stay intact!
                     if (prof_sram) ++ovf_layers;
-                    const bool ovf_stage = (bk.hbm_ovf_red_init != nullptr && bk.hbm_ovf_fin != nullptr);
+                    const bool ovf_stage = (sram_ovf_in != nullptr && bk.hbm_ovf_fin != nullptr);
                     if (ovf_stage) {
-                        bk.hbm_ovf_red_init->patch_srf(0, uint32_t(l * e_loc));
-                        DirectPlan* ifl[1] = {bk.hbm_ovf_red_init.get()};
+                        sram_ovf_in->patch_srf(0, uint32_t(l * e_loc));
+                        DirectPlan* ifl[1] = {sram_ovf_in};
                         rt_.flush_patches(ifl);
-                        chain[n_plans - 1] = bk.hbm_ovf_red_init.get();
+                        chain[n_plans - 1] = sram_ovf_in;
                     }
                     rt_.submit_dyn_upload_join_gather_chain_sync(
                         (n_act > 0) ? dset : nullptr, meta_ptr, sc_.moe_meta, meta_nb,
                         join_credits, std::span<DirectPlan* const>(chain, size_t(n_plans)));
                     if (!use_moe_fp8_143_) {
-                        bk.sram_ovf_exp->patch_addr(0, mxfp4_w13_w_addr_[l]);
-                        bk.sram_ovf_exp->patch_addr(1, mxfp4_w13_s_addr_[l]);
-                        bk.sram_ovf_exp->patch_addr(2, mxfp4_w2_w_addr_[l]);
-                        bk.sram_ovf_exp->patch_addr(3, mxfp4_w2_s_addr_[l]);
+                        sram_ovf_ex->patch_addr(0, mxfp4_w13_w_addr_[l]);
+                        sram_ovf_ex->patch_addr(1, mxfp4_w13_s_addr_[l]);
+                        sram_ovf_ex->patch_addr(2, mxfp4_w2_w_addr_[l]);
+                        sram_ovf_ex->patch_addr(3, mxfp4_w2_s_addr_[l]);
                     }
                     for (uint32_t m_start = m_cap; m_start < uint32_t(max_raw_cnt); m_start += m_cap) {
                         const bool is_last_pass = (m_start + m_cap >= uint32_t(max_raw_cnt));
@@ -3583,44 +4238,44 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                             if (prof_sram) ++ovf_experts;
                             if (use_moe_fp8_143_) {
                                 const int ge = l_off + e;
-                                bk.sram_ovf_exp->patch_addr(0, sc_.moe_x_exp + uint64_t(e) * x_stride);
-                                bk.sram_ovf_exp->patch_addr(1, sc_.moe_act_exp + uint64_t(e) * a_stride_sram);
-                                bk.sram_ovf_exp->patch_addr(2, sc_.moe_y_w2 + uint64_t(e) * y2_stride_sram);
-                                bk.sram_ovf_exp->patch_srf(0, uint32_t(-(ge + 1)));
-                                bk.sram_ovf_exp->patch_srf(1, uint32_t(ge));
-                                bk.sram_ovf_exp->patch_srf(2, uint32_t(-(e + 1)));
+                                sram_ovf_ex->patch_addr(0, sc_.moe_x_exp + uint64_t(e) * x_stride);
+                                sram_ovf_ex->patch_addr(1, sc_.moe_act_exp + uint64_t(e) * a_stride_sram);
+                                sram_ovf_ex->patch_addr(2, sc_.moe_y_w2 + uint64_t(e) * y2_stride_sram);
+                                sram_ovf_ex->patch_srf(0, uint32_t(-(ge + 1)));
+                                sram_ovf_ex->patch_srf(1, uint32_t(ge));
+                                sram_ovf_ex->patch_srf(2, uint32_t(-(e + 1)));
                             } else {
-                                bk.sram_ovf_exp->patch_addr(4, sc_.moe_x_exp + uint64_t(e) * x_stride);
-                                bk.sram_ovf_exp->patch_addr(5, sc_.moe_exp_cnt + uint64_t(e) * 64ull * 4ull);
-                                bk.sram_ovf_exp->patch_addr(6, sc_.moe_exp_tw + uint64_t(e) * 256ull * 4ull);
-                                bk.sram_ovf_exp->patch_addr(7, sc_.moe_act_exp + uint64_t(e) * a_stride_sram);
-                                bk.sram_ovf_exp->patch_addr(8, sc_.moe_y_w2 + uint64_t(e) * y2_stride_sram);
-                                bk.sram_ovf_exp->patch_srf(0, uint32_t(-int32_t(e + 1)));
+                                sram_ovf_ex->patch_addr(4, sc_.moe_x_exp + uint64_t(e) * x_stride);
+                                sram_ovf_ex->patch_addr(5, sc_.moe_exp_cnt + uint64_t(e) * 64ull * 4ull);
+                                sram_ovf_ex->patch_addr(6, sc_.moe_exp_tw + uint64_t(e) * 256ull * 4ull);
+                                sram_ovf_ex->patch_addr(7, sc_.moe_act_exp + uint64_t(e) * a_stride_sram);
+                                sram_ovf_ex->patch_addr(8, sc_.moe_y_w2 + uint64_t(e) * y2_stride_sram);
+                                sram_ovf_ex->patch_srf(0, uint32_t(-int32_t(e + 1)));
                             }
-                            bk.sram_ovf_exp->run();
+                            sram_ovf_ex->run();
                         }
                         if (use_moe_fp8_143_) {
-                            bk.sram_ovf_red->patch_srf(0, uint32_t(l * e_loc));
-                            if (ovf_stage) { DirectPlan* rfl[1] = {bk.sram_ovf_red.get()}; rt_.flush_patches(rfl); }
+                            sram_ovf_rd->patch_srf(0, uint32_t(l * e_loc));
+                            if (ovf_stage) { DirectPlan* rfl[1] = {sram_ovf_rd}; rt_.flush_patches(rfl); }
                         }
                         if (is_last_pass) {
                             if (ovf_stage) {
                                 DirectPlan* ov_ch[3];
                                 size_t nov = 0;
-                                ov_ch[nov++] = bk.sram_ovf_red.get();
+                                ov_ch[nov++] = sram_ovf_rd;
                                 ov_ch[nov++] = bk.hbm_ovf_fin.get();
                                 if (use_tp4_dense_ && dl.shared_dn) ov_ch[nov++] = dl.shared_dn.get();
                                 seq_rs = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(ov_ch, nov),
-                                                                     /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                                                                     /*also_fence63=*/true, /*also_host=*/false);
                             } else if (use_tp4_dense_ && dl.shared_dn) {
-                                DirectPlan* ov_ch[2] = {bk.sram_ovf_red.get(), dl.shared_dn.get()};
-                                seq_rs = rt_.submit_chain_signal_hcl(ov_ch, /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                                DirectPlan* ov_ch[2] = {sram_ovf_rd, dl.shared_dn.get()};
+                                seq_rs = rt_.submit_chain_signal_hcl(ov_ch, /*also_fence63=*/true, /*also_host=*/false);
                             } else {
-                                seq_rs = rt_.submit_plan_signal_hcl(*bk.sram_ovf_red,
-                                                                    /*also_fence63=*/has_sh_dn, /*also_host=*/false);
+                                seq_rs = rt_.submit_plan_signal_hcl(*sram_ovf_rd,
+                                                                    /*also_fence63=*/true, /*also_host=*/false);
                             }
                         } else {
-                            bk.sram_ovf_red->run();
+                            sram_ovf_rd->run();
                         }
                     }
                     if (prof_sram) t_ovf += (now_ms() - tl3);
@@ -3629,8 +4284,14 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             const double tl4 = prof_sram ? now_ms() : 0.0;
             comm_->wait_long_so(rt_.hcl_out_long_so(), seq_rs);
             if (use_tp4_dense_) {
-                if (tp4_use_ag(T_ver)) comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(T_ver) * kDim, hcclBfloat16);
-                else                     comm_->all_reduce(sc_.y_moe_part, sc_.y_moe_sum, size_t(T_ver) * kDim, hcclBfloat16, hcclSum);
+                if (tp4_use_ag(T_ver)) {
+                    // Pre-union sc_.y_moe_ag; separated every layer by attn_out AG/AR on comm_.
+                    CommStreamDesc ag_desc{};
+                    ag_desc.allow_rtr_elision = true;
+                    (void)comm_->all_gather_async(sc_.y_moe_part, sc_.y_moe_ag, size_t(T_ver) * kDim, hcclBfloat16, ag_desc);
+                } else {
+                    comm_->all_reduce(sc_.y_moe_part, sc_.y_moe_sum, size_t(T_ver) * kDim, hcclBfloat16, hcclSum);
+                }
             } else {
                 comm_->reduce_scatter(sc_.y_moe_glob, sc_.y_moe_sum, size_t(T_ver) * kDim,
                                       use_hcl_fp32_ ? hcclFloat32 : hcclBfloat16, hcclSum);
@@ -3638,17 +4299,53 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             const auto ev_rs = comm_->record_long_so();
 
             const bool next_is_mme_idx =
-                (big_mme || use_dp_mme) && (l + 1 < 40) && (index_source_ordinal(l + 1) >= 0);
+                big_mme && (l + 1 < 40) && (index_source_ordinal(l + 1) >= 0);
             const bool need_host = (l == 39) || next_is_mme_idx;
             patch_post_moe(l);
+            // W3 Item 1b (port of W1-P1.3): Pre-patch & overlap layer l+1's disjoint [(l+1)&1] DB plans' PDMA_TX
+            // behind HCL MoE AG/AR (ev_rs), eliminating synchronous flush_patches stalls across all 40 layers!
+            DirectPlan* nf_arr[4] = {};
+            size_t n_nf = 0;
+            pre_flushed_l = -1;
+            pre_flushed_pre = nullptr;
+            if (l + 1 < 40) {
+                if (!single_slot_t12 && !bk.verify_pre[l + 1][cb] && (l + 1 != 1) && (l + 1 != 14) &&
+                    !(cb == 3 && index_source_ordinal(l + 1) >= 0)) {
+                    DirectPlan* npre = resolve_and_patch_verify_pre(l + 1);
+                    if (npre) {
+                        nf_arr[n_nf++] = npre;
+                        pre_flushed_pre = npre;
+                    }
+                }
+                if (use_tp4_dense_) {
+                    patch_post_attn_and_shg(l + 1);
+                    DirectPlan* pa_next = bk.verify_post_attn_for(l + 1, hbm_fp8_layers_);
+                    if (!bk.verify_post_attn[l + 1] && pa_next) {
+                        nf_arr[n_nf++] = pa_next;
+                    }
+                    if (!bk.verify_layers[l + 1].shared_up_g && bk.shared_up_g_db[(l + 1) & 1]) {
+                        nf_arr[n_nf++] = bk.shared_up_g_db[(l + 1) & 1].get();
+                    }
+                }
+                pre_flushed_l = l + 1;
+            }
             if (!use_tp4_dense_ && has_sh_dn) {
                 rt_.submit_overlap_then_join_hcl(*dl.shared_dn, uint32_t(ev_rs.long_so_index), ev_rs.target_value,
-                                                 *bk.verify_post_moe_for(l), /*signal_host=*/need_host, nullptr, /*also_fence63=*/true);
+                                                 *bk.verify_post_moe_for(l), /*signal_host=*/need_host, nullptr, /*also_fence63=*/true,
+                                                 std::span<DirectPlan* const>(nf_arr, n_nf));
             } else {
+                DirectPlan* self_nf[1] = {bk.verify_post_moe_for(l)};
+                const std::span<DirectPlan* const> nf_span =
+                    (n_nf > 0) ? std::span<DirectPlan* const>(nf_arr, n_nf)
+                               : std::span<DirectPlan* const>(self_nf, 1);
                 rt_.submit_plan_after_hcl(uint32_t(ev_rs.long_so_index), ev_rs.target_value,
-                                          *bk.verify_post_moe_for(l), /*signal_host=*/need_host, nullptr, /*also_fence63=*/true);
+                                          *bk.verify_post_moe_for(l), /*signal_host=*/need_host, nullptr, /*also_fence63=*/true,
+                                          nf_span);
             }
-            if (need_host) rt_.wait_host_credits(1);
+            if (need_host) {
+                rt_.wait_host_credits(1);
+                host_kv_.mark_fence63_drained();
+            }
             if (prof_sram) t_rs_post += (now_ms() - tl4);
         }
         if (prof_sram) {
@@ -3662,10 +4359,11 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                             double(tot_e - zero_experts) / 40.0);
             }
         }
-    } else {
+    } else if (start_layer < 40) {
         const int chunks[4][2] = {{0, 1}, {1, 14}, {14, 27}, {27, 40}};
         for (int ci = 0; ci < 4; ++ci) {
-            const int l0 = chunks[ci][0], l1 = chunks[ci][1];
+            const int l0 = std::max(chunks[ci][0], start_layer), l1 = chunks[ci][1];
+            if (l0 >= l1) continue;
             if (l0 == 1) {
                 fut_l1.get();
                 rt_.pdma_h2d_sync(h_engram_l1_->data(), sc_.engram_emb_l1, uint32_t(T_ver * 6144 * 2));
@@ -3733,7 +4431,10 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                                                       *bk.verify_post_moe_for(l), /*signal_host=*/is_chunk_end, nullptr, /*also_fence63=*/true);
                         }
                     }
-                    if (is_chunk_end) rt_.wait_host_credits(1);
+                    if (is_chunk_end) {
+                        rt_.wait_host_credits(1);
+                        host_kv_.mark_fence63_drained();
+                    }
                     if (hk_short_dp) ingest_dp_positions(l);
                 }
             } else {
@@ -3743,12 +4444,12 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                     const int ii = use_t6_mme ? ii_raw : -1;
                     if (cb == 3 && host_kv_.enabled() && ii_raw >= 0) {
                         run_dp_hk_cb3_stage(l, ii_raw);
-                        DirectPlan* hk_b = single_slot_t12 ? dspark_c1_.verify_pre_t12_idx_b[ii_raw].get()
-                                                           : bk.verify_pre_idx_b[ii_raw].get();
+                        DirectPlan* hk_b = resolve_and_patch_idx_b(l, ii_raw);
                         hk_b->run();
+                        host_kv_.mark_fence63_drained();
                     } else if (ii_raw >= 0 && use_dp_mme) {
-                        (void)run_dp_mme_idx_stage(l, bk.verify_pre_idx_a[ii_raw].get(),
-                                                   bk.verify_pre_idx_b[ii_raw].get(), /*signal_hcl=*/false);
+                        (void)run_dp_mme_idx_stage(l, resolve_and_patch_idx_a(l, ii_raw),
+                                                   resolve_and_patch_idx_b(l, ii_raw), /*signal_hcl=*/false);
                     } else if (ii >= 0) {
                         if (fast_4k_mme) {
                             bk.verify_pre_idx_a[ii]->run();
@@ -3766,7 +4467,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                                 dspark_c1_.idx_mme_t6_pruned->run();
                                 bk.verify_pre_idx_b[ii]->set_opt_mask(~uint64_t(0));
                                 bk.verify_pre_idx_b[ii]->run();
-                            } else if (clen > kIdxTopK && ((use_pf_stream_idx_ && clen > 65536) || kv_.stream_idx_mirror)) {
+                            } else if (clen > kIdxTopK && ((use_pf_stream_idx_ && clen > int(c1_strm_cap)) || kv_.stream_idx_mirror || use_route1c_)) {
                                 const bool did_topk = run_dp_t6_stream_idx(bk.verify_pre_idx_a[ii].get(), l, kv_owner, ratio, clen, ik_base, max_cmp_l);
                                 bk.verify_pre_idx_b[ii]->set_opt_mask(did_topk ? 0ull : ~uint64_t(0));
                                 bk.verify_pre_idx_b[ii]->run();
@@ -3777,7 +4478,8 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
                                     uint32_t rem = uint32_t(clen) - mme_end;
                                     if (rem > 512u || mme_end == 0u) { mme_end = ((uint32_t(clen) + 8191u) / 8192u) * 8192u; rem = 0u; }
                                     for (uint32_t bk_off = 0u; bk_off < mme_end; bk_off += 131072u) {
-                                        patch_t6_128k(0, ik_base, ratio, bk_off, std::min<uint32_t>(16u, (mme_end - bk_off) / 8192u), max_cmp_l);
+                                        patch_t6_128k(0, ik_base, ratio, bk_off, std::min<uint32_t>(16u, (mme_end - bk_off) / 8192u),
+                                                      max_cmp_l, false, kv_owner, 0, l, /*do_stream=*/false);
                                         dspark_c1_.idx_mme_t6_64k[0]->run();
                                     }
                                     if (rem > 0u) {
@@ -3857,9 +4559,15 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         }
     }
 
+    if (bk.verify_head_has_sparse) cov_two_stage_lmhead_calls_.fetch_add(1, std::memory_order_relaxed);
+    else cov_bf16_full_lmhead_calls_.fetch_add(1, std::memory_order_relaxed);
+
     if (use_tp4_dense_ && tpc) {
-        const bool fast_sparse_ag = gather_sparse_topk && use_two_stage_lmhead_ &&
-                                    fp8_head_addr_ != 0 && lmhead_k_part_ > 0 && lmhead_k_part_ <= 63;
+        tp4_sparse_rows_ = 0;
+        const bool fast_sparse_ag = gather_sparse_topk && bk.verify_head_has_sparse &&
+                                    use_two_stage_lmhead_ && fp8_head_addr_ != 0 &&
+                                    lmhead_k_part_ > 0 && lmhead_k_part_ <= 63 &&
+                                    T_ver <= sc_.argmax_max_slots;
         if (fast_sparse_ag) {
             const size_t n_elems = size_t(T_ver) * 24u * 64u;
             if (use_t2 && use_t2_tp) {
@@ -3871,7 +4579,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             tpc->all_gather(sc_.argmax_val, sc_.tp4_ag_val, n_elems, hcclFloat32);
             tpc->all_gather(sc_.argmax_idx, sc_.tp4_ag_idx, n_elems, hcclInt32);
             tpc->synchronize();
-            last_verify_has_sparse_ = true;
+            tp4_sparse_rows_ = T_ver;
             Dsv41VerifyResult res;
             res.target_tokens.assign(size_t(T_ver), 0);
             res.verify_ms = now_ms() - t0;
@@ -3894,7 +4602,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         Dsv41VerifyResult res;
         res.target_tokens.resize(size_t(T_ver));
         rt_.pdma_d2h_sync(sc_.dfly_out_toks, res.target_tokens.data(), uint32_t(size_t(T_ver) * 4u));
-        last_verify_has_sparse_ = false;
+        resolve_bounded_lmhead_fallbacks(T_ver, res.target_tokens);
         if (gather_sparse_topk) gather_tp4_verify_topk(T_ver);
         res.verify_ms = now_ms() - t0;
         return res;
@@ -3993,7 +4701,7 @@ void Dsv41Engine::dspark_commit_batch(const int32_t* start_positions, const int3
 
     int32_t npos[kMaxVerifyTokens]{};
     int32_t comm_pad[kMaxVerifyTokens]{};
-    int32_t cpos[kMaxVerifyTokens];
+    int32_t cpos[kMaxVerifyTokens]{};
     for (int t = 0; t < T_ver; ++t) cpos[t] = -1;
     const int B_act_plan = std::min(64, std::max(B_local, T_ver / k_ver));
     for (int b = 0; b < B_local; ++b) {
@@ -4046,10 +4754,9 @@ void Dsv41Engine::dspark_commit_batch_gen_tree(const int32_t* start_positions,
 
     int32_t npos[8] = {};
     int32_t comm_rb[8] = {};
-    int32_t cpos[65] = {};
+    int32_t cpos[48] = {};
     int32_t ctrl[8 * 64] = {};
     for (int t = 0; t < T_ver; ++t) cpos[t] = -1;
-    cpos[64] = 0;  // always clear G2M_MULTI_TREE_MAGIC on commit!
     bool any_fix = false;
 
     for (int b = 0; b < B_local; ++b) {
@@ -4124,7 +4831,7 @@ void Dsv41Engine::dspark_commit_batch_gen_tree(const int32_t* start_positions,
         DirectRuntime::PdmaH2D h2ds[4] = {
             {npos, sc_.next_pos_buf, uint32_t(B_local * 4)},
             {comm_rb, sc_.committed_buf, uint32_t(B_local * 4)},
-            {cpos, sc_.pos_buf, 65u * 4u},
+            {cpos, sc_.pos_buf, uint32_t(T_ver * 4)},
             {ctrl, sc_.dfly_cand_ids, uint32_t(B_local * 64 * 4)},
         };
         rt_.pdma_h2d_scatter_sync(h2ds);
@@ -4134,7 +4841,7 @@ void Dsv41Engine::dspark_commit_batch_gen_tree(const int32_t* start_positions,
         DirectRuntime::PdmaH2D h2ds[3] = {
             {npos, sc_.next_pos_buf, uint32_t(B_local * 4)},
             {comm_rb, sc_.committed_buf, uint32_t(B_local * 4)},
-            {cpos, sc_.pos_buf, 65u * 4u},
+            {cpos, sc_.pos_buf, uint32_t(T_ver * 4)},
         };
         rt_.pdma_h2d_scatter_sync(h2ds);
         bk.commit_plan->run();
@@ -4148,7 +4855,6 @@ void Dsv41Engine::profile_dspark_breakdown() {
         profile_dfly2_breakdown();
         return;
     }
-    constexpr bool deep = false;
 
     if (cfg_.rank == 0) {
         auto bench_pl = [&](DirectPlan& pl, int iters = 10) -> double {
@@ -4178,14 +4884,19 @@ void Dsv41Engine::profile_dspark_breakdown() {
                                               ? (bench_pl(*dc.verify_shared_up_g[3]) + bench_pl(*dc.verify_shared_dn[3]))
                                               : bench_pl(*dc.verify_layers[3].shared));
             const double t_c1_post = dc.verify_post_moe_for(3) ? bench_pl(*dc.verify_post_moe_for(3)) : 0.0;
+            auto c1_pre_prof = [&](int l) -> DirectPlan* {
+                if (dc.verify_pre[l][cb]) return dc.verify_pre[l][cb].get();
+                const int r = Dsv41KvCache::compress_ratio(l);
+                return (r == 2) ? dc.verify_pre_r2_db[l & 1].get() : dc.verify_pre_r1_db[l & 1].get();
+            };
             std::printf("  [C1 Verify T=6 pos=%d]  emb=%5.0f | L0=%5.0f L1(eng)=%5.0f L2(r2)=%5.0f L3=%5.0f L20(r1)=%5.0f | sh=%4.0f post=%4.0f | head=%5.0f | commit=%4.0f us\n",
-                        base_pos, bench_pl(*dc.verify_embed), bench_pl(*dc.verify_pre[0][cb]),
-                        bench_pl(*dc.verify_pre[1][cb]), bench_pl(*dc.verify_pre[2][cb]),
-                        bench_pl(*dc.verify_pre[3][cb]), bench_pl(*dc.verify_pre[20][cb]),
+                        base_pos, bench_pl(*dc.verify_embed), bench_pl(*c1_pre_prof(0)),
+                        bench_pl(*c1_pre_prof(1)), bench_pl(*c1_pre_prof(2)),
+                        bench_pl(*c1_pre_prof(3)), bench_pl(*c1_pre_prof(20)),
                         t_c1_sh, t_c1_post,
                         bench_pl(*dc.verify_head), bench_pl(*dc.commit_plan));
             if (dc.use_zero_bounce && dc.c1_zb_w13) {
-                dc.verify_pre[std::min(39, c1_zb_sram_start())][cb]->run();
+                c1_pre_prof(std::min(39, c1_zb_sram_start()))->run();
                 if (dc.c1_zb_w2 && dc.c1_zb_reduce_ovf) {
                     std::printf("  [C1 ZB SRAM kcap=%d]    w13=%5.0f w2=%5.0f red_ovf=%4.0f us (total_sram_moe=%5.0f us/L)\n",
                                 c1_sram_kcap_, bench_pl(*dc.c1_zb_w13), bench_pl(*dc.c1_zb_w2),
@@ -4212,7 +4923,7 @@ void Dsv41Engine::profile_dspark_breakdown() {
             std::vector<DirectPlan*> chain;
             chain.push_back(dc.verify_embed.get());
             for (int l = 0; l < 40; ++l) {
-                chain.push_back(dc.verify_pre[l][cb].get());
+                chain.push_back(c1_pre_prof(l));
                 if (use_tp4_dense_) {
                     if (DirectPlan* pap = dc.verify_post_attn_for(l, hbm_fp8_layers_, c1_zb_sram_start())) {
                         chain.push_back(pap);
@@ -4423,245 +5134,6 @@ void Dsv41Engine::profile_dspark_breakdown() {
                                 B, hbm_fp8_layers_, thbm, thbm / 48.0, tsram_chain, thbm - tsram_chain);
                 }
             }
-        }
-
-        if (deep) {
-            std::printf("\n=== DEEP OP MICRO-BENCHMARK (rank 0, isolated kernels + SRAM MXFP4->FP8 Ping-Pong MME) ===\n");
-            // 1. Per-op breakdown of L3 at TV=6 (C1/C8) and TV=48 (C64) across pos={16, 128, 1024}
-            for (int B : {1, 8}) {
-                const int TV = 6 * B;
-                const uint32_t UT = uint32_t(TV), UB = uint32_t(B), tb6 = (UT + 5u) / 6u;
-                const std::string lp = "l3";
-                auto time_single = [&](auto emit_fn) -> double {
-                    DirectPlan pl(rt_);
-                    emit_fn(pl);
-                    pl.prepare();
-                    return bench_pl(pl, 10);
-                };
-
-                const double t_hcmix = time_single([&](DirectPlan& pl) {
-                    DirectTpcTensor ts[3] = {t2(sc_.h, DType::BF16, 4 * kDim, UT), t2(shared_w_->addr(lp + ".hc_attn.fn"), DType::F32, 4 * kDim, 24), t2(sc_.hc_mixes, DType::F32, 24, UT)};
-                    const uint32_t s[1] = {f32_bits(kNormEps)};
-                    pl.add_tpc_grid(k_.hc_mix_proj, ts, s, {24u * tb6, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                });
-                const double t_hcsk = time_single([&](DirectPlan& pl) {
-                    DirectTpcTensor ts[10] = {
-                        t3(sc_.h, DType::BF16, kDim, 4, UT), t2(sc_.pre_mix_a, DType::F32, 4, UT), t2(sc_.hc_mixes, DType::F32, 24, UT),
-                        t1(shared_w_->addr(lp + ".hc_attn.scale"), DType::F32, 3), t1(shared_w_->addr(lp + ".hc_attn.base"), DType::F32, 24),
-                        t1(shared_w_->addr(lp + ".attn_norm"), DType::BF16, kDim), t2(sc_.x_norm, DType::BF16, kDim, UT),
-                        t2(sc_.pre_mix_b, DType::F32, 4, UT), t2(sc_.hc_post, DType::F32, 4, UT), t2(sc_.hc_comb, DType::F32, 16, UT)};
-                    const uint32_t s[3] = {f32_bits(kNormEps), f32_bits(kHcEps), 20u};
-                    pl.add_tpc_grid(k_.hc_sinkhorn_pre_norm, ts, s, {UT, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                });
-                const double t_wqb = time_single([&](DirectPlan& pl) {
-                    const DenseF8Mmes& g_qb = use_tp4_dense_ ? f8_wqb_tp4_ : f8_wqb_;
-                    const MmeTemplate& tmpl = use_hbm_fp8_dense_
-                        ? (B == 1 ? g_qb.t6 : g_qb.t48)
-                        : (use_tp4_dense_ ? (B == 1 ? mme_wqb_tp4_t6_ : mme_wqb_tp4_t48_)
-                                          : (B == 1 ? mme_wqb_t6_     : mme_wqb_t48_));
-                    pl.add_mme(tmpl, use_hbm_fp8_dense_ ? sc_.act_f8 : sc_.qr, bf16_wqb_addr_[3], sc_.q, 0, -1, 0, -1);
-                });
-                const double t_qrp = time_single([&](DirectPlan& pl) {
-                    DirectTpcTensor ts[4] = {t3(sc_.q, DType::BF16, kHeadDim, kNumHeads, UT), rope_tensor(rope_.cos_cmp->address(), rope_, 0x3f800000u), rope_tensor(rope_.sin_cmp->address(), rope_), t1(sc_.pos_buf, DType::I32, UT)};
-                    const uint32_t s[3] = {0u, 1u, 0u};
-                    pl.add_tpc_grid(k_.rope_64, ts, s, {uint32_t(kNumHeads) * UT, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                });
-                const double t_woa = time_single([&](DirectPlan& pl) {
-                    const MmeTemplate& tmpl = use_hbm_fp8_dense_ ? (B == 1 ? f8_woa_.t6 : f8_woa_.t48)
-                                                                 : (B == 1 ? mme_woa_t6_ : mme_woa_t48_);
-                    const uint64_t kWoaGrpW = uint64_t(kOLora) * 4096ull * (use_hbm_fp8_dense_ ? 1ull : 2ull);
-                    const uint64_t a_elem = use_hbm_fp8_dense_ ? 1ull : 2ull;
-                    const uint64_t o_in_base = use_hbm_fp8_dense_ ? sc_.act_f8 : sc_.o_grp;
-                    for (int gr = 0; gr < kOGroups; ++gr)
-                        pl.add_mme(tmpl, o_in_base + uint64_t(gr) * TV * 4096ull * a_elem, bf16_woa_addr_[3] + uint64_t(gr) * kWoaGrpW, sc_.o_proj_grp + uint64_t(gr) * TV * kOLora * 2ull, 0, -1, 0, -1);
-                });
-                const double t_wob = time_single([&](DirectPlan& pl) {
-                    const DenseF8Mmes& g_ob = use_tp4_dense_ ? f8_wob_tp4_ : f8_wob_;
-                    const MmeTemplate& tmpl = use_hbm_fp8_dense_
-                        ? (B == 1 ? g_ob.t6 : g_ob.t48)
-                        : (use_tp4_dense_ ? (B == 1 ? mme_wob_tp4_t6_ : mme_wob_tp4_t48_)
-                                          : (B == 1 ? mme_wob_t6_     : mme_wob_t48_));
-                    pl.add_mme(tmpl, use_hbm_fp8_dense_ ? sc_.act_f8 : sc_.o_proj, bf16_wob_addr_[3], sc_.attn_out, 0, -1, 0, -1);
-                });
-                const double t_tr = time_single([&](DirectPlan& pl) {
-                    DirectTpcTensor t0[2] = {t3(sc_.o, DType::BF16, 4096, kOGroups, UT), t3(sc_.o_grp, DType::BF16, 4096, UT, kOGroups)};
-                    pl.add_tpc_grid(k_.woa_transpose, t0, {}, {uint32_t((4096 / 128) * kOGroups) * UT, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                });
-                const double t_hp = time_single([&](DirectPlan& pl) {
-                    DirectTpcTensor ts[6] = {t2(sc_.attn_out, DType::BF16, kDim, UT), t2(sc_.attn_out, DType::BF16, kDim, UT), t3(sc_.h, DType::BF16, kDim, 4, UT), t2(sc_.hc_post, DType::F32, 4, UT), t2(sc_.hc_comb, DType::F32, 16, UT), t3(sc_.h, DType::BF16, kDim, 4, UT)};
-                    const uint32_t s[1] = {0u};
-                    pl.add_tpc_grid(k_.hc_post, ts, s, {40u * UT, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                });
-                std::printf("  [L3 Ops TV=%2d] hc_mix=%.0f hc_sk=%.0f | wqb=%.0f qrp=%.0f | tr0=%.0f woa=%.0f wob=%.0f hc_post=%.0f us\n",
-                            TV, t_hcmix, t_hcsk, t_wqb, t_qrp, t_tr, t_woa, t_wob, t_hp);
-
-                // csa2_attn_h4 & indexer_score across pos = 16, 128, 1024
-                for (int test_pos : {16, 128, 1024}) {
-                    std::vector<int32_t> pv(size_t(TV), 0);
-                    for (int b = 0; b < B; ++b) for (int k = 0; k < 6; ++k) pv[size_t(b * 6 + k)] = test_pos + k;
-                    rt_.pdma_h2d_sync(pv.data(), sc_.pos_buf, uint32_t(TV * 4));
-                    std::vector<int32_t> ci(size_t(TV) * kIdxTopK, -1);
-                    const int clen = std::min(kIdxTopK, test_pos / 2);
-                    for (int t = 0; t < TV; ++t) for (int j = 0; j < clen; ++j) ci[size_t(t) * kIdxTopK + size_t(j)] = j;
-                    rt_.pdma_h2d_sync(ci.data(), sc_.c_idxs, uint32_t(ci.size() * 4));
-
-                    const double t_att = time_single([&](DirectPlan& pl) {
-                        const uint32_t s[5] = {0u, 1u, uint32_t(kWinSize), uint32_t(kIdxTopK), f32_bits(kAttnScale)};
-                        const uint32_t s_v2[6] = {0u, 1u, uint32_t(kWinSize), uint32_t(kIdxTopK), f32_bits(kAttnScale), kSlotFoldLegacy};
-                        if (kv_.compact_win) {
-                            DirectTpcTensor ts[11] = {
-                                t3(sc_.q, DType::BF16, kHeadDim, kNumHeads, UT),
-                                t3(kv_.win_kv_addr[3], DType::U8, kHeadDim, kWinCap, UB),
-                                t3(kv_.win_kv_sc_addr[3], DType::U8, 16u, kWinCap, UB),
-                                t3(kv_.cmp_kv_addr[0], DType::U8, 256u, uint32_t(kv_.max_cmp_r2), UB),
-                                t3(kv_.cmp_kv_sc_addr[0], DType::U8, 32u, uint32_t(kv_.max_cmp_r2), UB),
-                                t1(shared_w_->addr("l3.attn.sink"), DType::F32, kNumHeads),
-                                t2(sc_.c_idxs, DType::I32, kIdxTopK, UT), rope_tensor(rope_.cos_cmp->address(), rope_, 0x3f800000u),
-                                rope_tensor(rope_.sin_cmp->address(), rope_), t1(sc_.pos_buf, DType::I32, UT),
-                                t3(sc_.o, DType::BF16, kHeadDim, kNumHeads, UT)};
-                            pl.add_tpc_grid(k_.csa2_attn_h4_swa, ts, s_v2, {16u * UT, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                        } else if (kv_.compact_cmp) {
-                            DirectTpcTensor ts[10] = {
-                                t3(sc_.q, DType::BF16, kHeadDim, kNumHeads, UT), t3(kv_.win_kv_addr[3], DType::BF16, kHeadDim, kWinCap, UB),
-                                t3(kv_.cmp_kv_addr[0], DType::U8, 256u, uint32_t(kv_.max_cmp_r2), UB),
-                                t3(kv_.cmp_kv_sc_addr[0], DType::U8, 32u, uint32_t(kv_.max_cmp_r2), UB),
-                                t1(shared_w_->addr("l3.attn.sink"), DType::F32, kNumHeads),
-                                t2(sc_.c_idxs, DType::I32, kIdxTopK, UT), rope_tensor(rope_.cos_cmp->address(), rope_, 0x3f800000u),
-                                rope_tensor(rope_.sin_cmp->address(), rope_), t1(sc_.pos_buf, DType::I32, UT),
-                                t3(sc_.o, DType::BF16, kHeadDim, kNumHeads, UT)};
-                            pl.add_tpc_grid(k_.csa2_attn_h4_f4, ts, s_v2, {16u * UT, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                        } else {
-                            DirectTpcTensor ts[9] = {
-                                t3(sc_.q, DType::BF16, kHeadDim, kNumHeads, UT), t3(kv_.win_kv_addr[3], DType::BF16, kHeadDim, kWinCap, UB),
-                                t3(kv_.cmp_kv_addr[0], DType::BF16, kHeadDim, uint32_t(kv_.max_cmp_r2), UB), t1(shared_w_->addr("l3.attn.sink"), DType::F32, kNumHeads),
-                                t2(sc_.c_idxs, DType::I32, kIdxTopK, UT), rope_tensor(rope_.cos_cmp->address(), rope_, 0x3f800000u),
-                                rope_tensor(rope_.sin_cmp->address(), rope_), t1(sc_.pos_buf, DType::I32, UT),
-                                t3(sc_.o, DType::BF16, kHeadDim, kNumHeads, UT)};
-                            pl.add_tpc_grid(k_.csa2_attn_h4, ts, s, {16u * UT, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                        }
-                    });
-                    const double t_isc = time_single([&](DirectPlan& pl) {
-                        if (kv_.paged_idx) {
-                            for (int b = 0; b < int(UB); ++b) {
-                                (void)kv_.idx_pool.ensure_mapped_for_tokens(rt_, syn_st_, b, test_pos + 16);
-                            }
-                        }
-                        const uint32_t s[3] = {1u, 0u, 0u};
-                        const uint32_t s_v2[4] = {1u, 0u, 0u, kv_.paged_idx ? 6u : kSlotFoldLegacy};
-                        if (kv_.compact_idx) {
-                            DirectTpcTensor ts[9] = {
-                                t3(sc_.iq, DType::BF16, kIdxDim, kIdxHeads, UT),
-                                t_idx_data_quad(kv_, 3, 0, UB),
-                                t_idx_sc_quad(kv_, 3, 0, UB),
-                                t2(sc_.iw, DType::F32, kIdxHeads, UT), t1(sc_.pos_buf, DType::I32, UT),
-                                t2(sc_.cand_blocks, DType::I32, 2048u, UT), t2(sc_.cand_cnt, DType::I32, 64u, UT),
-                                t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, UT),
-                                t_idx_pt(kv_, 3, sc_.pos_buf)};
-                            pl.add_tpc_grid(k_.indexer_score_f4, ts, s_v2, {24u * UT, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                        } else {
-                            DirectTpcTensor ts[7] = {
-                                t3(sc_.iq, DType::BF16, kIdxDim, kIdxHeads, UT), t3(kv_.idx_k_addr[3], DType::BF16, kIdxDim, uint32_t(kv_.max_cmp_r1), UB),
-                                t2(sc_.iw, DType::F32, kIdxHeads, UT), t1(sc_.pos_buf, DType::I32, UT),
-                                t2(sc_.cand_blocks, DType::I32, 2048u, UT), t2(sc_.cand_cnt, DType::I32, 64u, UT),
-                                t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, UT)};
-                            pl.add_tpc_grid(k_.indexer_score, ts, s, {24u * UT, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                        }
-                    });
-                    std::printf("  [TV=%2d pos=%4d] csa2_attn_h4(win=%d+cmp=%d)=%6.1f us | indexer_score(r1)=%5.1f us\n",
-                                TV, test_pos, std::min(kWinSize, test_pos + 1), clen, t_att, t_isc);
-                }
-            }
-
-            // 2. Sub-op breakdown of moe_glob at C8 (TG=48, m_cap=32) and C64 (TG=384, m_cap=64)
-            if (fp8_w13_addr_[3] != 0) {
-                const int E = ep_local_experts();
-                for (int B : {1, 8}) {
-                    const int TG = cfg_.world_size * 6 * B;
-                    const uint32_t UG = uint32_t(TG);
-                    const uint32_t m_cap = (TG <= 48) ? 32u : 64u;
-                    const MmeTemplate& tm13 = (m_cap == 32u) ? mme_moe13_fp8_t32_ : mme_moe13_fp8_t64_;
-                    const MmeTemplate& tm2  = (m_cap == 32u) ? mme_moe2_fp8_t32_  : mme_moe2_fp8_t64_;
-                    const MmeTemplate& tmg  = (TG == 48) ? mme_gate_t48_ : mme_gate_t384_;
-                    auto time_one = [&](auto fn) -> double {
-                        DirectPlan pl(rt_);
-                        fn(pl);
-                        pl.prepare();
-                        return bench_pl(pl, 8);
-                    };
-                    const double t_gate = time_one([&](DirectPlan& pl) {
-                        pl.add_mme(tmg, sc_.x_glob, shared_w_->addr("l3.gate.w"), sc_.gate_logits, 0, -1, 0, -1);
-                    });
-                    const double t_cast = time_one([&](DirectPlan& pl) {
-                        DirectTpcTensor ts[2] = {t2(sc_.x_glob, DType::BF16, kDim, UG), t2(sc_.x_glob_fp8, DType::U8, kDim, UG)};
-                        pl.add_tpc_grid(k_.bf16_to_h8, ts, {}, {20u * UG, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                    });
-                    const double t_ga = time_one([&](DirectPlan& pl) {
-                        DirectTpcTensor ts[7] = {
-                            t2(sc_.x_glob_fp8, DType::U8, kDim, UG), t1(sc_.idx_local, DType::I32, uint32_t(kTopK) * UG),
-                            t1(sc_.top_w, DType::F32, uint32_t(kTopK) * UG), t3(sc_.moe_x_exp, DType::U8, kDim, m_cap, uint32_t(E)),
-                            t2(sc_.moe_exp_cnt, DType::I32, 64, uint32_t(E)), t2(sc_.moe_exp_tw, DType::F32, 256, uint32_t(E)),
-                            t3(sc_.moe_tok_em, DType::I32, 64, kTopK, UG)};
-                        const uint32_t s[1] = {m_cap};
-                        pl.add_tpc_grid(k_.moe_mme_gather, ts, s, {uint32_t(E), 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                    });
-                    const double t_w13 = time_one([&](DirectPlan& pl) {
-                        for (int e = 0; e < E; ++e)
-                            pl.add_mme(tm13, sc_.moe_x_exp + uint64_t(e) * m_cap * kDim,
-                                       fp8_w13_addr_[3] + uint64_t(e) * (2 * kInterDim) * kDim,
-                                       sc_.moe_y_w13 + uint64_t(e) * m_cap * (2 * kInterDim) * 2, 0, -1, 0, -1);
-                    });
-                    const double t_sw = time_one([&](DirectPlan& pl) {
-                        DirectTpcTensor ts[4] = {
-                            t3(sc_.moe_y_w13, DType::BF16, 2 * kInterDim, m_cap, uint32_t(E)),
-                            t2(sc_.moe_exp_cnt, DType::I32, 64, uint32_t(E)),
-                            t2(sc_.moe_exp_tw, DType::F32, 256, uint32_t(E)),
-                            t3(sc_.moe_act_exp, DType::U8, kInterDim, m_cap, uint32_t(E))};
-                        const uint32_t s[1] = {f32_bits(kSwigluLimit)};
-                        pl.add_tpc_grid(k_.moe_mme_swiglu, ts, s, {3u * uint32_t(E), 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                    });
-                    const double t_w2 = time_one([&](DirectPlan& pl) {
-                        for (int e = 0; e < E; ++e)
-                            pl.add_mme(tm2, sc_.moe_act_exp + uint64_t(e) * m_cap * kInterDim,
-                                       fp8_w2_addr_[3] + uint64_t(e) * kDim * kInterDim,
-                                       sc_.moe_y_w2 + uint64_t(e) * m_cap * kDim * 2, 0, -1, 0, -1);
-                    });
-                    const double t_rd = time_one([&](DirectPlan& pl) {
-                        DirectTpcTensor ts[4] = {
-                            t3(sc_.moe_y_w2, DType::BF16, kDim, m_cap, uint32_t(E)),
-                            t2(sc_.idx_local, DType::I32, kTopK, UG), t3(sc_.moe_tok_em, DType::I32, 64, kTopK, UG),
-                            t2(sc_.y_moe_glob, DType::BF16, kDim, UG)};
-                        const uint32_t g_sh = (UG >= 48u) ? 1u : 0u;
-                        const uint32_t s_rd[1] = {g_sh};
-                        pl.add_tpc_grid(k_.moe_mme_reduce, ts, s_rd, {UG << g_sh, 1, 1, 1, 1}, 0, 24, -1, 0, -1);
-                    });
-                    std::printf("  [MoE Sub-Ops TG=%3d m=%2u] gate=%.0f cast=%.0f gather=%.0f | w13=%.0f sw=%.0f w2=%.0f | red=%.0f us (w13+w2=%.0f us)\n",
-                                TG, m_cap, t_gate, t_cast, t_ga, t_w13, t_sw, t_w2, t_rd, t_w13 + t_w2);
-                }
-            }
-        }
-    }
-
-    // 3. Real 8-card HCL Collective Micro-Benchmark (all ranks participate!)
-    if (deep && cfg_.world_size > 1 && comm_) {
-        auto bench_hcl = [&](const char* name, auto fn) {
-            for (int w = 0; w < 5; ++w) fn();
-            comm_->synchronize();
-            const double t0 = now_ms();
-            constexpr int N = 40;
-            for (int i = 0; i < N; ++i) fn();
-            comm_->synchronize();
-            const double us = (now_ms() - t0) * 1000.0 / double(N);
-            if (cfg_.rank == 0) std::printf("  [HCL 8-card %-22s] %6.1f us/layer (40L = %5.2f ms)\n", name, us, us * 40.0 / 1000.0);
-        };
-        if (cfg_.rank == 0) std::printf("\n=== 8-Card HCL Collective Raw Micro-Benchmark (40-layer equivalent) ===\n");
-        bench_hcl("AllReduce  T=6  (60KB)", [&]() { comm_->all_reduce(sc_.y_moe_part, sc_.y_moe_sum, 6ull * kDim, hcclBfloat16, hcclSum); });
-        for (int B : {1, 2, 4, 8}) {
-            const int TV = 6 * B;
-            char n1[32], n2[32];
-            std::snprintf(n1, sizeof(n1), "AllGather  TV=%2d (%3dKB)", TV, TV * 10);
-            std::snprintf(n2, sizeof(n2), "RedScatter TV=%2d (%3dKB)", TV, TV * 10);
-            bench_hcl(n1, [&]() { comm_->all_gather(sc_.x_norm, sc_.x_glob, size_t(TV) * kDim, hcclBfloat16); });
-            bench_hcl(n2, [&]() { comm_->reduce_scatter(sc_.y_moe_glob, sc_.y_moe_sum, size_t(TV) * kDim, hcclBfloat16, hcclSum); });
         }
     }
 }

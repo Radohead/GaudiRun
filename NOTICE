@@ -1,5 +1,5 @@
-g2m (Guadi-dev) — Direct-SCAL Inference Engine for Intel Gaudi2
-Copyright 2026 g2m / Guadi-dev Contributors
+GaudiRun (g2m) — Direct-SCAL Inference Engine for Intel Gaudi2
+Copyright 2026 GaudiRun / g2m Contributors
 
 This product includes software developed under the Apache License, Version 2.0,
 and incorporates or builds upon the following third-party components and open-source
@@ -29,6 +29,10 @@ Third-Party Components Included in `third_party/`
    Upstream : https://github.com/ggml-org/llama.cpp
    License  : MIT License (see third_party/llama/LICENSE)
 
+5. System Runtime Compression Libraries (dynamically linked via CMakeLists.txt)
+   - zlib (ZLIB::ZLIB) — zlib License (https://zlib.net/)
+   - Zstandard (libzstd) — BSD-3-Clause License (https://github.com/facebook/zstd)
+
 ===============================================================================
 Permissively-Licensed Open-Source Inspirations & Attribution
 ===============================================================================
@@ -40,6 +44,11 @@ and informed by public Apache-2.0 / MIT community research and systems:
 - GaudiInfer (Apache-2.0) — Intel Gaudi2 bare-metal MME/TPC/SCAL serving concepts
 - Gaudi2-dsv41 (Apache-2.0) — DeepSeek-V4.1 Gaudi2 operator & quantization notes
 - canoziia/vllm-sm80 (Apache-2.0) — High-throughput serving & prefix-caching ideas
+- 1CatAI/1Cat-vLLM-Gaudi (Apache-2.0) — Gaudi2 multi-stream & serving patterns
+- tracycam/GaudiRT (Apache-2.0) — Bare-metal Gaudi2 RDMA / Direct-SCAL references
+- iIIusi0n/yage (Apache-2.0) — TPC/MME microarchitecture, failpoint & v15 codec references
+- DeepInfer (Apache-2.0) — Prefix-aware & high-concurrency scheduling ideas
+- Gaudium (MIT) — Anti-starvation SRPT serving scheduling concepts
 
 Clean-Room Policy:
 This repository maintains a strict clean-room firewall against copyleft (AGPL/GPL)

@@ -11,7 +11,9 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -25,6 +27,38 @@
 namespace g2m {
 
 namespace {
+
+struct LocalFdGuard {
+    int fd = -1;
+    explicit LocalFdGuard(int f = -1) noexcept : fd(f) {}
+    LocalFdGuard(const LocalFdGuard&) = delete;
+    LocalFdGuard& operator=(const LocalFdGuard&) = delete;
+    ~LocalFdGuard() noexcept {
+        if (fd >= 0) ::close(fd);
+    }
+    int release() noexcept {
+        const int out = fd;
+        fd = -1;
+        return out;
+    }
+};
+
+struct LocalMmapGuard {
+    void* ptr = MAP_FAILED;
+    size_t len = 0;
+    LocalMmapGuard(void* p = MAP_FAILED, size_t l = 0) noexcept : ptr(p), len(l) {}
+    LocalMmapGuard(const LocalMmapGuard&) = delete;
+    LocalMmapGuard& operator=(const LocalMmapGuard&) = delete;
+    ~LocalMmapGuard() noexcept {
+        if (ptr != MAP_FAILED && ptr != nullptr && len > 0) ::munmap(ptr, len);
+    }
+    void* release() noexcept {
+        void* out = ptr;
+        ptr = MAP_FAILED;
+        len = 0;
+        return out;
+    }
+};
 
 void read_exact_stream(std::ifstream& f, void* dst, size_t n) {
     if (!f.read(static_cast<char*>(dst), static_cast<std::streamsize>(n)))
@@ -240,6 +274,30 @@ EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ck
 
 EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ckpt_dir, const EngramConfig& cfg)
     : cfg_(cfg) {
+    struct ShardCleanupGuard {
+        MmapShard* shards;
+        bool active = true;
+        ~ShardCleanupGuard() noexcept {
+            if (!active || !shards) return;
+            for (int i = 0; i < 2; ++i) {
+                auto& sh = shards[i];
+                if (sh.map && sh.map != MAP_FAILED && sh.size > 0) {
+                    ::munmap(sh.map, sh.size);
+                    sh.map = nullptr;
+                }
+                if (sh.direct_fd >= 0 && (i == 0 || sh.direct_fd != shards[0].direct_fd)) {
+                    ::close(sh.direct_fd);
+                }
+                if (sh.fd >= 0 && (i == 0 || sh.fd != shards[0].fd)) {
+                    ::close(sh.fd);
+                }
+            }
+            shards[0].direct_fd = -1;
+            shards[1].direct_fd = -1;
+            shards[0].fd = -1;
+            shards[1].fd = -1;
+        }
+    } shard_guard{shards_, true};
     use_avx512_ = cpu_supports_avx512_dequant();
 
     // 1. Precompute exact OCP E4M3FN and E8M0 lookup tables
@@ -448,13 +506,28 @@ EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ck
         cache_shared_ = false;
         using_direct_io_ = false;
         for (int i = 0; i < 2; ++i) {
-            cache_[i].resize(kCacheEntries);
-            cache_hint_[i] = std::make_unique<std::atomic<uint64_t>[]>(kCacheEntries);
-            for (size_t s = 0; s < kCacheEntries; ++s) {
-                cache_hint_[i][s].store(~uint64_t(0), std::memory_order_relaxed);
-            }
-            for (size_t l = 0; l < kLockStripes; ++l) {
-                cache_locks_[i][l].clear(std::memory_order_relaxed);
+            if (cfg_.residency_locked[i]) {
+                shard_resident_[i] = true;
+                promoted_bytes_ += shards_[i].promote_bytes;
+                if (shards_[i].is_packed && shards_[i].map == nullptr) {
+                    void* m = ::mmap(nullptr, shards_[i].size, PROT_READ, MAP_SHARED,
+                                     shards_[i].fd, off_t(shards_[i].w_off));
+                    if (m == MAP_FAILED) {
+                        throw std::runtime_error("engram: mmap failed for resident shard " +
+                                                 std::to_string(i) + ": " + std::strerror(errno));
+                    }
+                    shards_[i].map = m;
+                }
+            } else {
+                shard_resident_[i] = false;
+                cache_[i].resize(kCacheEntries);
+                cache_hint_[i] = std::make_unique<std::atomic<uint64_t>[]>(kCacheEntries);
+                for (size_t s = 0; s < kCacheEntries; ++s) {
+                    cache_hint_[i][s].store(~uint64_t(0), std::memory_order_relaxed);
+                }
+                for (size_t l = 0; l < kLockStripes; ++l) {
+                    cache_locks_[i][l].clear(std::memory_order_relaxed);
+                }
             }
         }
     }
@@ -488,6 +561,33 @@ EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ck
             }
         });
     }
+    // W3.5 S2: Pre-populate read-only PTEs for shards already locked in host RAM by
+    // HostTableResidency (zero disk I/O, zero MADV_HUGEPAGE). Prevents ~267 minor page
+    // faults per C1 step in freshly forked workers (~1.0s/100 GiB across 8 threads).
+    for (int i = 0; i < 2; ++i) {
+        if (shard_resident_[i] && cfg_.residency_locked[i] && shards_[i].map != nullptr && shards_[i].size > 0) {
+#ifdef MADV_POPULATE_READ
+            const size_t total_sz = shards_[i].size;
+            constexpr size_t kChunk = 64ull << 20;  // 64 MiB parallel slices
+            const size_t n_chunks = (total_sz + kChunk - 1) / kChunk;
+            if (n_chunks <= 1) {
+                (void)::madvise(shards_[i].map, total_sz, MADV_POPULATE_READ);
+            } else {
+                auto* base = static_cast<uint8_t*>(shards_[i].map);
+                run_parallel(int(pool_workers_.size()), [&](int tid, int nthr) {
+                    const size_t c0 = (n_chunks * size_t(tid)) / size_t(nthr);
+                    const size_t c1 = (n_chunks * size_t(tid + 1)) / size_t(nthr);
+                    for (size_t c = c0; c < c1; ++c) {
+                        const size_t off = c * kChunk;
+                        const size_t len = std::min(kChunk, total_sz - off);
+                        (void)::madvise(base + off, len, MADV_POPULATE_READ);
+                    }
+                });
+            }
+#endif
+            (void)::madvise(shards_[i].map, shards_[i].size, MADV_RANDOM);
+        }
+    }
     async_worker_ = std::thread([this]() {
         uint64_t my_gen = 0;
         while (true) {
@@ -517,6 +617,7 @@ EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ck
             {
                 std::lock_guard<std::mutex> lk(async_mu_);
                 async_l1_ex_ = l1_ex;
+                if (l1_ex) async_l1_err_gen_ = my_gen;
                 async_l1_done_gen_ = my_gen;
             }
             async_done_cv_.notify_all();
@@ -535,74 +636,88 @@ EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ck
             async_done_cv_.notify_all();
         }
     });
+    shard_guard.active = false;
 }
 
 void EngramTable::open_shard(int idx, const std::string& path, int layer_id) {
     auto& sh = shards_[idx];
-    sh.fd = ::open(path.c_str(), O_RDONLY);
-    if (sh.fd < 0)
+    LocalFdGuard fd_guard(::open(path.c_str(), O_RDONLY));
+    if (fd_guard.fd < 0)
         throw std::runtime_error("engram: open failed for " + path + ": " + std::strerror(errno));
     struct stat st{};
-    if (::fstat(sh.fd, &st) != 0)
+    if (::fstat(fd_guard.fd, &st) != 0 || st.st_size < 0)
         throw std::runtime_error("engram: fstat failed for " + path);
-    sh.size = size_t(st.st_size);
-    sh.map = ::mmap(nullptr, sh.size, PROT_READ, MAP_SHARED, sh.fd, 0);
-    if (sh.map == MAP_FAILED) {
-        sh.map = nullptr;
+    const uint64_t fsz = static_cast<uint64_t>(st.st_size);
+    if (fsz < 8u || fsz > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+        throw std::runtime_error("engram: truncated safetensors header in " + path);
+    LocalMmapGuard map_guard(::mmap(nullptr, static_cast<size_t>(fsz), PROT_READ, MAP_SHARED, fd_guard.fd, 0),
+                             static_cast<size_t>(fsz));
+    if (map_guard.ptr == MAP_FAILED)
         throw std::runtime_error("engram: mmap failed for " + path + ": " + std::strerror(errno));
+    if (!cfg_.residency_locked[idx]) {
+        (void)::madvise(map_guard.ptr, static_cast<size_t>(fsz), MADV_RANDOM);
     }
-    (void)::madvise(sh.map, sh.size, MADV_RANDOM);
 
-    const auto* base = static_cast<const uint8_t*>(sh.map);
+    const auto* base = static_cast<const uint8_t*>(map_guard.ptr);
     uint64_t hlen = 0;
     std::memcpy(&hlen, base, 8);
-    const std::string hstr(reinterpret_cast<const char*>(base + 8), hlen);
-    const auto j = nlohmann::json::parse(hstr);
-    const uint64_t data_base = 8 + hlen;
+    constexpr uint64_t kMaxSafetensorsHeaderBytes = 64ull << 20;
+    if (hlen > std::min<uint64_t>(fsz - 8u, kMaxSafetensorsHeaderBytes))
+        throw std::runtime_error("engram: invalid safetensors header length in " + path);
+    const std::string_view hsv(reinterpret_cast<const char*>(base + 8u), static_cast<size_t>(hlen));
+    const auto j = nlohmann::json::parse(hsv);
+    const uint64_t data_base = 8u + hlen;
 
+    auto checked_data_off = [&](uint64_t rel, const char* what) -> uint64_t {
+        if (rel > fsz - data_base) {
+            throw std::runtime_error(std::string("engram: safetensors offset out of range (") + what +
+                                     ") in " + path);
+        }
+        return data_base + rel;
+    };
     const std::string wkey = "layers." + std::to_string(layer_id) + ".engram.embed.weight";
     const std::string skey = "layers." + std::to_string(layer_id) + ".engram.embed.scale";
-    const uint64_t w0 = data_base + j.at(wkey).at("data_offsets").at(0).get<uint64_t>();
-    const uint64_t w1 = data_base + j.at(wkey).at("data_offsets").at(1).get<uint64_t>();
-    const uint64_t s0 = data_base + j.at(skey).at("data_offsets").at(0).get<uint64_t>();
-    const uint64_t s1 = data_base + j.at(skey).at("data_offsets").at(1).get<uint64_t>();
+    const uint64_t w0 = checked_data_off(j.at(wkey).at("data_offsets").at(0).get<uint64_t>(), "w0");
+    const uint64_t w1 = checked_data_off(j.at(wkey).at("data_offsets").at(1).get<uint64_t>(), "w1");
+    const uint64_t s0 = checked_data_off(j.at(skey).at("data_offsets").at(0).get<uint64_t>(), "s0");
+    const uint64_t s1 = checked_data_off(j.at(skey).at("data_offsets").at(1).get<uint64_t>(), "s1");
+    if (w1 < w0 || s1 < s0)
+        throw std::runtime_error("engram: inverted safetensors data_offsets in " + path);
+    sh.path = path;
+    sh.size = static_cast<size_t>(fsz);
     sh.w_off = w0;
     sh.s_off = s0;
-    sh.promote_bytes = size_t(std::max(w1, s1) - std::min(w0, s0));
+    sh.promote_bytes = static_cast<size_t>(std::max(w1, s1) - std::min(w0, s0));
     sh.w_ptr = base + sh.w_off;
     sh.s_ptr = base + sh.s_off;
     sh.is_packed = false;
-    sh.path = path;
+    sh.fd = fd_guard.release();
+    sh.map = map_guard.release();
 }
 
 void EngramTable::open_packed(const std::string& pack_path) {
-    const int fd = ::open(pack_path.c_str(), O_RDONLY);
-    if (fd < 0)
+    LocalFdGuard fd_guard(::open(pack_path.c_str(), O_RDONLY));
+    if (fd_guard.fd < 0)
         throw std::runtime_error("engram: cannot open pack " + pack_path + ": " + std::strerror(errno));
     G2epHeader hdr{};
-    pread_exact(fd, &hdr, sizeof(hdr), 0);
-    if (!g2ep_valid_header(hdr)) {
-        ::close(fd);
+    pread_exact(fd_guard.fd, &hdr, sizeof(hdr), 0);
+    if (!g2ep_valid_header(hdr))
         throw std::runtime_error("engram: invalid G2EP0001 header in " + pack_path);
-    }
     for (int i = 0; i < 2; ++i) {
-        if (hdr.layer_ids[i] != meta_.layer_ids[i] || hdr.num_embeddings[i] != meta_.num_embeddings[i]) {
-            ::close(fd);
+        if (hdr.layer_ids[i] != meta_.layer_ids[i] || hdr.num_embeddings[i] != meta_.num_embeddings[i])
             throw std::runtime_error("engram: G2EP0001 metadata mismatch with engram_meta.bin in " + pack_path);
-        }
     }
     struct stat st{};
-    if (::fstat(fd, &st) != 0) {
-        ::close(fd);
+    if (::fstat(fd_guard.fd, &st) != 0 || st.st_size < 0)
         throw std::runtime_error("engram: fstat failed for pack " + pack_path);
-    }
-    const uint64_t fsz = uint64_t(st.st_size);
+    const uint64_t fsz = static_cast<uint64_t>(st.st_size);
     for (int i = 0; i < 2; ++i) {
-        if (hdr.shard_offset[i] + hdr.shard_bytes[i] > fsz) {
-            ::close(fd);
+        if (hdr.shard_offset[i] > fsz || hdr.shard_bytes[i] > fsz - hdr.shard_offset[i])
             throw std::runtime_error("engram: truncated G2EP0001 file " + pack_path);
-        }
     }
+    shards_[0].path = pack_path;
+    shards_[1].path = pack_path;
+    const int fd = fd_guard.release();
     packed_mode_ = true;
     pack_layout_kind_ = hdr.layout_kind;
 
@@ -613,13 +728,12 @@ void EngramTable::open_packed(const std::string& pack_path) {
         sh.direct_align = 1;
         sh.is_direct = false;
         sh.map = nullptr;
-        sh.size = size_t(hdr.shard_bytes[i]);
-        sh.promote_bytes = size_t(hdr.shard_bytes[i]);
+        sh.size = static_cast<size_t>(hdr.shard_bytes[i]);
+        sh.promote_bytes = static_cast<size_t>(hdr.shard_bytes[i]);
         sh.w_off = hdr.shard_offset[i];
         sh.s_off = hdr.shard_offset[i];
         sh.is_packed = true;
         sh.layout_kind = hdr.layout_kind;
-        sh.path = pack_path;
     }
 }
 
@@ -630,6 +744,27 @@ EngramTable::~EngramTable() {
     }
     async_cv_.notify_all();
     if (async_worker_.joinable()) async_worker_.join();
+    // W3.5 S2: Parallel-zap pre-populated read-only PTEs via MADV_DONTNEED (read-locked
+    // mmap_lock, leaves shared page cache & keeper mlock untouched) while pool_workers_
+    // are still alive so subsequent ::munmap() finishes in <1 ms instead of ~10s/worker
+    // and SIGTERM shutdown always completes well inside grace timeout.
+    for (int i = 0; i < 2; ++i) {
+        if (shard_resident_[i] && shards_[i].map != nullptr && shards_[i].size > (64ull << 20)) {
+            const size_t total_sz = shards_[i].size;
+            constexpr size_t kChunk = 64ull << 20;
+            const size_t n_chunks = (total_sz + kChunk - 1) / kChunk;
+            auto* base = static_cast<uint8_t*>(shards_[i].map);
+            run_parallel(int(pool_workers_.size()), [&](int tid, int nthr) {
+                const size_t c0 = (n_chunks * size_t(tid)) / size_t(nthr);
+                const size_t c1 = (n_chunks * size_t(tid + 1)) / size_t(nthr);
+                for (size_t c = c0; c < c1; ++c) {
+                    const size_t off = c * kChunk;
+                    const size_t len = std::min(kChunk, total_sz - off);
+                    (void)::madvise(base + off, len, MADV_DONTNEED);
+                }
+            });
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(pool_mu_);
         pool_stop_ = true;
@@ -739,8 +874,9 @@ EngramRuntimeStats EngramTable::runtime_stats() const noexcept {
         st.using_uring = false;
         st.direct_io = false;
     } else {
-        st.cache_slots = kCacheEntries * 2;
-        st.cache_bytes = uint64_t(kCacheEntries * 2) * sizeof(RowCacheEntry);
+        const uint64_t legacy_shards = (shard_resident_[0] ? 0ull : 1ull) + (shard_resident_[1] ? 0ull : 1ull);
+        st.cache_slots = kCacheEntries * legacy_shards;
+        st.cache_bytes = st.cache_slots * sizeof(RowCacheEntry);
         st.cache_hits = legacy_hits_.load(std::memory_order_relaxed);
         st.cache_misses = legacy_misses_.load(std::memory_order_relaxed);
         st.io_reads = legacy_io_reads_.load(std::memory_order_relaxed);
@@ -923,6 +1059,24 @@ void EngramTable::gather_resident_dedup(int layer_idx, const int64_t* hashes, in
         const size_t i0 = (n_u * size_t(tid)) / size_t(nthr);
         const size_t i1 = (n_u * size_t(tid + 1)) / size_t(nthr);
         for (size_t ui = i0; ui < i1; ++ui) {
+            if (ui + 4 < i1) {
+                const uint64_t prid = uint64_t(uniques[ui + 4].rid);
+                if (sh.is_packed) {
+                    const uint8_t* pp = map_base + g2ep_row_offset(sh.layout_kind, 0, prid);
+                    __builtin_prefetch(pp, 0, 1);
+                    __builtin_prefetch(pp + 64, 0, 1);
+                    __builtin_prefetch(pp + 128, 0, 1);
+                    __builtin_prefetch(pp + 192, 0, 1);
+                    __builtin_prefetch(pp + 256, 0, 1);
+                } else {
+                    const uint8_t* pw = sh.w_ptr + prid * 256;
+                    __builtin_prefetch(pw, 0, 1);
+                    __builtin_prefetch(pw + 64, 0, 1);
+                    __builtin_prefetch(pw + 128, 0, 1);
+                    __builtin_prefetch(pw + 192, 0, 1);
+                    __builtin_prefetch(sh.s_ptr + prid * 8, 0, 1);
+                }
+            }
             const uint64_t rid = uint64_t(uniques[ui].rid);
             uint16_t* dst = dst_bf16 + size_t(uniques[ui].first_pos) * 256;
             if (sh.is_packed) {
@@ -938,7 +1092,9 @@ void EngramTable::gather_resident_dedup(int layer_idx, const int64_t* hashes, in
             }
         }
     };
-    if (seqlen < 2 || n_u < 24) {
+    // With warm pre-populated PTEs, 1 thread processes ~256 resident rows in ~25-40 us
+    // without paying 8-thread futex wake + scheduler jitter on C1 decode (seqlen<=8, n_u<=192).
+    if (seqlen < 2 || n_u < 256) {
         work(0, 1);
     } else {
         run_parallel(int(pool_workers_.size()), work);
@@ -1121,6 +1277,12 @@ void EngramTable::start_async_pair(const int64_t* h_l1, uint16_t* dst_l1,
     ++async_gen_;
     lk.unlock();
     async_cv_.notify_one();
+}
+
+bool EngramTable::is_async_l1_ready() const noexcept {
+    std::lock_guard<std::mutex> lk(async_mu_);
+    return (async_gen_ > 0) && (async_l1_done_gen_ >= async_gen_) &&
+           (async_l1_ex_ == nullptr) && (async_l1_err_gen_ != async_gen_);
 }
 
 void EngramTable::wait_async_l1() const {

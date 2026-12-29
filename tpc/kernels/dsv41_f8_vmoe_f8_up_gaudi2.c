@@ -25,21 +25,29 @@ static inline void store_f8_up_tile(int g, int n0, int j, int t, int e,
     csc[0] = n0 + 128;
     const float64_pair_t sb = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(csc, c_scale_t, SW_L0CS));
 
+    const int use_wht64 = (limit < 0.0f) ? 1 : 0;
+    const float lim = use_wht64 ? -limit : limit;
     float64 s_ev, s_od;
     {
         const float64_pair_t cs_g = g2m_nat_to_eo(sa.v1, sb.v1);
-        const float64 ge = v_f32_min_b((acc.v1 * sx) * cs_g.v1, limit);
-        const float64 go = v_f32_min_b((acc.v3 * sx) * cs_g.v2, limit);
+        const float64 ge = v_f32_min_b((acc.v1 * sx) * cs_g.v1, lim);
+        const float64 go = v_f32_min_b((acc.v3 * sx) * cs_g.v2, lim);
         s_ev = ge * g2m_sigmoid(ge);
         s_od = go * g2m_sigmoid(go);
     }
     float64 a_ev, a_od;
     {
         const float64_pair_t cs_u = g2m_nat_to_eo(sa.v2, sb.v2);
-        const float64 ue = v_f32_min_b(v_f32_max_b((acc.v2 * sx) * cs_u.v1, -limit), limit);
-        const float64 uo = v_f32_min_b(v_f32_max_b((acc.v4 * sx) * cs_u.v2, -limit), limit);
+        const float64 ue = v_f32_min_b(v_f32_max_b((acc.v2 * sx) * cs_u.v1, -lim), lim);
+        const float64 uo = v_f32_min_b(v_f32_max_b((acc.v4 * sx) * cs_u.v2, -lim), lim);
         a_ev = (s_ev * ue) * tw;
         a_od = (s_od * uo) * tw;
+    }
+    if (use_wht64) {
+        const float64_pair_t nat = g2m_eo_to_nat(a_ev, a_od);
+        const float64_pair_t eo = g2m_nat_to_eo(g2m_wht64_f32(nat.v1), g2m_wht64_f32(nat.v2));
+        a_ev = eo.v1;
+        a_od = eo.v2;
     }
 
     const float64 amax = g2m_max64(v_f32_max_b(v_f32_abs_b(a_ev), v_f32_abs_b(a_od)));

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <sys/ioctl.h>
@@ -62,6 +63,11 @@ ssize_t pread_exact_loop(int fd, void* dst, size_t n, uint64_t off) {
 }
 
 #if defined(URING_BATCH_READER_HAS_IO_URING)
+static_assert(std::atomic_ref<uint32_t>::is_always_lock_free,
+              "io_uring shared ring indices require lock-free std::atomic_ref<uint32_t>");
+static_assert(std::atomic_ref<uint32_t>::required_alignment <= alignof(uint32_t),
+              "io_uring shared ring indices must satisfy std::atomic_ref alignment");
+
 struct RawRing {
     int ring_fd = -1;
     void* sq_ptr = nullptr;
@@ -209,7 +215,8 @@ struct RawRing {
 
     void push_read(uint64_t user_data, int fd, void* buf, uint32_t len, uint64_t off,
                    bool use_bounce, bool& out_fixed_buf, bool& out_fixed_file) {
-        const uint32_t tail = *sq_tail;
+        std::atomic_ref<uint32_t> sq_tail_ref(*sq_tail);
+        const uint32_t tail = sq_tail_ref.load(std::memory_order_relaxed);
         const uint32_t idx = tail & *sq_mask;
         auto& sqe = sqes[idx];
         std::memset(&sqe, 0, sizeof(sqe));
@@ -235,7 +242,7 @@ struct RawRing {
         sqe.len = len;
         sqe.user_data = user_data;
         sq_array[idx] = idx;
-        __atomic_store_n(sq_tail, tail + 1, __ATOMIC_RELEASE);
+        sq_tail_ref.store(tail + 1u, std::memory_order_release);
     }
 
     int enter(uint32_t to_submit, uint32_t min_complete, uint32_t flags) {
@@ -247,11 +254,13 @@ struct RawRing {
     }
 
     bool pop_cqe(io_uring_cqe& out) {
-        const uint32_t head = *cq_head;
-        const uint32_t tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+        std::atomic_ref<uint32_t> cq_head_ref(*cq_head);
+        std::atomic_ref<uint32_t> cq_tail_ref(*cq_tail);
+        const uint32_t head = cq_head_ref.load(std::memory_order_relaxed);
+        const uint32_t tail = cq_tail_ref.load(std::memory_order_acquire);
         if (head == tail) return false;
         out = cqes[head & *cq_mask];
-        __atomic_store_n(cq_head, head + 1, __ATOMIC_RELEASE);
+        cq_head_ref.store(head + 1u, std::memory_order_release);
         return true;
     }
 };
@@ -604,82 +613,89 @@ void UringBatchReader::init(BatchIoEngine engine, uint32_t qd_per_worker, int nu
     num_workers_ = std::clamp(num_workers, 1, 16);
     default_align_ = (default_align >= 512u && (default_align & (default_align - 1u)) == 0) ? default_align : 4096u;
 
-    pool_ = new WorkerPool();
-    pool_->n_workers = num_workers_;
-    pool_->qd = qd_;
-    pool_->default_align = default_align_;
+    auto new_pool = std::make_unique<WorkerPool>();
+    new_pool->n_workers = num_workers_;
+    new_pool->qd = qd_;
+    new_pool->default_align = default_align_;
 
 #if defined(URING_BATCH_READER_HAS_IO_URING)
     if (engine == BatchIoEngine::kAuto || engine == BatchIoEngine::kUring) {
-        pool_->rings.resize(size_t(num_workers_));
+        new_pool->rings.resize(size_t(num_workers_));
         bool all_ok = true;
         int last_err = 0;
         for (int i = 0; i < num_workers_; ++i) {
-            if (!pool_->rings[size_t(i)].init(qd_, 16384u, &last_err)) {
+            if (!new_pool->rings[size_t(i)].init(qd_, 16384u, &last_err)) {
                 all_ok = false;
                 break;
             }
         }
         if (all_ok) {
-            pool_->use_uring = true;
+            new_pool->use_uring = true;
             active_engine_ = BatchIoEngine::kUring;
         } else {
-            pool_->rings.clear();
-            pool_->use_uring = false;
+            new_pool->rings.clear();
+            new_pool->use_uring = false;
             active_engine_ = BatchIoEngine::kPread;
             std::fprintf(stderr, "[uring_batch_reader] io_uring unavailable (%s); falling back to pread\n",
                          std::strerror(last_err));
         }
     } else {
-        pool_->use_uring = false;
+        new_pool->use_uring = false;
         active_engine_ = BatchIoEngine::kPread;
     }
 #else
     (void)engine;
-    pool_->use_uring = false;
+    new_pool->use_uring = false;
     active_engine_ = BatchIoEngine::kPread;
 #endif
 
+    pool_ = new_pool.release();
+
     // Spawn persistent worker threads (worker 0 runs on caller thread during read_batch!).
     if (num_workers_ > 1) {
-        pool_->workers.reserve(size_t(num_workers_ - 1));
-        for (int w = 1; w < num_workers_; ++w) {
-            pool_->workers.emplace_back([this, w]() {
-                uint64_t seen = 0;
-                while (true) {
-                    BatchReadReq* reqs = nullptr;
-                    const uint32_t* ord = nullptr;
-                    size_t n = 0;
-                    bool direct = false;
-                    {
-                        std::unique_lock<std::mutex> lk(pool_->mu);
-                        pool_->cv_start.wait(lk, [&]() { return pool_->stop || pool_->gen != seen; });
-                        if (pool_->stop) return;
-                        seen = pool_->gen;
-                        reqs = pool_->cur_reqs;
-                        ord = pool_->cur_order;
-                        n = pool_->cur_n;
-                        direct = pool_->cur_direct;
-                    }
-                    const size_t b = (n * size_t(w)) / size_t(pool_->n_workers);
-                    const size_t e = (n * size_t(w + 1)) / size_t(pool_->n_workers);
-                    if (b < e) {
-#if defined(URING_BATCH_READER_HAS_IO_URING)
-                        if (pool_->use_uring) {
-                            (void)pool_->exec_uring_slice(pool_->rings[size_t(w)], reqs, ord, b, e, direct);
-                        } else {
-                            (void)pool_->exec_pread_slice(reqs, ord, b, e, direct);
+        try {
+            pool_->workers.reserve(size_t(num_workers_ - 1));
+            for (int w = 1; w < num_workers_; ++w) {
+                pool_->workers.emplace_back([this, w]() {
+                    uint64_t seen = 0;
+                    while (true) {
+                        BatchReadReq* reqs = nullptr;
+                        const uint32_t* ord = nullptr;
+                        size_t n = 0;
+                        bool direct = false;
+                        {
+                            std::unique_lock<std::mutex> lk(pool_->mu);
+                            pool_->cv_start.wait(lk, [&]() { return pool_->stop || pool_->gen != seen; });
+                            if (pool_->stop) return;
+                            seen = pool_->gen;
+                            reqs = pool_->cur_reqs;
+                            ord = pool_->cur_order;
+                            n = pool_->cur_n;
+                            direct = pool_->cur_direct;
                         }
+                        const size_t b = (n * size_t(w)) / size_t(pool_->n_workers);
+                        const size_t e = (n * size_t(w + 1)) / size_t(pool_->n_workers);
+                        if (b < e) {
+#if defined(URING_BATCH_READER_HAS_IO_URING)
+                            if (pool_->use_uring) {
+                                (void)pool_->exec_uring_slice(pool_->rings[size_t(w)], reqs, ord, b, e, direct);
+                            } else {
+                                (void)pool_->exec_pread_slice(reqs, ord, b, e, direct);
+                            }
 #else
-                        (void)pool_->exec_pread_slice(reqs, ord, b, e, direct);
+                            (void)pool_->exec_pread_slice(reqs, ord, b, e, direct);
 #endif
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(pool_->mu);
+                            if (--pool_->pending == 0) pool_->cv_done.notify_one();
+                        }
                     }
-                    {
-                        std::lock_guard<std::mutex> lk(pool_->mu);
-                        if (--pool_->pending == 0) pool_->cv_done.notify_one();
-                    }
-                }
-            });
+                });
+            }
+        } catch (...) {
+            shutdown();
+            throw;
         }
     }
 }

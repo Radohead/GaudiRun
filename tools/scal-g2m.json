@@ -458,7 +458,7 @@
         "dccm_buffer_size": 512,
         "name_prefix": "mme_attention",
         "scheduler": "compute_media_scheduler",
-        "streams_nr": 1
+        "streams_nr": 2
       }
     ],
     "sync": {

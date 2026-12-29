@@ -721,7 +721,7 @@ void test_spec_batch_hysteresis_v2() {
     if (h.in_probe || h.bypass_remaining != 0) {
         throw std::runtime_error("test_spec_batch_hysteresis_v2: expected probe recovery on high accept!");
     }
-    // Wave P5.4: topology-aware configure_for_tp(1) & configure_for_tp(4)
+    // Wave P5.4 + M5-S1.3: topology-aware configure_for_tp(1) & configure_for_tp(4)
     {
         g2m::SpecBatchHysteresis h1;
         h1.configure_for_tp(1);
@@ -731,22 +731,35 @@ void test_spec_batch_hysteresis_v2() {
         if (h1.select_gamma(2, 1024) != 0 || h1.select_gamma(4, 1024) != 0 || h1.select_gamma(8, 1024) != 0) {
             throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=1 B>=2 should use gamma=0");
         }
-        g2m::SpecBatchHysteresis h4;
-        h4.configure_for_tp(4);
-        for (int b = 1; b <= 5; ++b) {
-            if (h4.select_gamma(b, 1024) != 3) {
-                throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=4 B=1..5 should use gamma=3");
+        // Cooldown on TP=1 B=2->1 (4 steps)
+        for (int step = 1; step < 4; ++step) {
+            if (h1.select_gamma(1, 1024) != 0) {
+                throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=1 B=2->1 cooldown ended early");
             }
         }
-        if (h4.select_gamma(8, 1024) != 0) {
-            throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=4 B=8 short-ctx should default to gamma=0");
+        if (h1.select_gamma(1, 1024) != 3) {
+            throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=1 B=1 should recover gamma=3 after cooldown");
         }
-        if (h4.select_gamma(8, 16384) != 1) {
-            throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=4 B=8 long-ctx should use gamma=1");
+        g2m::SpecBatchHysteresis h4;
+        h4.configure_for_tp(4);
+        for (int b = 1; b <= 4; ++b) {
+            if (h4.select_gamma(b, 1024) != 3) {
+                throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=4 B=1..4 should use gamma=3");
+            }
         }
-        for (int i = 0; i < 8; ++i) h4.record_accept_v2(1.92, 0.92, 1);
-        if (h4.select_gamma(8, 1024) != 1) {
-            throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=4 B=8 acc>=0.90 should enable gamma=1");
+        // M5-S1.3: B>=5 immediately scales out to pure B*1 (gamma=0), even at long ctx (no T_ver=20 churn).
+        if (h4.select_gamma(5, 1024) != 0 || h4.select_gamma(5, 16384) != 0 ||
+            h4.select_gamma(6, 1024) != 0 || h4.select_gamma(8, 16384) != 0) {
+            throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=4 B>=5 must scale out to gamma=0");
+        }
+        // M5-S1.3: B=5->4 scale-in enforces 4-step cooldown hysteresis (no B=4<->5 thrashing).
+        for (int step = 1; step < 4; ++step) {
+            if (h4.select_gamma(4, 1024) != 0) {
+                throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=4 B=5->4 cooldown ended early");
+            }
+        }
+        if (h4.select_gamma(4, 1024) != 3) {
+            throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=4 B=4 should re-enter gamma=3 after 4-step cooldown");
         }
     }
     std::printf("[test_spec_batch_hysteresis_v2] PASS: B=1..8 gamma={0,1,3}, deadband, 8-step cooldown, probe recovery, configure_for_tp\n");
@@ -968,11 +981,11 @@ void audit_fb128_w5b_l0l1_and_moe() {
         sram.reserve_at("fb128_moe_s_cnt", s_cnt, cnt_bytes);
         sram.reserve_at("fb128_moe_s_hits", s_hits, hits_bytes);
         sram.assert_no_overlap("fb128_w5b_moe_tg128");
-        constexpr uint64_t kMoeBudget = 47ull << 20;
+        constexpr uint64_t kMoeBudget = (45ull << 20) + (768ull << 10);
         if (sram.peak() > kMoeBudget) {
-            throw std::runtime_error("audit_fb128_w5b_l0l1_and_moe: MoE TG=128 peak exceeds 47.00 MiB!");
+            throw std::runtime_error("audit_fb128_w5b_l0l1_and_moe: MoE TG=128 peak exceeds 45.75 MiB!");
         }
-        std::printf("[sram_audit] FB128 W5b: L0/L1=%.2f MiB, cmp=%.2f/45.50 MiB, MoE(TG=128,e=100)=%.2f/47.00 MiB -> PASS\n",
+        std::printf("[sram_audit] FB128 W5b: L0/L1=%.2f MiB, cmp=%.2f/45.50 MiB, MoE(TG=128,e=100)=%.2f/45.75 MiB -> PASS\n",
                     double(l0l1) / double(1ull << 20),
                     double(cmp) / double(1ull << 20),
                     double(sram.peak()) / double(1ull << 20));
@@ -1163,6 +1176,254 @@ void audit_m5_gdp_wy_sram() {
     }
 }
 
+void test_nc4_exact_two_pass_and_penalties() {
+    auto naive_full_sort_sample = [](const float* logits, size_t n, float T, float min_p, int top_k, float top_p,
+                                     double u) -> int32_t {
+        float mx = -std::numeric_limits<float>::infinity();
+        int32_t best = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::isfinite(logits[i]) && logits[i] > mx) { mx = logits[i]; best = int32_t(i); }
+        }
+        if (!std::isfinite(mx) || T <= 1e-4f) return best;
+        const float inv_t = 1.0f / T;
+        const float zero_cut = mx - g2m::ExactTwoPassSampler::kZeroExpSpan * T;
+        const float clamped_min_p = (min_p > 0.0f) ? std::min(min_p, 1.0f) : 0.0f;
+        std::vector<std::pair<float, int32_t>> v;
+        double sum = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const float x = logits[i];
+            if (x >= zero_cut && std::isfinite(x)) {
+                const float p = std::exp((x - mx) * inv_t);
+                if (p > 0.0f && (clamped_min_p <= 0.0f || p >= clamped_min_p)) {
+                    v.emplace_back(p, int32_t(i));
+                    sum += double(p);
+                }
+            }
+        }
+        if (v.empty() || sum <= 0.0) return best;
+        auto cmp = g2m::ExactTwoPassSampler::cand_cmp;
+        std::sort(v.begin(), v.end(), cmp);
+        size_t keep = v.size();
+        if (top_k > 0 && size_t(top_k) <= keep) {
+            keep = size_t(top_k);
+            sum = 0.0;
+            for (size_t i = 0; i < keep; ++i) sum += double(v[i].first);
+        }
+        if (top_p > 0.0f && top_p < 1.0f && keep > 1u) {
+            double cum = 0.0;
+            const double thr = double(top_p) * sum;
+            for (size_t i = 0; i < keep; ++i) {
+                cum += double(v[i].first);
+                if (cum >= thr) { keep = i + 1u; sum = cum; break; }
+            }
+        }
+        const double uc = std::clamp(u, 0.0, 1.0 - 1.0e-16);
+        double target = uc * sum;
+        int32_t picked = v[0].second;
+        for (size_t i = 0; i < keep; ++i) {
+            picked = v[i].second;
+            target -= double(v[i].first);
+            if (target <= 0.0) break;
+        }
+        return picked;
+    };
+
+    std::vector<std::pair<float, int32_t>> scratch;
+
+    // 1. Peaked realistic distribution: Pass 0 must stay fast (no Pass 2) and match naive full-sort bit-for-bit.
+    {
+        constexpr size_t kV = 4096u;
+        std::vector<float> lg(kV, -20.0f);
+        std::mt19937 rng(42u);
+        std::normal_distribution<float> nd(0.0f, 2.5f);
+        for (size_t i = 0; i < 64u; ++i) lg[i * 19u] = 4.0f + nd(rng);
+        for (size_t i = 0; i < kV; ++i) {
+            if (lg[i] < -19.0f) lg[i] = -14.0f + 0.0005f * float(i % 200u);
+        }
+        const float min_ps[] = {0.0f, 0.05f, 0.5f, 1.0f};
+        const int top_ks[] = {0, 10, 40};
+        const float top_ps[] = {0.8f, 0.95f, 1.0f};
+        int pass0_hits = 0;
+        for (float mp : min_ps) {
+            for (int tk : top_ks) {
+                for (float tp : top_ps) {
+                    for (int ui = 0; ui < 25; ++ui) {
+                        const double u = (double(ui) + 0.37) / 25.0;
+                        bool used_p2 = false;
+                        const int32_t got = g2m::ExactTwoPassSampler::sample(
+                            lg.data(), kV, 0.8f, mp, tk, tp, u, scratch, &used_p2);
+                        const int32_t ref = naive_full_sort_sample(lg.data(), kV, 0.8f, mp, tk, tp, u);
+                        if (got != ref) {
+                            throw std::runtime_error("test_nc4: peaked mismatch got=" + std::to_string(got) +
+                                                     " ref=" + std::to_string(ref));
+                        }
+                        if (!used_p2) ++pass0_hits;
+                    }
+                }
+            }
+        }
+        if (pass0_hits < 600) {
+            throw std::runtime_error("test_nc4: expected Pass 0 to resolve majority of peaked draws!");
+        }
+    }
+
+    // 2. Forced Pick::Unsure retry: 1999 tail tokens at exp(-12) = 6.14e-6 < kFloor(1e-5).
+    //    Drawing u = 0.995 lands INSIDE the < 1e-5 tail -> Pass 0 MUST return Unsure and Pass 1 MUST match full sort!
+    {
+        constexpr size_t kV = 2000u;
+        std::vector<float> lg(kV, -12.0f);
+        lg[0] = 0.0f;
+        for (size_t i = 1; i < kV; ++i) lg[i] = -12.0f - 1e-6f * float(i);
+
+        bool used_p2_tail = false;
+        const int32_t got_tail = g2m::ExactTwoPassSampler::sample(
+            lg.data(), kV, 1.0f, 0.0f, 0, 1.0f, 0.995, scratch, &used_p2_tail);
+        const int32_t ref_tail = naive_full_sort_sample(lg.data(), kV, 1.0f, 0.0f, 0, 1.0f, 0.995);
+        if (!used_p2_tail || got_tail != ref_tail || got_tail == 0) {
+            throw std::runtime_error("test_nc4: forced Pick::Unsure tail draw failed! used_p2=" +
+                                     std::to_string(used_p2_tail) + " got=" + std::to_string(got_tail) +
+                                     " ref=" + std::to_string(ref_tail));
+        }
+
+        // Low u = 0.10 on the same distribution must be proven Certain on Pass 0 (no Pass 2!).
+        bool used_p2_head = false;
+        const int32_t got_head = g2m::ExactTwoPassSampler::sample(
+            lg.data(), kV, 1.0f, 0.0f, 0, 1.0f, 0.10, scratch, &used_p2_head);
+        if (used_p2_head || got_head != 0) {
+            throw std::runtime_error("test_nc4: head draw should resolve on Pass 0!");
+        }
+
+        // Forced Pick::Unsure via 0 < min_p < kFloor (5e-6f < 1e-5f).
+        bool used_p2_minp = false;
+        const int32_t got_mp = g2m::ExactTwoPassSampler::sample(
+            lg.data(), kV, 1.0f, 5.0e-6f, 0, 1.0f, 0.995, scratch, &used_p2_minp);
+        const int32_t ref_mp = naive_full_sort_sample(lg.data(), kV, 1.0f, 5.0e-6f, 0, 1.0f, 0.995);
+        if (!used_p2_minp || got_mp != ref_mp || got_mp == 0) {
+            throw std::runtime_error("test_nc4: forced Pick::Unsure low min_p failed!");
+        }
+
+        // Forced Pick::Unsure via top_k > cands.size() (only 1 cand >= kFloor, top_k=50).
+        bool used_p2_tk = false;
+        const int32_t got_tk = g2m::ExactTwoPassSampler::sample(
+            lg.data(), kV, 1.0f, 0.0f, 50, 1.0f, 0.9999, scratch, &used_p2_tk);
+        const int32_t ref_tk = naive_full_sort_sample(lg.data(), kV, 1.0f, 0.0f, 50, 1.0f, 0.9999);
+        if (!used_p2_tk || got_tk != ref_tk) {
+            throw std::runtime_error("test_nc4: forced Pick::Unsure top_k failed!");
+        }
+    }
+
+    // 3. Strict ordering: penalties -> T -> min_p -> top_k -> top_p + min_p=1.0 boundary.
+    {
+        // p = [1.0, 0.4, 0.1, 0.05] at T=1.0:
+        // min_p=0.2 keeps {0, 1} (sum=1.4), then top_k=3 keeps {0, 1}, then top_p=0.9 keeps {0, 1}.
+        // Without min_p, {2, 3} would survive top_k=3 and u=0.95 would pick token 2!
+        const float lg[4] = {0.0f, std::log(0.4f), std::log(0.1f), std::log(0.05f)};
+        double s_mp = 0.0;
+        size_t k_mp = 0u;
+        g2m::ExactTwoPassSampler::build_filtered_dist(lg, 4u, 1.0f, 0.2f, 3, 0.95f, scratch, s_mp, k_mp);
+        if (k_mp != 2u || scratch[0].second != 0 || scratch[1].second != 1) {
+            throw std::runtime_error("test_nc4: min_p -> top_k -> top_p ordering failed!");
+        }
+        // min_p = 1.0f keeps ONLY ties at max (smallest index tie-break).
+        const float lg_tie[4] = {1.0f, 5.0f, 2.0f, 5.0f};
+        double s_one = 0.0;
+        size_t k_one = 0u;
+        g2m::ExactTwoPassSampler::build_filtered_dist(lg_tie, 4u, 1.0f, 1.0f, 0, 1.0f, scratch, s_one, k_one);
+        if (k_one != 2u || scratch[0].second != 1 || scratch[1].second != 3) {
+            throw std::runtime_error("test_nc4: min_p=1.0 tie boundary failed!");
+        }
+    }
+
+    // 4. sparse_topk_exact_exempt truth table (top_k & min_p exact exemptions; disabled under penalties).
+    {
+        if (!g2m::sparse_topk_exact_exempt(40, 0.0f, false, 40, 0.5))
+            throw std::runtime_error("test_nc4: top_k exact exempt should be true when n_above>=top_k");
+        if (g2m::sparse_topk_exact_exempt(40, 0.0f, false, 39, 0.5))
+            throw std::runtime_error("test_nc4: top_k exact exempt should be false when n_above<top_k");
+        if (!g2m::sparse_topk_exact_exempt(0, 0.05f, false, 3, 0.049))
+            throw std::runtime_error("test_nc4: min_p exact exempt should be true when tail_rel<min_p");
+        if (g2m::sparse_topk_exact_exempt(0, 0.05f, false, 3, 0.051))
+            throw std::runtime_error("test_nc4: min_p exact exempt should be false when tail_rel>=min_p");
+        if (g2m::sparse_topk_exact_exempt(40, 0.05f, true, 100, 1e-6))
+            throw std::runtime_error("test_nc4: penalties must disable sparse exact exemption!");
+    }
+
+    // 5. Mistral 5 SamplingPenaltyHistory + M5TopKCert exactness + fail-closed fallback tests.
+    {
+        constexpr size_t kV = 256u;
+        std::vector<float> full(kV, 0.0f);
+        full[10] = 10.0f;
+        full[20] = 9.2f;
+        full[30] = 8.8f;
+        full[40] = 7.5f;
+        for (size_t i = 0; i < kV; ++i) {
+            if (i != 10 && i != 20 && i != 30 && i != 40) full[i] = 2.0f;
+        }
+        g2m::M5TopKCert cert{};
+        cert.n_cands = 4u;
+        cert.max_bound = 2.0f;
+        cert.max_logit = 10.0f;
+        cert.idx[0] = 10; cert.val[0] = 10.0f;
+        cert.idx[1] = 20; cert.val[1] = 9.2f;
+        cert.idx[2] = 30; cert.val[2] = 8.8f;
+        cert.idx[3] = 40; cert.val[3] = 7.5f;
+
+        g2m::SamplingPenaltyHistory hist;
+        const int32_t prompt[2] = {10, 99};
+        hist.reset_with_prompt(prompt, 2u);
+        hist.add_gen(20);
+        const int32_t extra[1] = {20};  // simulates MTP verify row j=1 with draft0=20
+
+        // Non-boosting penalties: token 10 -> 10/1.5 = 6.667, token 20 -> 9.2/1.5 - (0.5*2 + 0.3) = 4.833,
+        // token 30 stays 8.8 -> token 30 becomes new exact argmax (still > max_bound=2.0)!
+        g2m::SamplingPenaltyParams pen{1.5f, 0.3f, 0.5f};
+        int32_t cert_arg = -1;
+        if (!g2m::argmax_from_cert_with_penalties(cert, pen, &hist, extra, 1u, cert_arg) || cert_arg != 30) {
+            throw std::runtime_error("test_nc4: M5 cert penalized argmax mismatch! got=" + std::to_string(cert_arg));
+        }
+
+        // Stochastic cert dist with min_p + penalties must match full penalized logits bit-for-bit!
+        std::vector<float> full_pen = full;
+        g2m::apply_penalties_to_span(full_pen.data(), kV, pen, &hist, extra, 1u);
+        std::vector<std::pair<float, int32_t>> p_cert, p_full;
+        double s_cert = 0.0, s_full = 0.0;
+        size_t k_cert = 0u, k_full = 0u;
+        const bool ok_cert = g2m::build_filtered_dist_from_cert(
+            cert, kV, 0.8f, 0, 0.95f, p_cert, s_cert, k_cert, 0.05f, &pen, &hist, extra, 1u);
+        g2m::build_filtered_dist_from_logits(full_pen.data(), kV, 0.8f, 0, 0.95f, p_full, s_full, k_full, 0.05f);
+        if (!ok_cert || k_cert != k_full || std::fabs(s_cert - s_full) > 1e-6) {
+            throw std::runtime_error("test_nc4: M5 cert penalized stochastic dist mismatch!");
+        }
+        for (size_t i = 0; i < k_cert; ++i) {
+            if (p_cert[i].second != p_full[i].second || std::fabs(p_cert[i].first - p_full[i].first) > 1e-6f) {
+                throw std::runtime_error("test_nc4: M5 cert penalized dist entry mismatch!");
+            }
+        }
+
+        // Fail-closed 1: heavy penalty pushes every captured candidate <= max_bound -> MUST return false!
+        g2m::SamplingPenaltyHistory heavy_hist;
+        for (int32_t t : {10, 20, 30, 40}) heavy_hist.add_gen(t);
+        g2m::SamplingPenaltyParams heavy_pen{1.0f, 10.0f, 0.0f};
+        int32_t dummy_tok = -1;
+        if (g2m::argmax_from_cert_with_penalties(cert, heavy_pen, &heavy_hist, nullptr, 0u, dummy_tok)) {
+            throw std::runtime_error("test_nc4: heavy penalty below max_bound MUST trigger cert fallback!");
+        }
+        if (g2m::build_filtered_dist_from_cert(cert, kV, 0.8f, 0, 0.95f, p_cert, s_cert, k_cert, 0.0f,
+                                               &heavy_pen, &heavy_hist, nullptr, 0u)) {
+            throw std::runtime_error("test_nc4: stochastic heavy penalty below max_bound MUST trigger fallback!");
+        }
+
+        // Fail-closed 2: boosting penalty (rep < 1.0 or pres < 0) -> MUST return false!
+        g2m::SamplingPenaltyParams boost_pen{0.8f, 0.0f, 0.0f};
+        if (g2m::argmax_from_cert_with_penalties(cert, boost_pen, &hist, nullptr, 0u, dummy_tok)) {
+            throw std::runtime_error("test_nc4: boosting penalty rep<1 MUST trigger cert fallback!");
+        }
+    }
+
+    std::printf("[test_nc4] PASS: two-pass ATTEMPTS=[false,true] (incl. forced Pick::Unsure), "
+                "min_p ordering, sparse_topk_exact_exempt, and M5 cert penalties/fallback verified!\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1197,6 +1458,7 @@ int main() {
     test_tree2_leviathan_distribution_invariance();
     test_spec_batch_hysteresis_v2();
     test_leviathan_linear_chain_invariance();
+    test_nc4_exact_two_pass_and_penalties();
     std::printf("[test_sram_layout] PASS: all Gaudi2 48 MiB SRAM layouts + Wave 1B unit tests fit cleanly\n");
     return 0;
 }

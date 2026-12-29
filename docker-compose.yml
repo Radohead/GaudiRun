@@ -27,7 +27,7 @@ services:
       args:
         BASE_IMAGE: "${BASE_IMAGE:-vault.habana.ai/gaudi-docker/1.24.1/ubuntu24.04/habanalabs/pytorch-installer-2.11.0:latest}"
         BUILD_VISION: "${BUILD_VISION:-0}"
-    image: "${GAUDIRUN_IMAGE:-ghcr.io/radohead/gaudirun:v2.0.0}"
+    image: "${GAUDIRUN_IMAGE:-gaudirun:latest}"
     container_name: gaudirun
     runtime: habana
     network_mode: host
@@ -50,8 +50,6 @@ services:
       HABANA_VISIBLE_MODULES: "${HABANA_VISIBLE_MODULES:-0,1,2,3,4,5,6,7}"
       HABANA_VISIBLE_DEVICES: "${HABANA_VISIBLE_DEVICES:-all}"
       G2M_API_KEY: "${G2M_API_KEY:-}"
-      G2M_DEFAULT_TEMPERATURE: "${G2M_DEFAULT_TEMPERATURE:-1.0}"
-      G2M_DEFAULT_TOP_P: "${G2M_DEFAULT_TOP_P:-1.0}"
       G2M_PREFIX_CACHE_MB: "${G2M_PREFIX_CACHE_MB:-32768}"
       G2M_PORT: "${G2M_PORT:-8080}"
     volumes:
@@ -108,7 +106,7 @@ services:
       context: .
       dockerfile: Dockerfile
       target: vision-sidecar
-    image: "${GAUDIRUN_VISION_IMAGE:-ghcr.io/radohead/gaudirun-vision:v2.0.0}"
+    image: "${GAUDIRUN_VISION_IMAGE:-gaudirun-vision:latest}"
     container_name: gaudirun-vision
     network_mode: host
     ipc: host
@@ -129,7 +127,7 @@ services:
       - "--port"
       - "${VISION_PORT:-8091}"
       - "--cache-mb"
-      - "${VISION_CACHE_MB:-1024}"
+      - "${VISION_CACHE_MB:-512}"
       - "--core-groups"
       - "${VISION_CORE_GROUPS:-32-39,40-47,48-55,56-63,96-103,104-111,112-119,120-127}"
     restart: unless-stopped
@@ -143,7 +141,7 @@ services:
       target: runtime
       args:
         BASE_IMAGE: "${BASE_IMAGE:-vault.habana.ai/gaudi-docker/1.24.1/ubuntu24.04/habanalabs/pytorch-installer-2.11.0:latest}"
-    image: "${GAUDIRUN_IMAGE:-ghcr.io/radohead/gaudirun:v2.0.0}"
+    image: "${GAUDIRUN_IMAGE:-gaudirun:latest}"
     container_name: gaudirun-mistral5
     runtime: habana
     network_mode: host
@@ -164,8 +162,6 @@ services:
       HABANA_VISIBLE_MODULES: "${M5_MODULES:-0,1,2,3}"
       HABANA_VISIBLE_DEVICES: "${HABANA_VISIBLE_DEVICES:-all}"
       G2M_API_KEY: "${G2M_API_KEY:-}"
-      G2M_DEFAULT_TEMPERATURE: "${G2M_DEFAULT_TEMPERATURE:-1.0}"
-      G2M_DEFAULT_TOP_P: "${G2M_DEFAULT_TOP_P:-1.0}"
     volumes:
       - "${HOST_MODELS_DIR:-./models}:/models:ro"
       - "${HOST_WEIGHTS_DIR:-/dev/shm/g2m}:/weights:ro"

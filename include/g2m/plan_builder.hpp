@@ -58,6 +58,7 @@ inline DirectTpcTensor tpc_tensor_strided(uint64_t addr, DType dt, uint32_t dims
             pad};
 }
 
+#ifndef G2M_CPU_ONLY
 // Type-safe convenience wrappers around DirectPlan patching.
 inline void patch_addr(DirectPlan& pl, AddrPatchHandle h, uint64_t addr) {
     if (h.valid()) pl.patch_addr(h.tag, addr);
@@ -234,6 +235,7 @@ private:
     int next_srf_tag_ = 0;
     std::array<uint32_t, kMaxSobs> credits_{};
 };
+#endif  // !G2M_CPU_ONLY
 
 // ICD-V2-2: Automatic RAW/WAR/WAW HazardEngine-backed DAG builder with Pitfall #16
 // shared-TPC-SOB enforcement, automatic fence 2/3 alternation, cross-domain PatchSlot
@@ -273,7 +275,9 @@ class PlanGraphBuilder {
 public:
     static constexpr int kMaxSobs = 248;
 
+#ifndef G2M_CPU_ONLY
     explicit PlanGraphBuilder(DirectPlan& plan) : plan_(&plan) {}
+#endif
     PlanGraphBuilder() = default;  // Pure-CPU dry-run mode (zero Synapse/HW)
 
     uint32_t alloc_patch_slot() {
@@ -403,6 +407,7 @@ public:
         hazard_.add_disjoint_requirement(a, b);
     }
 
+#ifndef G2M_CPU_ONLY
     void finalize() {
         if (finalized_) return;
         const Schedule sched = materialize_schedule();
@@ -433,6 +438,7 @@ public:
         }
         finalized_ = true;
     }
+#endif  // !G2M_CPU_ONLY
 
     SyncAuditReport finalize_to_audit_stages(std::vector<SyncStageDesc>* out_stages = nullptr,
                                              SyncPoolLimits* out_limits = nullptr) {
@@ -442,9 +448,9 @@ public:
         lim.sob_pool_cap = 254u;
         lim.max_sob_per_plan = 254u;
         lim.mme_mon_begin = 0u;
-        lim.mme_mon_end = 112u;
-        lim.tpc_mon_begin = 112u;
-        lim.tpc_mon_end = 1413u;
+        lim.mme_mon_end = kMmeMonLimitDefault;
+        lim.tpc_mon_begin = kMmeMonLimitDefault;
+        lim.tpc_mon_end = kUsableChainMons;
         lim.max_sob_used = sched.max_sob_used;
         lim.host_credits = sched.host_credits;
         uint32_t next_mme = 0u, next_mme_f2 = 96u;
@@ -471,7 +477,7 @@ public:
                         next_mme += 2u;
                     }
                 } else {
-                    if (d.fence_id == 2u && next_tpc_f2 + 24u <= 1413u && next_tpc <= 1200u) {
+                    if (d.fence_id == 2u && next_tpc_f2 + 24u <= kUsableChainMons && next_tpc <= kTpcMonF2BaseDefault) {
                         d.mon_first = next_tpc_f2;
                         next_tpc_f2 += 24u;
                     } else {
@@ -492,6 +498,7 @@ public:
         return rep;
     }
 
+#ifndef G2M_CPU_ONLY
     SyncAuditReport audit_and_prepare() {
         if (!plan_) throw std::logic_error("PlanGraphBuilder::audit_and_prepare requires a DirectPlan");
         finalize();
@@ -504,6 +511,7 @@ public:
         plan_->prepare();
         return rep;
     }
+#endif  // !G2M_CPU_ONLY
 
     void validate_aliases(const std::vector<uint64_t>& patch_bases) const {
         HazardEngine::validate_runtime_aliases(alias_pairs_, patch_bases);

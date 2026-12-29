@@ -5,6 +5,7 @@ find_program(TPC_COMPILER tpc-clang HINTS /opt/habanalabs/bin /usr/bin REQUIRED)
 set(G2M_TPC_COMMON_KERNELS
   g2m_test_add_bf16_gaudi2
   g2m_comm_inbox_reduce_bf16_gaudi2
+  g2m_comm_reduce_f32_gaudi2
 )
 
 set(G2M_TPC_DSV41_KERNELS
@@ -59,8 +60,12 @@ set(G2M_TPC_DSV41_KERNELS
   dsv41_indexer_mme_reduce_gaudi2
   dsv41_indexer_mme_reduce_bf16_gaudi2
   dsv41_indexer_mme_reduce_f8_bf16_gaudi2
+  dsv41_indexer_mme_reduce_f8_r1c_gaudi2
+  dsv41_indexer_mme_reduce_f8_152_sqz_gaudi2
   dsv41_iq_to_f8_gaudi2
   dsv41_indexer_pack_cand_k_gaudi2
+  dsv41_indexer_pack_cand_k_f4_f8_gaudi2
+  dsv41_indexer_bmax128_filter_gaudi2
   dsv41_indexer_topk_p1_gaudi2
   dsv41_indexer_topk_gaudi2
   dsv41_indexer_topk_pf0_gaudi2
@@ -69,6 +74,7 @@ set(G2M_TPC_DSV41_KERNELS
   dsv41_csa2_attn_gaudi2
   dsv41_csa2_attn_h4_gaudi2
   dsv41_mme_attn_pack_kv_gaudi2
+  dsv41_c1_attn_short_4k_gaudi2
   dsv41_mme_attn_softmax_gaudi2
   dsv41_o_invrope_tr_gaudi2
   dsv41_h_mean4_gaudi2
@@ -102,6 +108,7 @@ set(G2M_TPC_DSV41_KERNELS
   dsv41_moe_sram_swiglu_f8_gaudi2
   dsv41_moe_mme_reduce_f8_gaudi2
   dsv41_mxfp8_deq_f8_pc_gaudi2
+  dsv41_mxfp8_deq_f8_pc_sq_gaudi2
   dsv41_bf16_to_f8_hilo_gaudi2
   dsv41_q_rescale_rope_gaudi2
   dsv41_woa_rescale_quant_gaudi2
@@ -141,7 +148,11 @@ set(G2M_TPC_DSV41_KERNELS
   dsv41_moe_swiglu_flat_f8_gaudi2
   dsv41_moe_reduce_flat_f8_gaudi2
   dsv41_mme_attn_softmax_split_gaudi2
+  dsv41_mme_attn_pack_kv_f8_gaudi2
+  dsv41_mme_attn_softmax_split_f8_gaudi2
+  dsv41_mme_attn_softmax_split_qsc_gaudi2
   dsv41_o_invrope_add_tr_gaudi2
+  dsv41_o_invrope_add_tr_sc_gaudi2
   dsv41_o_invrope_add_f8_gaudi2
   dsv41_conf_head_gaudi2
   dsv41_indexer_score_f4_gaudi2
@@ -225,6 +236,7 @@ set(G2M_TPC_MISTRAL5_KERNELS
   m5_mqa_gather_kv_gaudi2
   m5_mqa_softmax_gaudi2
   m5_route512_gaudi2
+  m5_f32_to_bf16_gaudi2
   m5_moe_up_mxfp4_gaudi2
   m5_moe_dn_mxfp4_gaudi2
   m5_moe_combine_norm_gaudi2
@@ -252,10 +264,19 @@ set(G2M_TPC_MISTRAL5_KERNELS
   m5_bf16_copy_gaudi2
 )
 
+set(G2M_TPC_VISION_KERNELS
+  vis_qkv_bias_rope_hd64_gaudi2
+  vis_attn_out_bias_hd64_gaudi2
+  vis_patch_unfold_3x3_gaudi2
+  vis_bias_gelu_exact_gaudi2
+  vis_bias_add_gaudi2
+)
+
 set(G2M_TPC_KERNELS
   ${G2M_TPC_COMMON_KERNELS}
   ${G2M_TPC_DSV41_KERNELS}
   ${G2M_TPC_MISTRAL5_KERNELS}
+  ${G2M_TPC_VISION_KERNELS}
 )
 
 set(G2M_TPC_HEADERS
@@ -286,9 +307,10 @@ endfunction()
 g2m_add_tpc_group(g2m_tpc_common ${G2M_TPC_COMMON_KERNELS})
 g2m_add_tpc_group(g2m_tpc_dsv41 ${G2M_TPC_DSV41_KERNELS})
 g2m_add_tpc_group(g2m_tpc_mistral5 ${G2M_TPC_MISTRAL5_KERNELS})
+g2m_add_tpc_group(g2m_tpc_vision ${G2M_TPC_VISION_KERNELS})
 
 add_custom_target(g2m_tpc_objects ALL)
-add_dependencies(g2m_tpc_objects g2m_tpc_common g2m_tpc_dsv41 g2m_tpc_mistral5)
+add_dependencies(g2m_tpc_objects g2m_tpc_common g2m_tpc_dsv41 g2m_tpc_mistral5 g2m_tpc_vision)
 
 add_custom_target(check_direct_kernels
   COMMAND bash "${CMAKE_SOURCE_DIR}/tools/check_direct_kernels.sh" "${CMAKE_CURRENT_BINARY_DIR}" ${G2M_TPC_KERNELS}

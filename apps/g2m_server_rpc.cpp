@@ -118,60 +118,28 @@ float compute_token_logprob(const std::vector<float>& logits, int32_t tok) {
     return compute_token_logprob_span(logits.data(), logits.size(), tok);
 }
 
-// Fast exact two-tier sparse filter over 129K logits:
-// Tier-1 collects logits within 14.0*T of max (typically 10..500 tokens, eliminating ~100K exp() calls
-// and massive O(N log N) sorts on tail tokens!), while certifying an exact upper bound on omitted mass
-// in [-20, -14). On unusually flat distributions, transparently falls back to the full -20.0 scan.
+// NC-4: Reusable thread-local scratch buffers eliminating the 4 per-step std::vector heap allocations
+// across verify_dspark_stochastic / tree / gen_tree and sample_logits.
+struct SparseVerifyScratch {
+    std::vector<float> sp_vals;
+    std::vector<int32_t> sp_idxs;
+    std::vector<float> cand_v;
+    std::vector<int32_t> cand_id;
+    std::vector<std::pair<float, int32_t>> probs;
+    std::vector<float> fb_row;
+};
+
+SparseVerifyScratch& tls_sparse_verify_scratch() {
+    thread_local SparseVerifyScratch s;
+    return s;
+}
+
+// NC-4: Exact two-pass sparse distribution builder (`ATTEMPTS = [false, true]`, `FLOOR = 1e-5`,
+// `HEAD = 256 -> 1024 -> ...`, strict `min_p -> top_k -> top_p` ordering).
 void build_filtered_dist_span(const float* logits, size_t n, const SamplingParams& sp,
                               std::vector<std::pair<float, int32_t>>& probs, double& out_sum, size_t& out_keep) {
-    const float inv_t = 1.0f / sp.temperature;
-    float mx = -std::numeric_limits<float>::infinity();
-    for (size_t i = 0; i < n; ++i) {
-        const float v = logits[i];
-        if (v > mx && std::isfinite(v)) mx = v;
-    }
-    probs.clear();
-    if (!std::isfinite(mx)) {
-        out_sum = 0.0;
-        out_keep = 0;
-        return;
-    }
-
-    constexpr float kFastZ = 14.0f;
-    constexpr double kExpNegFastZ = 8.315287191035679e-7;  // std::exp(-14.0)
-    const float fast_thresh = mx - kFastZ * sp.temperature;
-    const float full_thresh = mx - 20.0f * sp.temperature;
-    size_t mid_cnt = 0;
-    double sum = 0.0;
-
-    for (size_t i = 0; i < n; ++i) {
-        const float v = logits[i];
-        if (v >= fast_thresh) {
-            if (std::isfinite(v)) {
-                const float p = std::exp((v - mx) * inv_t);
-                sum += p;
-                probs.push_back({p, int32_t(i)});
-            }
-        } else if (v >= full_thresh) {
-            ++mid_cnt;
-        }
-    }
-
-    const double omitted_ub = double(mid_cnt) * kExpNegFastZ;
-    const bool tail_negligible = (sum > 0.0) && (omitted_ub <= 5.0e-4 * sum) &&
-                                 (sp.top_p >= 1.0f || omitted_ub < 0.25 * (1.0 - double(sp.top_p)) * sum);
-    if (!tail_negligible && mid_cnt > 0) {
-        for (size_t i = 0; i < n; ++i) {
-            const float v = logits[i];
-            if (v >= full_thresh && v < fast_thresh) {
-                const float p = std::exp((v - mx) * inv_t);
-                sum += p;
-                probs.push_back({p, int32_t(i)});
-            }
-        }
-    }
-
-    g2m::finish_filtered_dist(probs, sum, sp.top_k, sp.top_p, out_sum, out_keep, sp.min_p);
+    (void)g2m::ExactTwoPassSampler::build_filtered_dist(
+        logits, n, sp.temperature, sp.min_p, sp.top_k, sp.top_p, probs, out_sum, out_keep);
 }
 
 void apply_penalties_sparse(float* vals, const int32_t* ids, size_t n, const SamplingParams& sp,
@@ -228,20 +196,60 @@ void build_filtered_dist(const std::vector<float>& logits, const SamplingParams&
     build_filtered_dist_span(logits.data(), logits.size(), sp, probs, out_sum, out_keep);
 }
 
+// Fast bit-exact guided sampling distribution builder: skips 16 KiB bitmask construction whenever
+// the guided state is unconstrained or raw argmax is grammar-allowed with a tight top-tier tail.
+void build_guided_filtered_dist_span(float* row, size_t vocab, const SamplingParams& sp,
+                                     std::vector<std::pair<float, int32_t>>& probs,
+                                     double& out_sum, size_t& out_keep,
+                                     GuidedDecoder* guided, GuidedMaskStats* gstats) {
+    if (guided && guided->active()) {
+        if (!sp.want_logprobs && (sp.min_p <= 0.0f || sp.min_p >= 1.0e-6f)) {
+            double fast_sum = 0.0;
+            const auto res = guided->try_collect_sampling_candidates(
+                row, vocab, sp.temperature, sp.top_p, probs, fast_sum, gstats);
+            if (res == GuidedSampleFilterResult::Unconstrained) {
+                build_filtered_dist_span(row, vocab, sp, probs, out_sum, out_keep);
+                return;
+            }
+            if (res == GuidedSampleFilterResult::FastCandidatesReady) {
+                g2m::finish_filtered_dist(probs, fast_sum, sp.top_k, sp.top_p, out_sum, out_keep, sp.min_p);
+                return;
+            }
+        } else if (guided->is_unconstrained()) {
+            if (gstats) ++gstats->fast_accepts;
+            build_filtered_dist_span(row, vocab, sp, probs, out_sum, out_keep);
+            return;
+        }
+        (void)guided->apply_mask_to_logits(row, vocab, gstats);
+    }
+    build_filtered_dist_span(row, vocab, sp, probs, out_sum, out_keep);
+}
+
+// Fast bit-exact guided greedy selector (used when temperature <= 1e-4 with penalties/logprobs).
+int32_t greedy_guided_argmax_span(float* row, size_t vocab, GuidedDecoder* guided, GuidedMaskStats* gstats) {
+    const int32_t raw_best = argmax_logits_span(row, vocab);
+    if (!guided || !guided->active()) return raw_best;
+    if (guided->is_unconstrained() || guided->is_token_allowed(raw_best)) {
+        if (gstats) ++gstats->fast_accepts;
+        return raw_best;
+    }
+    (void)guided->apply_mask_to_logits(row, vocab, gstats);
+    if (gstats) ++gstats->interventions;
+    return argmax_logits_span(row, vocab);
+}
+
 int32_t sample_logits(std::vector<float>& logits, const SamplingParams& sp, const SlotHistory* hist,
                       GuidedDecoder* guided, GuidedMaskStats* gstats) {
     if (logits.empty()) return 0;
     apply_penalties(logits, sp, hist);
-    if (guided && guided->active() && !guided->is_unconstrained()) {
-        (void)guided->apply_mask_to_logits(logits.data(), logits.size(), gstats);
+    if (sp.temperature <= 1e-4f) {
+        return greedy_guided_argmax_span(logits.data(), logits.size(), guided, gstats);
     }
-    if (sp.temperature <= 1e-4f) return argmax_logits(logits);
     std::mt19937_64 rng(sp.seed);
-    std::vector<std::pair<float, int32_t>> probs;
-    probs.reserve(512);
+    auto& probs = tls_sparse_verify_scratch().probs;
     double sum = 0.0;
     size_t keep = 0;
-    build_filtered_dist(logits, sp, probs, sum, keep);
+    build_guided_filtered_dist_span(logits.data(), logits.size(), sp, probs, sum, keep, guided, gstats);
     if (keep == 0 || sum <= 0.0) return argmax_logits(logits);
     std::uniform_real_distribution<double> uni(0.0, sum);
     double target = uni(rng);
@@ -270,9 +278,10 @@ int verify_dspark_stochastic(Dsv41Engine& engine, int logit_base, const int32_t*
     const bool has_guided = (guided != nullptr && guided->active());
     constexpr bool verify_sparse_topk_env = true;
 
+    auto& scratch = tls_sparse_verify_scratch();
     if (allow_sparse_topk && verify_sparse_topk_env && logit_base >= 0 && !out_lps && sp.temperature > 1e-4f) {
-        std::vector<float> sp_vals;
-        std::vector<int32_t> sp_idxs;
+        auto& sp_vals = scratch.sp_vals;
+        auto& sp_idxs = scratch.sp_idxs;
         int k_part = 0;
         if (engine.download_verify_topk_sparse_range(logit_base, n_rows, sp_vals, sp_idxs, k_part)) {
             constexpr int32_t kVocabSize = 129280;
@@ -281,13 +290,15 @@ int verify_dspark_stochastic(Dsv41Engine& engine, int logit_base, const int32_t*
             if (n_parts > 0 && row_stride == size_t(n_parts) * 64u &&
                 sp_vals.size() == size_t(n_rows) * row_stride && sp_idxs.size() == sp_vals.size()) {
             const int n_cand_slot = n_parts * k_part;
-            std::vector<float> cand_v(size_t(n_cand_slot), 0.0f);
-            std::vector<int32_t> cand_id(size_t(n_cand_slot), -1);
+            auto& cand_v = scratch.cand_v;
+            auto& cand_id = scratch.cand_id;
+            cand_v.resize(size_t(n_cand_slot));
+            cand_id.resize(size_t(n_cand_slot));
             std::mt19937_64 rng(sp.seed);
             std::uniform_real_distribution<double> u01(0.0, 1.0);
-            std::vector<std::pair<float, int32_t>> probs;
+            auto& probs = scratch.probs;
             probs.reserve(size_t(n_cand_slot));
-            std::vector<float> fb_row;
+            auto& fb_row = scratch.fb_row;
             GuidedDecoder g_cur;
             if (has_guided) g_cur = *guided;
 
@@ -334,8 +345,16 @@ int verify_dspark_stochastic(Dsv41Engine& engine, int logit_base, const int32_t*
                 const double tail_rel = (n_c > 0 && std::isfinite(ref_max) && std::isfinite(worst_part_min))
                     ? std::exp(double(worst_part_min - ref_max) / double(sp.temperature))
                     : 1.0;
+                int n_strictly_above = 0;
+                if (sp.top_k > 0 && !sp.has_penalties()) {
+                    for (int ci = 0; ci < n_c; ++ci) {
+                        if (cand_v[size_t(ci)] > worst_part_min) ++n_strictly_above;
+                    }
+                }
+                const bool exact_exempt = g2m::sparse_topk_exact_exempt(
+                    sp.top_k, sp.min_p, sp.has_penalties(), n_strictly_above, tail_rel);
                 const double tail_lim = sp.has_penalties() ? 1e-5 : 1e-3;
-                if (n_c == 0 || tail_rel > tail_lim || !draft_seen) {
+                if (n_c == 0 || (!exact_exempt && (tail_rel > tail_lim || !draft_seen))) {
                     ok_sparse = false;
                     return;
                 }
@@ -353,16 +372,16 @@ int verify_dspark_stochastic(Dsv41Engine& engine, int logit_base, const int32_t*
                     if (!allow_full_fallback) return -1;
                     engine.download_slot_logits(logit_base + k, fb_row);
                     apply_penalties_span(fb_row.data(), fb_row.size(), sp, hist, out_toks, k);
-                    if (has_guided && !g_cur.is_unconstrained()) {
-                        (void)g_cur.apply_mask_to_logits(fb_row.data(), fb_row.size(), gstats);
-                    }
-                    build_filtered_dist_span(fb_row.data(), fb_row.size(), sp, probs, sum, keep);
+                    build_guided_filtered_dist_span(fb_row.data(), fb_row.size(), sp, probs, sum, keep,
+                                                    has_guided ? &g_cur : nullptr, gstats);
                     if (keep == 0 || sum <= 0.0) {
                         const int32_t fb = argmax_logits_span(fb_row.data(), fb_row.size());
                         out_toks[k] = fb;
                         if (has_guided) { g_cur.advance(fb); *guided = std::move(g_cur); }
                         return k + 1;
                     }
+                } else if (has_guided && gstats) {
+                    ++gstats->fast_accepts;
                 }
                 const int32_t dk = draft5[k];
                 const bool dk_ok = !has_guided || g_cur.is_unconstrained() || g_cur.is_token_allowed(dk);
@@ -396,16 +415,16 @@ int verify_dspark_stochastic(Dsv41Engine& engine, int logit_base, const int32_t*
                 if (!allow_full_fallback) return -1;
                 engine.download_slot_logits(logit_base + max_draft, fb_row);
                 apply_penalties_span(fb_row.data(), fb_row.size(), sp, hist, out_toks, max_draft);
-                if (has_guided && !g_cur.is_unconstrained()) {
-                    (void)g_cur.apply_mask_to_logits(fb_row.data(), fb_row.size(), gstats);
-                }
-                build_filtered_dist_span(fb_row.data(), fb_row.size(), sp, probs, sum, keep);
+                build_guided_filtered_dist_span(fb_row.data(), fb_row.size(), sp, probs, sum, keep,
+                                                has_guided ? &g_cur : nullptr, gstats);
                 if (keep == 0 || sum <= 0.0) {
                     const int32_t fb = argmax_logits_span(fb_row.data(), fb_row.size());
                     out_toks[max_draft] = fb;
                     if (has_guided) { g_cur.advance(fb); *guided = std::move(g_cur); }
                     return max_draft + 1;
                 }
+            } else if (has_guided && gstats) {
+                ++gstats->fast_accepts;
             }
             double target = u01(rng) * sum;
             int32_t picked = probs[0].second;
@@ -432,10 +451,7 @@ int verify_dspark_stochastic(Dsv41Engine& engine, int logit_base, const int32_t*
         for (int k = 0; k < max_draft; ++k) {
             float* row = logits_tmp.data() + size_t(k) * vocab;
             apply_penalties_span(row, vocab, sp, hist, out_toks, k);
-            if (has_guided && !g_cur.is_unconstrained()) {
-                (void)g_cur.apply_mask_to_logits(row, vocab, gstats);
-            }
-            const int32_t best = argmax_logits_span(row, vocab);
+            const int32_t best = greedy_guided_argmax_span(row, vocab, has_guided ? &g_cur : nullptr, gstats);
             out_toks[k] = best;
             if (out_lps) out_lps[k] = compute_token_logprob_span(row, vocab, best);
             if (has_guided) g_cur.advance(best);
@@ -446,10 +462,7 @@ int verify_dspark_stochastic(Dsv41Engine& engine, int logit_base, const int32_t*
         }
         float* last_row = logits_tmp.data() + size_t(max_draft) * vocab;
         apply_penalties_span(last_row, vocab, sp, hist, out_toks, max_draft);
-        if (has_guided && !g_cur.is_unconstrained()) {
-            (void)g_cur.apply_mask_to_logits(last_row, vocab, gstats);
-        }
-        out_toks[max_draft] = argmax_logits_span(last_row, vocab);
+        out_toks[max_draft] = greedy_guided_argmax_span(last_row, vocab, has_guided ? &g_cur : nullptr, gstats);
         if (out_lps) out_lps[max_draft] = compute_token_logprob_span(last_row, vocab, out_toks[max_draft]);
         if (has_guided) { g_cur.advance(out_toks[max_draft]); *guided = std::move(g_cur); }
         return max_draft + 1;
@@ -457,18 +470,15 @@ int verify_dspark_stochastic(Dsv41Engine& engine, int logit_base, const int32_t*
 
     std::mt19937_64 rng(sp.seed);
     std::uniform_real_distribution<double> u01(0.0, 1.0);
-    std::vector<std::pair<float, int32_t>> probs;
+    auto& probs = scratch.probs;
     probs.reserve(512);
 
     for (int k = 0; k < max_draft; ++k) {
         float* row = logits_tmp.data() + size_t(k) * vocab;
         apply_penalties_span(row, vocab, sp, hist, out_toks, k);
-        if (has_guided && !g_cur.is_unconstrained()) {
-            (void)g_cur.apply_mask_to_logits(row, vocab, gstats);
-        }
         double sum = 0.0;
         size_t keep = 0;
-        build_filtered_dist_span(row, vocab, sp, probs, sum, keep);
+        build_guided_filtered_dist_span(row, vocab, sp, probs, sum, keep, has_guided ? &g_cur : nullptr, gstats);
         if (keep == 0 || sum <= 0.0) {
             out_toks[k] = argmax_logits_span(row, vocab);
             if (out_lps) out_lps[k] = compute_token_logprob_span(row, vocab, out_toks[k]);
@@ -503,12 +513,9 @@ int verify_dspark_stochastic(Dsv41Engine& engine, int logit_base, const int32_t*
     // All max_draft tokens accepted -> sample bonus token from target row +max_draft!
     float* bonus_row = logits_tmp.data() + size_t(max_draft) * vocab;
     apply_penalties_span(bonus_row, vocab, sp, hist, out_toks, max_draft);
-    if (has_guided && !g_cur.is_unconstrained()) {
-        (void)g_cur.apply_mask_to_logits(bonus_row, vocab, gstats);
-    }
     double sum = 0.0;
     size_t keep = 0;
-    build_filtered_dist_span(bonus_row, vocab, sp, probs, sum, keep);
+    build_guided_filtered_dist_span(bonus_row, vocab, sp, probs, sum, keep, has_guided ? &g_cur : nullptr, gstats);
     if (keep == 0 || sum <= 0.0) {
         out_toks[max_draft] = argmax_logits_span(bonus_row, vocab);
         if (out_lps) out_lps[max_draft] = compute_token_logprob_span(bonus_row, vocab, out_toks[max_draft]);
@@ -566,9 +573,10 @@ int verify_dspark_stochastic_tree(Dsv41Engine& engine,
         return n;
     }
 
+    auto& scratch = tls_sparse_verify_scratch();
     if (allow_sparse_topk && !out_lps && sp.temperature > 1e-4f) {
-        std::vector<float> sp_vals;
-        std::vector<int32_t> sp_idxs;
+        auto& sp_vals = scratch.sp_vals;
+        auto& sp_idxs = scratch.sp_idxs;
         int k_part = 0;
         if (engine.download_verify_topk_sparse(6, sp_vals, sp_idxs, k_part) && k_part >= 8) {
             constexpr int32_t kVocabSize = 129280;
@@ -577,11 +585,13 @@ int verify_dspark_stochastic_tree(Dsv41Engine& engine,
             if (n_parts >= 24 && sp_vals.size() >= 6u * row_stride && sp_idxs.size() >= 6u * row_stride) {
                 std::mt19937_64 rng(sp.seed);
                 std::uniform_real_distribution<double> u01(0.0, 1.0);
-                std::vector<float> cand_v(size_t(n_parts * k_part));
-                std::vector<int32_t> cand_id(size_t(n_parts * k_part));
-                std::vector<std::pair<float, int32_t>> probs;
+                auto& cand_v = scratch.cand_v;
+                auto& cand_id = scratch.cand_id;
+                cand_v.resize(size_t(n_parts * k_part));
+                cand_id.resize(size_t(n_parts * k_part));
+                auto& probs = scratch.probs;
                 probs.reserve(size_t(n_parts * k_part));
-                std::vector<float> fb_row;
+                auto& fb_row = scratch.fb_row;
 
                 auto eval_slot = [&](int slot_idx, int out_len, int32_t chk0, int32_t chk1,
                                      bool& ok_sparse, double& sum_out, size_t& keep_out) {
@@ -616,8 +626,16 @@ int verify_dspark_stochastic_tree(Dsv41Engine& engine,
                     const double tail_rel = (n_c > 0 && std::isfinite(raw_max) && std::isfinite(worst_part_min))
                         ? std::exp(double(worst_part_min - raw_max) / double(sp.temperature))
                         : 1.0;
+                    int n_strictly_above = 0;
+                    if (sp.top_k > 0 && !sp.has_penalties()) {
+                        for (int ci = 0; ci < n_c; ++ci) {
+                            if (cand_v[size_t(ci)] > worst_part_min) ++n_strictly_above;
+                        }
+                    }
+                    const bool exact_exempt = g2m::sparse_topk_exact_exempt(
+                        sp.top_k, sp.min_p, sp.has_penalties(), n_strictly_above, tail_rel);
                     const double tail_lim = sp.has_penalties() ? 1e-5 : 1e-3;
-                    if (n_c == 0 || tail_rel > tail_lim || !seen0 || !seen1) { ok_sparse = false; return; }
+                    if (n_c == 0 || (!exact_exempt && (tail_rel > tail_lim || !seen0 || !seen1))) { ok_sparse = false; return; }
                     apply_penalties_sparse(cand_v.data(), cand_id.data(), size_t(n_c), sp, hist, out_toks, out_len);
                     build_filtered_dist_sparse(cand_v.data(), cand_id.data(), size_t(n_c), sp, probs, sum_out, keep_out);
                     ok_sparse = (keep_out > 0 && sum_out > 0.0);
@@ -731,7 +749,7 @@ int verify_dspark_stochastic_tree(Dsv41Engine& engine,
 
     std::mt19937_64 rng(sp.seed);
     std::uniform_real_distribution<double> u01(0.0, 1.0);
-    std::vector<std::pair<float, int32_t>> probs;
+    auto& probs = scratch.probs;
     probs.reserve(512);
     auto sample_bonus_full = [&](int slot_idx, int out_idx) -> int {
         float* row = logits_tmp.data() + size_t(slot_idx) * vocab;
@@ -833,13 +851,13 @@ int verify_dspark_stochastic_gen_tree(Dsv41Engine& engine,
                                       int slot_offset,
                                       GuidedDecoder* guided,
                                       GuidedMaskStats* gstats) {
-    const int req_k = std::clamp(std::max(tree.n_nodes, tree.target_n), 1, 12);
-    const int n_slots = (req_k > 8) ? 12 : ((req_k > 6) ? 8 : 6);
+    const int n_slots = std::clamp(std::max(tree.n_nodes, tree.target_n), 1, 12);
     const bool has_guided = (guided != nullptr && guided->active());
 
+    auto& scratch = tls_sparse_verify_scratch();
     if (allow_sparse_topk && !out_lps && sp.temperature > 1e-4f) {
-        std::vector<float> sp_vals;
-        std::vector<int32_t> sp_idxs;
+        auto& sp_vals = scratch.sp_vals;
+        auto& sp_idxs = scratch.sp_idxs;
         int k_part = 0;
         if (engine.download_verify_topk_sparse_range(slot_offset, n_slots, sp_vals, sp_idxs, k_part) && k_part >= 8) {
             constexpr int32_t kVocabSize = 129280;
@@ -849,11 +867,13 @@ int verify_dspark_stochastic_gen_tree(Dsv41Engine& engine,
                 sp_idxs.size() >= size_t(n_slots) * row_stride) {
                 std::mt19937_64 rng(sp.seed);
                 std::uniform_real_distribution<double> u01(0.0, 1.0);
-                std::vector<float> cand_v(size_t(n_parts * k_part));
-                std::vector<int32_t> cand_id(size_t(n_parts * k_part));
-                std::vector<std::pair<float, int32_t>> probs;
+                auto& cand_v = scratch.cand_v;
+                auto& cand_id = scratch.cand_id;
+                cand_v.resize(size_t(n_parts * k_part));
+                cand_id.resize(size_t(n_parts * k_part));
+                auto& probs = scratch.probs;
                 probs.reserve(size_t(n_parts * k_part));
-                std::vector<float> fb_row;
+                auto& fb_row = scratch.fb_row;
                 GuidedDecoder g_cur;
                 if (has_guided) g_cur = *guided;
 
@@ -896,8 +916,16 @@ int verify_dspark_stochastic_gen_tree(Dsv41Engine& engine,
                     const double tail_rel = (n_c > 0 && std::isfinite(ref_max) && std::isfinite(worst_part_min))
                         ? std::exp(double(worst_part_min - ref_max) / double(sp.temperature))
                         : 1.0;
+                    int n_strictly_above = 0;
+                    if (sp.top_k > 0 && !sp.has_penalties()) {
+                        for (int ci = 0; ci < n_c; ++ci) {
+                            if (cand_v[size_t(ci)] > worst_part_min) ++n_strictly_above;
+                        }
+                    }
+                    const bool exact_exempt = g2m::sparse_topk_exact_exempt(
+                        sp.top_k, sp.min_p, sp.has_penalties(), n_strictly_above, tail_rel);
                     const double tail_lim = sp.has_penalties() ? 1e-5 : 1e-3;
-                    if (n_c == 0 || tail_rel > tail_lim || (seen_mask != want_mask)) {
+                    if (n_c == 0 || (!exact_exempt && (tail_rel > tail_lim || (seen_mask != want_mask)))) {
                         ok_sparse = false;
                         return;
                     }
@@ -910,14 +938,15 @@ int verify_dspark_stochastic_gen_tree(Dsv41Engine& engine,
                                      double& sum_out, size_t& keep_out, int32_t& fallback_tok) -> int {
                     bool ok_sp = false;
                     eval_slot(slot_idx, out_len, chk_toks, n_chk, ok_sp, sum_out, keep_out);
-                    if (ok_sp) return 1;
+                    if (ok_sp) {
+                        if (has_guided && gstats) ++gstats->fast_accepts;
+                        return 1;
+                    }
                     if (!allow_full_fallback) return -1;
                     engine.download_slot_logits(slot_offset + slot_idx, fb_row);
                     apply_penalties_span(fb_row.data(), fb_row.size(), sp, hist, out_toks, out_len);
-                    if (has_guided && !g_cur.is_unconstrained()) {
-                        (void)g_cur.apply_mask_to_logits(fb_row.data(), fb_row.size(), gstats);
-                    }
-                    build_filtered_dist_span(fb_row.data(), fb_row.size(), sp, probs, sum_out, keep_out);
+                    build_guided_filtered_dist_span(fb_row.data(), fb_row.size(), sp, probs, sum_out, keep_out,
+                                                    has_guided ? &g_cur : nullptr, gstats);
                     if (keep_out == 0 || sum_out <= 0.0) {
                         fallback_tok = argmax_logits_span(fb_row.data(), fb_row.size());
                         return 0;
@@ -998,10 +1027,7 @@ int verify_dspark_stochastic_gen_tree(Dsv41Engine& engine,
             out_path[n_emit] = u;
             float* row = logits_tmp.data() + size_t(u) * vocab;
             apply_penalties_span(row, vocab, sp, hist, out_toks, n_emit);
-            if (has_guided && !g_cur.is_unconstrained()) {
-                (void)g_cur.apply_mask_to_logits(row, vocab, gstats);
-            }
-            const int32_t best = argmax_logits_span(row, vocab);
+            const int32_t best = greedy_guided_argmax_span(row, vocab, has_guided ? &g_cur : nullptr, gstats);
             out_toks[n_emit] = best;
             if (out_lps) out_lps[n_emit] = compute_token_logprob_span(row, vocab, best);
             if (has_guided) g_cur.advance(best);
@@ -1024,7 +1050,7 @@ int verify_dspark_stochastic_gen_tree(Dsv41Engine& engine,
 
     std::mt19937_64 rng(sp.seed);
     std::uniform_real_distribution<double> u01(0.0, 1.0);
-    std::vector<std::pair<float, int32_t>> probs;
+    auto& probs = scratch.probs;
     probs.reserve(512);
 
     int u = 0;
@@ -1034,12 +1060,9 @@ int verify_dspark_stochastic_gen_tree(Dsv41Engine& engine,
         float* row = logits_tmp.data() + size_t(u) * vocab;
         apply_penalties_span(row, vocab, sp, hist, out_toks, n_emit);
         const bool g_con = has_guided && !g_cur.is_unconstrained();
-        if (g_con) {
-            (void)g_cur.apply_mask_to_logits(row, vocab, gstats);
-        }
         double sum = 0.0;
         size_t keep = 0;
-        build_filtered_dist_span(row, vocab, sp, probs, sum, keep);
+        build_guided_filtered_dist_span(row, vocab, sp, probs, sum, keep, has_guided ? &g_cur : nullptr, gstats);
         if (keep == 0 || sum <= 0.0) {
             const int32_t best = argmax_logits_span(row, vocab);
             out_toks[n_emit] = best;
@@ -1096,18 +1119,41 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                          std::vector<float>& logits_tmp, SlotHistory slot_hist[kMaxSlotsPerRank],
                          LocalPrefixStore& pfx_store, PrefixShmPool& pfx_pool, int slots_per_rank,
                          GuidedRuntimeCtx* guided_ctx) {
+    // Route 2A invariant: StepFrameControl is strictly read-only (`const`) on every worker.
+    const g2m::StepFrameControl& ctrl = rpc->ctrl;
+    if (ctrl.hdr.abi_ver != g2m::kStepFrameAbiVersion) {
+        coord.signal_error();
+        return;
+    }
+    const g2m::StepFrameKind kind = ctrl.hdr.kind;
     const int dummy_slot = slots_per_rank;
     const bool tp4 = engine.tp4_dense_enabled();
     const bool single_dp = (engine.dp_groups() == 1);
     const int dp_r = engine.dp_rank();
     const bool is_dp_leader = (engine.tp_rank() == 0);
-    const uint32_t cmd = rpc->cmd;
     auto flush_gstats = [&](const GuidedMaskStats& gs) {
-        if (gs.cache_hits) rpc->guided_mask_cache_hits.fetch_add(gs.cache_hits, std::memory_order_relaxed);
-        if (gs.cache_misses) rpc->guided_mask_cache_misses.fetch_add(gs.cache_misses, std::memory_order_relaxed);
-        if (gs.total_mask_ns) rpc->guided_mask_total_ns.fetch_add(gs.total_mask_ns, std::memory_order_relaxed);
+        if (gs.cache_hits) rpc->telemetry.guided_mask_cache_hits.fetch_add(gs.cache_hits, std::memory_order_relaxed);
+        if (gs.cache_misses) rpc->telemetry.guided_mask_cache_misses.fetch_add(gs.cache_misses, std::memory_order_relaxed);
+        if (gs.total_mask_ns) rpc->telemetry.guided_mask_total_ns.fetch_add(gs.total_mask_ns, std::memory_order_relaxed);
+        if (gs.fast_accepts) rpc->telemetry.guided_fast_accepts_total.fetch_add(gs.fast_accepts, std::memory_order_relaxed);
+        if (gs.interventions) rpc->telemetry.guided_mask_interventions_total.fetch_add(gs.interventions, std::memory_order_relaxed);
     };
-    auto bind_guided_slot = [&](int s, const char* spec_buf, uint32_t spec_len) {
+    auto reset_slot_hist_with_replay = [&](int s, const int32_t* ptoks, int n_toks, int replay_start) {
+        if (s < 0 || s >= slots_per_rank) return;
+        if (!ptoks || n_toks <= 0) {
+            slot_hist[s].clear();
+            return;
+        }
+        if (replay_start > 0 && replay_start < n_toks) {
+            slot_hist[s].reset_with_prompt(ptoks, replay_start);
+            for (int k = replay_start; k < n_toks; ++k) slot_hist[s].add_gen(ptoks[k]);
+        } else {
+            slot_hist[s].reset_with_prompt(ptoks, n_toks);
+        }
+    };
+    auto bind_guided_slot = [&](int s, const char* spec_buf, uint32_t spec_len,
+                                const int32_t* replay_toks = nullptr,
+                                int replay_start = 0, int replay_end = 0) {
         if (!guided_ctx || !guided_ctx->enabled || !guided_ctx->vocab || s < 0 || s >= slots_per_rank) return;
         if (spec_len == 0 || !spec_buf) {
             guided_ctx->clear_slot(s);
@@ -1118,7 +1164,13 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
         if (guided_ctx->grammar_cache.get_or_compile(std::string_view(spec_buf, spec_len), *guided_ctx->vocab, gram, gerr) &&
             gram.valid()) {
             guided_ctx->slot_guided[s] = std::make_unique<GuidedDecoder>(guided_ctx->vocab, std::move(gram));
-            rpc->guided_requests_total.fetch_add(1, std::memory_order_relaxed);
+            if (replay_toks && replay_start > 0 && replay_start < replay_end) {
+                GuidedDecoder* gd = guided_ctx->slot_guided[s].get();
+                for (int k = replay_start; k < replay_end; ++k) {
+                    gd->advance(replay_toks[k]);
+                }
+            }
+            rpc->telemetry.guided_requests_total.fetch_add(1, std::memory_order_relaxed);
         } else {
             guided_ctx->clear_slot(s);
         }
@@ -1132,20 +1184,20 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
             nt = sample_logits(logits_vec, sp, &slot_hist[own_slot], gd, &gs);
             if (sp.want_logprobs) out_lp = compute_token_logprob(logits_vec, nt);
             if (gd) {
-                rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                rpc->telemetry.guided_steps_total.fetch_add(1, std::memory_order_relaxed);
                 gd->advance(nt);
                 flush_gstats(gs);
                 guided_ctx->schedule_shadow_prefetch(gd);
             }
         } else if (gd) {
-            rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+            rpc->telemetry.guided_steps_total.fetch_add(1, std::memory_order_relaxed);
             if (gd->is_unconstrained() || gd->is_token_allowed(nt)) {
-                rpc->guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
+                rpc->telemetry.guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
                 gd->advance(nt);
             } else if (!logits_vec.empty()) {
                 nt = gd->argmax_allowed_logits(logits_vec.data(), logits_vec.size(), &gs);
                 gd->advance(nt);
-                rpc->guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
+                rpc->telemetry.guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
                 flush_gstats(gs);
             }
             guided_ctx->schedule_shadow_prefetch(gd);
@@ -1174,70 +1226,82 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
         }
         return &mm.spans;
     };
-    auto bind_rpc_vl_spans = [&](MmappedVlSpans& mm, int32_t range_lo, int32_t range_hi, bool map_data) -> const std::vector<VlSpan>* {
-        return bind_vl_spans_from(mm, rpc->pf_vl_spans, rpc->pf_vl_span_cnt, range_lo, range_hi, map_data);
+    auto bind_rpc_vl_spans = [&](MmappedVlSpans& mm, int raw_cnt, int32_t range_lo, int32_t range_hi, bool map_data) -> const std::vector<VlSpan>* {
+        return bind_vl_spans_from(mm, rpc->arena.pf_vl_spans, raw_cnt, range_lo, range_hi, map_data);
     };
-    if (cmd == CMD_PREFILL_SINGLE) {
-        const bool in_owner_group = (dp_r == rpc->pf_target_rank);
+    if (kind == g2m::StepFrameKind::PrefillSingle) {
+        const g2m::PrefillSlicePayload& pf = ctrl.body.pf_slice;
+        const bool in_owner_group = (dp_r == pf.target_rank);
         const bool is_owner = in_owner_group && is_dp_leader;
-        const int slot = rpc->pf_replicate_slot0 ? 0 : (in_owner_group ? rpc->pf_target_slot : dummy_slot);
-        const bool copy_lg = in_owner_group && (rpc->pf_sp.need_cpu_logits() || rpc->pf_guided_need_tok0 != 0);
-        const bool any_plp = (rpc->pf_want_prompt_logprobs != 0);
+        const int slot = pf.replicate_slot0 ? 0 : (in_owner_group ? pf.target_slot : dummy_slot);
+        const bool copy_lg = in_owner_group && (pf.sp.need_cpu_logits() || pf.guided_need_tok0 != 0);
+        const bool any_plp = (pf.want_prompt_logprobs != 0);
         const bool want_plp = is_owner && any_plp;
         std::vector<PromptTokenLogprob> prompt_lps;
         MmappedVlSpans vl_mm;
-        ScopedVlSpans vl_guard(engine, bind_rpc_vl_spans(vl_mm, 0, rpc->pf_n_tokens, /*map_data=*/true));
+        ScopedVlSpans vl_guard(engine, bind_rpc_vl_spans(vl_mm, pf.vl_span_cnt, 0, pf.n_tokens, /*map_data=*/true));
+        const bool dp_iso = (!single_dp && pf.dp_isolated != 0 && !pf.replicate_slot0);
+        const bool discard_dummy = (dp_iso && !in_owner_group);
+        ScopedDummySinkSlot dummy_sink_guard(engine, discard_dummy ? dummy_slot : -1);
         engine.reset_slot(slot);
         int rmin = 0;
         const auto hk0 = engine.host_kv_stats_v2();
-        auto res = engine.prefill_slot_range(slot, rpc->pf_tokens, rpc->pf_n_tokens, 0, rpc->pf_n_tokens, rmin,
-                                             /*dp_mode=*/false, /*copy_logits=*/copy_lg, nullptr,
+        auto res = engine.prefill_slot_range(slot, rpc->arena.pf_tokens, pf.n_tokens, 0, pf.n_tokens, rmin,
+                                             /*dp_mode=*/dp_iso, /*copy_logits=*/copy_lg, nullptr,
                                              (any_plp && in_owner_group) ? &prompt_lps : nullptr,
                                              /*disable_replay=*/any_plp);
         const auto hk1 = engine.host_kv_stats_v2();
-        if (rpc->pf_replicate_slot0 ? (rank == 0) : is_owner) {
-            rpc->pf_stage_upload_us =
+        if (pf.replicate_slot0 ? (rank == 0) : is_owner) {
+            rpc->res.pf_stage_upload_us =
                 (hk1.stage_upload_us >= hk0.stage_upload_us) ? (hk1.stage_upload_us - hk0.stage_upload_us) : 0ull;
-            rpc->pf_stage_used = (hk1.stage_borrows > hk0.stage_borrows) ? 1 : 0;
+            rpc->res.pf_stage_used = (hk1.stage_borrows > hk0.stage_borrows) ? 1 : 0;
         }
         if (is_owner) {
-            const int own_slot = rpc->pf_target_slot;
-            slot_hist[own_slot].reset_with_prompt(rpc->pf_tokens, rpc->pf_n_tokens);
-            bind_guided_slot(own_slot, rpc->pf_guided_spec, rpc->pf_guided_len);
+            const int own_slot = pf.target_slot;
+            reset_slot_hist_with_replay(own_slot, rpc->arena.pf_tokens, pf.n_tokens, pf.guided_replay_start);
+            bind_guided_slot(own_slot, rpc->arena.pf_guided_spec, uint32_t(std::max(0, pf.guided_len)),
+                             rpc->arena.pf_tokens, pf.guided_replay_start, pf.n_tokens);
             float lp = 0.0f;
-            const int32_t nt = apply_guided_tok0(own_slot, res.next_token, res.logits, rpc->pf_sp, lp);
-            if (rpc->pf_sp.need_cpu_logits() && rpc->pf_sp.want_logprobs) rpc->out_logprobs[dp_r][own_slot] = lp;
+            const int32_t nt = apply_guided_tok0(own_slot, res.next_token, res.logits, pf.sp, lp);
+            if (pf.sp.need_cpu_logits() && pf.sp.want_logprobs) rpc->res.out_logprobs[dp_r][own_slot] = lp;
             slot_hist[own_slot].add_gen(nt);
-            rpc->out_tokens[dp_r][own_slot] = nt;
-            rpc->out_rmin[dp_r][own_slot] = rmin;
+            rpc->res.out_tokens[dp_r][own_slot] = nt;
+            rpc->res.out_rmin[dp_r][own_slot] = rmin;
             if (want_plp) {
                 const int32_t n_plp = std::min<int32_t>(int32_t(prompt_lps.size()), int32_t(kMaxPromptLpTokens));
-                rpc->pf_prompt_lp_count = n_plp;
-                for (int32_t i = 0; i < n_plp; ++i) rpc->pf_prompt_lps[i] = prompt_lps[size_t(i)];
+                rpc->res.pf_prompt_lp_count = n_plp;
+                for (int32_t i = 0; i < n_plp; ++i) rpc->arena.pf_prompt_lps[i] = prompt_lps[size_t(i)];
             } else {
-                rpc->pf_prompt_lp_count = 0;
+                rpc->res.pf_prompt_lp_count = 0;
             }
-        } else if (!in_owner_group && !rpc->pf_replicate_slot0 && (engine.kv_paged_enabled() || engine.host_kv_offload_enabled())) {
+        } else if (!in_owner_group && !pf.replicate_slot0 && (engine.kv_paged_enabled() || engine.host_kv_offload_enabled())) {
             engine.kv_release(dummy_slot);
         }
-    } else if (cmd == CMD_PREFILL_SLICE) {
-        const bool in_owner_group = (dp_r == rpc->pf_target_rank);
+    } else if (kind == g2m::StepFrameKind::PrefillSlice) {
+        const g2m::PrefillSlicePayload& pf = ctrl.body.pf_slice;
+        const bool in_owner_group = (dp_r == pf.target_rank);
         const bool is_owner = in_owner_group && is_dp_leader;
-        const bool dp_resume = !single_dp && !rpc->pf_use_dummy;
-        const int slot = rpc->pf_use_dummy
+        const bool dp_resume = !single_dp && !pf.use_dummy;
+        const int slot = pf.use_dummy
                              ? dummy_slot
-                             : (rpc->pf_replicate_slot0 ? 0 : (in_owner_group ? rpc->pf_target_slot : dummy_slot));
-        const bool is_final = ((rpc->pf_is_final_slice & 1) != 0);
-        const bool allow_cross_ov128 = ((rpc->pf_is_final_slice & 2) != 0);
-        const bool copy_lg = is_final && in_owner_group && (rpc->pf_sp.need_cpu_logits() || rpc->pf_guided_need_tok0 != 0);
+                             : (pf.replicate_slot0 ? 0 : (in_owner_group ? pf.target_slot : dummy_slot));
+        const bool is_final = ((pf.is_final_slice & 1) != 0);
+        const bool allow_cross_ov128 = ((pf.is_final_slice & 2) != 0);
+        const bool use_dp_buf = (pf.use_dp_buf != 0);
+        const int32_t* ptoks = use_dp_buf ? rpc->arena.dp_pf_tokens[0] : rpc->arena.pf_tokens;
+        const char* gspec = use_dp_buf ? rpc->arena.dp_pf_guided_spec[0] : rpc->arena.pf_guided_spec;
+        const uint32_t glen = uint32_t(std::max(0, pf.guided_len));
+        const uint8_t gtok0 = pf.guided_need_tok0;
+        const bool copy_lg = is_final && in_owner_group && (pf.sp.need_cpu_logits() || gtok0 != 0);
         if (dp_resume && !in_owner_group) {
             // Multi-DP ResumeParked: only owner DP group holds the parked KV in [0..start_off);
             // non-owner DP groups execute an isolated dp_mode=true dummy slice of identical token count
             // so AllGather/ReduceScatter stays 100% lockstep without injecting stale KV into owner!
+            ScopedDummySinkSlot dummy_sink_guard(engine, dummy_slot);
             engine.reset_slot(dummy_slot);
-            const int n_slice = std::max(1, rpc->pf_end_off - rpc->pf_start_off);
+            const int n_slice = std::max(1, pf.end_off - pf.start_off);
             int rmin_dummy = 0;
-            (void)engine.prefill_slot_range(dummy_slot, rpc->pf_tokens + rpc->pf_start_off, n_slice,
+            (void)engine.prefill_slot_range(dummy_slot, ptoks + pf.start_off, n_slice,
                                             0, n_slice, rmin_dummy,
                                             /*dp_mode=*/true, /*copy_logits=*/false);
             if (engine.kv_paged_enabled() || engine.host_kv_offload_enabled()) {
@@ -1245,52 +1309,58 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
             }
         } else {
             MmappedVlSpans vl_mm;
-            ScopedVlSpans vl_guard(engine, bind_rpc_vl_spans(vl_mm, std::max<int32_t>(0, rpc->pf_start_off - 256),
-                                                             rpc->pf_end_off, /*map_data=*/true));
-            if (rpc->pf_reset_slot) engine.reset_slot(slot);
-            if (rank == 0 && rpc->pf_interior_cnt > 0) {
+            ScopedVlSpans vl_guard(engine, use_dp_buf
+                ? nullptr
+                : bind_rpc_vl_spans(vl_mm, pf.vl_span_cnt, std::max<int32_t>(0, pf.start_off - 256),
+                                    pf.end_off, /*map_data=*/true));
+            if (pf.reset_slot) engine.reset_slot(slot);
+            if (rank == 0 && pf.interior_cnt > 0) {
                 std::vector<int> ipos;
-                ipos.reserve(size_t(rpc->pf_interior_cnt));
-                for (int k = 0; k < rpc->pf_interior_cnt && k < 4; ++k) ipos.push_back(rpc->pf_interior_pos[k]);
+                ipos.reserve(size_t(pf.interior_cnt));
+                for (int k = 0; k < pf.interior_cnt && k < 4; ++k) ipos.push_back(pf.interior_pos[k]);
                 engine.arm_interior_swa_capture(ipos);
             }
             const auto hk0 = engine.host_kv_stats_v2();
-            int rmin = rpc->pf_replay_min_pos;
-            auto res = engine.prefill_slot_range(slot, rpc->pf_tokens, rpc->pf_n_tokens,
-                                                 rpc->pf_start_off, rpc->pf_end_off, rmin,
+            int rmin = pf.replay_min_pos;
+            auto res = engine.prefill_slot_range(slot, ptoks, pf.n_tokens,
+                                                 pf.start_off, pf.end_off, rmin,
                                                  /*dp_mode=*/dp_resume, /*copy_logits=*/copy_lg,
                                                  nullptr, nullptr, /*disable_replay=*/false,
                                                  /*allow_cross_slice_ov128=*/allow_cross_ov128);
             const auto hk1 = engine.host_kv_stats_v2();
             if (dp_resume ? is_owner : (rank == 0)) {
-                rpc->pf_stage_upload_us =
+                rpc->res.pf_stage_upload_us =
                     (hk1.stage_upload_us >= hk0.stage_upload_us) ? (hk1.stage_upload_us - hk0.stage_upload_us) : 0ull;
-                rpc->pf_stage_used = (hk1.stage_borrows > hk0.stage_borrows) ? 1 : 0;
-                rpc->pf_replay_min_pos = rmin;
+                rpc->res.pf_stage_used = (hk1.stage_borrows > hk0.stage_borrows) ? 1 : 0;
+                if (pf.target_rank >= 0 && pf.target_rank < int32_t(g2m::kStepFrameMaxRanks) &&
+                    pf.target_slot >= 0 && pf.target_slot < int32_t(g2m::kStepFrameMaxSlotsPerRank)) {
+                    rpc->res.out_rmin[pf.target_rank][pf.target_slot] = rmin;
+                }
             }
             if (is_final && is_owner) {
-                const int own_slot = rpc->pf_target_slot;
-                slot_hist[own_slot].reset_with_prompt(rpc->pf_tokens, rpc->pf_n_tokens);
-                if (rpc->pf_guided_bind != 0 || rpc->pf_guided_len > 0 || rpc->pf_reset_slot != 0) {
-                    bind_guided_slot(own_slot, rpc->pf_guided_spec, rpc->pf_guided_len);
+                const int own_slot = pf.target_slot;
+                reset_slot_hist_with_replay(own_slot, ptoks, pf.n_tokens, pf.guided_replay_start);
+                if (pf.guided_bind != 0 || glen > 0 || pf.reset_slot != 0) {
+                    bind_guided_slot(own_slot, gspec, glen, ptoks, pf.guided_replay_start, pf.n_tokens);
                 }
                 float lp = 0.0f;
-                const int32_t nt = apply_guided_tok0(own_slot, res.next_token, res.logits, rpc->pf_sp, lp);
-                if (rpc->pf_sp.need_cpu_logits() && rpc->pf_sp.want_logprobs) rpc->out_logprobs[dp_r][own_slot] = lp;
+                const int32_t nt = apply_guided_tok0(own_slot, res.next_token, res.logits, pf.sp, lp);
+                if (pf.sp.need_cpu_logits() && pf.sp.want_logprobs) rpc->res.out_logprobs[dp_r][own_slot] = lp;
                 slot_hist[own_slot].add_gen(nt);
-                rpc->out_tokens[dp_r][own_slot] = nt;
-                rpc->pf_prompt_lp_count = 0;
+                rpc->res.out_tokens[dp_r][own_slot] = nt;
+                rpc->res.pf_prompt_lp_count = 0;
             }
         }
-    } else if (cmd == CMD_PREFIX_SAVE) {
+    } else if (kind == g2m::StepFrameKind::PrefixSave) {
+        const g2m::PrefixOpPayload& pfx = ctrl.body.prefix;
         MmappedVlSpans vl_mm;
-        ScopedVlSpans vl_guard(engine, bind_rpc_vl_spans(vl_mm, 0, rpc->pfx_len, /*map_data=*/false));
-        if (rpc->pfx_use_radix) {
+        ScopedVlSpans vl_guard(engine, bind_rpc_vl_spans(vl_mm, pfx.vl_span_cnt, 0, pfx.len, /*map_data=*/false));
+        if (pfx.use_radix) {
             const int W = engine.config().world_size;
-            if (rpc->pfx_shm_share && rpc->pfx_owner_rank < 0 && W > 1 && rpc->pfx_num_blocks >= W - 1) {
+            if (pfx.shm_share && pfx.owner_rank < 0 && W > 1 && pfx.num_blocks >= W - 1) {
                 // Replicated dummy_slot in shared /dev/shm mode: load-balanced parallel sharded D2H!
                 // Rank 0 pays win_kv D2H + CPU SWA pack (~24 blocks equiv), so give Ranks 1..W-1 more blocks!
-                const int nb = rpc->pfx_num_blocks;
+                const int nb = pfx.num_blocks;
                 constexpr int kCkptEquivBlocks = 24;
                 const int r0_n = std::max(0, (nb + kCkptEquivBlocks) / W - kCkptEquivBlocks);
                 const int rem_b = nb - r0_n;
@@ -1299,41 +1369,44 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                 const int my_n = k1 - k0;
                 uint8_t* bptrs[kMaxRadixBlocks];
                 for (int k = 0; k < my_n; ++k) {
-                    bptrs[k] = pfx_pool.block_ptr(uint32_t(rpc->pfx_block_slots[k0 + k]));
+                    bptrs[k] = pfx_pool.block_ptr(uint32_t(rpc->arena.pfx_block_slots[k0 + k]));
                 }
                 const bool do_ckpt = (rank == 0);
-                uint8_t* cptr = do_ckpt ? pfx_pool.ckpt_ptr(uint32_t(rpc->pfx_ckpt_slot)) : nullptr;
-                const int32_t* ptoks = (rpc->pfx_has_tokens != 0 && rpc->pf_n_tokens >= rpc->pfx_len) ? rpc->pf_tokens : nullptr;
-                engine.snapshot_kv_radix(rpc->pfx_slot, rpc->pfx_len, rpc->pfx_full_40l != 0,
-                                         rpc->pfx_first_block + k0, my_n, bptrs,
-                                         cptr, do_ckpt ? size_t(rpc->pfx_ckpt_bytes) : 0u, do_ckpt, ptoks);
+                uint8_t* cptr = do_ckpt ? pfx_pool.ckpt_ptr(uint32_t(pfx.ckpt_slot)) : nullptr;
+                const int32_t* ptoks = (pfx.has_tokens != 0) ? rpc->arena.pf_tokens : nullptr;
+                engine.snapshot_kv_radix(pfx.slot, pfx.len, pfx.full_40l != 0,
+                                         pfx.first_block + k0, my_n, bptrs,
+                                         cptr, do_ckpt ? size_t(pfx.ckpt_bytes) : 0u, do_ckpt, ptoks);
             } else {
-                const int owner_dp = std::max(0, int(rpc->pfx_owner_rank));
+                const int owner_dp = std::max(0, int(pfx.owner_rank));
                 const bool is_save_leader = (dp_r == owner_dp) && is_dp_leader;
                 const bool is_save_tp_peer = tp4 && (dp_r == owner_dp) && !is_dp_leader;
-                if (!rpc->pfx_shm_share || is_save_leader) {
+                if (!pfx.shm_share || is_save_leader) {
                     uint8_t* bptrs[kMaxRadixBlocks];
-                    for (int k = 0; k < rpc->pfx_num_blocks; ++k) {
-                        bptrs[k] = pfx_pool.block_ptr(uint32_t(rpc->pfx_block_slots[k]));
+                    for (int k = 0; k < pfx.num_blocks; ++k) {
+                        bptrs[k] = pfx_pool.block_ptr(uint32_t(rpc->arena.pfx_block_slots[k]));
                     }
-                    uint8_t* cptr = pfx_pool.ckpt_ptr(uint32_t(rpc->pfx_ckpt_slot));
-                    const int32_t* ptoks = (rpc->pfx_has_tokens != 0 && rpc->pf_n_tokens >= rpc->pfx_len) ? rpc->pf_tokens : nullptr;
-                    engine.snapshot_kv_radix(rpc->pfx_slot, rpc->pfx_len, rpc->pfx_full_40l != 0,
-                                             rpc->pfx_first_block, rpc->pfx_num_blocks, bptrs,
-                                             cptr, size_t(rpc->pfx_ckpt_bytes), /*save_ckpt=*/true, ptoks);
-                } else if (is_save_tp_peer && rpc->pfx_has_tokens != 0 && rpc->pf_n_tokens >= rpc->pfx_len) {
+                    uint8_t* cptr = pfx_pool.ckpt_ptr(uint32_t(pfx.ckpt_slot));
+                    const int32_t* ptoks = (pfx.has_tokens != 0) ? rpc->arena.pf_tokens : nullptr;
+                    engine.snapshot_kv_radix(pfx.slot, pfx.len, pfx.full_40l != 0,
+                                             pfx.first_block, pfx.num_blocks, bptrs,
+                                             cptr, size_t(pfx.ckpt_bytes), /*save_ckpt=*/true, ptoks);
+                } else if (is_save_tp_peer && pfx.has_tokens != 0) {
                     // Keep all TP4 ranks in the owning DP group symmetric in IdxPagePool CoW shared-page registration (zero DMA).
-                    engine.snapshot_kv_radix(rpc->pfx_slot, rpc->pfx_len, rpc->pfx_full_40l != 0,
-                                             0, 0, nullptr, nullptr, 0u, /*save_ckpt=*/false, rpc->pf_tokens);
+                    engine.snapshot_kv_radix(pfx.slot, pfx.len, pfx.full_40l != 0,
+                                             0, 0, nullptr, nullptr, 0u, /*save_ckpt=*/false, rpc->arena.pf_tokens);
                 }
             }
         } else {
-            engine.snapshot_kv_prefix(rpc->pfx_slot, rpc->pfx_len, rpc->pfx_replay_min_pos,
-                                      rpc->pfx_full_40l != 0, pfx_store.snapshots[rpc->pfx_cache_id]);
+            engine.snapshot_kv_prefix(pfx.slot, pfx.len, pfx.replay_min_pos,
+                                      pfx.full_40l != 0, pfx_store.snapshots[pfx.cache_id]);
         }
-    } else if (cmd == CMD_PREFIX_LOAD) {
-        const bool match_r = single_dp || (rpc->pfx_owner_rank < 0) || (dp_r == rpc->pfx_owner_rank);
-        const bool allow_sharded_ag = (single_dp || rpc->pfx_owner_rank < 0);
+    } else if (kind == g2m::StepFrameKind::PrefixLoad) {
+        const g2m::PrefixOpPayload& pfx = ctrl.body.prefix;
+        const bool match_r = single_dp || (pfx.owner_rank < 0) || (dp_r == pfx.owner_rank);
+        const bool allow_sharded_ag = (single_dp || pfx.owner_rank < 0);
+        const int32_t* ptoks = rpc->arena.pf_tokens;
+        const char* gspec = rpc->arena.pf_guided_spec;
         const int ws = engine.config().world_size;
         bool local_ok = true;
         MmappedVlSpans vl_mm;
@@ -1343,14 +1416,14 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
         const uint8_t* cptr = nullptr;
         if (match_r) {
             try {
-                bound_vl = bind_rpc_vl_spans(vl_mm, 0, rpc->pfx_len, /*map_data=*/false);
-                if (rpc->pfx_use_radix) {
-                    for (int k = 0; k < rpc->pfx_num_blocks; ++k) {
-                        const uint32_t bsl = uint32_t(rpc->pfx_block_slots[k]);
+                bound_vl = bind_rpc_vl_spans(vl_mm, pfx.vl_span_cnt, 0, pfx.len, /*map_data=*/false);
+                if (pfx.use_radix) {
+                    for (int k = 0; k < pfx.num_blocks; ++k) {
+                        const uint32_t bsl = uint32_t(rpc->arena.pfx_block_slots[k]);
                         bptrs[k] = pfx_pool.block_ptr_const(bsl);
                         bdevvas[k] = pfx_pool.block_dev_va(bsl);
                     }
-                    cptr = pfx_pool.ckpt_ptr_const(uint32_t(rpc->pfx_ckpt_slot));
+                    cptr = pfx_pool.ckpt_ptr_const(uint32_t(pfx.ckpt_slot));
                 }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[prefix_load] rank %d setup failed (falling back cleanly): %s\n", rank, e.what());
@@ -1360,12 +1433,12 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
         // When sharded HCCL AllGather may run inside restore_kv_radix, verify ALL ranks passed setup first
         // so a single-rank VL/pool error never leaves healthy peers deadlocked in comm_->all_gather().
         bool pre_all_ok = true;
-        if (rpc->pfx_use_radix && allow_sharded_ag && ws > 1 &&
+        if (pfx.use_radix && allow_sharded_ag && ws > 1 &&
             !engine.host_kv_offload_enabled() && !engine.kv_paged_enabled()) {
-            rpc->pfx_load_rank_ok[rank] = local_ok ? 1u : 0u;
+            rpc->res.pfx_load_rank_ok[rank] = local_ok ? 1u : 0u;
             coord.barrier();
             for (int r = 0; r < ws; ++r) {
-                if (rpc->pfx_load_rank_ok[r] == 0u) {
+                if (rpc->res.pfx_load_rank_ok[r] == 0u) {
                     pre_all_ok = false;
                     break;
                 }
@@ -1375,19 +1448,19 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
         if (match_r && local_ok && pre_all_ok) {
             try {
                 ScopedVlSpans vl_guard(engine, bound_vl);
-                if (rpc->pfx_use_radix) {
-                    engine.restore_kv_radix(rpc->pfx_slot, rpc->pfx_len, rpc->pfx_full_40l != 0,
-                                            rpc->pfx_num_blocks, bptrs, cptr, size_t(rpc->pfx_ckpt_bytes),
-                                            rpc->pf_tokens, /*zero_copy_views=*/(rpc->pfx_shm_share != 0),
+                if (pfx.use_radix) {
+                    engine.restore_kv_radix(pfx.slot, pfx.len, pfx.full_40l != 0,
+                                            pfx.num_blocks, bptrs, cptr, size_t(pfx.ckpt_bytes),
+                                            ptoks, /*zero_copy_views=*/(pfx.shm_share != 0),
                                             /*allow_sharded_ag=*/allow_sharded_ag,
                                             bdevvas);
                 } else {
-                    auto it = pfx_store.snapshots.find(rpc->pfx_cache_id);
+                    auto it = pfx_store.snapshots.find(pfx.cache_id);
                     if (it == pfx_store.snapshots.end())
                         throw std::runtime_error("g2m_server: missing prefix cache snapshot on worker rank");
-                    std::vector<int32_t> prefix_ids(rpc->pf_tokens, rpc->pf_tokens + it->second.prefix_len);
-                    engine.reset_slot(rpc->pfx_slot);
-                    engine.restore_kv_prefix(rpc->pfx_slot, it->second, prefix_ids);
+                    std::vector<int32_t> prefix_ids(ptoks, ptoks + it->second.prefix_len);
+                    engine.reset_slot(pfx.slot);
+                    engine.restore_kv_prefix(pfx.slot, it->second, prefix_ids);
                 }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[prefix_load] rank %d failed (falling back cleanly): %s\n", rank, e.what());
@@ -1396,11 +1469,11 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
         } else if (!pre_all_ok) {
             local_ok = false;
         }
-        rpc->pfx_load_rank_ok[rank] = local_ok ? 1u : 0u;
+        rpc->res.pfx_load_rank_ok[rank] = local_ok ? 1u : 0u;
         coord.barrier();
         bool all_ok = true;
         for (int r = 0; r < ws; ++r) {
-            if (rpc->pfx_load_rank_ok[r] == 0u) {
+            if (rpc->res.pfx_load_rank_ok[r] == 0u) {
                 all_ok = false;
                 break;
             }
@@ -1410,124 +1483,135 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                 if (engine.kv_paged_enabled() || engine.host_kv_offload_enabled()) {
                     // Preserve pre-existing admission reservation when pfx_slot is an active request slot
                     // (e.g. http_batch_prefill loading into pl.s before cold fallback); release fully on dummy_slot.
-                    if (rpc->pfx_slot == dummy_slot) {
-                        engine.kv_release(rpc->pfx_slot);
+                    if (pfx.slot == dummy_slot) {
+                        engine.kv_release(pfx.slot);
                     } else {
-                        engine.kv_release_keep_reservation(rpc->pfx_slot);
+                        engine.kv_release_keep_reservation(pfx.slot);
                     }
                 }
-                engine.reset_slot(rpc->pfx_slot);
+                engine.reset_slot(pfx.slot);
             }
-            if (rank == 0) rpc->pfx_load_ok = 0;
+            if (rank == 0) rpc->res.pfx_load_ok = 0;
         } else {
-            if (match_r && is_dp_leader && rpc->pfx_slot >= 0 && rpc->pfx_slot < slots_per_rank && rpc->pf_guided_bind != 0) {
-                const int s = rpc->pfx_slot;
-                if (rpc->pf_n_tokens > 0) {
-                    slot_hist[s].reset_with_prompt(rpc->pf_tokens, rpc->pf_n_tokens);
+            if (match_r && is_dp_leader && pfx.slot >= 0 && pfx.slot < slots_per_rank && pfx.has_tokens != 0) {
+                const int s = pfx.slot;
+                if (pfx.len > 0) {
+                    slot_hist[s].reset_with_prompt(ptoks, pfx.len);
                 } else {
                     slot_hist[s].clear();
                 }
-                bind_guided_slot(s, rpc->pf_guided_spec, rpc->pf_guided_len);
+                bind_guided_slot(s, gspec, uint32_t(::strnlen(gspec, kMaxGuidedSpecBytes)));
             }
-            if (rank == 0) rpc->pfx_load_ok = 1;
+            if (rank == 0) rpc->res.pfx_load_ok = 1;
         }
-    } else if (cmd == CMD_PREFIX_EVICT) {
-        if (rpc->pfx_use_radix) {
-            if (!rpc->pfx_shm_share && rank > 0) {
-                for (int k = 0; k < rpc->pfx_evict_cnt; ++k) {
-                    const uint32_t sl = uint32_t(rpc->pfx_evict_slots[k]);
-                    if (rpc->pfx_evict_is_ckpt[k]) pfx_pool.release_ckpt_slot(sl);
+    } else if (kind == g2m::StepFrameKind::PrefixEvict) {
+        const g2m::PrefixOpPayload& pfx = ctrl.body.prefix;
+        if (pfx.use_radix) {
+            if (!pfx.shm_share && rank > 0) {
+                for (int k = 0; k < pfx.evict_cnt; ++k) {
+                    const uint32_t sl = uint32_t(rpc->arena.pfx_evict_slots[k]);
+                    if (rpc->arena.pfx_evict_is_ckpt[k]) pfx_pool.release_ckpt_slot(sl);
                     else pfx_pool.release_block_slot(sl);
                 }
             }
         } else {
-            pfx_store.snapshots.erase(rpc->pfx_cache_id);
+            pfx_store.snapshots.erase(pfx.cache_id);
         }
-    } else if (cmd == CMD_COPY_SLOT) {
-        if (single_dp || rpc->copy_target_rank < 0 || dp_r == rpc->copy_target_rank) {
-            engine.copy_kv_slot(rpc->copy_src_slot, rpc->copy_dst_slot, rpc->copy_seq_len);
+    } else if (kind == g2m::StepFrameKind::CopySlot) {
+        const g2m::SlotLifecyclePayload& so = ctrl.body.slot_op;
+        if (single_dp || so.target_rank < 0 || dp_r == so.target_rank) {
+            engine.copy_kv_slot(so.slot_a, so.slot_b, so.seq_len);
         }
-    } else if (cmd == CMD_SLOT_RELEASE) {
-        const bool match_r = single_dp || (rpc->rel_target_rank == -1) ||
-                             (rpc->rel_target_rank == -2 && dp_r > 0) ||
-                             (dp_r == rpc->rel_target_rank);
+    } else if (kind == g2m::StepFrameKind::SlotRelease) {
+        const g2m::SlotLifecyclePayload& so = ctrl.body.slot_op;
+        const bool match_r = single_dp || (so.target_rank == -1) ||
+                             (so.target_rank == -2 && dp_r > 0) ||
+                             (dp_r == so.target_rank);
         if (match_r) {
-            const int s = rpc->rel_slot;
+            const int s = so.slot_a;
             engine.kv_release(s);
             if (s >= 0 && s < slots_per_rank) {
                 slot_hist[s].clear();
                 if (guided_ctx && is_dp_leader) guided_ctx->clear_slot(s);
             }
         }
-    } else if (cmd == CMD_SLOT_PREPARE) {
-        const bool match_r = single_dp || (rpc->pf_target_rank < 0) || (dp_r == rpc->pf_target_rank);
+    } else if (kind == g2m::StepFrameKind::SlotPrepare) {
+        const g2m::PrefillSlicePayload& pf = ctrl.body.pf_slice;
+        const bool match_r = single_dp || (pf.target_rank < 0) || (dp_r == pf.target_rank);
+        const bool use_dp_buf = (pf.use_dp_buf != 0);
+        const int32_t* ptoks = use_dp_buf ? rpc->arena.dp_pf_tokens[0] : rpc->arena.pf_tokens;
+        const char* gspec = use_dp_buf ? rpc->arena.dp_pf_guided_spec[0] : rpc->arena.pf_guided_spec;
+        const uint32_t glen = uint32_t(std::max(0, pf.guided_len));
         if (match_r) {
-            const int s = rpc->pf_target_slot;
+            const int s = pf.target_slot;
             if (s >= 0 && s < slots_per_rank) {
-                if (rpc->pf_reset_slot) {
+                if (pf.reset_slot != 0) {
                     engine.reset_slot(s);
-                } else if (rpc->pf_start_off >= 0) {
-                    engine.truncate_slot_for_resume(s, rpc->pf_start_off);
+                } else if (pf.start_off >= 0) {
+                    engine.truncate_slot_for_resume(s, pf.start_off);
                 }
                 if (is_dp_leader) {
-                    if (rpc->pf_n_tokens > 0) {
-                        slot_hist[s].reset_with_prompt(rpc->pf_tokens, rpc->pf_n_tokens);
-                    } else if (rpc->pf_reset_slot) {
+                    if (pf.n_tokens > 0) {
+                        reset_slot_hist_with_replay(s, ptoks, pf.n_tokens, pf.guided_replay_start);
+                    } else if (pf.reset_slot != 0) {
                         slot_hist[s].clear();
                     }
-                    if (rpc->pf_guided_bind != 0) {
-                        bind_guided_slot(s, rpc->pf_guided_spec, rpc->pf_guided_len);
+                    if (pf.guided_bind != 0) {
+                        bind_guided_slot(s, gspec, glen, ptoks, pf.guided_replay_start, pf.n_tokens);
                     }
                 }
             }
         }
-    } else if (cmd == CMD_MOVE_SLOT) {
-        if (single_dp || rpc->move_target_rank < 0 || dp_r == rpc->move_target_rank) {
-            const int a = rpc->move_slot_a;
-            const int b = rpc->move_slot_b;
-            const bool discard_b = (rpc->move_release_a != 0);
+    } else if (kind == g2m::StepFrameKind::MoveSlot) {
+        const g2m::SlotLifecyclePayload& so = ctrl.body.slot_op;
+        if (single_dp || so.target_rank < 0 || dp_r == so.target_rank) {
+            const int a = so.slot_a;
+            const int b = so.slot_b;
+            const bool discard_b = (so.release_a != 0);
             engine.kv_move_slot(a, b, discard_b);
-            if (rpc->move_swap_hist && a >= 0 && a < slots_per_rank && b >= 0 && b < slots_per_rank) {
+            if (so.swap_hist && a >= 0 && a < slots_per_rank && b >= 0 && b < slots_per_rank) {
                 std::swap(slot_hist[a], slot_hist[b]);
                 if (guided_ctx && is_dp_leader) guided_ctx->swap_slots(a, b);
             }
-            if (rpc->move_release_a) {
+            if (so.release_a) {
                 engine.kv_release(a);
                 if (a >= 0 && a < slots_per_rank) {
                     slot_hist[a].clear();
                     if (guided_ctx && is_dp_leader) guided_ctx->clear_slot(a);
                 }
             }
-            if (rpc->move_dst_reserve_tokens > 0) {
-                (void)engine.kv_reserve(b, rpc->move_dst_reserve_tokens);
+            if (so.dst_reserve_tokens > 0) {
+                (void)engine.kv_reserve(b, so.dst_reserve_tokens);
             }
-        } else if (rpc->move_release_a && rpc->move_slot_a == dummy_slot) {
-            engine.kv_release(rpc->move_slot_a);
+        } else if (so.release_a && so.slot_a == dummy_slot) {
+            engine.kv_release(so.slot_a);
         }
-    } else if (cmd == CMD_KV_RESERVE) {
-        if (single_dp || rpc->res_target_rank < 0 || dp_r == rpc->res_target_rank) {
-            rpc->res_ok[rank] = engine.kv_reserve(rpc->res_slot, rpc->res_tokens) ? 1 : 0;
+    } else if (kind == g2m::StepFrameKind::KvReserve) {
+        const g2m::SlotLifecyclePayload& so = ctrl.body.slot_op;
+        if (single_dp || so.target_rank < 0 || dp_r == so.target_rank) {
+            rpc->res.res_ok[rank] = engine.kv_reserve(so.slot_a, so.reserve_tokens) ? 1 : 0;
         } else {
-            rpc->res_ok[rank] = 1;
+            rpc->res.res_ok[rank] = 1;
         }
-    } else if (cmd == CMD_PROMOTE_PARKED) {
-        const int plen = rpc->promote_prefix_len;
-        const bool rmin_ok = (rpc->promote_replay_min_pos >= 0 && rpc->promote_replay_min_pos <= plen);
-        const bool full_40l = (rpc->promote_full_40l != 0) &&
-                              (rpc->promote_replay_min_pos == 0 || (plen - rpc->promote_replay_min_pos) >= 128);
+    } else if (kind == g2m::StepFrameKind::PromoteParked) {
+        const g2m::PromoteParkedPayload& pr = ctrl.body.promote;
+        const int plen = pr.prefix_len;
+        const bool rmin_ok = (pr.replay_min_pos >= 0 && pr.replay_min_pos <= plen);
+        const bool full_40l = (pr.full_40l != 0) &&
+                              (pr.replay_min_pos == 0 || (plen - pr.replay_min_pos) >= 128);
         const PrefixKvLayout layout = engine.prefix_kv_layout();
         const int num_blocks = (plen >= PrefixKvLayout::kBlockTokens) ? (plen / PrefixKvLayout::kBlockTokens) : 0;
         const uint64_t blk_bytes = layout.block_bytes;
         const uint64_t ckpt_bytes = (plen >= PrefixKvLayout::kBlockTokens) ? layout.ckpt_bytes(plen, full_40l) : 0ull;
         const uint64_t expect_bytes = uint64_t(num_blocks) * blk_bytes + ckpt_bytes;
         const bool name_terminated =
-            std::memchr(rpc->promote_shm_name, '\0', sizeof(rpc->promote_shm_name)) != nullptr;
-        const bool geom_ok = rmin_ok && name_terminated && (rpc->promote_shm_name[0] != '\0') &&
+            std::memchr(pr.shm_name, '\0', sizeof(pr.shm_name)) != nullptr;
+        const bool geom_ok = rmin_ok && name_terminated && (pr.shm_name[0] != '\0') &&
                              (plen >= PrefixKvLayout::kBlockTokens) && ((plen & 1) == 0) &&
                              (num_blocks > 0) && (expect_bytes > 0) &&
-                             (rpc->promote_shm_bytes >= expect_bytes);
+                             (pr.shm_bytes >= expect_bytes);
         MmappedVlSpans vl_mm;
-        ScopedVlSpans vl_guard(engine, bind_rpc_vl_spans(vl_mm, 0, plen, /*map_data=*/false));
+        ScopedVlSpans vl_guard(engine, bind_rpc_vl_spans(vl_mm, 0, 0, plen, /*map_data=*/false));
         struct ShmMapGuard {
             int fd = -1;
             void* addr = nullptr;
@@ -1538,63 +1622,63 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
             }
         };
         // Phase 1: Owner DP leader exports parked slot KV into ephemeral /dev/shm; TP peers stay CoW-symmetric.
-        if (dp_r == rpc->promote_owner_dp && is_dp_leader) {
-            rpc->promote_ok = 0;
-            for (int r = 0; r < kMaxRanks; ++r) rpc->promote_rank_ok[r] = 0;
+        if (dp_r == pr.owner_dp && is_dp_leader) {
+            rpc->res.promote_ok = 0;
+            for (int r = 0; r < kMaxRanks; ++r) rpc->res.promote_rank_ok[r] = 0;
             try {
                 if (!geom_ok) throw std::runtime_error("invalid promote geometry or shm name");
                 ShmMapGuard mg;
-                mg.fd = ::shm_open(rpc->promote_shm_name, O_RDWR, 0600);
+                mg.fd = ::shm_open(pr.shm_name, O_RDWR, 0600);
                 if (mg.fd < 0) throw std::runtime_error("shm_open(O_RDWR) failed");
-                mg.len = size_t(rpc->promote_shm_bytes);
+                mg.len = size_t(pr.shm_bytes);
                 mg.addr = ::mmap(nullptr, mg.len, PROT_READ | PROT_WRITE, MAP_SHARED, mg.fd, 0);
                 if (mg.addr == MAP_FAILED) throw std::runtime_error("mmap(RW) failed");
                 auto* base = static_cast<uint8_t*>(mg.addr);
                 std::vector<uint8_t*> bptrs(static_cast<size_t>(num_blocks), nullptr);
                 for (int b = 0; b < num_blocks; ++b) bptrs[size_t(b)] = base + uint64_t(b) * blk_bytes;
                 uint8_t* cptr = base + uint64_t(num_blocks) * blk_bytes;
-                engine.snapshot_kv_radix(rpc->promote_src_slot, plen, full_40l, 0, num_blocks,
+                engine.snapshot_kv_radix(pr.src_slot, plen, full_40l, 0, num_blocks,
                                          bptrs.data(), cptr, size_t(ckpt_bytes), /*save_ckpt=*/true,
-                                         rpc->pf_tokens);
-                rpc->promote_ok = 1;
+                                         rpc->arena.pf_tokens);
+                rpc->res.promote_ok = 1;
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[promote_parked] snapshot failed: %s\n", e.what());
-                rpc->promote_ok = 0;
+                rpc->res.promote_ok = 0;
             }
-        } else if (tp4 && dp_r == rpc->promote_owner_dp && !is_dp_leader) {
+        } else if (tp4 && dp_r == pr.owner_dp && !is_dp_leader) {
             try {
                 if (geom_ok) {
-                    engine.snapshot_kv_radix(rpc->promote_src_slot, plen, full_40l, 0, 0,
-                                             nullptr, nullptr, 0u, /*save_ckpt=*/false, rpc->pf_tokens);
+                    engine.snapshot_kv_radix(pr.src_slot, plen, full_40l, 0, 0,
+                                             nullptr, nullptr, 0u, /*save_ckpt=*/false, rpc->arena.pf_tokens);
                 }
             } catch (...) {}
         }
         coord.barrier();
 
         // Phase 2: ALL ranks restore into replicated dummy_slot (zero_copy_views=false so shm unlinks right after).
-        rpc->promote_rank_ok[rank] = 0;
-        if (rpc->promote_ok != 0 && geom_ok) {
+        rpc->res.promote_rank_ok[rank] = 0;
+        if (rpc->res.promote_ok != 0 && geom_ok) {
             try {
                 ShmMapGuard mg;
-                mg.fd = ::shm_open(rpc->promote_shm_name, O_RDONLY, 0600);
+                mg.fd = ::shm_open(pr.shm_name, O_RDONLY, 0600);
                 if (mg.fd < 0) throw std::runtime_error("shm_open(O_RDONLY) failed");
-                mg.len = size_t(rpc->promote_shm_bytes);
+                mg.len = size_t(pr.shm_bytes);
                 mg.addr = ::mmap(nullptr, mg.len, PROT_READ, MAP_SHARED, mg.fd, 0);
                 if (mg.addr == MAP_FAILED) throw std::runtime_error("mmap(RO) failed");
                 const auto* base = static_cast<const uint8_t*>(mg.addr);
                 std::vector<const uint8_t*> bptrs(static_cast<size_t>(num_blocks), nullptr);
                 for (int b = 0; b < num_blocks; ++b) bptrs[size_t(b)] = base + uint64_t(b) * blk_bytes;
                 const uint8_t* cptr = base + uint64_t(num_blocks) * blk_bytes;
-                engine.restore_kv_radix(rpc->promote_dst_slot, plen, full_40l, num_blocks,
-                                        bptrs.data(), cptr, size_t(ckpt_bytes), rpc->pf_tokens,
+                engine.restore_kv_radix(pr.dst_slot, plen, full_40l, num_blocks,
+                                        bptrs.data(), cptr, size_t(ckpt_bytes), rpc->arena.pf_tokens,
                                         /*zero_copy_views=*/false, /*allow_sharded_ag=*/false, nullptr);
                 // Verify owner DP rank has exact admission headroom to re-reserve promote_src_slot
                 // after releasing src_slot in Phase 3 (accounts for CoW refcnt>1 shared pages & unmapped res).
                 bool reserve_headroom_ok = true;
-                if (dp_r == rpc->promote_owner_dp && engine.kv_paged_enabled() && rpc->promote_reserve_tokens > 0) {
+                if (dp_r == pr.owner_dp && engine.kv_paged_enabled() && pr.reserve_tokens > 0) {
                     const int cur_admit = engine.kv_budget().admission_free_pages;
-                    const int freed_by_src = engine.kv_release_freed_admission_pages(rpc->promote_src_slot);
-                    const int need_res = KvGeometry::pages_for_tokens(rpc->promote_reserve_tokens);
+                    const int freed_by_src = engine.kv_release_freed_admission_pages(pr.src_slot);
+                    const int need_res = KvGeometry::pages_for_tokens(pr.reserve_tokens);
                     if (cur_admit + freed_by_src < need_res) {
                         reserve_headroom_ok = false;
                         std::fprintf(stderr,
@@ -1603,95 +1687,189 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                                      rank, cur_admit, freed_by_src, need_res);
                     }
                 }
-                rpc->promote_rank_ok[rank] = reserve_headroom_ok ? 1 : 0;
+                rpc->res.promote_rank_ok[rank] = reserve_headroom_ok ? 1 : 0;
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[promote_parked] rank %d restore failed: %s\n", rank, e.what());
-                rpc->promote_rank_ok[rank] = 0;
+                rpc->res.promote_rank_ok[rank] = 0;
             }
         }
         coord.barrier();
 
         // Phase 3: Consensus across all ranks; release src on success (preserving reservation) or dst on failure.
-        bool all_ok = (rpc->promote_ok != 0);
+        bool all_ok = (rpc->res.promote_ok != 0);
         const int ws = engine.config().world_size;
         for (int r = 0; r < ws; ++r) {
-            if (rpc->promote_rank_ok[r] == 0) {
+            if (rpc->res.promote_rank_ok[r] == 0) {
                 all_ok = false;
                 break;
             }
         }
         if (!all_ok) {
-            if (rpc->promote_ok != 0) {
+            if (rpc->res.promote_ok != 0) {
                 if (engine.kv_paged_enabled() || engine.host_kv_offload_enabled()) {
-                    engine.kv_release(rpc->promote_dst_slot);
+                    engine.kv_release(pr.dst_slot);
                 }
-                engine.reset_slot(rpc->promote_dst_slot);
+                engine.reset_slot(pr.dst_slot);
             }
             coord.barrier();
-            if (rank == 0) rpc->promote_ok = 0;
-        } else if (dp_r == rpc->promote_owner_dp) {
+            if (rank == 0) rpc->res.promote_ok = 0;
+        } else if (dp_r == pr.owner_dp) {
+            if (is_dp_leader && pr.src_slot >= 0 && pr.src_slot < slots_per_rank) {
+                // W7.4 B-6: prior generated tokens are now part of the resumed prompt prefix.
+                auto& sh = slot_hist[pr.src_slot];
+                for (const auto& [tid, cnt] : sh.gen_counts) {
+                    if (cnt > 0) sh.prompt_set.insert(tid);
+                }
+                sh.gen_counts.clear();
+            }
             if (engine.kv_paged_enabled() || engine.host_kv_offload_enabled()) {
-                engine.kv_release(rpc->promote_src_slot);
-                if (engine.kv_paged_enabled() && rpc->promote_reserve_tokens > 0) {
-                    if (!engine.kv_reserve(rpc->promote_src_slot, rpc->promote_reserve_tokens)) {
+                engine.kv_release(pr.src_slot);
+                if (engine.kv_paged_enabled() && pr.reserve_tokens > 0) {
+                    if (!engine.kv_reserve(pr.src_slot, pr.reserve_tokens)) {
                         std::fprintf(stderr,
                                      "[promote_parked] WARN rank %d kv_reserve(slot=%d, toks=%d) failed after release\n",
-                                     rank, rpc->promote_src_slot, rpc->promote_reserve_tokens);
+                                     rank, pr.src_slot, pr.reserve_tokens);
                     }
                 }
             }
         }
-    } else if (cmd == CMD_PREFILL_DP) {
-        const int slot = rpc->dp_pf_slot[dp_r];
+    } else if (kind == g2m::StepFrameKind::PrefillDpWave) {
+        const g2m::PrefillDpWavePayload& dpw = ctrl.body.pf_dp;
+        const int slot = dpw.slot[dp_r];
         const bool is_real = (slot >= 0 && slot < slots_per_rank);
-        const bool copy_lg = is_real && (rpc->dp_pf_sp[dp_r].need_cpu_logits() || rpc->dp_pf_guided_need_tok0[dp_r] != 0);
-        MmappedVlSpans vl_mm;
-        ScopedVlSpans vl_guard(engine, is_real
-            ? bind_vl_spans_from(vl_mm, rpc->dp_pf_vl_spans[dp_r], rpc->dp_pf_vl_cnt[dp_r],
-                                 0, rpc->dp_pf_len, /*map_data=*/true)
-            : nullptr);
-        engine.reset_slot(is_real ? slot : dummy_slot);
-        int rmin = 0;
-        auto res = engine.prefill_slot_range(is_real ? slot : dummy_slot,
-                                             rpc->dp_pf_tokens[dp_r], rpc->dp_pf_len,
-                                             0, rpc->dp_pf_len, rmin,
-                                             /*dp_mode=*/true, /*copy_logits=*/copy_lg);
-        if (is_real && is_dp_leader) {
-            slot_hist[slot].reset_with_prompt(rpc->dp_pf_tokens[dp_r], rpc->dp_pf_len);
-            bind_guided_slot(slot, rpc->dp_pf_guided_spec[dp_r], rpc->dp_pf_guided_len[dp_r]);
-            float lp = 0.0f;
-            const int32_t nt = apply_guided_tok0(slot, res.next_token, res.logits, rpc->dp_pf_sp[dp_r], lp);
-            if (rpc->dp_pf_sp[dp_r].need_cpu_logits() && rpc->dp_pf_sp[dp_r].want_logprobs) rpc->out_logprobs[dp_r][slot] = lp;
-            slot_hist[slot].add_gen(nt);
-            rpc->out_tokens[dp_r][slot] = nt;
-            rpc->out_rmin[dp_r][slot] = rmin;
-        } else if (!is_real && (engine.kv_paged_enabled() || engine.host_kv_offload_enabled())) {
-            engine.kv_release(dummy_slot);
+        if (dpw.hetero_mode != 0) {
+            const int start_off = is_real ? dpw.start_off[dp_r] : 0;
+            const int valid_len = is_real ? dpw.valid_len[dp_r] : 0;
+            const int total_len = is_real ? dpw.total_len[dp_r] : dpw.bucket_len;
+            const bool do_reset = !is_real || (dpw.wave_reset[dp_r] != 0);
+            const bool is_final = is_real && (dpw.wave_is_final[dp_r] != 0);
+            const bool copy_lg = is_final && (dpw.sp[dp_r].need_cpu_logits() || dpw.guided_need_tok0[dp_r] != 0);
+            if (do_reset) {
+                engine.reset_slot(is_real ? slot : dummy_slot);
+            } else if (start_off > 0) {
+                engine.truncate_slot_for_resume(slot, start_off);
+            }
+            int rmin = is_real ? dpw.replay_min_pos[dp_r] : 0;
+            const bool wave_is_slice = (dpw.wave_is_slice != 0);
+            const int32_t* wave_toks =
+                is_real ? (wave_is_slice ? rpc->arena.dp_pf_tokens[dp_r] : (rpc->arena.dp_pf_tokens[dp_r] + start_off)) : nullptr;
+            ScopedDummySinkSlot dummy_sink_guard(engine, !is_real ? dummy_slot : -1);
+            auto res = engine.prefill_slot_hetero_dp(is_real ? slot : dummy_slot,
+                                                     dummy_slot,
+                                                     wave_toks,
+                                                     start_off,
+                                                     valid_len,
+                                                     dpw.bucket_len,
+                                                     dpw.valid_len,
+                                                     engine.dp_groups(),
+                                                     is_final,
+                                                     copy_lg,
+                                                     rmin);
+            if (is_real && is_dp_leader) {
+                rpc->res.out_rmin[dp_r][slot] = rmin;
+                const int g_rep = dpw.guided_replay_start[dp_r];
+                if (wave_is_slice) {
+                    if (do_reset) slot_hist[slot].clear();
+                    if (valid_len > 0) {
+                        if (g_rep > 0 && start_off + valid_len > g_rep) {
+                            const int p_cnt = std::max(0, g_rep - start_off);
+                            if (p_cnt > 0) slot_hist[slot].add_prompt_tokens(wave_toks, p_cnt);
+                            for (int k = p_cnt; k < valid_len; ++k) slot_hist[slot].add_gen(wave_toks[k]);
+                        } else {
+                            slot_hist[slot].add_prompt_tokens(wave_toks, valid_len);
+                        }
+                    }
+                    if (is_final) {
+                        // Replay directly inside [0..valid_len) of wave_toks (no out-of-bounds pointer subtraction).
+                        const bool slice_has_rep = (g_rep > 0 && g_rep >= start_off && g_rep < start_off + valid_len);
+                        const int32_t* rtoks = slice_has_rep ? wave_toks : nullptr;
+                        const int rep_beg = slice_has_rep ? (g_rep - start_off) : 0;
+                        const int rep_end = slice_has_rep ? valid_len : 0;
+                        bind_guided_slot(slot, rpc->arena.dp_pf_guided_spec[dp_r], dpw.guided_len[dp_r],
+                                         rtoks, rep_beg, rep_end);
+                        float lp = 0.0f;
+                        const int32_t nt = apply_guided_tok0(slot, res.next_token, res.logits, dpw.sp[dp_r], lp);
+                        if (dpw.sp[dp_r].need_cpu_logits() && dpw.sp[dp_r].want_logprobs) {
+                            rpc->res.out_logprobs[dp_r][slot] = lp;
+                        }
+                        slot_hist[slot].add_gen(nt);
+                        rpc->res.out_tokens[dp_r][slot] = nt;
+                    }
+                } else if (is_final) {
+                    reset_slot_hist_with_replay(slot, rpc->arena.dp_pf_tokens[dp_r], total_len, g_rep);
+                    bind_guided_slot(slot, rpc->arena.dp_pf_guided_spec[dp_r], dpw.guided_len[dp_r],
+                                     rpc->arena.dp_pf_tokens[dp_r], g_rep, total_len);
+                    float lp = 0.0f;
+                    const int32_t nt = apply_guided_tok0(slot, res.next_token, res.logits, dpw.sp[dp_r], lp);
+                    if (dpw.sp[dp_r].need_cpu_logits() && dpw.sp[dp_r].want_logprobs) rpc->res.out_logprobs[dp_r][slot] = lp;
+                    slot_hist[slot].add_gen(nt);
+                    rpc->res.out_tokens[dp_r][slot] = nt;
+                }
+            } else if (!is_real && (engine.kv_paged_enabled() || engine.host_kv_offload_enabled())) {
+                engine.kv_release(dummy_slot);
+            }
+        } else {
+            const bool copy_lg = is_real && (dpw.sp[dp_r].need_cpu_logits() || dpw.guided_need_tok0[dp_r] != 0);
+            MmappedVlSpans vl_mm;
+            ScopedVlSpans vl_guard(engine, is_real
+                ? bind_vl_spans_from(vl_mm, rpc->arena.dp_pf_vl_spans[dp_r], dpw.vl_cnt[dp_r],
+                                     0, dpw.dp_pf_len, /*map_data=*/true)
+                : nullptr);
+            ScopedDummySinkSlot dummy_sink_guard(engine, !is_real ? dummy_slot : -1);
+            engine.reset_slot(is_real ? slot : dummy_slot);
+            int rmin = 0;
+            auto res = engine.prefill_slot_range(is_real ? slot : dummy_slot,
+                                                 rpc->arena.dp_pf_tokens[dp_r], dpw.dp_pf_len,
+                                                 0, dpw.dp_pf_len, rmin,
+                                                 /*dp_mode=*/true, /*copy_logits=*/copy_lg);
+            if (is_real && is_dp_leader) {
+                const int g_rep = dpw.guided_replay_start[dp_r];
+                reset_slot_hist_with_replay(slot, rpc->arena.dp_pf_tokens[dp_r], dpw.dp_pf_len, g_rep);
+                bind_guided_slot(slot, rpc->arena.dp_pf_guided_spec[dp_r], dpw.guided_len[dp_r],
+                                 rpc->arena.dp_pf_tokens[dp_r], g_rep, dpw.dp_pf_len);
+                float lp = 0.0f;
+                const int32_t nt = apply_guided_tok0(slot, res.next_token, res.logits, dpw.sp[dp_r], lp);
+                if (dpw.sp[dp_r].need_cpu_logits() && dpw.sp[dp_r].want_logprobs) rpc->res.out_logprobs[dp_r][slot] = lp;
+                slot_hist[slot].add_gen(nt);
+                rpc->res.out_tokens[dp_r][slot] = nt;
+                rpc->res.out_rmin[dp_r][slot] = rmin;
+            } else if (!is_real && (engine.kv_paged_enabled() || engine.host_kv_offload_enabled())) {
+                engine.kv_release(dummy_slot);
+            }
         }
-    } else if (cmd == CMD_DECODE_C1) {
+    } else if (kind == g2m::StepFrameKind::DecodeC1) {
+        const g2m::SpecDecodeC1Payload& c1 = ctrl.body.dec_c1;
         if (engine.is_dp2_tp4() && dp_r == 1) {
-            engine.set_c1_g1_engram_prev(rpc->c1_pos, rpc->c1_engram_prev);
+            engine.set_c1_g1_engram_prev(c1.pos, c1.aux_prev);
         }
         const bool in_g0 = (dp_r == 0);
         const bool copy_lg = in_g0 && (tp4 || rank == 0) &&
-                             (rpc->c1_sp.need_cpu_logits() || rpc->c1_guided_active != 0);
-        auto res = engine.decode_step(rpc->c1_tok, rpc->c1_pos, /*copy_logits=*/copy_lg, nullptr);
+                             (c1.sp.need_cpu_logits() || c1.guided_active != 0);
+        auto res = engine.decode_step(c1.tok, c1.pos, /*copy_logits=*/copy_lg, nullptr);
         if (rank == 0) {
             float lp = 0.0f;
-            const int32_t nt = apply_guided_tok0(0, res.next_token, res.logits, rpc->c1_sp, lp);
-            if (rpc->c1_sp.need_cpu_logits() && rpc->c1_sp.want_logprobs) rpc->out_logprobs[0][0] = lp;
+            const int32_t nt = apply_guided_tok0(0, res.next_token, res.logits, c1.sp, lp);
+            if (c1.sp.need_cpu_logits() && c1.sp.want_logprobs) rpc->res.out_logprobs[0][0] = lp;
             slot_hist[0].add_gen(nt);
-            rpc->out_tokens[0][0] = nt;
+            rpc->res.out_tokens[0][0] = nt;
         }
-    } else if (cmd == CMD_DECODE_DP) {
-        const int B = rpc->b_local;
+    } else if (kind == g2m::StepFrameKind::DecodeDp) {
+        const g2m::SpecDecodeDpPayload& ddp = ctrl.body.dec_dp;
+        const int B = ddp.b_local;
         const int eff_r = dp_r;
-        auto br = engine.decode_batch(rpc->in_tok[eff_r], rpc->in_pos[eff_r], B, false, nullptr);
+        const auto* dslots = rpc->arena.dec_slots[eff_r];
+        int32_t in_tok_loc[kMaxSlotsPerRank]{};
+        int32_t in_pos_loc[kMaxSlotsPerRank]{};
+        for (int s = 0; s < B; ++s) {
+            in_tok_loc[s] = dslots[s].in_tok;
+            in_pos_loc[s] = dslots[s].in_pos;
+        }
+        auto br = engine.decode_batch(in_tok_loc, in_pos_loc, B, false, nullptr);
         if (tp4) {
             bool any_cpu = false;
             for (int s = 0; s < B; ++s) {
-                if (rpc->active_mask[eff_r][s] &&
-                    (rpc->sp[eff_r][s].need_cpu_logits() || rpc->dp_guided_active[eff_r][s] != 0)) {
+                if (ddp.slot_active(eff_r, s) &&
+                    (dslots[s].sp.need_cpu_logits() || dslots[s].guided_active != 0)) {
                     any_cpu = true;
                     break;
                 }
@@ -1700,47 +1878,49 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
         }
         if (is_dp_leader) {
             for (int s = 0; s < B; ++s) {
-                if (!rpc->active_mask[eff_r][s]) continue;
+                if (!ddp.slot_active(eff_r, s)) continue;
                 int32_t nt = br.next_tokens[size_t(s)];
                 GuidedDecoder* gd = guided_ctx ? guided_ctx->get(s) : nullptr;
                 GuidedMaskStats gs{};
-                if (rpc->sp[eff_r][s].need_cpu_logits()) {
+                if (dslots[s].sp.need_cpu_logits()) {
                     engine.download_slot_logits(s, logits_tmp);
-                    nt = sample_logits(logits_tmp, rpc->sp[eff_r][s], &slot_hist[s], gd, &gs);
-                    if (rpc->sp[eff_r][s].want_logprobs) {
-                        rpc->out_logprobs[eff_r][s] = compute_token_logprob(logits_tmp, nt);
+                    nt = sample_logits(logits_tmp, dslots[s].sp, &slot_hist[s], gd, &gs);
+                    if (dslots[s].sp.want_logprobs) {
+                        rpc->res.out_logprobs[eff_r][s] = compute_token_logprob(logits_tmp, nt);
                     }
                     if (gd) {
-                        rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                        rpc->telemetry.guided_steps_total.fetch_add(1, std::memory_order_relaxed);
                         gd->advance(nt);
                         flush_gstats(gs);
                     }
                 } else if (gd) {
-                    rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                    rpc->telemetry.guided_steps_total.fetch_add(1, std::memory_order_relaxed);
                     if (gd->is_unconstrained() || gd->is_token_allowed(nt)) {
-                        rpc->guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
+                        rpc->telemetry.guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
                         gd->advance(nt);
                     } else {
                         engine.download_slot_logits(s, logits_tmp);
                         nt = gd->argmax_allowed_logits(logits_tmp.data(), logits_tmp.size(), &gs);
                         gd->advance(nt);
-                        rpc->guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
+                        rpc->telemetry.guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
                         flush_gstats(gs);
                     }
                 }
                 slot_hist[s].add_gen(nt);
-                rpc->out_tokens[eff_r][s] = nt;
+                rpc->res.out_tokens[eff_r][s] = nt;
             }
         }
-    } else if (cmd == CMD_DSPARK_C1) {
+    } else if (kind == g2m::StepFrameKind::SpecDecodeC1) {
+        const g2m::SpecDecodeC1Payload& c1 = ctrl.body.dec_c1;
+        g2m::SpecTreeTopology& c1_tree = rpc->arena.c1_exec_tree;
         if (engine.is_dp2_tp4() && dp_r == 1) {
-            engine.set_c1_g1_engram_prev(rpc->c1_pos, rpc->c1_engram_prev);
+            engine.set_c1_g1_engram_prev(c1.pos, c1.aux_prev);
         }
         const bool in_g0 = (dp_r == 0);
         const bool stage_active = engine.kv_paged_enabled() && (engine.kv_budget().stage_frames > 0);
-        const bool use_c1_pre_tree = (rpc->c1_has_pre_draft != 0) && (rpc->c1_pre_tree_valid != 0) && !engine.dfly2_enabled();
-        const bool use_c1_t12 = (rpc->c1_has_pre_draft != 0) && !use_c1_pre_tree &&
-                                (rpc->c1_pre_draft_k == 11) &&
+        const bool use_c1_pre_tree = (c1.has_pre_draft != 0) && (c1.pre_tree_valid != 0) && !engine.dfly2_enabled();
+        const bool use_c1_t12 = (c1.has_pre_draft != 0) && !use_c1_pre_tree &&
+                                (c1.pre_draft_k == 11) &&
                                 engine.c1_t12_supported() && !stage_active;
         const int k_draft = use_c1_t12 ? 11 : 5;
         const int k_ver_base = k_draft + 1;
@@ -1754,69 +1934,74 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
             guided_ctx->schedule_shadow_prefetch(g_dec);
         }
         const bool use_gen_tree_path =
-            !rpc->c1_has_pre_draft && !engine.dfly2_enabled() &&
-            !(rpc->c1_leviathan && rpc->c1_sp.temperature > 1e-4f && rpc->c1_sp.has_penalties());
+            !c1.has_pre_draft && !engine.dfly2_enabled() &&
+            !(c1.leviathan && c1.sp.temperature > 1e-4f && c1.sp.has_penalties());
         if (use_c1_pre_tree) {
             // Post-9 L3-A: Zero-draft Prompt Lookup dynamic SpecTreeTopology (N=6/8/12, linear or Trie-merged)!
             if (rank == 0) {
-                rpc->c1_is_gen_tree = 1;
-                rpc->c1_is_tree = rpc->c1_tree.is_gen_tree ? 1 : 0;
-                rpc->c1_tree_branch = 0;
+                c1_tree = c1.tree;
+                rpc->res.c1_is_gen_tree = 1;
+                rpc->res.c1_is_tree = c1_tree.is_gen_tree ? 1 : 0;
+                rpc->res.c1_tree_target_n = c1_tree.target_n;
+                rpc->res.c1_tree_max_depth = c1_tree.max_depth();
+                rpc->res.c1_tree_branch = 0;
             }
             coord.barrier();
-        } else if (rpc->c1_has_pre_draft) {
+        } else if (c1.has_pre_draft) {
             if (rank == 0) {
-                rpc->c1_is_gen_tree = 0;
-                rpc->c1_is_tree = 0;
-                rpc->c1_tree_branch = 0;
-                for (int k = 0; k < k_draft; ++k) rpc->out_multi[0][0][k] = rpc->c1_pre_draft[k];
+                rpc->res.c1_is_gen_tree = 0;
+                rpc->res.c1_is_tree = 0;
+                rpc->res.c1_tree_branch = 0;
+                for (int k = 0; k < k_draft; ++k) rpc->res.out_multi[0][0][k] = c1.pre_draft[k];
             }
             coord.barrier();
         } else if (use_gen_tree_path) {
-            const bool is_stoch_draft = (rpc->c1_leviathan != 0) && (rpc->c1_sp.temperature > 1e-4f);
+            const bool is_stoch_draft = (c1.leviathan != 0) && (c1.sp.temperature > 1e-4f);
             float u128[128]{};
             if (is_stoch_draft) {
-                std::mt19937_64 d_rng(rpc->c1_sp.seed ^ 0x9e3779b97f4a7c15ull);
+                std::mt19937_64 d_rng(c1.sp.seed ^ 0x9e3779b97f4a7c15ull);
                 std::uniform_real_distribution<double> u01(0.0, 1.0);
                 for (int i = 0; i < 128; ++i) u128[i] = float(u01(d_rng));
             }
             g2m::SpecTreeTopology tree_loc;
-            engine.dspark_draft_c1_gen_tree(rpc->c1_tok, rpc->c1_pos, rpc->c1_target_n,
-                                            is_stoch_draft, rpc->c1_sp.temperature, rpc->c1_sp.top_k, rpc->c1_sp.top_p,
+            engine.dspark_draft_c1_gen_tree(c1.tok, c1.pos, c1.target_n,
+                                            is_stoch_draft, c1.sp.temperature, c1.sp.top_k, c1.sp.top_p,
                                             is_stoch_draft ? u128 : nullptr,
                                             tree_loc,
                                             (rank == 0 && is_stoch_draft) ? levi_q_gen : nullptr,
                                             /*force_mode=*/0);
             if (rank == 0) {
-                rpc->c1_tree = tree_loc;
-                rpc->c1_is_gen_tree = 1;
-                rpc->c1_is_tree = tree_loc.is_gen_tree ? 1 : 0;
-                rpc->c1_tree_branch = 0;
+                c1_tree = tree_loc;
+                rpc->res.c1_is_gen_tree = 1;
+                rpc->res.c1_is_tree = tree_loc.is_gen_tree ? 1 : 0;
+                rpc->res.c1_tree_target_n = tree_loc.target_n;
+                rpc->res.c1_tree_max_depth = tree_loc.max_depth();
+                rpc->res.c1_tree_branch = 0;
                 use_levi_q = is_stoch_draft;
             }
             coord.barrier();
-        } else if (rpc->c1_leviathan && rpc->c1_sp.temperature > 1e-4f && !engine.dfly2_enabled()) {
+        } else if (c1.leviathan && c1.sp.temperature > 1e-4f && !engine.dfly2_enabled()) {
             if (rank == 0) {
-                rpc->c1_is_gen_tree = 0;
-                rpc->c1_is_tree = 0;
-                rpc->c1_tree_branch = 0;
+                rpc->res.c1_is_gen_tree = 0;
+                rpc->res.c1_is_tree = 0;
+                rpc->res.c1_tree_branch = 0;
             }
-            engine.dspark_draft_c1_backbone(rpc->c1_tok, rpc->c1_pos);
+            engine.dspark_draft_c1_backbone(c1.tok, c1.pos);
             std::vector<std::pair<float, int32_t>> q_probs;
             q_probs.reserve(192);
             float top_vals[192];
             int32_t top_ids[192];
             for (int k = 0; k < 5; ++k) {
-                const int32_t prev = (k == 0) ? rpc->c1_tok : rpc->out_multi[0][0][k - 1];
+                const int32_t prev = (k == 0) ? c1.tok : rpc->res.out_multi[0][0][k - 1];
                 if (in_g0 && (tp4 || rank == 0)) {
                     engine.dspark_draft_c1_markov_step_topk(k, prev, top_vals, top_ids);
                 }
                 if (rank == 0) {
-                    apply_penalties_sparse(top_vals, top_ids, 192, rpc->c1_sp, &slot_hist[0],
-                                           rpc->out_multi[0][0], k);
+                    apply_penalties_sparse(top_vals, top_ids, 192, c1.sp, &slot_hist[0],
+                                           rpc->res.out_multi[0][0], k);
                     double q_sum = 0.0;
                     size_t q_keep = 0;
-                    build_filtered_dist_sparse(top_vals, top_ids, 192, rpc->c1_sp, q_probs, q_sum, q_keep);
+                    build_filtered_dist_sparse(top_vals, top_ids, 192, c1.sp, q_probs, q_sum, q_keep);
                     int32_t dk = 0;
                     if (q_keep == 0 || q_sum <= 0.0) {
                         const size_t best_pos = size_t(argmax_logits_span(top_vals, 192));
@@ -1824,7 +2009,7 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                         levi_q[k].entries.clear();
                     } else {
                         levi_q[k].build_from_filtered(q_probs, q_sum, q_keep);
-                        std::mt19937_64 d_rng(rpc->c1_sp.seed ^ (0x9e3779b97f4a7c15ull * uint64_t(k + 1)));
+                        std::mt19937_64 d_rng(c1.sp.seed ^ (0x9e3779b97f4a7c15ull * uint64_t(k + 1)));
                         std::uniform_real_distribution<double> u01(0.0, 1.0);
                         double target = u01(d_rng) * q_sum;
                         dk = q_probs[0].second;
@@ -1834,70 +2019,70 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                             if (target <= 0.0) break;
                         }
                     }
-                    rpc->out_multi[0][0][k] = dk;
+                    rpc->res.out_multi[0][0][k] = dk;
                 }
                 if (tp4) coord.barrier();
             }
             if (rank == 0) use_levi_q = true;
             if (!tp4) coord.barrier();
         } else {
-            const auto dr = engine.dspark_draft_c1(rpc->c1_tok, rpc->c1_pos, /*force_tree=*/0);
+            const auto dr = engine.dspark_draft_c1(c1.tok, c1.pos, /*force_tree=*/0);
             // Broadcast rank 0's draft tokens & tree flag via rpc so all ranks verify bit-identical inputs!
             if (rank == 0) {
-                rpc->c1_is_gen_tree = 0;
-                rpc->c1_is_tree = dr.is_tree ? 1 : 0;
-                rpc->c1_tree_branch = 0;
-                for (int k = 0; k < 5; ++k) rpc->out_multi[0][0][k] = dr.draft_tokens[size_t(k)];
+                rpc->res.c1_is_gen_tree = 0;
+                rpc->res.c1_is_tree = dr.is_tree ? 1 : 0;
+                rpc->res.c1_tree_branch = 0;
+                for (int k = 0; k < 5; ++k) rpc->res.out_multi[0][0][k] = dr.draft_tokens[size_t(k)];
             }
             coord.barrier();
         }
-        const bool active_gen_tree = (rpc->c1_is_gen_tree != 0) && !use_c1_t12;
-        const bool use_c1_tree = !use_c1_t12 && !active_gen_tree && (rpc->c1_is_tree != 0);
-        const int k_ver = active_gen_tree ? std::clamp(rpc->c1_tree.target_n, 6, 12) : k_ver_base;
+        const bool active_gen_tree = (rpc->res.c1_is_gen_tree != 0) && !use_c1_t12;
+        const bool use_c1_tree = !use_c1_t12 && !active_gen_tree && (rpc->res.c1_is_tree != 0);
+        const int k_ver = active_gen_tree ? std::clamp(c1_tree.target_n, 6, 12) : k_ver_base;
         int32_t toks_ver[12];
-        toks_ver[0] = rpc->c1_tok;
+        toks_ver[0] = c1.tok;
         if (!active_gen_tree) {
-            for (int k = 0; k < k_draft; ++k) toks_ver[1 + k] = rpc->out_multi[0][0][k];
+            for (int k = 0; k < k_draft; ++k) toks_ver[1 + k] = rpc->res.out_multi[0][0][k];
         }
-        const bool want_sparse_c1 = tp4 && !rpc->c1_sp.want_logprobs && rpc->c1_sp.need_cpu_logits() &&
-                                    rpc->c1_sp.temperature > 1e-4f;
+        const bool want_sparse_c1 = tp4 && !c1.sp.want_logprobs && c1.sp.need_cpu_logits() &&
+                                    c1.sp.temperature > 1e-4f;
         const auto vr = use_c1_t12
-            ? engine.dspark_verify_c1_t12(toks_ver, rpc->c1_pos, want_sparse_c1)
+            ? engine.dspark_verify_c1_t12(toks_ver, c1.pos, want_sparse_c1)
             : (active_gen_tree
-                ? engine.dspark_verify_c1_gen_tree(rpc->c1_tree, rpc->c1_pos, want_sparse_c1)
-                : engine.dspark_verify_c1(toks_ver, rpc->c1_pos, want_sparse_c1, use_c1_tree));
-        if (tp4 && in_g0 && rpc->c1_sp.need_cpu_logits() && !want_sparse_c1) {
+                ? engine.dspark_verify_c1_gen_tree(c1_tree, c1.pos, want_sparse_c1)
+                : engine.dspark_verify_c1(toks_ver, c1.pos, want_sparse_c1, use_c1_tree));
+        if (tp4 && in_g0 && c1.sp.need_cpu_logits() && !want_sparse_c1) {
             engine.gather_tp4_logits(0, k_ver);
         }
         if (rank == 0) {
             int n_emit = 0;
             int tree_br = 0;
-            rpc->c1_guided_fix_slot = -1;
+            rpc->res.c1_guided_fix_slot = -1;
             if (active_gen_tree) {
-                if (rpc->c1_sp.need_cpu_logits()) {
+                if (c1.sp.need_cpu_logits()) {
                     int32_t emitted[12];
                     float emitted_lp[12]{};
-                    float* lp_out = rpc->c1_sp.want_logprobs ? emitted_lp : nullptr;
+                    float* lp_out = c1.sp.want_logprobs ? emitted_lp : nullptr;
                     n_emit = verify_dspark_stochastic_gen_tree(
-                        engine, rpc->c1_tree, rpc->c1_sp, &slot_hist[0], logits_tmp,
-                        emitted, lp_out, rpc->c1_tree_path,
+                        engine, c1_tree, c1.sp, &slot_hist[0], logits_tmp,
+                        emitted, lp_out, rpc->res.c1_tree_path,
                         use_levi_q ? levi_q_gen : nullptr,
                         /*allow_sparse_topk=*/!tp4 || want_sparse_c1,
                         /*allow_full_fallback=*/!tp4 || !want_sparse_c1,
                         /*slot_offset=*/0, g_dec, &gstats);
                     if (n_emit < 0) {
-                        rpc->out_count[0][0] = -1;
+                        rpc->res.out_count[0][0] = -1;
                     } else {
                         for (int k = 0; k < n_emit; ++k) {
-                            rpc->out_multi[0][0][k] = emitted[k];
-                            rpc->out_multi_logprobs[0][0][k] = emitted_lp[k];
-                            if (rpc->c1_tree_path[k] != k) tree_br = 1;
+                            rpc->res.out_multi[0][0][k] = emitted[k];
+                            rpc->res.out_multi_logprobs[0][0][k] = emitted_lp[k];
+                            if (rpc->res.c1_tree_path[k] != k) tree_br = 1;
                             slot_hist[0].add_gen(emitted[k]);
                         }
-                        rpc->out_count[0][0] = n_emit;
-                        rpc->c1_tree_branch = uint8_t(tree_br);
+                        rpc->res.out_count[0][0] = n_emit;
+                        rpc->res.c1_tree_branch = uint8_t(tree_br);
                         if (g_dec) {
-                            rpc->guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed);
+                            rpc->telemetry.guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed);
                             flush_gstats(gstats);
                             guided_ctx->schedule_shadow_prefetch(g_dec);
                         }
@@ -1910,17 +2095,17 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                     int n_ok = 0;
                     bool violated = false;
                     while (n_ok < 12) {
-                        rpc->c1_tree_path[n_ok] = u;
+                        rpc->res.c1_tree_path[n_ok] = u;
                         if (u != n_ok) tree_br = 1;
                         const int32_t tgt = vr.target_tokens[size_t(u)];
-                        rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                        rpc->telemetry.guided_steps_total.fetch_add(1, std::memory_order_relaxed);
                         if (g_cur.is_unconstrained() || g_cur.is_token_allowed(tgt)) {
                             g_cur.advance(tgt);
-                            rpc->out_multi[0][0][n_ok++] = tgt;
-                            rpc->guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
+                            rpc->res.out_multi[0][0][n_ok++] = tgt;
+                            rpc->telemetry.guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
                             int matched_child = -1;
-                            for (int c = u + 1; c < rpc->c1_tree.n_nodes; ++c) {
-                                if (int(rpc->c1_tree.par[c]) == u && rpc->c1_tree.tok[c] == tgt) {
+                            for (int c = u + 1; c < c1_tree.n_nodes; ++c) {
+                                if (int(c1_tree.par[c]) == u && c1_tree.tok[c] == tgt) {
                                     matched_child = c;
                                     break;
                                 }
@@ -1929,62 +2114,62 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                             u = matched_child;
                         } else {
                             guided_fix_cursor = std::move(g_cur);
-                            rpc->c1_guided_fix_slot = u;
-                            rpc->out_count[0][0] = -(n_ok + 1);
-                            rpc->c1_tree_branch = uint8_t(tree_br);
+                            rpc->res.c1_guided_fix_slot = u;
+                            rpc->res.out_count[0][0] = -(n_ok + 1);
+                            rpc->res.c1_tree_branch = uint8_t(tree_br);
                             violated = true;
                             break;
                         }
                     }
                     if (!violated) {
-                        for (int k = 0; k < n_ok; ++k) slot_hist[0].add_gen(rpc->out_multi[0][0][k]);
+                        for (int k = 0; k < n_ok; ++k) slot_hist[0].add_gen(rpc->res.out_multi[0][0][k]);
                         *g_dec = std::move(g_cur);
-                        rpc->out_count[0][0] = n_ok;
-                        rpc->c1_tree_branch = uint8_t(tree_br);
+                        rpc->res.out_count[0][0] = n_ok;
+                        rpc->res.c1_tree_branch = uint8_t(tree_br);
                         guided_ctx->schedule_shadow_prefetch(g_dec);
                     }
                 } else {
                     int32_t emitted[g2m::SpecTreeTopology::kMaxNodes]{};
                     int path_loc[g2m::SpecTreeTopology::kMaxNodes]{};
-                    n_emit = g2m::verify_gen_tree_greedy(rpc->c1_tree, vr.target_tokens.data(), emitted, path_loc);
+                    n_emit = g2m::verify_gen_tree_greedy(c1_tree, vr.target_tokens.data(), emitted, path_loc);
                     for (int k = 0; k < n_emit; ++k) {
-                        rpc->out_multi[0][0][k] = emitted[k];
-                        rpc->c1_tree_path[k] = path_loc[k];
+                        rpc->res.out_multi[0][0][k] = emitted[k];
+                        rpc->res.c1_tree_path[k] = path_loc[k];
                         if (path_loc[k] != k) tree_br = 1;
                         slot_hist[0].add_gen(emitted[k]);
                     }
-                    rpc->out_count[0][0] = n_emit;
-                    rpc->c1_tree_branch = uint8_t(tree_br);
+                    rpc->res.out_count[0][0] = n_emit;
+                    rpc->res.c1_tree_branch = uint8_t(tree_br);
                 }
-            } else if (rpc->c1_sp.need_cpu_logits()) {
+            } else if (c1.sp.need_cpu_logits()) {
                 int32_t emitted[12];
                 float emitted_lp[12]{};
-                float* lp_out = rpc->c1_sp.want_logprobs ? emitted_lp : nullptr;
+                float* lp_out = c1.sp.want_logprobs ? emitted_lp : nullptr;
                 n_emit = use_c1_tree
-                    ? verify_dspark_stochastic_tree(engine, &toks_ver[1], rpc->c1_sp, &slot_hist[0],
+                    ? verify_dspark_stochastic_tree(engine, &toks_ver[1], c1.sp, &slot_hist[0],
                                                     logits_tmp, emitted, lp_out, tree_br,
                                                     use_levi_q ? levi_q : nullptr,
                                                     /*allow_sparse_topk=*/!tp4 || want_sparse_c1,
                                                     /*allow_full_fallback=*/!tp4 || !want_sparse_c1,
                                                     g_dec, &gstats)
-                    : verify_dspark_stochastic(engine, 0, &toks_ver[1], rpc->c1_sp, &slot_hist[0],
+                    : verify_dspark_stochastic(engine, 0, &toks_ver[1], c1.sp, &slot_hist[0],
                                                logits_tmp, emitted, lp_out, k_draft,
                                                use_levi_q ? levi_q : nullptr,
                                                /*allow_sparse_topk=*/!tp4 || want_sparse_c1,
                                                /*allow_full_fallback=*/!tp4 || !want_sparse_c1,
                                                g_dec, &gstats);
                 if (n_emit < 0) {
-                    rpc->out_count[0][0] = -1;
+                    rpc->res.out_count[0][0] = -1;
                 } else {
                     for (int k = 0; k < n_emit; ++k) {
-                        rpc->out_multi[0][0][k] = emitted[k];
-                        rpc->out_multi_logprobs[0][0][k] = emitted_lp[k];
+                        rpc->res.out_multi[0][0][k] = emitted[k];
+                        rpc->res.out_multi_logprobs[0][0][k] = emitted_lp[k];
                     }
-                    rpc->out_count[0][0] = n_emit;
-                    rpc->c1_tree_branch = uint8_t(tree_br);
-                    for (int k = 0; k < n_emit; ++k) slot_hist[0].add_gen(rpc->out_multi[0][0][k]);
+                    rpc->res.out_count[0][0] = n_emit;
+                    rpc->res.c1_tree_branch = uint8_t(tree_br);
+                    for (int k = 0; k < n_emit; ++k) slot_hist[0].add_gen(rpc->res.out_multi[0][0][k]);
                     if (g_dec) {
-                        rpc->guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed);
+                        rpc->telemetry.guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed);
                         flush_gstats(gstats);
                         guided_ctx->schedule_shadow_prefetch(g_dec);
                     }
@@ -1992,7 +2177,7 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
             } else if (use_c1_tree) {
                 if (g_dec != nullptr) {
                     int32_t t6[6] = {toks_ver[0], toks_ver[1], toks_ver[2], toks_ver[3], toks_ver[4], toks_ver[5]};
-                    const auto leg_tr = g2m::SpecTreeTopology::make_legacy_s6_tree(t6, rpc->c1_pos);
+                    const auto leg_tr = g2m::SpecTreeTopology::make_legacy_s6_tree(t6, c1.pos);
                     GuidedDecoder g_cur = *g_dec;
                     int u = 0;
                     int n_ok = 0;
@@ -2000,11 +2185,11 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                     while (n_ok < 6) {
                         if (u >= 4) tree_br = 1;
                         const int32_t tgt = vr.target_tokens[size_t(u)];
-                        rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                        rpc->telemetry.guided_steps_total.fetch_add(1, std::memory_order_relaxed);
                         if (g_cur.is_unconstrained() || g_cur.is_token_allowed(tgt)) {
                             g_cur.advance(tgt);
-                            rpc->out_multi[0][0][n_ok++] = tgt;
-                            rpc->guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
+                            rpc->res.out_multi[0][0][n_ok++] = tgt;
+                            rpc->telemetry.guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
                             int matched_child = -1;
                             for (int c = u + 1; c < leg_tr.n_nodes; ++c) {
                                 if (int(leg_tr.par[c]) == u && leg_tr.tok[c] == tgt) { matched_child = c; break; }
@@ -2013,18 +2198,18 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                             u = matched_child;
                         } else {
                             guided_fix_cursor = std::move(g_cur);
-                            rpc->c1_guided_fix_slot = u;
-                            rpc->out_count[0][0] = -(n_ok + 1);
-                            rpc->c1_tree_branch = uint8_t(tree_br);
+                            rpc->res.c1_guided_fix_slot = u;
+                            rpc->res.out_count[0][0] = -(n_ok + 1);
+                            rpc->res.c1_tree_branch = uint8_t(tree_br);
                             violated = true;
                             break;
                         }
                     }
                     if (!violated) {
-                        for (int k = 0; k < n_ok; ++k) slot_hist[0].add_gen(rpc->out_multi[0][0][k]);
+                        for (int k = 0; k < n_ok; ++k) slot_hist[0].add_gen(rpc->res.out_multi[0][0][k]);
                         *g_dec = std::move(g_cur);
-                        rpc->out_count[0][0] = n_ok;
-                        rpc->c1_tree_branch = uint8_t(tree_br);
+                        rpc->res.out_count[0][0] = n_ok;
+                        rpc->res.c1_tree_branch = uint8_t(tree_br);
                         guided_ctx->schedule_shadow_prefetch(g_dec);
                     }
                 } else {
@@ -2034,27 +2219,27 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                         int acc = 1;
                         while (acc < 3 && vr.target_tokens[size_t(acc)] == toks_ver[1 + acc]) ++acc;
                         n_emit = acc + 1;
-                        for (int k = 0; k < acc; ++k) rpc->out_multi[0][0][k] = toks_ver[1 + k];
-                        rpc->out_multi[0][0][acc] = vr.target_tokens[size_t(acc)];
+                        for (int k = 0; k < acc; ++k) rpc->res.out_multi[0][0][k] = toks_ver[1 + k];
+                        rpc->res.out_multi[0][0][acc] = vr.target_tokens[size_t(acc)];
                     } else if (t0 == toks_ver[4]) {
                         tree_br = 1;
-                        rpc->out_multi[0][0][0] = toks_ver[4];
+                        rpc->res.out_multi[0][0][0] = toks_ver[4];
                         if (vr.target_tokens[4] == toks_ver[5]) {
-                            rpc->out_multi[0][0][1] = toks_ver[5];
-                            rpc->out_multi[0][0][2] = vr.target_tokens[5];
+                            rpc->res.out_multi[0][0][1] = toks_ver[5];
+                            rpc->res.out_multi[0][0][2] = vr.target_tokens[5];
                             n_emit = 3;
                         } else {
-                            rpc->out_multi[0][0][1] = vr.target_tokens[4];
+                            rpc->res.out_multi[0][0][1] = vr.target_tokens[4];
                             n_emit = 2;
                         }
                     } else {
                         tree_br = 0;
-                        rpc->out_multi[0][0][0] = t0;
+                        rpc->res.out_multi[0][0][0] = t0;
                         n_emit = 1;
                     }
-                    rpc->out_count[0][0] = n_emit;
-                    rpc->c1_tree_branch = uint8_t(tree_br);
-                    for (int k = 0; k < n_emit; ++k) slot_hist[0].add_gen(rpc->out_multi[0][0][k]);
+                    rpc->res.out_count[0][0] = n_emit;
+                    rpc->res.c1_tree_branch = uint8_t(tree_br);
+                    for (int k = 0; k < n_emit; ++k) slot_hist[0].add_gen(rpc->res.out_multi[0][0][k]);
                 }
             } else {
                 if (g_dec != nullptr) {
@@ -2063,163 +2248,176 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                     bool violated = false;
                     for (int k = 0; k <= k_draft; ++k) {
                         const int32_t tgt = vr.target_tokens[size_t(k)];
-                        rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                        rpc->telemetry.guided_steps_total.fetch_add(1, std::memory_order_relaxed);
                         if (g_cur.is_unconstrained() || g_cur.is_token_allowed(tgt)) {
                             g_cur.advance(tgt);
-                            rpc->out_multi[0][0][n_ok++] = tgt;
-                            rpc->guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
+                            rpc->res.out_multi[0][0][n_ok++] = tgt;
+                            rpc->telemetry.guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
                             if (k == k_draft || tgt != toks_ver[1 + k]) break;
                         } else {
                             guided_fix_cursor = std::move(g_cur);
-                            rpc->c1_guided_fix_slot = k;
-                            rpc->out_count[0][0] = -(n_ok + 1);
-                            rpc->c1_tree_branch = 0;
+                            rpc->res.c1_guided_fix_slot = k;
+                            rpc->res.out_count[0][0] = -(n_ok + 1);
+                            rpc->res.c1_tree_branch = 0;
                             violated = true;
                             break;
                         }
                     }
                     if (!violated) {
-                        for (int k = 0; k < n_ok; ++k) slot_hist[0].add_gen(rpc->out_multi[0][0][k]);
+                        for (int k = 0; k < n_ok; ++k) slot_hist[0].add_gen(rpc->res.out_multi[0][0][k]);
                         *g_dec = std::move(g_cur);
-                        rpc->out_count[0][0] = n_ok;
-                        rpc->c1_tree_branch = 0;
+                        rpc->res.out_count[0][0] = n_ok;
+                        rpc->res.c1_tree_branch = 0;
                         guided_ctx->schedule_shadow_prefetch(g_dec);
                     }
                 } else {
                     int acc = 0;
                     while (acc < k_draft && vr.target_tokens[size_t(acc)] == toks_ver[1 + acc]) ++acc;
                     n_emit = acc + 1;
-                    for (int k = 0; k < acc; ++k) rpc->out_multi[0][0][k] = toks_ver[1 + k];
-                    rpc->out_multi[0][0][acc] = vr.target_tokens[size_t(acc)];
-                    rpc->out_count[0][0] = n_emit;
-                    rpc->c1_tree_branch = 0;
-                    for (int k = 0; k < n_emit; ++k) slot_hist[0].add_gen(rpc->out_multi[0][0][k]);
+                    for (int k = 0; k < acc; ++k) rpc->res.out_multi[0][0][k] = toks_ver[1 + k];
+                    rpc->res.out_multi[0][0][acc] = vr.target_tokens[size_t(acc)];
+                    rpc->res.out_count[0][0] = n_emit;
+                    rpc->res.c1_tree_branch = 0;
+                    for (int k = 0; k < n_emit; ++k) slot_hist[0].add_gen(rpc->res.out_multi[0][0][k]);
                 }
             }
         }
         coord.barrier();
-        if (tp4 && rpc->c1_sp.need_cpu_logits() && rpc->out_count[0][0] < 0) {
+        if (tp4 && c1.sp.need_cpu_logits() && rpc->res.out_count[0][0] < 0) {
             if (in_g0) engine.gather_tp4_logits(0, k_ver);
             if (rank == 0) {
                 int32_t emitted[12];
                 float emitted_lp[12]{};
-                float* lp_out = rpc->c1_sp.want_logprobs ? emitted_lp : nullptr;
+                float* lp_out = c1.sp.want_logprobs ? emitted_lp : nullptr;
                 int tree_br = 0;
                 const int n_emit = active_gen_tree
-                    ? verify_dspark_stochastic_gen_tree(engine, rpc->c1_tree, rpc->c1_sp, &slot_hist[0],
-                                                        logits_tmp, emitted, lp_out, rpc->c1_tree_path,
+                    ? verify_dspark_stochastic_gen_tree(engine, c1_tree, c1.sp, &slot_hist[0],
+                                                        logits_tmp, emitted, lp_out, rpc->res.c1_tree_path,
                                                         use_levi_q ? levi_q_gen : nullptr,
                                                         /*allow_sparse_topk=*/false,
                                                         /*allow_full_fallback=*/true,
                                                         /*slot_offset=*/0, g_dec, &gstats)
                     : (use_c1_tree
-                        ? verify_dspark_stochastic_tree(engine, &toks_ver[1], rpc->c1_sp, &slot_hist[0],
+                        ? verify_dspark_stochastic_tree(engine, &toks_ver[1], c1.sp, &slot_hist[0],
                                                         logits_tmp, emitted, lp_out, tree_br,
                                                         use_levi_q ? levi_q : nullptr,
                                                         /*allow_sparse_topk=*/false,
                                                         /*allow_full_fallback=*/true,
                                                         g_dec, &gstats)
-                        : verify_dspark_stochastic(engine, 0, &toks_ver[1], rpc->c1_sp, &slot_hist[0],
+                        : verify_dspark_stochastic(engine, 0, &toks_ver[1], c1.sp, &slot_hist[0],
                                                    logits_tmp, emitted, lp_out, k_draft,
                                                    use_levi_q ? levi_q : nullptr,
                                                    /*allow_sparse_topk=*/false,
                                                    /*allow_full_fallback=*/true,
                                                    g_dec, &gstats));
                 for (int k = 0; k < n_emit; ++k) {
-                    rpc->out_multi[0][0][k] = emitted[k];
-                    rpc->out_multi_logprobs[0][0][k] = emitted_lp[k];
-                    if (active_gen_tree && rpc->c1_tree_path[k] != k) tree_br = 1;
+                    rpc->res.out_multi[0][0][k] = emitted[k];
+                    rpc->res.out_multi_logprobs[0][0][k] = emitted_lp[k];
+                    if (active_gen_tree && rpc->res.c1_tree_path[k] != k) tree_br = 1;
                     slot_hist[0].add_gen(emitted[k]);
                 }
-                rpc->out_count[0][0] = n_emit;
-                rpc->c1_tree_branch = uint8_t(tree_br);
+                rpc->res.out_count[0][0] = n_emit;
+                rpc->res.c1_tree_branch = uint8_t(tree_br);
                 if (g_dec) {
-                    rpc->guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed);
+                    rpc->telemetry.guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed);
                     flush_gstats(gstats);
                     guided_ctx->schedule_shadow_prefetch(g_dec);
                 }
             }
             coord.barrier();
-        } else if (!rpc->c1_sp.need_cpu_logits() && rpc->out_count[0][0] < 0) {
+        } else if (!c1.sp.need_cpu_logits() && rpc->res.out_count[0][0] < 0) {
             // Post-9 L3-B Guided Greedy Violation Intervention:
             // Symmetrically gathers ONLY the single violating verify slot (1 row) on TP4!
-            const int fix_slot = rpc->c1_guided_fix_slot;
+            const int fix_slot = rpc->res.c1_guided_fix_slot;
             if (tp4 && in_g0 && fix_slot >= 0) {
                 engine.gather_tp4_logits(fix_slot, 1);
             }
             if (rank == 0 && g_dec != nullptr && fix_slot >= 0) {
-                const int n_ok = -(rpc->out_count[0][0]) - 1;
+                const int n_ok = -(rpc->res.out_count[0][0]) - 1;
                 engine.download_slot_logits(fix_slot, logits_tmp);
                 const int32_t fixed_tok =
                     guided_fix_cursor.argmax_allowed_logits(logits_tmp.data(), logits_tmp.size(), &gstats);
                 guided_fix_cursor.advance(fixed_tok);
-                rpc->out_multi[0][0][n_ok] = fixed_tok;
-                for (int k = 0; k <= n_ok; ++k) slot_hist[0].add_gen(rpc->out_multi[0][0][k]);
+                rpc->res.out_multi[0][0][n_ok] = fixed_tok;
+                for (int k = 0; k <= n_ok; ++k) slot_hist[0].add_gen(rpc->res.out_multi[0][0][k]);
                 *g_dec = std::move(guided_fix_cursor);
-                rpc->out_count[0][0] = n_ok + 1;
-                rpc->guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
+                rpc->res.out_count[0][0] = n_ok + 1;
+                rpc->telemetry.guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
                 flush_gstats(gstats);
                 guided_ctx->schedule_shadow_prefetch(g_dec);
             }
             coord.barrier();
         }
         if (use_c1_t12) {
-            engine.dspark_commit_c1_t12(rpc->c1_pos, rpc->out_count[0][0]);
+            engine.dspark_commit_c1_t12(c1.pos, rpc->res.out_count[0][0]);
         } else if (active_gen_tree) {
             int path_c[g2m::SpecTreeTopology::kMaxNodes]{};
-            for (int k = 0; k < g2m::SpecTreeTopology::kMaxNodes; ++k) path_c[k] = rpc->c1_tree_path[k];
-            engine.dspark_commit_c1_gen_tree(rpc->c1_pos, rpc->c1_tree, path_c, rpc->out_count[0][0]);
+            for (int k = 0; k < g2m::SpecTreeTopology::kMaxNodes; ++k) path_c[k] = rpc->res.c1_tree_path[k];
+            engine.dspark_commit_c1_gen_tree(c1.pos, c1_tree, path_c, rpc->res.out_count[0][0]);
         } else if (use_c1_tree) {
-            engine.dspark_commit_c1_tree(rpc->c1_pos, rpc->out_count[0][0], int(rpc->c1_tree_branch));
+            engine.dspark_commit_c1_tree(c1.pos, rpc->res.out_count[0][0], int(rpc->res.c1_tree_branch));
         } else {
-            engine.dspark_commit_c1(rpc->c1_pos, rpc->out_count[0][0]);
+            engine.dspark_commit_c1(c1.pos, rpc->res.out_count[0][0]);
         }
-    } else if (cmd == CMD_DSPARK_DP) {
-        const int B_req = rpc->b_local;
+    } else if (kind == g2m::StepFrameKind::SpecDecodeDp || kind == g2m::StepFrameKind::HybridStep) {
+        const bool is_hybrid = (kind == g2m::StepFrameKind::HybridStep);
+        const g2m::SpecDecodeDpPayload& dp = is_hybrid ? ctrl.body.hybrid.dec : ctrl.body.dec_dp;
+        const g2m::HybridStepPayload& hyb = ctrl.body.hybrid;
+        const int B_req = dp.b_local;
         const int eff_r = dp_r;
+        const auto* dslots = rpc->arena.dec_slots[eff_r];
         // Phase 4A W5b CL-5 -> F2 cross-rank lockstep consensus:
         // All ranks MUST agree on FB128 (1x T=128) vs F2 (2x FB96 T=96) before any HCCL collective!
-        bool f2_split = (B_req == 64) && (rpc->dp_f2_split != 0);
+        bool f2_split = !is_hybrid && (B_req == 64) && (dp.f2_split != 0);
         int k_in_cap = f2_split ? 3 : k_fold_for_batch(B_req);
         if (B_req == 64) {
             if (f2_split) {
                 engine.latch_fb128_f2();
             } else {
                 const bool ok = engine.prepare_fb128_or_degrade();
-                rpc->rank_fb128_f2[rank] = ok ? 0u : 1u;
+                rpc->res.rank_fb128_f2[rank] = ok ? 0u : 1u;
                 if (coord.world_size() > 1) coord.barrier();
-                if (cl5_f2_any_rank_degraded(rpc->rank_fb128_f2, coord.world_size())) {
+                if (cl5_f2_any_rank_degraded(rpc->res.rank_fb128_f2, coord.world_size())) {
                     engine.latch_fb128_f2();
-                    f2_split = true;  // Transition step: rpc->dp_pf_tok6 was packed with K=2 -> pad into 2x FB96 (vlen<=2)!
-                    if (rank == 0) rpc->dp_f2_split = 1;
+                    f2_split = true;  // Transition step: dec_slots.pf_tok6 was packed with K=2 -> pad into 2x FB96!
                 }
             }
         }
+        if (rank == 0) rpc->res.f2_split_active = f2_split ? 1 : 0;
         auto run_dspark_dp_slice = [&](int B, int sb, int max_k_in) {
+            int32_t slice_in_pos[kMaxSlotsPerRank]{};
+            uint8_t slice_active_mask[kMaxSlotsPerRank]{};
+            uint8_t slice_is_prefill[kMaxSlotsPerRank]{};
+            for (int i = 0; i < B; ++i) {
+                const int s = sb + i;
+                slice_in_pos[i] = dslots[s].in_pos;
+                slice_active_mask[i] = dp.slot_active(eff_r, s) ? 1u : 0u;
+                slice_is_prefill[i] = dslots[s].is_prefill;
+            }
             const int k_ver_def = k_fold_for_batch(B);
-            const int k_ver = (sb == 0 && B >= 2 && B <= 16 && !rpc->dp_all_prefill && rpc->dp_target_k > 0)
-                                  ? std::clamp(int(rpc->dp_target_k), 1, k_ver_def)
+            const int k_ver = (sb == 0 && B >= 2 && B <= 16 && !dp.all_prefill && dp.target_k > 0)
+                                  ? std::clamp(int(dp.target_k), 1, k_ver_def)
                                   : k_ver_def;
             const int k_draft_eff = std::max(0, std::min(k_ver, max_k_in) - 1);
             const int T_ver = B * k_ver;
             if (is_dp_leader) {
                 for (int i = 0; i < B; ++i) {
-                    rpc->out_conf_valid[eff_r][sb + i] = 0;
-                    rpc->out_draft_avail[eff_r][sb + i] = 0;
+                    rpc->res.out_conf_valid[eff_r][sb + i] = 0;
+                    rpc->res.out_draft_avail[eff_r][sb + i] = 0;
                 }
             }
             if (sb > 0) {
                 bool any_act = false;
                 for (int rr = 0; rr < engine.dp_groups() && !any_act; ++rr) {
                     for (int i = 0; i < B; ++i) {
-                        if (rpc->active_mask[rr][sb + i]) { any_act = true; break; }
+                        if (dp.slot_active(rr, sb + i)) { any_act = true; break; }
                     }
                 }
                 if (!any_act) {
                     if (is_dp_leader) {
                         for (int i = 0; i < B; ++i) {
-                            rpc->out_count[eff_r][sb + i] = 0;
-                            rpc->out_verify_len[eff_r][sb + i] = 0;
+                            rpc->res.out_count[eff_r][sb + i] = 0;
+                            rpc->res.out_verify_len[eff_r][sb + i] = 0;
                         }
                     }
                     return;
@@ -2227,7 +2425,7 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
             }
             for (int i = 0; i < B; ++i) {
                 const int s = sb + i;
-                if (rpc->dp_pf_reset[eff_r][s]) {
+                if (dslots[s].pf_reset) {
                     engine.reset_slot(s);
                     if (is_dp_leader) {
                         slot_hist[s].clear();
@@ -2241,20 +2439,20 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
             if (sb == 0 && !tp4) {
                 for (int rr = 0; rr < engine.dp_groups() && !any_dp_pre_tree; ++rr) {
                     for (int i = 0; i < B; ++i) {
-                        if (rpc->active_mask[rr][i] && rpc->dp_has_pre_tree[rr][i]) {
+                        if (dp.slot_active(rr, i) && rpc->arena.dec_slots[rr][i].has_pre_tree) {
                             any_dp_pre_tree = true;
                             break;
                         }
                     }
                 }
             }
-            const bool use_batch_tree = (sb == 0) && !tp4 &&
-                                        !rpc->dp_all_prefill && (!rpc->dp_all_pre_draft || any_dp_pre_tree) &&
+            const bool use_batch_tree = !is_hybrid && (sb == 0) && !tp4 &&
+                                        !dp.all_prefill && (!dp.all_pre_draft || any_dp_pre_tree) &&
                                         (std::min(k_ver, max_k_in) >= Dsv41Engine::kVerifyBlockK) &&
-                                        (rpc->dp_use_batch_tree != 0 || any_dp_pre_tree) &&
+                                        (dp.use_batch_tree != 0 || any_dp_pre_tree) &&
                                         engine.batch_tree_supported(B);
             if (use_batch_tree) {
-                if (rank == 0) rpc->out_used_batch_tree = 1;
+                if (rank == 0) rpc->res.out_used_batch_tree = 1;
                 int32_t draft_tok[8] = {};
                 int32_t draft_pos[8] = {};
                 uint8_t is_stoch[8] = {};
@@ -2266,17 +2464,17 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                 bool any_stoch_tree = false;
                 bool any_stoch_verify = false;
                 for (int i = 0; i < B; ++i) {
-                    const bool dec_i = rpc->active_mask[eff_r][i] && !rpc->dp_is_prefill[eff_r][i] &&
-                                       !rpc->dp_has_pre_draft[eff_r][i];
-                    if (rpc->active_mask[eff_r][i] && !rpc->dp_is_prefill[eff_r][i] &&
-                        rpc->sp[eff_r][i].temperature > 1e-4f && !rpc->sp[eff_r][i].want_logprobs) {
+                    const bool dec_i = dp.slot_active(eff_r, i) && !dslots[i].is_prefill &&
+                                       !dslots[i].has_pre_draft;
+                    if (dp.slot_active(eff_r, i) && !dslots[i].is_prefill &&
+                        dslots[i].sp.temperature > 1e-4f && !dslots[i].sp.want_logprobs) {
                         any_stoch_verify = true;
                     }
                     if (dec_i) {
-                        draft_tok[i] = rpc->in_tok[eff_r][i];
-                        draft_pos[i] = rpc->in_pos[eff_r][i];
+                        draft_tok[i] = dslots[i].in_tok;
+                        draft_pos[i] = dslots[i].in_pos;
                         allow_tree[i] = 1;
-                        const auto& spi = rpc->sp[eff_r][i];
+                        const auto& spi = dslots[i].sp;
                         if (spi.temperature > 1e-4f) {
                             is_stoch[i] = 1;
                             temps[i] = spi.temperature;
@@ -2297,7 +2495,7 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                 }
                 g2m::SpecTreeTopology batch_trees[8];
                 g2m::DraftSparseDist batch_q[8][g2m::SpecTreeTopology::kMaxNodes];
-                if (!rpc->dp_all_pre_draft) {
+                if (!dp.all_pre_draft) {
                     engine.dspark_draft_batch_tree(draft_tok, draft_pos, B, is_stoch, temps, top_ks, top_ps,
                                                    u64_batch, batch_trees, any_stoch_tree ? batch_q : nullptr,
                                                    allow_tree, /*force_mode=*/0);
@@ -2307,94 +2505,95 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                 bool need_vlen = false;
                 for (int i = 0; i < B; ++i) {
                     vlen[i] = k_ver;
-                    if (!rpc->active_mask[eff_r][i]) {
+                    if (!dp.slot_active(eff_r, i)) {
                         batch_trees[i] = g2m::SpecTreeTopology{};
                         vlen[i] = 0;
-                    } else if (rpc->dp_is_prefill[eff_r][i]) {
-                        const int take = std::clamp(int(rpc->dp_pf_take[eff_r][i]), 1, k_ver);
+                    } else if (dslots[i].is_prefill) {
+                        const int take = std::clamp(int(dslots[i].pf_take), 1, k_ver);
                         int32_t pf6[6] = {};
-                        for (int k = 0; k < take; ++k) pf6[k] = rpc->dp_pf_tok6[eff_r][i][k];
-                        batch_trees[i] = g2m::SpecTreeTopology::make_linear(pf6, k_ver, rpc->in_pos[eff_r][i]);
+                        for (int k = 0; k < take; ++k) pf6[k] = dslots[i].pf_tok6[k];
+                        batch_trees[i] = g2m::SpecTreeTopology::make_linear(pf6, k_ver, dslots[i].in_pos);
                         batch_trees[i].is_gen_tree = false;
                         vlen[i] = take;
                         if (take < k_ver) need_vlen = true;
-                        if (rpc->sp[eff_r][i].has_penalties()) {
+                        if (dslots[i].sp.has_penalties()) {
                             slot_hist[i].add_prompt_tokens(pf6, take);
                         }
-                    } else if (rpc->dp_has_pre_tree[eff_r][i]) {
-                        batch_trees[i] = rpc->dp_pre_tree[eff_r][i];
+                    } else if (dslots[i].has_pre_tree) {
+                        batch_trees[i] = rpc->arena.dp_pre_tree[eff_r][i];
                         is_stoch[i] = 0;
                         if (!batch_trees[i].is_gen_tree) {
                             vlen[i] = std::clamp(batch_trees[i].n_nodes, 1, k_ver);
                             if (vlen[i] < k_ver) need_vlen = true;
                         }
-                    } else if (rpc->dp_has_pre_draft[eff_r][i]) {
+                    } else if (dslots[i].has_pre_draft) {
                         int32_t pd6[6] = {};
-                        pd6[0] = rpc->in_tok[eff_r][i];
+                        pd6[0] = dslots[i].in_tok;
                         for (int k = 0; k < k_ver - 1; ++k) {
-                            pd6[1 + k] = (k < k_draft_eff) ? rpc->dp_pre_draft[eff_r][i][k] : 0;
+                            pd6[1 + k] = (k < k_draft_eff) ? dslots[i].pre_draft[k] : 0;
                         }
-                        batch_trees[i] = g2m::SpecTreeTopology::make_linear(pd6, k_ver, rpc->in_pos[eff_r][i]);
+                        batch_trees[i] = g2m::SpecTreeTopology::make_linear(pd6, k_ver, dslots[i].in_pos);
                         batch_trees[i].is_gen_tree = false;
                         is_stoch[i] = 0;
                     }
-                    rpc->out_verify_len[eff_r][i] = vlen[i];
+                    rpc->res.out_verify_len[eff_r][i] = vlen[i];
                 }
 
                 const auto vr = engine.dspark_verify_batch_gen_tree(
-                    batch_trees, rpc->in_pos[eff_r], B, rpc->active_mask[eff_r],
+                    batch_trees, slice_in_pos, B, slice_active_mask,
                     need_vlen ? vlen : nullptr, /*gather_sparse_topk=*/any_stoch_verify);
 
                 int32_t comm[8] = {};
                 int paths[8][g2m::SpecTreeTopology::kMaxNodes] = {};
                 for (int i = 0; i < B; ++i) {
-                    if (!rpc->active_mask[eff_r][i]) {
+                    if (!dp.slot_active(eff_r, i)) {
                         comm[i] = 0;
-                        rpc->out_count[eff_r][i] = 0;
+                        rpc->res.out_count[eff_r][i] = 0;
                         continue;
                     }
-                    if (rpc->dp_is_prefill[eff_r][i]) {
-                        const int take = std::clamp(int(rpc->dp_pf_take[eff_r][i]), 1, k_ver);
+                    if (dslots[i].is_prefill) {
+                        const int take = std::clamp(int(dslots[i].pf_take), 1, k_ver);
                         comm[i] = take;
                         for (int k = 0; k < take && k < k_ver; ++k) paths[i][k] = k;
-                        rpc->out_count[eff_r][i] = 0;
-                        if (rpc->dp_pf_final[eff_r][i]) {
+                        rpc->res.out_count[eff_r][i] = 0;
+                        if (dslots[i].pf_final) {
                             const int slot_idx = i * k_ver + (take - 1);
                             int32_t nt = vr.target_tokens[size_t(slot_idx)];
                             float lp = 0.0f;
                             GuidedDecoder* gd = guided_ctx ? guided_ctx->get(i) : nullptr;
                             GuidedMaskStats gs{};
-                            if (rpc->sp[eff_r][i].need_cpu_logits()) {
+                            if (dslots[i].sp.need_cpu_logits()) {
                                 engine.download_slot_logits(slot_idx, logits_tmp);
-                                const bool apply_gd = (gd != nullptr && rpc->dp_guided_need_tok0[eff_r][i] != 0);
-                                nt = sample_logits(logits_tmp, rpc->sp[eff_r][i], &slot_hist[i],
+                                const bool apply_gd = (gd != nullptr && dslots[i].guided_need_tok0 != 0);
+                                nt = sample_logits(logits_tmp, dslots[i].sp, &slot_hist[i],
                                                    apply_gd ? gd : nullptr, apply_gd ? &gs : nullptr);
-                                if (rpc->sp[eff_r][i].want_logprobs) lp = compute_token_logprob(logits_tmp, nt);
+                                if (dslots[i].sp.want_logprobs) lp = compute_token_logprob(logits_tmp, nt);
                                 if (gd) {
-                                    rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                                    rpc->telemetry.guided_steps_total.fetch_add(1, std::memory_order_relaxed);
                                     gd->advance(nt);
                                     if (apply_gd) flush_gstats(gs);
+                                    else rpc->telemetry.guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
                                     guided_ctx->schedule_shadow_prefetch(gd);
                                 }
                             } else if (gd != nullptr) {
-                                rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
-                                const bool need_mask = (rpc->dp_guided_need_tok0[eff_r][i] != 0);
+                                rpc->telemetry.guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                                const bool need_mask = (dslots[i].guided_need_tok0 != 0);
                                 if (!need_mask || gd->is_unconstrained() || gd->is_token_allowed(nt)) {
                                     gd->advance(nt);
-                                    rpc->guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
+                                    rpc->telemetry.guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
                                     guided_ctx->schedule_shadow_prefetch(gd);
                                 } else {
                                     engine.download_slot_logits(slot_idx, logits_tmp);
                                     nt = gd->argmax_allowed_logits(logits_tmp.data(), logits_tmp.size(), &gs);
                                     gd->advance(nt);
-                                    rpc->guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
+                                    rpc->telemetry.guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
                                     flush_gstats(gs);
                                     guided_ctx->schedule_shadow_prefetch(gd);
                                 }
                             }
                             slot_hist[i].add_gen(nt);
-                            rpc->out_tokens[eff_r][i] = nt;
-                            rpc->out_logprobs[eff_r][i] = lp;
+                            rpc->res.out_tokens[eff_r][i] = nt;
+                            rpc->res.out_logprobs[eff_r][i] = lp;
                         }
                         continue;
                     }
@@ -2402,32 +2601,32 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                     GuidedMaskStats gs{};
                     int n_emit = 0;
                     if (batch_trees[i].is_gen_tree) {
-                        if (rpc->sp[eff_r][i].need_cpu_logits()) {
+                        if (dslots[i].sp.need_cpu_logits()) {
                             int32_t emitted12[12]{};
                             float emitted_lp[12]{};
                             int32_t path32[g2m::SpecTreeTopology::kMaxNodes]{};
-                            float* lp_out = rpc->sp[eff_r][i].want_logprobs ? emitted_lp : nullptr;
+                            float* lp_out = dslots[i].sp.want_logprobs ? emitted_lp : nullptr;
                             n_emit = verify_dspark_stochastic_gen_tree(
-                                engine, batch_trees[i], rpc->sp[eff_r][i], &slot_hist[i], logits_tmp,
+                                engine, batch_trees[i], dslots[i].sp, &slot_hist[i], logits_tmp,
                                 emitted12, lp_out, path32, is_stoch[i] ? batch_q[i] : nullptr,
                                 /*allow_sparse_topk=*/true, /*allow_full_fallback=*/true,
                                 /*slot_offset=*/i * k_ver, gd, &gs);
                             for (int k = 0; k < n_emit; ++k) {
-                                rpc->out_multi[eff_r][i][k] = emitted12[k];
-                                rpc->out_multi_logprobs[eff_r][i][k] = emitted_lp[k];
+                                rpc->res.out_multi[eff_r][i][k] = emitted12[k];
+                                rpc->res.out_multi_logprobs[eff_r][i][k] = emitted_lp[k];
                                 paths[i][k] = int(path32[k]);
                             }
-                            if (gd) { rpc->guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed); flush_gstats(gs); }
+                            if (gd) { rpc->telemetry.guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed); flush_gstats(gs); }
                         } else if (gd != nullptr) {
                             int u = 0;
                             while (n_emit < 12) {
                                 paths[i][n_emit] = u;
                                 int32_t tgt = vr.target_tokens[size_t(i * k_ver + u)];
-                                rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                                rpc->telemetry.guided_steps_total.fetch_add(1, std::memory_order_relaxed);
                                 if (gd->is_unconstrained() || gd->is_token_allowed(tgt)) {
                                     gd->advance(tgt);
-                                    rpc->out_multi[eff_r][i][n_emit++] = tgt;
-                                    rpc->guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
+                                    rpc->res.out_multi[eff_r][i][n_emit++] = tgt;
+                                    rpc->telemetry.guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
                                     int matched = -1;
                                     for (int c = u + 1; c < batch_trees[i].n_nodes; ++c) {
                                         if (int(batch_trees[i].par[c]) == u && batch_trees[i].tok[c] == tgt) { matched = c; break; }
@@ -2438,8 +2637,8 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                                     engine.download_slot_logits(i * k_ver + u, logits_tmp);
                                     tgt = gd->argmax_allowed_logits(logits_tmp.data(), logits_tmp.size(), &gs);
                                     gd->advance(tgt);
-                                    rpc->out_multi[eff_r][i][n_emit++] = tgt;
-                                    rpc->guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
+                                    rpc->res.out_multi[eff_r][i][n_emit++] = tgt;
+                                    rpc->telemetry.guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
                                     flush_gstats(gs);
                                     break;
                                 }
@@ -2450,43 +2649,43 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                                 batch_trees[i], vr.target_tokens.data() + size_t(i * k_ver),
                                 emitted, paths[i]);
                             for (int k = 0; k < n_emit; ++k) {
-                                rpc->out_multi[eff_r][i][k] = emitted[k];
+                                rpc->res.out_multi[eff_r][i][k] = emitted[k];
                             }
                         }
                     } else {
                         const int max_draft = std::clamp(
                             std::min(int(vlen[i]), std::max(1, batch_trees[i].n_nodes)) - 1, 0, k_draft_eff);
-                        if (rpc->sp[eff_r][i].need_cpu_logits()) {
+                        if (dslots[i].sp.need_cpu_logits()) {
                             int32_t emitted[6]{};
                             float emitted_lp[6]{};
-                            float* lp_out = rpc->sp[eff_r][i].want_logprobs ? emitted_lp : nullptr;
+                            float* lp_out = dslots[i].sp.want_logprobs ? emitted_lp : nullptr;
                             n_emit = verify_dspark_stochastic(
-                                engine, i * k_ver, &batch_trees[i].tok[1], rpc->sp[eff_r][i],
+                                engine, i * k_ver, &batch_trees[i].tok[1], dslots[i].sp,
                                 &slot_hist[i], logits_tmp, emitted, lp_out, max_draft,
                                 is_stoch[i] ? batch_q[i] : nullptr, /*allow_sparse_topk=*/true, /*allow_full_fallback=*/true,
                                 gd, &gs);
                             for (int k = 0; k < n_emit; ++k) {
-                                rpc->out_multi[eff_r][i][k] = emitted[k];
-                                rpc->out_multi_logprobs[eff_r][i][k] = emitted_lp[k];
+                                rpc->res.out_multi[eff_r][i][k] = emitted[k];
+                                rpc->res.out_multi_logprobs[eff_r][i][k] = emitted_lp[k];
                                 paths[i][k] = k;
                             }
-                            if (gd) { rpc->guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed); flush_gstats(gs); }
+                            if (gd) { rpc->telemetry.guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed); flush_gstats(gs); }
                         } else if (gd != nullptr) {
                             for (int k = 0; k <= max_draft; ++k) {
                                 paths[i][n_emit] = k;
                                 int32_t tgt = vr.target_tokens[size_t(i * k_ver + k)];
-                                rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                                rpc->telemetry.guided_steps_total.fetch_add(1, std::memory_order_relaxed);
                                 if (gd->is_unconstrained() || gd->is_token_allowed(tgt)) {
                                     gd->advance(tgt);
-                                    rpc->out_multi[eff_r][i][n_emit++] = tgt;
-                                    rpc->guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
+                                    rpc->res.out_multi[eff_r][i][n_emit++] = tgt;
+                                    rpc->telemetry.guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
                                     if (k == max_draft || tgt != batch_trees[i].tok[1 + k]) break;
                                 } else {
                                     engine.download_slot_logits(i * k_ver + k, logits_tmp);
                                     tgt = gd->argmax_allowed_logits(logits_tmp.data(), logits_tmp.size(), &gs);
                                     gd->advance(tgt);
-                                    rpc->out_multi[eff_r][i][n_emit++] = tgt;
-                                    rpc->guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
+                                    rpc->res.out_multi[eff_r][i][n_emit++] = tgt;
+                                    rpc->telemetry.guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
                                     flush_gstats(gs);
                                     break;
                                 }
@@ -2499,15 +2698,15 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                             }
                             n_emit = acc + 1;
                             for (int k = 0; k < acc; ++k) {
-                                rpc->out_multi[eff_r][i][k] = batch_trees[i].tok[1 + k];
+                                rpc->res.out_multi[eff_r][i][k] = batch_trees[i].tok[1 + k];
                                 paths[i][k] = k;
                             }
-                            rpc->out_multi[eff_r][i][acc] = vr.target_tokens[size_t(i * k_ver + acc)];
+                            rpc->res.out_multi[eff_r][i][acc] = vr.target_tokens[size_t(i * k_ver + acc)];
                             paths[i][acc] = acc;
                         }
                     }
                     comm[i] = n_emit;
-                    rpc->out_count[eff_r][i] = n_emit;
+                    rpc->res.out_count[eff_r][i] = n_emit;
                     if (batch_trees[i].is_gen_tree) {
                         const int u_last = paths[i][std::clamp(n_emit - 1, 0, g2m::SpecTreeTopology::kMaxNodes - 1)];
                         bool u_has_child = false;
@@ -2516,32 +2715,32 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                         }
                         if (!u_has_child) {
                             // Leaf reached -> right-censored at exact accepted branch depth (n_emit - 1)!
-                            rpc->out_draft_avail[eff_r][i] = uint8_t(std::clamp(n_emit - 1, 0, 5));
+                            rpc->res.out_draft_avail[eff_r][i] = uint8_t(std::clamp(n_emit - 1, 0, 5));
                         } else {
                             // Rejected at internal node with child(ren) -> uncensored failure at depth (n_emit - 1).
-                            rpc->out_draft_avail[eff_r][i] =
+                            rpc->res.out_draft_avail[eff_r][i] =
                                 uint8_t(std::clamp(std::max(n_emit, batch_trees[i].max_depth()), 1, 5));
                         }
                     } else {
                         const int lin_d = std::clamp(
                             std::min(int(vlen[i]), std::max(1, batch_trees[i].n_nodes)) - 1, 0, k_draft_eff);
-                        rpc->out_draft_avail[eff_r][i] = uint8_t(std::clamp(lin_d, 0, 5));
+                        rpc->res.out_draft_avail[eff_r][i] = uint8_t(std::clamp(lin_d, 0, 5));
                     }
-                    for (int k = 0; k < n_emit; ++k) slot_hist[i].add_gen(rpc->out_multi[eff_r][i][k]);
+                    for (int k = 0; k < n_emit; ++k) slot_hist[i].add_gen(rpc->res.out_multi[eff_r][i][k]);
                 }
-                engine.dspark_commit_batch_gen_tree(rpc->in_pos[eff_r], batch_trees, paths, comm, B);
+                engine.dspark_commit_batch_gen_tree(slice_in_pos, batch_trees, paths, comm, B);
                 return;
             }
-            if (rank == 0 && sb == 0) rpc->out_used_batch_tree = 0;
+            if (rank == 0 && sb == 0) rpc->res.out_used_batch_tree = 0;
             Dsv41DraftResult dr;
-            if (!rpc->dp_all_prefill && !rpc->dp_all_pre_draft && k_draft_eff > 0) {
+            if (!dp.all_prefill && !dp.all_pre_draft && k_draft_eff > 0) {
                 int32_t draft_tok[kMaxSlotsPerRank];
                 int32_t draft_pos[kMaxSlotsPerRank];
                 for (int i = 0; i < B; ++i) {
                     const int s = sb + i;
-                    if (rpc->active_mask[eff_r][s] && !rpc->dp_is_prefill[eff_r][s]) {
-                        draft_tok[i] = rpc->in_tok[eff_r][s];
-                        draft_pos[i] = rpc->in_pos[eff_r][s];
+                    if (dp.slot_active(eff_r, s) && !dslots[s].is_prefill) {
+                        draft_tok[i] = dslots[s].in_tok;
+                        draft_pos[i] = dslots[s].in_pos;
                     } else {
                         draft_tok[i] = 0;
                         draft_pos[i] = 0;
@@ -2552,17 +2751,17 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                     const int n_conf_steps = std::clamp(k_draft_eff, 1, 5);
                     for (int i = 0; i < B; ++i) {
                         const int s = sb + i;
-                        if (rpc->active_mask[eff_r][s] && !rpc->dp_is_prefill[eff_r][s] &&
-                            !rpc->dp_has_pre_draft[eff_r][s] &&
+                        if (dp.slot_active(eff_r, s) && !dslots[s].is_prefill &&
+                            !dslots[s].has_pre_draft &&
                             size_t(i * 5 + n_conf_steps) <= dr.conf_probs.size()) {
                             const float p1 = std::clamp(dr.conf_probs[size_t(i * 5)], 0.0f, 1.0f);
                             float sum_p = 0.0f;
                             for (int k = 0; k < n_conf_steps; ++k) {
                                 sum_p += std::clamp(dr.conf_probs[size_t(i * 5 + k)], 0.0f, 1.0f);
                             }
-                            rpc->out_conf_valid[eff_r][s] = 1;
-                            rpc->out_conf_p1[eff_r][s] = p1;
-                            rpc->out_conf_p_eff[eff_r][s] = sum_p / float(n_conf_steps);
+                            rpc->res.out_conf_valid[eff_r][s] = 1;
+                            rpc->res.out_conf_p1[eff_r][s] = p1;
+                            rpc->res.out_conf_p_eff[eff_r][s] = sum_p / float(n_conf_steps);
                         }
                     }
                 }
@@ -2570,23 +2769,23 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
             int32_t toks_ver[Dsv41Engine::kMaxVerifyTokens];
             for (int i = 0; i < B; ++i) {
                 const int s = sb + i;
-                if (!rpc->active_mask[eff_r][s]) {
+                if (!dp.slot_active(eff_r, s)) {
                     for (int k = 0; k < k_ver; ++k) toks_ver[i * k_ver + k] = 0;
-                } else if (rpc->dp_is_prefill[eff_r][s]) {
-                    const int take = std::clamp(int(rpc->dp_pf_take[eff_r][s]), 1, std::min(k_ver, max_k_in));
+                } else if (dslots[s].is_prefill) {
+                    const int take = std::clamp(int(dslots[s].pf_take), 1, std::min(k_ver, max_k_in));
                     for (int k = 0; k < k_ver; ++k) {
-                        toks_ver[i * k_ver + k] = (k < take) ? rpc->dp_pf_tok6[eff_r][s][k] : 0;
+                        toks_ver[i * k_ver + k] = (k < take) ? dslots[s].pf_tok6[k] : 0;
                     }
-                    if (is_dp_leader && rpc->sp[eff_r][s].has_penalties()) {
+                    if (is_dp_leader && dslots[s].sp.has_penalties()) {
                         slot_hist[s].add_prompt_tokens(&toks_ver[i * k_ver], take);
                     }
-                } else if (rpc->dp_has_pre_draft[eff_r][s]) {
-                    toks_ver[i * k_ver] = rpc->in_tok[eff_r][s];
+                } else if (dslots[s].has_pre_draft) {
+                    toks_ver[i * k_ver] = dslots[s].in_tok;
                     for (int k = 0; k < k_ver - 1; ++k) {
-                        toks_ver[i * k_ver + 1 + k] = (k < k_draft_eff) ? rpc->dp_pre_draft[eff_r][s][k] : 0;
+                        toks_ver[i * k_ver + 1 + k] = (k < k_draft_eff) ? dslots[s].pre_draft[k] : 0;
                     }
                 } else {
-                    toks_ver[i * k_ver] = rpc->in_tok[eff_r][s];
+                    toks_ver[i * k_ver] = dslots[s].in_tok;
                     for (int k = 0; k < k_ver - 1; ++k) {
                         toks_ver[i * k_ver + 1 + k] = (k < k_draft_eff) ? dr.draft_tokens[size_t(i * 5 + k)] : 0;
                     }
@@ -2595,167 +2794,218 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
             int32_t vlen[kMaxSlotsPerRank];
             const int eff_k_max = std::min(k_ver, max_k_in);
             for (int i = 0; i < B; ++i) vlen[i] = eff_k_max;
-            const bool run_varlen = (rpc->mtp_varlen_enable != 0) && (sb == 0) && (B <= 16) &&
+            const bool run_varlen = (dp.mtp_varlen_enable != 0) && (sb == 0) && (B <= 16) &&
                                     (k_ver == Dsv41Engine::kVerifyBlockK);
             bool need_vlen = run_varlen || (eff_k_max < k_ver);
             if (run_varlen) {
-                const float* probs = (!rpc->dp_all_prefill && !dr.conf_probs.empty())
+                const float* probs = (!dp.all_prefill && !dr.conf_probs.empty())
                                          ? dr.conf_probs.data()
                                          : nullptr;
+                int32_t pf_take_i32[kStepFrameMaxSlotsPerRank]{};
+                for (int i = 0; i < B; ++i) pf_take_i32[i] = int32_t(dslots[i].pf_take);
                 const auto prop = engine.mtp_varlen().prepare_rank(
-                    B, rpc->active_mask[eff_r], rpc->dp_is_prefill[eff_r],
-                    rpc->dp_pf_take[eff_r], probs);
+                    B, slice_active_mask, slice_is_prefill,
+                    pf_take_i32, probs);
                 const int target_q = engine.mtp_varlen().sync_via_shm(coord, rank, prop);
                 engine.mtp_varlen().assign_verify_lens(
-                    B, rpc->active_mask[eff_r], rpc->dp_is_prefill[eff_r],
-                    rpc->dp_pf_take[eff_r], prop, target_q, vlen);
+                    B, slice_active_mask, slice_is_prefill,
+                    pf_take_i32, prop, target_q, vlen);
             } else {
                 for (int i = 0; i < B; ++i) {
                     const int s = sb + i;
-                    if (!rpc->active_mask[eff_r][s]) {
+                    if (!dp.slot_active(eff_r, s)) {
                         vlen[i] = 0;
-                    } else if (rpc->dp_is_prefill[eff_r][s]) {
-                        vlen[i] = std::clamp(int(rpc->dp_pf_take[eff_r][s]), 1, eff_k_max);
+                    } else if (dslots[s].is_prefill) {
+                        vlen[i] = std::clamp(int(dslots[s].pf_take), 1, eff_k_max);
                         if (vlen[i] < k_ver) need_vlen = true;
                     }
                 }
             }
             if (is_dp_leader) {
-                for (int i = 0; i < B; ++i) rpc->out_verify_len[eff_r][sb + i] = vlen[i];
+                for (int i = 0; i < B; ++i) rpc->res.out_verify_len[eff_r][sb + i] = vlen[i];
             }
             bool any_stoch_lin = false;
-            if (!tp4) {
-                for (int i = 0; i < B; ++i) {
-                    const int s = sb + i;
-                    if (rpc->active_mask[eff_r][s] && !rpc->dp_is_prefill[eff_r][s] &&
-                        rpc->sp[eff_r][s].temperature > 1e-4f && !rpc->sp[eff_r][s].want_logprobs) {
-                        any_stoch_lin = true;
-                        break;
+            bool any_need_full_logits = false;
+            bool any_need_argmax = false;
+            for (int i = 0; i < B; ++i) {
+                const int s = sb + i;
+                if (!dp.slot_active(eff_r, s)) continue;
+                const auto& sp_i = dslots[s].sp;
+                if (dslots[s].is_prefill) {
+                    if (dslots[s].pf_final) {
+                        if (sp_i.need_cpu_logits()) any_need_full_logits = true;
+                        else any_need_argmax = true;
                     }
+                    continue;
+                }
+                if (sp_i.need_cpu_logits()) {
+                    if (sp_i.temperature > 1e-4f && !sp_i.want_logprobs) any_stoch_lin = true;
+                    else any_need_full_logits = true;
+                } else {
+                    any_need_argmax = true;
                 }
             }
-            const auto vr = engine.dspark_verify_batch(toks_ver, rpc->in_pos[eff_r] + sb, B,
-                                                       rpc->active_mask[eff_r] + sb,
-                                                       need_vlen ? vlen : nullptr, sb, any_stoch_lin, k_ver);
+            // W3.5 S1: Unlock TP4 multi-stream (B>=2) sparse top-k AllGather (24*24*4=2,304 candidates/tok,
+            // 21x smaller HCL AllGather, 10.5x smaller PCIe D2H, 56x faster CPU softmax, +0 B HBM, +0 B code_pool)
+            // with exact lazy full-vocab gather fallback on any sparse tail miss!
+            const bool tp4_can_sparse =
+                tp4 && engine.tp4_sparse_topk_supported(T_ver) && any_stoch_lin && !any_need_full_logits;
+            const bool pass_sparse_verify =
+                (!tp4 && any_stoch_lin) || (tp4_can_sparse && !any_need_argmax);
+            const auto vr = is_hybrid
+                ? [&]() {
+                      Dsv41Engine::Dsv41HybridStepRequest hreq{};
+                      hreq.t_budget = hyb.hyb_t_budget;
+                      hreq.dec_toks = toks_ver;
+                      hreq.dec_start_pos = slice_in_pos;
+                      hreq.B_local = B;
+                      hreq.dec_active_mask = slice_active_mask;
+                      hreq.dec_verify_lens = need_vlen ? vlen : nullptr;
+                      hreq.dec_slot_base = sb;
+                      hreq.gather_sparse_topk = pass_sparse_verify;
+                      hreq.k_ver_override = k_ver;
+                      hreq.pf_slot = hyb.pf_slot[eff_r];
+                      hreq.pf_tokens = (hyb.pf_n_tokens[eff_r] > 0) ? rpc->arena.hyb_pf_chunk_toks[eff_r] : nullptr;
+                      hreq.pf_tokens_is_slice = true;
+                      hreq.pf_start_off = hyb.pf_start_off[eff_r];
+                      hreq.pf_n_tokens = hyb.pf_n_tokens[eff_r];
+                      hreq.pf_total_len = hyb.pf_total_len[eff_r];
+                      hreq.pf_replay_min_pos = hyb.pf_replay_min_pos[eff_r];
+                      hreq.pf_reset_slot = (hyb.pf_reset[eff_r] != 0);
+                      hreq.any_rank_yoco_tail = (hyb.any_yoco_tail != 0);
+                      return engine.dspark_hybrid_verify_prefill_step(hreq);
+                  }()
+                : engine.dspark_verify_batch(toks_ver, slice_in_pos, B,
+                                             slice_active_mask,
+                                             need_vlen ? vlen : nullptr, sb, pass_sparse_verify, k_ver);
             bool tp4_gathered_all = false;
             if (tp4) {
-                bool any_cpu = false;
-                for (int i = 0; i < B; ++i) {
-                    const int s = sb + i;
-                    if (!rpc->active_mask[eff_r][s]) continue;
-                    if ((!rpc->dp_is_prefill[eff_r][s] || rpc->dp_pf_final[eff_r][s]) && rpc->sp[eff_r][s].need_cpu_logits()) {
-                        any_cpu = true;
-                        break;
-                    }
-                }
-                if (any_cpu) {
+                if (any_need_full_logits || (any_stoch_lin && !tp4_can_sparse)) {
                     engine.gather_tp4_logits(0, T_ver);
                     tp4_gathered_all = true;
+                } else if (tp4_can_sparse && any_need_argmax) {
+                    // Mixed greedy + stochastic batch: verify_argmax_reduce produced vr.target_tokens,
+                    // now gather sparse top-k for stochastic slots without full-vocab gather!
+                    engine.gather_tp4_verify_topk(T_ver);
                 }
             }
             int32_t comm[kMaxSlotsPerRank] = {};
             int dp_g_fix_slot[kMaxSlotsPerRank];
+            uint8_t dp_stoch_fallback[kMaxSlotsPerRank] = {};
+            int dp_stoch_max_draft[kMaxSlotsPerRank] = {};
             for (int i = 0; i < B; ++i) dp_g_fix_slot[i] = -1;
             if (is_dp_leader) {
-                rpc->dp_guided_need_gather[eff_r] = 0;
+                rpc->res.dp_guided_need_gather[eff_r] = 0;
                 for (int i = 0; i < B; ++i) {
                     const int s = sb + i;
-                    if (!rpc->active_mask[eff_r][s]) {
+                    if (!dp.slot_active(eff_r, s)) {
                         comm[i] = 0;
-                        rpc->out_count[eff_r][s] = 0;
+                        rpc->res.out_count[eff_r][s] = 0;
                         continue;
                     }
-                    if (rpc->dp_is_prefill[eff_r][s]) {
-                        const int take = rpc->dp_pf_take[eff_r][s];
+                    if (dslots[s].is_prefill) {
+                        const int take = dslots[s].pf_take;
                         comm[i] = take;
-                        rpc->out_count[eff_r][s] = 0;
-                        if (rpc->dp_pf_final[eff_r][s]) {
+                        rpc->res.out_count[eff_r][s] = 0;
+                        if (dslots[s].pf_final) {
                             const int slot_idx = i * k_ver + (take - 1);
                             int32_t nt = vr.target_tokens[size_t(slot_idx)];
                             float lp = 0.0f;
                             GuidedDecoder* gd = guided_ctx ? guided_ctx->get(s) : nullptr;
                             GuidedMaskStats gs{};
                             bool defer_tp4_fix = false;
-                            if (rpc->sp[eff_r][s].need_cpu_logits()) {
+                            if (dslots[s].sp.need_cpu_logits()) {
                                 engine.download_slot_logits(slot_idx, logits_tmp);
-                                const bool apply_gd = (gd != nullptr && rpc->dp_guided_need_tok0[eff_r][s] != 0);
-                                nt = sample_logits(logits_tmp, rpc->sp[eff_r][s], &slot_hist[s],
+                                const bool apply_gd = (gd != nullptr && dslots[s].guided_need_tok0 != 0);
+                                nt = sample_logits(logits_tmp, dslots[s].sp, &slot_hist[s],
                                                    apply_gd ? gd : nullptr, apply_gd ? &gs : nullptr);
-                                if (rpc->sp[eff_r][s].want_logprobs) lp = compute_token_logprob(logits_tmp, nt);
+                                if (dslots[s].sp.want_logprobs) lp = compute_token_logprob(logits_tmp, nt);
                                 if (gd) {
-                                    rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                                    rpc->telemetry.guided_steps_total.fetch_add(1, std::memory_order_relaxed);
                                     gd->advance(nt);
                                     if (apply_gd) flush_gstats(gs);
+                                    else rpc->telemetry.guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
                                     guided_ctx->schedule_shadow_prefetch(gd);
                                 }
                             } else if (gd != nullptr) {
-                                rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
-                                const bool need_mask = (rpc->dp_guided_need_tok0[eff_r][s] != 0);
+                                rpc->telemetry.guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                                const bool need_mask = (dslots[s].guided_need_tok0 != 0);
                                 if (!need_mask || gd->is_unconstrained() || gd->is_token_allowed(nt)) {
                                     gd->advance(nt);
-                                    rpc->guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
+                                    rpc->telemetry.guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
                                     guided_ctx->schedule_shadow_prefetch(gd);
                                 } else if (!tp4 || tp4_gathered_all) {
                                     engine.download_slot_logits(slot_idx, logits_tmp);
                                     nt = gd->argmax_allowed_logits(logits_tmp.data(), logits_tmp.size(), &gs);
                                     gd->advance(nt);
-                                    rpc->guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
+                                    rpc->telemetry.guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
                                     flush_gstats(gs);
                                     guided_ctx->schedule_shadow_prefetch(gd);
                                 } else {
                                     dp_g_fix_slot[i] = slot_idx;
-                                    rpc->dp_guided_need_gather[eff_r] = 1;
+                                    rpc->res.dp_guided_need_gather[eff_r] = 1;
                                     defer_tp4_fix = true;
                                 }
                             }
                             if (!defer_tp4_fix) {
                                 slot_hist[s].add_gen(nt);
-                                rpc->out_tokens[eff_r][s] = nt;
-                                rpc->out_logprobs[eff_r][s] = lp;
+                                rpc->res.out_tokens[eff_r][s] = nt;
+                                rpc->res.out_logprobs[eff_r][s] = lp;
                             }
                         }
                         continue;
                     }
                     const int max_draft = std::clamp(int(vlen[i]) - 1, 0, k_draft_eff);
-                    rpc->out_draft_avail[eff_r][s] = uint8_t(std::clamp(max_draft, 0, 5));
+                    rpc->res.out_draft_avail[eff_r][s] = uint8_t(std::clamp(max_draft, 0, 5));
                     GuidedDecoder* gd = guided_ctx ? guided_ctx->get(s) : nullptr;
                     GuidedMaskStats gs{};
                     int n_emit = 0;
-                    if (rpc->sp[eff_r][s].need_cpu_logits()) {
+                    if (dslots[s].sp.need_cpu_logits()) {
                         int32_t emitted[6];
                         float emitted_lp[6]{};
-                        float* lp_out = rpc->sp[eff_r][s].want_logprobs ? emitted_lp : nullptr;
-                        n_emit = verify_dspark_stochastic(engine, i * k_ver, &toks_ver[i * k_ver + 1], rpc->sp[eff_r][s],
+                        float* lp_out = dslots[s].sp.want_logprobs ? emitted_lp : nullptr;
+                        const bool use_tp4_sparse_slot =
+                            tp4_can_sparse && !tp4_gathered_all &&
+                            dslots[s].sp.temperature > 1e-4f && !dslots[s].sp.want_logprobs;
+                        n_emit = verify_dspark_stochastic(engine, i * k_ver, &toks_ver[i * k_ver + 1], dslots[s].sp,
                                                           &slot_hist[s], logits_tmp, emitted, lp_out, max_draft,
-                                                          nullptr, /*allow_sparse_topk=*/!tp4, /*allow_full_fallback=*/true,
+                                                          nullptr,
+                                                          /*allow_sparse_topk=*/(!tp4 || use_tp4_sparse_slot),
+                                                          /*allow_full_fallback=*/(!use_tp4_sparse_slot),
                                                           gd, &gs);
-                        for (int k = 0; k < n_emit; ++k) {
-                            rpc->out_multi[eff_r][s][k] = emitted[k];
-                            rpc->out_multi_logprobs[eff_r][s][k] = emitted_lp[k];
+                        if (n_emit < 0) {
+                            dp_stoch_fallback[i] = 1;
+                            dp_stoch_max_draft[i] = max_draft;
+                            rpc->res.dp_guided_need_gather[eff_r] = 1;
+                            continue;
                         }
-                        if (gd) { rpc->guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed); flush_gstats(gs); }
+                        for (int k = 0; k < n_emit; ++k) {
+                            rpc->res.out_multi[eff_r][s][k] = emitted[k];
+                            rpc->res.out_multi_logprobs[eff_r][s][k] = emitted_lp[k];
+                        }
+                        if (gd) { rpc->telemetry.guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed); flush_gstats(gs); }
                     } else if (gd != nullptr) {
                         bool violated = false;
                         for (int k = 0; k <= max_draft; ++k) {
                             int32_t tgt = vr.target_tokens[size_t(i * k_ver + k)];
-                            rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                            rpc->telemetry.guided_steps_total.fetch_add(1, std::memory_order_relaxed);
                             if (gd->is_unconstrained() || gd->is_token_allowed(tgt)) {
                                 gd->advance(tgt);
-                                rpc->out_multi[eff_r][s][n_emit++] = tgt;
-                                rpc->guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
+                                rpc->res.out_multi[eff_r][s][n_emit++] = tgt;
+                                rpc->telemetry.guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
                                 if (k == max_draft || tgt != toks_ver[i * k_ver + 1 + k]) break;
                             } else if (!tp4 || tp4_gathered_all) {
                                 engine.download_slot_logits(i * k_ver + k, logits_tmp);
                                 tgt = gd->argmax_allowed_logits(logits_tmp.data(), logits_tmp.size(), &gs);
                                 gd->advance(tgt);
-                                rpc->out_multi[eff_r][s][n_emit++] = tgt;
-                                rpc->guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
+                                rpc->res.out_multi[eff_r][s][n_emit++] = tgt;
+                                rpc->telemetry.guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
                                 flush_gstats(gs);
                                 break;
                             } else {
                                 dp_g_fix_slot[i] = i * k_ver + k;
-                                rpc->out_count[eff_r][s] = -(n_emit + 1);
-                                rpc->dp_guided_need_gather[eff_r] = 1;
+                                rpc->res.out_count[eff_r][s] = -(n_emit + 1);
+                                rpc->res.dp_guided_need_gather[eff_r] = 1;
                                 violated = true;
                                 break;
                             }
@@ -2765,28 +3015,50 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                         int acc = 0;
                         while (acc < max_draft && vr.target_tokens[size_t(i * k_ver + acc)] == toks_ver[i * k_ver + 1 + acc]) ++acc;
                         n_emit = acc + 1;
-                        for (int k = 0; k < acc; ++k) rpc->out_multi[eff_r][s][k] = toks_ver[i * k_ver + 1 + k];
-                        rpc->out_multi[eff_r][s][acc] = vr.target_tokens[size_t(i * k_ver + acc)];
+                        for (int k = 0; k < acc; ++k) rpc->res.out_multi[eff_r][s][k] = toks_ver[i * k_ver + 1 + k];
+                        rpc->res.out_multi[eff_r][s][acc] = vr.target_tokens[size_t(i * k_ver + acc)];
                     }
                     comm[i] = n_emit;
-                    rpc->out_count[eff_r][s] = n_emit;
-                    for (int k = 0; k < n_emit; ++k) slot_hist[s].add_gen(rpc->out_multi[eff_r][s][k]);
+                    rpc->res.out_count[eff_r][s] = n_emit;
+                    for (int k = 0; k < n_emit; ++k) slot_hist[s].add_gen(rpc->res.out_multi[eff_r][s][k]);
                 }
             }
             if (tp4) {
                 coord.barrier();
                 bool any_dp_g_fix = false;
                 for (int rr = 0; rr < engine.dp_groups(); ++rr) {
-                    if (rpc->dp_guided_need_gather[rr] != 0) any_dp_g_fix = true;
+                    if (rpc->res.dp_guided_need_gather[rr] != 0) any_dp_g_fix = true;
                 }
                 if (any_dp_g_fix) {
-                    if (rpc->dp_guided_need_gather[eff_r] != 0) {
+                    if (rpc->res.dp_guided_need_gather[eff_r] != 0) {
                         engine.gather_tp4_logits(0, T_ver);
                     }
-                    if (is_dp_leader && rpc->dp_guided_need_gather[eff_r] != 0) {
+                    if (is_dp_leader && rpc->res.dp_guided_need_gather[eff_r] != 0) {
                         GuidedMaskStats gs{};
                         for (int i = 0; i < B; ++i) {
                             const int s = sb + i;
+                            if (dp_stoch_fallback[i] != 0) {
+                                int32_t emitted[6];
+                                float emitted_lp[6]{};
+                                GuidedDecoder* gd = guided_ctx ? guided_ctx->get(s) : nullptr;
+                                GuidedMaskStats sgs{};
+                                const int n_emit = verify_dspark_stochastic(
+                                    engine, i * k_ver, &toks_ver[i * k_ver + 1], dslots[s].sp,
+                                    &slot_hist[s], logits_tmp, emitted, nullptr, dp_stoch_max_draft[i],
+                                    nullptr, /*allow_sparse_topk=*/false, /*allow_full_fallback=*/true,
+                                    gd, &sgs);
+                                for (int k = 0; k < n_emit; ++k) {
+                                    rpc->res.out_multi[eff_r][s][k] = emitted[k];
+                                    rpc->res.out_multi_logprobs[eff_r][s][k] = emitted_lp[k];
+                                    slot_hist[s].add_gen(emitted[k]);
+                                }
+                                rpc->res.out_count[eff_r][s] = n_emit;
+                                if (gd) {
+                                    rpc->telemetry.guided_steps_total.fetch_add(uint64_t(n_emit), std::memory_order_relaxed);
+                                    flush_gstats(sgs);
+                                }
+                                continue;
+                            }
                             if (dp_g_fix_slot[i] < 0) continue;
                             GuidedDecoder* gd = guided_ctx ? guided_ctx->get(s) : nullptr;
                             engine.download_slot_logits(dp_g_fix_slot[i], logits_tmp);
@@ -2796,17 +3068,17 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                                 gd->advance(fixed);
                                 guided_ctx->schedule_shadow_prefetch(gd);
                             }
-                            if (rpc->dp_is_prefill[eff_r][s]) {
+                            if (dslots[s].is_prefill) {
                                 slot_hist[s].add_gen(fixed);
-                                rpc->out_tokens[eff_r][s] = fixed;
-                                rpc->out_logprobs[eff_r][s] = 0.0f;
+                                rpc->res.out_tokens[eff_r][s] = fixed;
+                                rpc->res.out_logprobs[eff_r][s] = 0.0f;
                             } else {
-                                const int n_ok = -(rpc->out_count[eff_r][s]) - 1;
-                                rpc->out_multi[eff_r][s][n_ok] = fixed;
-                                for (int k = 0; k <= n_ok; ++k) slot_hist[s].add_gen(rpc->out_multi[eff_r][s][k]);
-                                rpc->out_count[eff_r][s] = n_ok + 1;
+                                const int n_ok = -(rpc->res.out_count[eff_r][s]) - 1;
+                                rpc->res.out_multi[eff_r][s][n_ok] = fixed;
+                                for (int k = 0; k <= n_ok; ++k) slot_hist[s].add_gen(rpc->res.out_multi[eff_r][s][k]);
+                                rpc->res.out_count[eff_r][s] = n_ok + 1;
                             }
-                            rpc->guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
+                            rpc->telemetry.guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
                         }
                         flush_gstats(gs);
                     }
@@ -2814,12 +3086,64 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                 }
                 for (int i = 0; i < B; ++i) {
                     const int s = sb + i;
-                    if (!rpc->active_mask[eff_r][s]) comm[i] = 0;
-                    else if (rpc->dp_is_prefill[eff_r][s]) comm[i] = rpc->dp_pf_take[eff_r][s];
-                    else comm[i] = rpc->out_count[eff_r][s];
+                    if (!dp.slot_active(eff_r, s)) comm[i] = 0;
+                    else if (dslots[s].is_prefill) comm[i] = dslots[s].pf_take;
+                    else comm[i] = rpc->res.out_count[eff_r][s];
                 }
             }
-            engine.dspark_commit_batch(rpc->in_pos[eff_r] + sb, comm, B, sb, k_ver);
+            engine.dspark_commit_batch(slice_in_pos, comm, B, sb, k_ver);
+            // W7.4 B-1/B-2/B-4: Incremental slot_hist update on every active PF rank,
+            // and per-rank hyb_pf_in_yoco_tail gating for finalize_pf_head / seed_prefill_context
+            // STRICTLY AFTER Decode sampling & dspark_commit_batch.
+            if (is_hybrid) {
+                const int pf_n = hyb.pf_n_tokens[eff_r];
+                const int pf_sl = hyb.pf_slot[eff_r];
+                const bool pf_fin = (hyb.pf_is_final[eff_r] != 0);
+                const int own_s = hyb.pf_own_slot[eff_r];
+                if (pf_n > 0 && pf_sl >= 0) {
+                    const int g_rep = hyb.pf_guided_replay_start[eff_r];
+                    if (is_dp_leader && own_s >= 0 && own_s < slots_per_rank) {
+                        if (hyb.pf_reset[eff_r] != 0) slot_hist[own_s].clear();
+                        if (g_rep > 0 && hyb.pf_start_off[eff_r] + pf_n > g_rep) {
+                            const int p_cnt = std::max(0, g_rep - hyb.pf_start_off[eff_r]);
+                            if (p_cnt > 0) slot_hist[own_s].add_prompt_tokens(rpc->arena.hyb_pf_chunk_toks[eff_r], p_cnt);
+                            for (int k = p_cnt; k < pf_n; ++k) slot_hist[own_s].add_gen(rpc->arena.hyb_pf_chunk_toks[eff_r][k]);
+                        } else {
+                            slot_hist[own_s].add_prompt_tokens(rpc->arena.hyb_pf_chunk_toks[eff_r], pf_n);
+                        }
+                    }
+                    if (hyb.pf_in_yoco_tail[eff_r] != 0) {
+                        if (pf_fin) {
+                            const auto& pf_sp = hyb.pf_sp[eff_r];
+                            const char* pf_gspec = rpc->arena.dp_pf_guided_spec[eff_r];
+                            const uint32_t pf_glen = (hyb.pf_guided_bind[eff_r] != 0)
+                                                         ? uint32_t(::strnlen(pf_gspec, kMaxGuidedSpecBytes))
+                                                         : 0u;
+                            const bool pf_copy_lg = pf_sp.need_cpu_logits() || (pf_glen > 0);
+                            auto pf_res = engine.dspark_hybrid_finalize_pf_head(pf_sl, hyb.hyb_t_budget, pf_copy_lg);
+                            if (is_dp_leader) {
+                                if (hyb.pf_guided_bind[eff_r] != 0 || pf_glen > 0 ||
+                                    hyb.pf_reset[eff_r] != 0) {
+                                    const int32_t* rtoks = (g_rep > 0 && g_rep < hyb.pf_total_len[eff_r])
+                                                               ? rpc->arena.dp_pf_tokens[eff_r]
+                                                               : nullptr;
+                                    bind_guided_slot(own_s, pf_gspec, pf_glen, rtoks, g_rep, hyb.pf_total_len[eff_r]);
+                                }
+                                float pf_lp = 0.0f;
+                                const int32_t pf_nt =
+                                    apply_guided_tok0(own_s, pf_res.next_token, pf_res.logits, pf_sp, pf_lp);
+                                slot_hist[own_s].add_gen(pf_nt);
+                                rpc->res.hyb_pf_out_tok[eff_r] = pf_nt;
+                                rpc->res.hyb_pf_out_lp[eff_r] =
+                                    (pf_sp.need_cpu_logits() && pf_sp.want_logprobs) ? pf_lp : 0.0f;
+                            }
+                        }
+                        engine.dspark_hybrid_seed_prefill_context(pf_sl, hyb.hyb_t_budget, pf_n,
+                                                                  hyb.pf_start_off[eff_r],
+                                                                  /*release_stage=*/pf_fin);
+                    }
+                }
+            }
         };
         if (f2_split) {
             run_dspark_dp_slice(32, 0, k_in_cap);
@@ -2828,25 +3152,43 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
             run_dspark_dp_slice(B_req, 0, k_in_cap);
         }
     }
+    // W4.5: Publish per-slot constrained guided-grammar phase for phase-aware SmartDynK (+0 B HBM).
+    if (is_dp_leader && guided_ctx && dp_r >= 0 && dp_r < kMaxRanks) {
+        const int ns = std::min(slots_per_rank, kMaxSlotsPerRank);
+        for (int s = 0; s < ns; ++s) {
+            const GuidedDecoder* gd = guided_ctx->get(s);
+            rpc->telemetry.out_guided_constrained[dp_r][s] =
+                (gd && gd->active() && !gd->is_unconstrained() && !gd->is_thinking_specials_only()) ? 1 : 0;
+        }
+    }
     // Phase 6 W1.3 + Post-9 P10-B2 + L6: Publish per-rank admission headroom, host private bytes & HBM/code_pool telemetry before coord.barrier().
     {
         const KvBudgetInfo kb = engine.kv_budget();
         if (engine.kv_paged_enabled() || engine.host_kv_offload_enabled()) {
-            rpc->rank_admit_free[rank] = kb.admission_free_pages;
-            rpc->rank_host_priv[rank] = kb.host_private_bytes;
+            rpc->telemetry.rank_admit_free[rank] = kb.admission_free_pages;
+            rpc->telemetry.rank_host_priv[rank] = kb.host_private_bytes;
         }
-        rpc->rank_kv_pool_total_frames[rank] = uint64_t(std::max(0, kb.total_frames));
-        rpc->rank_kv_pool_used_frames[rank] = uint64_t(std::max(0, kb.total_frames - kb.free_frames));
+        rpc->telemetry.rank_kv_pool_total_frames[rank] = uint64_t(std::max(0, kb.total_frames));
+        rpc->telemetry.rank_kv_pool_used_frames[rank] = uint64_t(std::max(0, kb.total_frames - kb.free_frames));
     }
     {
         const auto hb_cp = engine.hbm_breakdown();
-        rpc->rank_synapse_total_bytes[rank] = hb_cp.synapse_total_bytes;
-        rpc->rank_synapse_free_bytes[rank] = hb_cp.synapse_free_bytes;
-        rpc->rank_code_pool_used[rank] = hb_cp.code_pool_used_bytes;
-        rpc->rank_code_pool_cap[rank] = hb_cp.code_pool_cap_bytes;
-        rpc->rank_code_pool_evictions[rank] = engine.code_pool_eviction_count();
-        rpc->rank_dp_residency_mask[rank] = engine.dp_plan_residency_mask();
-        rpc->rank_telemetry_valid[rank] = 1;
+        rpc->telemetry.rank_synapse_total_bytes[rank] = hb_cp.synapse_total_bytes;
+        rpc->telemetry.rank_synapse_free_bytes[rank] = hb_cp.synapse_free_bytes;
+        rpc->telemetry.rank_code_pool_used[rank] = hb_cp.code_pool_used_bytes;
+        rpc->telemetry.rank_code_pool_cap[rank] = hb_cp.code_pool_cap_bytes;
+        rpc->telemetry.rank_code_pool_evictions[rank] = engine.code_pool_eviction_count();
+        rpc->telemetry.rank_dp_residency_mask[rank] = engine.dp_plan_residency_mask();
+        const auto pc = engine.path_coverage();
+        rpc->telemetry.rank_cov_verify_b6[rank] = pc.verify_b6_steps;
+        rpc->telemetry.rank_cov_verify_b12[rank] = pc.verify_b12_steps;
+        rpc->telemetry.rank_cov_verify_t6[rank] = pc.verify_t6_steps;
+        rpc->telemetry.rank_cov_verify_t12[rank] = pc.verify_t12_steps;
+        rpc->telemetry.rank_cov_verify_t24p[rank] = pc.verify_t24p_steps;
+        rpc->telemetry.rank_cov_pf_attn_fp8_sp[rank] = pc.pf_attn_fp8_sp_calls;
+        rpc->telemetry.rank_cov_two_stage_lmhead[rank] = pc.two_stage_lmhead_calls;
+        rpc->telemetry.rank_cov_bf16_full_lmhead[rank] = pc.bf16_full_lmhead_calls;
+        rpc->telemetry.rank_telemetry_valid[rank] = 1;
     }
 }
 

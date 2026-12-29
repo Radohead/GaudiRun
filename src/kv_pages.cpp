@@ -7,20 +7,26 @@
 
 namespace g2m {
 
-void IdxPageAllocator::init(int n_phys_slots, int num_frames, uint64_t pool_base_addr, bool enforce_single_bank) {
+void IdxPageAllocator::init(int n_phys_slots, int num_frames, uint64_t pool_base_addr,
+                            bool enforce_single_bank, int32_t sink_frame) {
     if (n_phys_slots <= 0) {
         throw std::invalid_argument("IdxPageAllocator: n_phys_slots must be > 0");
     }
     if (num_frames <= 0 || num_frames > KvGeometry::kMaxBitsetFrames) {
         throw std::invalid_argument("IdxPageAllocator: num_frames out of range (" + std::to_string(num_frames) + ")");
     }
-    if (enforce_single_bank && num_frames > KvGeometry::kMaxSingleBankFrames) {
-        throw std::invalid_argument("IdxPageAllocator: num_frames=" + std::to_string(num_frames) +
+    const int total_phys = (sink_frame >= 0) ? (int(sink_frame) + 1) : num_frames;
+    if (sink_frame >= 0 && sink_frame < num_frames) {
+        throw std::invalid_argument("IdxPageAllocator: sink_frame must be >= num_frames (outside user pool)");
+    }
+    if (enforce_single_bank && total_phys > KvGeometry::kMaxSingleBankFrames) {
+        throw std::invalid_argument("IdxPageAllocator: total_phys=" + std::to_string(total_phys) +
                                     " exceeds Gaudi2 32-bit AGU single-bank ceiling (" +
                                     std::to_string(KvGeometry::kMaxSingleBankFrames) + ")");
     }
     n_phys_slots_ = n_phys_slots;
     num_frames_ = num_frames;
+    sink_frame_ = sink_frame;
     n_words_ = (num_frames + 63) / 64;
     pool_base_addr_ = pool_base_addr;
 
@@ -29,6 +35,7 @@ void IdxPageAllocator::init(int n_phys_slots, int num_frames, uint64_t pool_base
     frame_shared_key_.assign(size_t(num_frames_), SharedIdxPageKey{});
     shared_key_map_.clear();
     frame_sc_dirty_.assign(size_t(num_frames_), 0u);
+    frame_gen_.assign(size_t(num_frames_), 0u);
     pt_host_.assign(size_t(KvGeometry::kNumSrcs) * size_t(n_phys_slots_) * size_t(KvGeometry::kMaxPages), -1);
     mapped_per_slot_.assign(size_t(n_phys_slots_), 0);
     reserved_per_slot_.assign(size_t(n_phys_slots_), 0);
@@ -47,6 +54,7 @@ void IdxPageAllocator::reset() {
     std::fill(frame_shared_key_.begin(), frame_shared_key_.end(), SharedIdxPageKey{});
     shared_key_map_.clear();
     std::fill(frame_sc_dirty_.begin(), frame_sc_dirty_.end(), 0u);
+    for (uint32_t& g : frame_gen_) ++g;
     std::fill(pt_host_.begin(), pt_host_.end(), -1);
     std::fill(mapped_per_slot_.begin(), mapped_per_slot_.end(), 0);
     std::fill(reserved_per_slot_.begin(), reserved_per_slot_.end(), 0);
@@ -75,6 +83,29 @@ int32_t IdxPageAllocator::page_of(int src, int slot, int logical_pg) const noexc
         return -1;
     }
     return pt_val(src, slot, logical_pg);
+}
+
+void IdxPageAllocator::bump_frame_gen_for_tokens(int slot, int tok_lo, int tok_hi) noexcept {
+    if (!initialized() || slot < 0 || slot >= n_phys_slots_ || tok_hi <= tok_lo || tok_hi <= 0) return;
+    const int lo = std::max(0, tok_lo);
+    for (int s = 0; s < KvGeometry::kNumSrcs; ++s) {
+        const int ratio = KvGeometry::ratio_of(s);
+        const int row0 = lo / ratio;
+        const int row1 = (tok_hi + ratio - 1) / ratio;
+        if (row1 <= row0) continue;
+        const int pg0 = row0 >> KvGeometry::kPageShift;
+        if (pg0 >= KvGeometry::kMaxPages) continue;
+        const int pg1 = std::min(KvGeometry::kMaxPages - 1, (row1 - 1) >> KvGeometry::kPageShift);
+        for (int pg = pg0; pg <= pg1; ++pg) {
+            const int32_t phys = pt_val(s, slot, pg);
+            if (phys >= 0 && phys < num_frames_ && !is_sink_frame(phys) &&
+                owners_[size_t(phys)].kind == FrameKind::IdxPage &&
+                page_refcnt_[size_t(phys)] <= 1u) {
+                uint32_t& g = frame_gen_[size_t(phys)];
+                if (++g == 0u) ++g;
+            }
+        }
+    }
 }
 
 int IdxPageAllocator::mapped_pages_of(int slot) const noexcept {
@@ -231,6 +262,7 @@ void IdxPageAllocator::unmap_single_page_ref(int src, int slot, int logical_pg,
     const int32_t phys = pt_val(src, slot, logical_pg);
     if (phys < 0) return;
     pt_ref(src, slot, logical_pg) = -1;
+    if (sink_frame_ >= num_frames_ && phys == sink_frame_) return;
     --mapped_per_slot_[size_t(slot)];
     if (phys >= num_frames_ || owners_[size_t(phys)].kind != FrameKind::IdxPage) return;
     if (page_refcnt_[size_t(phys)] > 1u) {
@@ -246,6 +278,7 @@ void IdxPageAllocator::unmap_single_page_ref(int src, int slot, int logical_pg,
     page_refcnt_[size_t(phys)] = 0u;
     owners_[size_t(phys)] = FrameOwner{};
     frame_sc_dirty_[size_t(phys)] = 1u;
+    ++frame_gen_[size_t(phys)];
     set_bit_free(phys);
     ++free_frames_;
     --used_idx_frames_;
@@ -264,7 +297,9 @@ bool IdxPageAllocator::ensure_mapped_src(int src, int slot, int rows_hi,
     const int need_pages = KvGeometry::pages_for_rows(rows_hi);
     int missing = 0;
     for (int pg = 0; pg < need_pages; ++pg) {
-        if (pt_val(src, slot, pg) < 0) ++missing;
+        const int32_t p = pt_val(src, slot, pg);
+        if (is_sink_frame(p)) return false;  // fail closed: never treat discardable sink_frame as a real user frame
+        if (p < 0) ++missing;
     }
     if (missing == 0) return true;
     if (missing > free_frames_) return false;
@@ -301,7 +336,9 @@ bool IdxPageAllocator::ensure_mapped_for_tokens(int slot, int tokens,
     for (int s = 0; s < KvGeometry::kNumSrcs; ++s) {
         const int np = KvGeometry::pages_for_rows((s < 3) ? r2_hi : r1_hi);
         for (int pg = 0; pg < np; ++pg) {
-            if (pt_val(s, slot, pg) < 0) ++total_missing;
+            const int32_t p = pt_val(s, slot, pg);
+            if (is_sink_frame(p)) return false;
+            if (p < 0) ++total_missing;
         }
     }
     if (total_missing == 0) return true;
@@ -311,6 +348,38 @@ bool IdxPageAllocator::ensure_mapped_for_tokens(int slot, int tokens,
         if (!ensure_mapped_src(s, slot, (s < 3) ? r2_hi : r1_hi, out_new_frames, out_dirty_slots)) {
             return false;
         }
+    }
+    return true;
+}
+
+bool IdxPageAllocator::slot_has_sink_pages(int slot) const noexcept {
+    if (!has_sink_frame() || slot < 0 || slot >= n_phys_slots_) return false;
+    for (int s = 0; s < KvGeometry::kNumSrcs; ++s) {
+        for (int pg = 0; pg < KvGeometry::kMaxPages; ++pg) {
+            if (pt_val(s, slot, pg) == sink_frame_) return true;
+        }
+    }
+    return false;
+}
+
+bool IdxPageAllocator::map_slot_to_sink_for_tokens(int slot, int tokens,
+                                                   std::vector<std::pair<int, int>>* out_dirty_slots) {
+    if (!has_sink_frame() || slot < 0 || slot >= n_phys_slots_) return false;
+    // Fail closed: never mix discardable sink_frame pages with live user frames or reservations on the same slot.
+    if (mapped_per_slot_[size_t(slot)] != 0 || reserved_per_slot_[size_t(slot)] != 0) return false;
+    if (tokens <= 0) return true;
+    const int r2_hi = (tokens + 1) / 2 + 4;
+    const int r1_hi = tokens + 4;
+    for (int s = 0; s < KvGeometry::kNumSrcs; ++s) {
+        const int np = KvGeometry::pages_for_rows((s < 3) ? r2_hi : r1_hi);
+        bool changed = false;
+        for (int pg = 0; pg < np; ++pg) {
+            if (pt_val(s, slot, pg) < 0) {
+                pt_ref(s, slot, pg) = sink_frame_;
+                changed = true;
+            }
+        }
+        if (changed) mark_dirty_unique(out_dirty_slots, s, slot);
     }
     return true;
 }
@@ -335,6 +404,9 @@ void IdxPageAllocator::release_slot(int slot,
 
 void IdxPageAllocator::swap_slots(int a, int b, std::vector<std::pair<int, int>>* out_dirty_slots) {
     if (!initialized() || a == b || a < 0 || b < 0 || a >= n_phys_slots_ || b >= n_phys_slots_) return;
+    if (slot_has_sink_pages(a) || slot_has_sink_pages(b)) {
+        throw std::logic_error("IdxPageAllocator::swap_slots: refusing to swap a slot containing dummy sink_frame");
+    }
     std::swap(mapped_per_slot_[size_t(a)], mapped_per_slot_[size_t(b)]);
     std::swap(reserved_per_slot_[size_t(a)], reserved_per_slot_[size_t(b)]);
     for (int s = 0; s < KvGeometry::kNumSrcs; ++s) {
@@ -547,6 +619,7 @@ void IdxPageAllocator::release_high_range(FrameKind kind, int f_beg, int f_end) 
         if (owners_[size_t(p)].kind == kind) {
             owners_[size_t(p)] = FrameOwner{};
             frame_sc_dirty_[size_t(p)] = 1u;  // Solo/PrefillStage overwrote the [512..544 KiB) slice with cmp_kv
+            ++frame_gen_[size_t(p)];
             set_bit_free(p);
             ++free_frames_;
         }
@@ -735,6 +808,7 @@ bool IdxPageAllocator::check_invariants() const noexcept {
                     if (p != -1) return false;
                     continue;
                 }
+                if (sink_frame_ >= num_frames_ && p == sink_frame_) continue;
                 if (p >= num_frames_) return false;
                 const auto& ow = owners_[size_t(p)];
                 if (ow.kind != FrameKind::IdxPage || ow.src != s || ow.page_idx != pg) {

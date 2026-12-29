@@ -27,7 +27,7 @@ from typing import Tuple
 import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from vision_model import (
     G2MV_MAGIC,
@@ -75,12 +75,11 @@ def plan_pixtral_grid(width: int, height: int,
     if w <= 0 or h <= 0:
         raise ValueError(f"Invalid image dimensions: {w}x{h}")
 
-    # 1. Cap the longest edge to PIXTRAL_MAX_IMAGE_SIZE (1540) preserving aspect ratio.
-    longest = max(w, h)
-    if longest > PIXTRAL_MAX_IMAGE_SIZE:
-        scale = PIXTRAL_MAX_IMAGE_SIZE / float(longest)
-        w = max(1, int(math.floor(w * scale)))
-        h = max(1, int(math.floor(h * scale)))
+    # 1. Cap the longest edge to PIXTRAL_MAX_IMAGE_SIZE (1540) preserving aspect ratio (round_ties_even).
+    ratio = max(h / float(PIXTRAL_MAX_IMAGE_SIZE), w / float(PIXTRAL_MAX_IMAGE_SIZE))
+    if ratio > 1.0:
+        w = max(1, int(round(w / ratio)))
+        h = max(1, int(round(h / ratio)))
 
     # 2. Align to 28px cells (clamped to the 55-cell max edge).
     n_llm_h = max(1, min(PIXTRAL_MAX_CELLS, math.ceil(h / PIXTRAL_CELL)))
@@ -118,14 +117,114 @@ def plan_pixtral_grid(width: int, height: int,
     )
 
 
+def _muldiv255(a: np.ndarray | int, b: np.ndarray | int) -> np.ndarray:
+    t = np.asarray(a, dtype=np.uint32) * np.asarray(b, dtype=np.uint32) + 128
+    return ((t >> 8) + t) >> 8
+
+
+def _to_rgb_white_bg_exif(img: Image.Image) -> Image.Image:
+    """Applies EXIF 8-way orientation and Pillow MULDIV255 alpha composite over white."""
+    oriented = ImageOps.exif_transpose(img)
+    if oriented.mode in ("RGBA", "LA", "PA") or (
+        oriented.mode == "P" and "transparency" in oriented.info
+    ):
+        rgba = np.asarray(oriented.convert("RGBA"), dtype=np.uint32)
+        alpha = rgba[..., 3:4]
+        inv_a = 255 - alpha
+        rgb = _muldiv255(255, inv_a) + _muldiv255(rgba[..., :3], alpha)
+        return Image.fromarray(rgb.astype(np.uint8), mode="RGB")
+    return oriented.convert("RGB")
+
+
+def _resize_area_table(ssize: int, dsize: int, scale: float) -> list[tuple[int, int, float]]:
+    tab: list[tuple[int, int, float]] = []
+    for dx in range(dsize):
+        fsx1 = dx * scale
+        fsx2 = fsx1 + scale
+        cell = min(scale, ssize - fsx1)
+        sx1 = math.ceil(fsx1)
+        sx2 = min(math.floor(fsx2), ssize - 1)
+        sx1 = min(sx1, sx2)
+        if sx1 > 0 and sx1 - fsx1 > 1e-3:
+            tab.append((dx, sx1 - 1, float((sx1 - fsx1) / cell)))
+        for sx in range(sx1, sx2):
+            tab.append((dx, sx, float(1.0 / cell)))
+        if fsx2 - sx2 > 1e-3:
+            tab.append((dx, sx2, float(min(fsx2 - sx2, 1.0, cell) / cell)))
+    return tab
+
+
+def _resize_area_f32(src: np.ndarray, dw: int, dh: int) -> np.ndarray:
+    """Pure-NumPy OpenCV INTER_AREA 3-branch float32 resize (no intermediate uint8 clamp)."""
+    h, w, _ = src.shape
+    if (dw, dh) == (w, h):
+        return src.astype(np.float32, copy=True)
+    src_f = src.astype(np.float32, copy=False)
+    inv_x = dw / float(w)
+    inv_y = dh / float(h)
+    scale_x = 1.0 / inv_x
+    scale_y = 1.0 / inv_y
+    eps = np.finfo(np.float64).eps
+    if scale_x >= 1.0 and scale_y >= 1.0:
+        ix = float(round(scale_x))
+        iy = float(round(scale_y))
+        if abs(scale_x - ix) < eps and abs(scale_y - iy) < eps:
+            sx, sy = int(ix), int(iy)
+            blocks = src_f[: dh * sy, : dw * sx, :].reshape(dh, sy, dw, sx, 3)
+            flat = blocks.transpose(0, 2, 1, 3, 4).reshape(dh, dw, sx * sy, 3)
+            return flat.sum(axis=2, dtype=np.float32) * np.float32(1.0 / float(sx * sy))
+        xtab = _resize_area_table(w, dw, scale_x)
+        ytab = _resize_area_table(h, dh, scale_y)
+        out = np.zeros((dh, dw, 3), dtype=np.float32)
+        buf = np.zeros((dw, 3), dtype=np.float32)
+        prev_dst = -1
+        for dy, sy_idx, ay in ytab:
+            buf.fill(0.0)
+            row = src_f[sy_idx]
+            ay_f = np.float32(ay)
+            for dx, sx_idx, ax in xtab:
+                buf[dx] += row[sx_idx] * np.float32(ax)
+            if dy != prev_dst:
+                out[dy] = ay_f * buf
+                prev_dst = dy
+            else:
+                out[dy] += ay_f * buf
+        return out
+
+    def _lin_tab(ssize: int, dsize: int, sc: float, inv_sc: float) -> tuple[np.ndarray, np.ndarray]:
+        si = np.empty(dsize, dtype=np.int64)
+        wf = np.empty(dsize, dtype=np.float32)
+        for d in range(dsize):
+            s = int(math.floor(d * sc))
+            f = np.float32((d + 1) - (s + 1) * inv_sc)
+            f = np.float32(0.0) if f <= 0.0 else np.float32(f - math.floor(float(f)))
+            if s >= ssize - 1:
+                si[d] = ssize - 1
+                wf[d] = np.float32(0.0)
+            else:
+                si[d] = max(0, s)
+                wf[d] = f
+        return si, wf
+
+    sx_i, fx = _lin_tab(w, dw, scale_x, inv_x)
+    sy_i, fy = _lin_tab(h, dh, scale_y, inv_y)
+    sx_n = np.minimum(sx_i + 1, w - 1)
+    sy_n = np.minimum(sy_i + 1, h - 1)
+    fx_b = fx[None, :, None]
+    fy_b = fy[:, None, None]
+    r0 = src_f[:, sx_i, :] * (np.float32(1.0) - fx_b) + src_f[:, sx_n, :] * fx_b
+    out = r0[sy_i] * (np.float32(1.0) - fy_b) + r0[sy_n] * fy_b
+    return out.astype(np.float32, copy=False)
+
+
 def preprocess_pixtral_pil_image(
     img: Image.Image, max_n_token: int = PIXTRAL_DEFAULT_MAX_TOKENS
 ) -> Tuple[torch.Tensor, ImageGridPlan]:
-    """Resizes (BICUBIC, no padding) + CLIP-normalizes + patchifies to [N, 3*14*14] FP32."""
-    rgb = img.convert("RGB")
+    """EXIF + MULDIV255 white-bg + OpenCV INTER_AREA f32 resize + CLIP-normalize + 14x14 patchify."""
+    rgb = _to_rgb_white_bg_exif(img)
     plan = plan_pixtral_grid(rgb.width, rgb.height, max_n_token=max_n_token)
-    resized = rgb.resize((plan.best_width, plan.best_height), Image.Resampling.BICUBIC)
-    x = torch.from_numpy(np.asarray(resized, dtype=np.float32)).permute(2, 0, 1) / 255.0
+    resized_f32 = _resize_area_f32(np.asarray(rgb, dtype=np.float32), plan.best_width, plan.best_height)
+    x = torch.from_numpy(resized_f32).permute(2, 0, 1) / 255.0
     mean = torch.tensor(PIXTRAL_IMAGE_MEAN, dtype=torch.float32).view(3, 1, 1)
     std = torch.tensor(PIXTRAL_IMAGE_STD, dtype=torch.float32).view(3, 1, 1)
     x = (x - mean) / std

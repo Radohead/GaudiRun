@@ -548,8 +548,84 @@ def execute_humaneval_one(program: str, test_code: str, entry_point: str, timeou
         return False, f"{type(e).__name__}: {e}"
 
 
+HUMANEVAL_MAX_TOKENS = 1024
+_SYNTAX_ERROR_TAGS = frozenset({"SyntaxError", "IndentationError", "TabError"})
+
+
+def classify_humaneval_failures(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Partition HumanEval outcomes into reconciled, non-overlapping failure buckets.
+
+    Separates `finish_reason == "length"` truncation (e.g., valid code cut off at
+    the token limit) from true syntax/indentation errors on natural stops without
+    masking genuine `SyntaxError`/`IndentationError`/`TabError` bugs.
+    """
+    err_buckets: collections.Counter[str] = collections.Counter()
+    failed_ids: list[dict[str, Any]] = []
+    length_trunc_all = 0
+    failed_len_trunc = 0
+    failed_len_trunc_syntax = 0
+    failed_len_trunc_other = 0
+    true_syntax_errors = 0
+    natural_stop_non_syntax_errors = 0
+    true_syntax_ids: list[str] = []
+    length_trunc_ids: list[str] = []
+
+    for x in rows:
+        fin = x.get("finish_reason")
+        is_len = (fin == "length")
+        if is_len:
+            length_trunc_all += 1
+        if x.get("passed"):
+            continue
+        reason_str = x.get("reason") or x.get("error") or "unknown"
+        tag = reason_str.split(":")[0].strip()
+        is_syn = tag in _SYNTAX_ERROR_TAGS
+        err_buckets[tag] += 1
+        if is_len:
+            failed_len_trunc += 1
+            length_trunc_ids.append(x["task_id"])
+            if is_syn:
+                failed_len_trunc_syntax += 1
+                category = "length_truncated_syntax"
+            else:
+                failed_len_trunc_other += 1
+                category = "length_truncated_other"
+        elif is_syn:
+            true_syntax_errors += 1
+            true_syntax_ids.append(x["task_id"])
+            category = "true_syntax_error"
+        else:
+            natural_stop_non_syntax_errors += 1
+            category = "non_syntax_error"
+        failed_ids.append({
+            "task_id": x["task_id"],
+            "reason": reason_str,
+            "finish_reason": fin,
+            "category": category,
+        })
+
+    failed_total = len(failed_ids)
+    assert failed_len_trunc_syntax + failed_len_trunc_other == failed_len_trunc
+    assert failed_len_trunc + true_syntax_errors + natural_stop_non_syntax_errors == failed_total
+    return {
+        "failed_total": failed_total,
+        "length_truncated": length_trunc_all,
+        "failed_length_truncated": failed_len_trunc,
+        "failed_length_truncated_syntax": failed_len_trunc_syntax,
+        "failed_length_truncated_other": failed_len_trunc_other,
+        "true_syntax_errors": true_syntax_errors,
+        "natural_stop_non_syntax_errors": natural_stop_non_syntax_errors,
+        "true_syntax_task_ids": true_syntax_ids,
+        "length_truncated_task_ids": length_trunc_ids,
+        "error_taxonomy": dict(err_buckets),
+        "failed_samples": failed_ids,
+    }
+
+
 def run_humaneval_pass(base_url: str, model: str, problems: list[dict[str, Any]],
-                       temperature: float, top_p: float, concurrency: int) -> dict[str, Any]:
+                       temperature: float, top_p: float, concurrency: int,
+                       dump_failures_path: str = "",
+                       max_tokens: int = HUMANEVAL_MAX_TOKENS) -> dict[str, Any]:
     sys_msg = (
         "You are an expert Python programmer. Complete the requested Python function accurately "
         "according to its signature and docstring. Output ONLY a single ```python code block "
@@ -568,17 +644,32 @@ def run_humaneval_pass(base_url: str, model: str, problems: list[dict[str, Any]]
                 {"role": "system", "content": sys_msg},
                 {"role": "user", "content": f"Complete the following Python function:\n\n```python\n{prompt}```"},
             ],
-            max_tokens=768,
+            max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
             timeout=240.0,
         )
         if not r["ok"]:
-            return {"task_id": tid, "passed": False, "error": f"HTTP:{r.get('error', '')}", "tokens": 0}
+            row: dict[str, Any] = {"task_id": tid, "passed": False, "error": f"HTTP:{r.get('error', '')}", "tokens": 0}
+            if dump_failures_path:
+                # chat_request() returns keys "text"/"reasoning"; absent on HTTP failure -> ""
+                row["_diag"] = {
+                    "task_id": tid,
+                    "passed": False,
+                    "reason": f"HTTP:{r.get('error', '')}",
+                    "finish_reason": r.get("finish_reason"),
+                    "tokens": 0,
+                    "clean_no_loop": False,
+                    "rep_detail": None,
+                    "raw_text": r.get("text", ""),
+                    "reasoning_text": r.get("reasoning", ""),
+                    "extracted_code": None,
+                }
+            return row
         code = extract_humaneval_code(prompt, ep, r["text"])
         ok, reason = execute_humaneval_one(code, prob["test"], ep, timeout_s=5.0)
         rep = analyze_repetition(r["text"])
-        return {
+        row = {
             "task_id": tid,
             "passed": ok,
             "reason": reason,
@@ -587,63 +678,142 @@ def run_humaneval_pass(base_url: str, model: str, problems: list[dict[str, Any]]
             "latency_s": r["latency_s"],
             "clean_no_loop": rep["clean"],
         }
+        if dump_failures_path and not ok:
+            # Kept off the public row; popped below and routed only to --dump-failures
+            raw_text = r.get("text", "")
+            reasoning_text = r.get("reasoning", "")
+            row["_diag"] = {
+                "task_id": tid,
+                "passed": False,
+                "reason": reason,
+                "finish_reason": r["finish_reason"],
+                "tokens": r["completion_tokens"],
+                "clean_no_loop": rep["clean"],
+                "rep_detail": rep,
+                "raw_text": raw_text,
+                "reasoning_text": reasoning_text,
+                "extracted_code": code,
+            }
+        return row
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
         rows = list(ex.map(_solve, problems))
+
+    dump_failures: list[dict[str, Any]] = []
+    if dump_failures_path:
+        for x in rows:
+            diag = x.pop("_diag", None)
+            if diag is not None:
+                dump_failures.append(diag)
 
     wall_s = time.perf_counter() - t0
     passed = sum(1 for x in rows if x["passed"])
     total = len(rows)
     total_toks = sum(x.get("tokens", 0) for x in rows)
     clean_cnt = sum(1 for x in rows if x.get("clean_no_loop", True))
-    length_trunc = sum(1 for x in rows if x.get("finish_reason") == "length")
+    fb = classify_humaneval_failures(rows)
 
-    err_buckets: collections.Counter[str] = collections.Counter()
-    failed_ids = []
-    for x in rows:
-        if not x["passed"]:
-            failed_ids.append({"task_id": x["task_id"], "reason": x.get("reason", x.get("error", "")),
-                               "finish_reason": x.get("finish_reason")})
-            tag = (x.get("reason") or x.get("error") or "unknown").split(":")[0].strip()
-            err_buckets[tag] += 1
-
-    return {
+    res: dict[str, Any] = {
         "temperature": temperature,
         "top_p": top_p,
         "concurrency": concurrency,
+        "max_tokens": max_tokens,
         "passed": passed,
         "total": total,
         "pass_at_1": round(100.0 * passed / total, 2) if total else 0.0,
         "clean_no_loop": f"{clean_cnt}/{total}",
-        "length_truncated": length_trunc,
+        "length_truncated": fb["length_truncated"],
+        "failed_length_truncated": fb["failed_length_truncated"],
+        "failed_length_truncated_syntax": fb["failed_length_truncated_syntax"],
+        "failed_length_truncated_other": fb["failed_length_truncated_other"],
+        "true_syntax_errors": fb["true_syntax_errors"],
+        "natural_stop_non_syntax_errors": fb["natural_stop_non_syntax_errors"],
+        "failure_breakdown": {
+            "failed_total": fb["failed_total"],
+            "length_truncated_total": fb["failed_length_truncated"],
+            "length_truncated_syntax": fb["failed_length_truncated_syntax"],
+            "length_truncated_other": fb["failed_length_truncated_other"],
+            "true_syntax_errors": fb["true_syntax_errors"],
+            "natural_stop_non_syntax_errors": fb["natural_stop_non_syntax_errors"],
+            "true_syntax_task_ids": fb["true_syntax_task_ids"],
+            "length_truncated_task_ids": fb["length_truncated_task_ids"],
+        },
         "total_completion_tokens": total_toks,
         "wall_s": round(wall_s, 2),
         "agg_tok_per_s": round(total_toks / wall_s, 1) if wall_s > 0 else 0.0,
-        "error_taxonomy": dict(err_buckets),
-        "failed_samples": failed_ids[:20],
+        "error_taxonomy": fb["error_taxonomy"],
+        "failed_samples": fb["failed_samples"][:20],
     }
+    if dump_failures_path:
+        # Private key: popped by run_suite_humaneval, never written to --output
+        res["_dump_failures"] = dump_failures
+    return res
+
+
+def write_failure_dump(dump_path: str, base_url: str, model: str,
+                       runs: list[dict[str, Any]]) -> pathlib.Path:
+    """Write full failed-sample diagnostics (raw model output + extracted code) to disk.
+
+    Path ending in `.jsonl` -> one flat JSON object per failed sample;
+    otherwise                -> single UTF-8 JSON object {"url", "model", "runs": [...]}.
+    """
+    out_p = pathlib.Path(dump_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    if out_p.suffix.lower() == ".jsonl":
+        with open(out_p, "w", encoding="utf-8") as f:
+            for run in runs:
+                for fail in run.get("failures", []):
+                    rec: dict[str, Any] = {"url": base_url, "model": model, "temperature": run.get("temperature")}
+                    rec.update(fail)
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    else:
+        payload = {"url": base_url, "model": model, "runs": runs}
+        out_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return out_p
 
 
 def run_suite_humaneval(base_url: str, model: str, dataset_path: pathlib.Path,
-                        limit: int, temps: list[float], concurrency: int) -> dict[str, Any]:
+                        limit: int, temps: list[float], concurrency: int,
+                        dump_failures_path: str = "", task_ids: str = "",
+                        max_tokens: int = HUMANEVAL_MAX_TOKENS) -> dict[str, Any]:
+    task_id_filter = {t.strip() for t in task_ids.split(",") if t.strip()}
     problems = []
     with open(dataset_path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
-            problems.append(json.loads(line))
+            prob = json.loads(line)
+            if task_id_filter and prob.get("task_id") not in task_id_filter:
+                continue
+            problems.append(prob)
             if limit > 0 and len(problems) >= limit:
                 break
 
+    if task_id_filter and not problems:
+        raise ValueError(f"--humaneval-task-ids matched 0 problems in {dataset_path}: {sorted(task_id_filter)}")
+
     runs = []
+    dump_runs: list[dict[str, Any]] = []
     for t in temps:
         tp = 1.0 if t <= 1e-4 else 0.95
-        res = run_humaneval_pass(base_url, model, problems, t, tp, concurrency)
+        res = run_humaneval_pass(base_url, model, problems, t, tp, concurrency,
+                                 dump_failures_path=dump_failures_path,
+                                 max_tokens=max_tokens)
+        dump_failures = res.pop("_dump_failures", None)
+        if dump_failures is not None:
+            dump_runs.append({"temperature": t, "failures": dump_failures})
         runs.append(res)
         print(f"  [HumanEval T={t}] pass@1 = {res['passed']}/{res['total']} ({res['pass_at_1']}%) "
-              f"wall={res['wall_s']}s ({res['agg_tok_per_s']} tok/s) trunc={res['length_truncated']} "
+              f"wall={res['wall_s']}s ({res['agg_tok_per_s']} tok/s) max_tok={res['max_tokens']} "
+              f"trunc={res['length_truncated']}(fail={res['failed_length_truncated']},len_syn={res['failed_length_truncated_syntax']}) "
+              f"true_syntax={res['true_syntax_errors']} other_fail={res['natural_stop_non_syntax_errors']} "
               f"clean={res['clean_no_loop']}", flush=True)
+
+    if dump_failures_path:
+        dumped_p = write_failure_dump(dump_failures_path, base_url, model, dump_runs)
+        n_dumped = sum(len(run["failures"]) for run in dump_runs)
+        print(f"  [HumanEval] Dumped {n_dumped} failed-sample diagnostics -> {dumped_p}", flush=True)
 
     # Also test raw /v1/completions with stop sequences on first 5 problems
     stop_ok = 0
@@ -672,7 +842,7 @@ def run_suite_humaneval(base_url: str, model: str, dataset_path: pathlib.Path,
     return {
         "passed": all_good,
         "runs": runs,
-        "raw_completions_stop_check": {"passed": f"{stop_ok}/5", "cases": stop_cases},
+        "raw_completions_stop_check": {"passed": f"{stop_ok}/{len(stop_cases)}", "cases": stop_cases},
     }
 
 
@@ -960,19 +1130,114 @@ def run_suite_thinking(base_url: str, model: str) -> dict[str, Any]:
 # Main Driver
 # ---------------------------------------------------------------------------
 
+def run_self_test() -> int:
+    """Offline Prove-RED -> Prove-GREEN self-test for HumanEval failure classification & budget."""
+    assert HUMANEVAL_MAX_TOKENS == 1024, f"expected HUMANEVAL_MAX_TOKENS=1024, got {HUMANEVAL_MAX_TOKENS}"
+
+    # 1. Execute real Python snippets to verify exact reason strings produced by execute_humaneval_one()
+    ok_pass, r_pass = execute_humaneval_one("def f(x):\n    return x + 1\n", "def check(fn): assert fn(1) == 2", "f")
+    assert ok_pass and r_pass == "pass"
+
+    # Simulated HumanEval/32 mid-line truncation (`if abs(fmid) < 1` cut off at max_tokens)
+    ok_trunc, r_trunc = execute_humaneval_one(
+        "def f(x):\n    if abs(x) < 1\n", "def check(fn): assert fn(0) == 0", "f"
+    )
+    assert not ok_trunc and r_trunc.startswith("SyntaxError:"), f"unexpected trunc reason: {r_trunc!r}"
+
+    # Genuine syntax error on natural stop
+    ok_syn, r_syn = execute_humaneval_one(
+        "def f(x):\n    return (x + \n", "def check(fn): assert fn(0) == 0", "f"
+    )
+    assert not ok_syn and r_syn.startswith("SyntaxError:"), f"unexpected syn reason: {r_syn!r}"
+
+    # Genuine indentation error on natural stop
+    ok_ind, r_ind = execute_humaneval_one(
+        "def f(x):\nreturn x\n", "def check(fn): assert fn(0) == 0", "f"
+    )
+    assert not ok_ind and r_ind.startswith("IndentationError:"), f"unexpected indent reason: {r_ind!r}"
+
+    # Logic error (AssertionError)
+    ok_assert, r_assert = execute_humaneval_one(
+        "def f(x):\n    return x + 2\n", "def check(fn): assert fn(1) == 2", "f"
+    )
+    assert not ok_assert and r_assert.startswith("AssertionError"), f"unexpected assert reason: {r_assert!r}"
+
+    # 2. Prove-RED case A: Length truncation MUST be isolated from true_syntax_errors
+    fb_trunc = classify_humaneval_failures([
+        {"task_id": "HumanEval/0", "passed": True, "reason": "pass", "finish_reason": "stop"},
+        {"task_id": "HumanEval/32", "passed": False, "reason": r_trunc, "finish_reason": "length"},
+    ])
+    assert fb_trunc["failed_total"] == 1
+    assert fb_trunc["length_truncated"] == 1
+    assert fb_trunc["failed_length_truncated"] == 1
+    assert fb_trunc["failed_length_truncated_syntax"] == 1
+    assert fb_trunc["failed_length_truncated_other"] == 0
+    assert fb_trunc["true_syntax_errors"] == 0
+    assert fb_trunc["natural_stop_non_syntax_errors"] == 0
+    assert fb_trunc["failed_samples"][0]["category"] == "length_truncated_syntax"
+
+    # 3. Prove-RED case B: True SyntaxError & IndentationError on natural stop MUST NEVER be masked
+    fb_true = classify_humaneval_failures([
+        {"task_id": "HumanEval/10", "passed": False, "reason": r_syn, "finish_reason": "stop"},
+        {"task_id": "HumanEval/11", "passed": False, "reason": r_ind, "finish_reason": "stop"},
+    ])
+    assert fb_true["failed_total"] == 2
+    assert fb_true["failed_length_truncated"] == 0
+    assert fb_true["true_syntax_errors"] == 2
+    assert fb_true["true_syntax_task_ids"] == ["HumanEval/10", "HumanEval/11"]
+    assert all(s["category"] == "true_syntax_error" for s in fb_true["failed_samples"])
+
+    # 4. Mixed reconciliation test (passing-on-length + len_syn + len_other + true_syn + true_indent + assert + HTTP)
+    fb_mix = classify_humaneval_failures([
+        {"task_id": "HumanEval/1", "passed": True, "reason": "pass", "finish_reason": "stop"},
+        {"task_id": "HumanEval/2", "passed": True, "reason": "pass", "finish_reason": "length"},
+        {"task_id": "HumanEval/32", "passed": False, "reason": r_trunc, "finish_reason": "length"},
+        {"task_id": "HumanEval/33", "passed": False, "reason": "TimeoutExpired", "finish_reason": "length"},
+        {"task_id": "HumanEval/40", "passed": False, "reason": r_syn, "finish_reason": "stop"},
+        {"task_id": "HumanEval/41", "passed": False, "reason": r_ind, "finish_reason": "stop"},
+        {"task_id": "HumanEval/50", "passed": False, "reason": r_assert, "finish_reason": "stop"},
+        {"task_id": "HumanEval/60", "passed": False, "error": "HTTP:503", "finish_reason": None},
+    ])
+    assert fb_mix["length_truncated"] == 3  # 1 passed + 2 failed
+    assert fb_mix["failed_total"] == 6
+    assert fb_mix["failed_length_truncated"] == 2
+    assert fb_mix["failed_length_truncated_syntax"] == 1
+    assert fb_mix["failed_length_truncated_other"] == 1
+    assert fb_mix["true_syntax_errors"] == 2
+    assert fb_mix["natural_stop_non_syntax_errors"] == 2
+    assert fb_mix["error_taxonomy"]["SyntaxError"] == 2
+    assert fb_mix["error_taxonomy"]["IndentationError"] == 1
+    assert fb_mix["error_taxonomy"]["AssertionError"] == 1
+    assert fb_mix["error_taxonomy"]["TimeoutExpired"] == 1
+    assert fb_mix["error_taxonomy"]["HTTP"] == 1
+    print("GREEN: eval_quality.py --self-test passed (max_tokens=1024, length_trunc vs true_syntax reconciled 6/6).")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Comprehensive quality evaluation for g2m_server")
+    ap.add_argument("--self-test", action="store_true",
+                    help="Run offline self-test verifying HumanEval max_tokens=1024 and failure taxonomy split")
     ap.add_argument("--url", default="http://127.0.0.1:8080")
     ap.add_argument("--model", default="")
     ap.add_argument("--humaneval", default="./eval_data/HumanEval.jsonl")
     ap.add_argument("--humaneval-limit", type=int, default=164)
     ap.add_argument("--humaneval-concurrency", type=int, default=16)
     ap.add_argument("--humaneval-temps", default="0.0,0.6")
+    ap.add_argument("--humaneval-max-tokens", type=int, default=HUMANEVAL_MAX_TOKENS,
+                    help="Max completion tokens per HumanEval problem (default 1024)")
+    ap.add_argument("--humaneval-task-ids", default="",
+                    help="Optional comma-separated HumanEval task_id filter (e.g. 'HumanEval/32'); default '' = all tasks")
+    ap.add_argument("--dump-failures", default="",
+                    help="Optional path (.json or .jsonl) to dump full raw model output + extracted code for failed HumanEval samples")
     ap.add_argument("--antirep-temps", default="0.0,0.6,0.7,1.0")
     ap.add_argument("--suites", default="smoke,antirep,humaneval,concurrency,cancel,robustness,longctx,thinking")
     ap.add_argument("--quick", action="store_true", help="Fast mode (subset for quick sanity/parity)")
     ap.add_argument("--output", default="")
     args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
 
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]
     valid_suites = {"smoke", "antirep", "humaneval", "concurrency", "cancel", "robustness", "longctx", "thinking"}
@@ -1021,8 +1286,11 @@ def main() -> int:
             report["suites"]["humaneval"] = {"passed": False, "error": f"missing {he_path}"}
         else:
             lim = min(args.humaneval_limit, 40) if args.quick else args.humaneval_limit
-            print(f"\n[3/8] Running HumanEval (limit={lim}, C={args.humaneval_concurrency}, temps={he_temps})...", flush=True)
-            r = run_suite_humaneval(args.url, model, he_path, lim, he_temps, args.humaneval_concurrency)
+            print(f"\n[3/8] Running HumanEval (limit={lim}, C={args.humaneval_concurrency}, temps={he_temps}, "
+                  f"tasks={args.humaneval_task_ids or 'all'}, dump_failures={args.dump_failures or 'off'})...", flush=True)
+            r = run_suite_humaneval(args.url, model, he_path, lim, he_temps, args.humaneval_concurrency,
+                                    dump_failures_path=args.dump_failures, task_ids=args.humaneval_task_ids,
+                                    max_tokens=args.humaneval_max_tokens)
             report["suites"]["humaneval"] = r
             print(f"  => humaneval: {'PASS' if r['passed'] else 'FAIL'} | stop_check={r['raw_completions_stop_check']['passed']}", flush=True)
 

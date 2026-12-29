@@ -262,9 +262,17 @@ void run_dp_replica_bridge(ServingEngine& engine,
                 const int32_t cached_tok = lreq->cached_prompt_tokens.load(std::memory_order_acquire);
                 const uint8_t cache_src = lreq->cache_source.load(std::memory_order_acquire);
                 const uint8_t stage_used = lreq->prefill_stage_used.load(std::memory_order_acquire) ? 1u : 0u;
+                const uint64_t queue_wait_us = lreq->queue_wait_us.load(std::memory_order_acquire);
                 const uint64_t restore_us = lreq->restore_us.load(std::memory_order_acquire);
                 const uint64_t stage_upload_us = lreq->stage_upload_us.load(std::memory_order_acquire);
                 const uint64_t tail_prefill_us = lreq->tail_prefill_us.load(std::memory_order_acquire);
+                const uint64_t post_restore_gap_us = lreq->post_restore_gap_us.load(std::memory_order_acquire);
+                const uint64_t dec_steps_seen = lreq->dec_steps_seen.load(std::memory_order_acquire);
+                const uint64_t dec_act_sum = lreq->dec_act_sum.load(std::memory_order_acquire);
+                const uint64_t pf_stolen_us = lreq->pf_stolen_us.load(std::memory_order_acquire);
+                const int err_http_i = lreq->error_http_status.load(std::memory_order_acquire);
+                const uint16_t err_http =
+                    (err_http_i > 0 && err_http_i <= 65535) ? uint16_t(err_http_i) : uint16_t(0u);
                 // Export stats BEFORE the final done=1 frame so `total_gen_tokens` is final there.
                 if (is_done) engine.export_dp_stats(stats);
                 if (batch.empty()) {
@@ -279,9 +287,15 @@ void run_dp_replica_bridge(ServingEngine& engine,
                     th.n_plp = uint32_t(lreq->prompt_lps.size());
                     th.cache_source = cache_src;
                     th.prefill_stage_used = stage_used;
+                    th.queue_wait_us = queue_wait_us;
                     th.restore_us = restore_us;
                     th.stage_upload_us = stage_upload_us;
                     th.tail_prefill_us = tail_prefill_us;
+                    th.post_restore_gap_us = post_restore_gap_us;
+                    th.error_http_status = err_http;
+                    th.dec_steps_seen = dec_steps_seen;
+                    th.dec_act_sum = dec_act_sum;
+                    th.pf_stolen_us = pf_stolen_us;
                     frames.emplace_back(th, &lreq->prompt_lps);
                 } else {
                     for (size_t i = 0u; i < batch.size(); ++i) {
@@ -296,9 +310,15 @@ void run_dp_replica_bridge(ServingEngine& engine,
                         th.n_plp = frame_done ? uint32_t(lreq->prompt_lps.size()) : 0u;
                         th.cache_source = cache_src;
                         th.prefill_stage_used = stage_used;
+                        th.queue_wait_us = queue_wait_us;
                         th.restore_us = restore_us;
                         th.stage_upload_us = stage_upload_us;
                         th.tail_prefill_us = tail_prefill_us;
+                        th.post_restore_gap_us = post_restore_gap_us;
+                        th.error_http_status = err_http;
+                        th.dec_steps_seen = dec_steps_seen;
+                        th.dec_act_sum = dec_act_sum;
+                        th.pf_stolen_us = pf_stolen_us;
                         frames.emplace_back(th, frame_done ? &lreq->prompt_lps : nullptr);
                     }
                 }
@@ -333,8 +353,13 @@ void run_dp_replica_bridge(ServingEngine& engine,
         struct pollfd pfd{};
         pfd.fd = data_fd;
         pfd.events = POLLIN;
-        const int prc = ::poll(&pfd, 1, 100);
-        if (prc == 0) continue;
+        const int prc = ::poll(&pfd, 1, 50);
+        if (prc == 0) {
+            // Keep live prefill gauges (prefilling_requests / active_prefill_tokens_{done,total})
+            // fresh during long prefills in DP mode.
+            engine.export_dp_stats(stats);
+            continue;
+        }
         if (prc < 0) {
             if (errno == EINTR) continue;
             break;
@@ -406,8 +431,8 @@ void run_dp_replica_bridge(ServingEngine& engine,
             lreq->guided_need_tok0 = (hdr.flags & 32u) != 0u;
             lreq->sp.temperature = hdr.temperature;
             lreq->sp.top_p = hdr.top_p;
-            lreq->sp.top_k = hdr.top_k;
             lreq->sp.min_p = hdr.min_p;
+            lreq->sp.top_k = hdr.top_k;
             lreq->sp.repetition_penalty = hdr.repetition_penalty;
             lreq->sp.presence_penalty = hdr.presence_penalty;
             lreq->sp.frequency_penalty = hdr.frequency_penalty;
@@ -422,6 +447,7 @@ void run_dp_replica_bridge(ServingEngine& engine,
                 th.tok = -1;
                 th.done = 1u;
                 th.reason_code = 2u;
+                th.error_http_status = (hst >= 400 && hst <= 65535) ? uint16_t(hst) : uint16_t(0u);
                 send_tok_frame(th, nullptr);
                 continue;
             }
@@ -495,6 +521,15 @@ DpRouterServingBackend::DpRouterServingBackend(const DpRouterConfig& cfg,
       vis_fd_(vis_fd),
       board_(board) {
     cfg_.frontend.guided_decoding_enabled = (guided_vocab_ != nullptr && guided_vocab_->ready());
+    if (cfg_.code_pool_soft_bytes > 0u && cfg_.code_pool_hard_bytes > 0u) {
+        code_pool_hyst_ = CodePoolHysteresis::with_watermarks(cfg_.code_pool_soft_bytes,
+                                                             cfg_.code_pool_hard_bytes);
+    }
+    if (!cfg_.roce_sysfs_dir.empty()) {
+        roce_monitor_ = std::make_unique<RoceHealthMonitor>(
+            cfg_.roce_sysfs_dir, RoceHealthMonitor::kDefaultRefreshIntervalMs, cfg_.roce_modules);
+        roce_monitor_->start_background();
+    }
     vision_ = std::make_shared<VisionPipeline>();
     if (vis_fd_ >= 0 && cfg_.use_hpu_vision_rpc) {
         const int tmo_ms = (cfg_.vision_timeout_ms > 0) ? cfg_.vision_timeout_ms : 180000;
@@ -632,8 +667,8 @@ bool DpRouterServingBackend::submit_request(std::shared_ptr<FrontendRequest> req
                 (req->guided_need_tok0 ? 32u : 0u);
     hdr.temperature = req->sp.temperature;
     hdr.top_p = req->sp.top_p;
-    hdr.top_k = req->sp.top_k;
     hdr.min_p = req->sp.min_p;
+    hdr.top_k = req->sp.top_k;
     hdr.repetition_penalty = req->sp.repetition_penalty;
     hdr.presence_penalty = req->sp.presence_penalty;
     hdr.frequency_penalty = req->sp.frequency_penalty;
@@ -705,8 +740,11 @@ ModelsMetadata DpRouterServingBackend::models_metadata() const {
 
 void DpRouterServingBackend::populate_health(ojson& j) const {
     const AggStats a = aggregate();
+    const uint64_t cp_cap_eff =
+        (a.code_pool_cap_bytes > 0u) ? a.code_pool_cap_bytes : cfg_.code_pool_hard_bytes;
     j["status"] = "ok";
     j["arch"] = cfg_.arch_name;
+    j["comm_backend"] = cfg_.comm_backend.empty() ? "single" : cfg_.comm_backend;
     j["world_size"] = cfg_.topo.dp_size * cfg_.topo.tp_size;
     j["topology"] = cfg_.topo.label;
     j["profile"] = cfg_.topo.profile;
@@ -716,6 +754,9 @@ void DpRouterServingBackend::populate_health(ojson& j) const {
     j["max_concurrency"] = cfg_.frontend.max_conc;
     j["active_requests"] = counters_.active_gauge.load(std::memory_order_relaxed);
     j["pending_requests"] = a.pending_reqs;
+    j["prefilling_requests"] = a.prefilling_reqs;
+    j["active_prefill_tokens_done"] = a.active_prefill_tokens_done;
+    j["active_prefill_tokens_total"] = a.active_prefill_tokens_total;
     j["total_requests"] = counters_.req_counter.load(std::memory_order_relaxed);
     j["total_gen_tokens"] = a.gen_tokens;
     j["total_decode_steps"] = a.decode_steps;
@@ -736,12 +777,19 @@ void DpRouterServingBackend::populate_health(ojson& j) const {
     j["code_pool_used_mib"] = double(a.code_pool_bytes) / double(1ull << 20);
     j["code_pool_cap_mib"] = double(a.code_pool_cap_bytes) / double(1ull << 20);
     j["code_pool_evictions"] = a.code_pool_evictions;
+    j["code_pool_used_bytes"] = a.code_pool_bytes;
+    j["code_pool_cap_bytes"] = cp_cap_eff;
+    j["code_pool_soft_mib"] = double(cfg_.code_pool_soft_bytes) / double(1ull << 20);
+    j["code_pool_hard_mib"] = double(cfg_.code_pool_hard_bytes) / double(1ull << 20);
+    j["kv_pages_used"] = a.kv_pages_used;
+    j["kv_pages_total"] = a.kv_pages_total;
+    j["guided_steps_total"] = a.guided_steps_total;
+    j["guided_fast_accepts_total"] = a.guided_fast_accepts_total;
+    j["slot_release_errors"] = a.slot_release_errors;
     j["model"] = cfg_.frontend.served_name;
     j["auth_enabled"] = !cfg_.frontend.api_key.empty();
     j["max_queue"] = cfg_.frontend.max_queue;
     j["default_max_tokens"] = cfg_.frontend.default_max_tokens;
-    j["default_temperature"] = clean_float_to_double(cfg_.frontend.default_temperature);
-    j["default_top_p"] = clean_float_to_double(cfg_.frontend.default_top_p);
     j["keepalive_sec"] = cfg_.frontend.keepalive_sec;
     j["draining"] = draining_.load(std::memory_order_acquire);
     j["vision_enabled"] = vision_client_->enabled();
@@ -764,6 +812,76 @@ void DpRouterServingBackend::populate_health(ojson& j) const {
     j["prefix_disk_hits"] = a.pc_disk_hits;
     j["prefix_disk_writes"] = a.pc_disk_writes;
     j["prefix_disk_corrupt_rejects"] = a.pc_disk_corrupt;
+    {
+        ojson hbj;
+        hbj["weights_bytes"] = a.hbm_weights_bytes;
+        hbj["kv_fix_bytes"] = a.hbm_kv_bytes;
+        hbj["synapse_free_bytes"] = a.hbm_free_bytes;
+        hbj["code_pool_used_bytes"] = a.code_pool_bytes;
+        hbj["code_pool_cap_bytes"] = cp_cap_eff;
+        hbj["code_pool_evictions"] = a.code_pool_evictions;
+        j["hbm_breakdown"] = std::move(hbj);
+    }
+    const RoceHealthSnapshot roce = effective_roce_snapshot(a);
+    {
+        ojson rj;
+        rj["available"] = roce.available;
+        rj["devices_scanned"] = roce.devices_scanned;
+        rj["ports_scanned"] = roce.ports_scanned;
+        rj["unmapped_devices_skipped"] = roce.unmapped_devices_skipped;
+        {
+            ojson sm_arr = ojson::array();
+            for (int m : roce.scoped_modules) sm_arr.push_back(m);
+            rj["scoped_modules"] = std::move(sm_arr);
+            ojson dev_arr = ojson::array();
+            for (const auto& d : roce.devices) {
+                ojson dj;
+                dj["name"] = d.name;
+                dj["module_id"] = d.module_id;
+                dj["bdf"] = d.bdf;
+                dj["ports_scanned"] = d.ports_scanned;
+                dev_arr.push_back(std::move(dj));
+            }
+            rj["devices"] = std::move(dev_arr);
+        }
+        rj["baseline_uncorrectable"] = roce.baseline_uncorrectable;
+        rj["current_uncorrectable"] = roce.current_uncorrectable;
+        rj["roce_uncorrectable_delta"] = roce.uncorrectable_delta;
+        rj["baseline_corrected"] = roce.baseline_corrected;
+        rj["current_corrected"] = roce.current_corrected;
+        rj["roce_corrected_delta"] = roce.corrected_delta;
+        rj["baseline_link_toggles"] = roce.baseline_link_toggles;
+        rj["current_link_toggles"] = roce.current_link_toggles;
+        rj["roce_link_toggles_delta"] = roce.link_toggles_delta;
+        rj["roce_degraded"] = roce.degraded;
+        rj["last_refresh_unix_ms"] = roce.last_refresh_unix_ms;
+        {
+            ojson pd_arr = ojson::array();
+            for (const auto& pd : roce.port_deltas) {
+                ojson pj;
+                pj["id"] = pd.id;
+                pj["device"] = pd.device;
+                pj["module_id"] = pd.module_id;
+                pj["port"] = pd.port;
+                pj["uncorrectable_delta"] = pd.uncorrectable_delta;
+                pj["corrected_delta"] = pd.corrected_delta;
+                pj["link_toggles_delta"] = pd.link_toggles_delta;
+                pd_arr.push_back(std::move(pj));
+            }
+            rj["port_deltas"] = std::move(pd_arr);
+        }
+        j["roce"] = std::move(rj);
+        j["roce_uncorrectable_delta"] = roce.uncorrectable_delta;
+        j["roce_link_toggles_delta"] = roce.link_toggles_delta;
+        j["roce_degraded"] = roce.degraded;
+    }
+    {
+        const SlowPathAlertEval sp_eval = evaluate_router_slowpath(a, roce);
+        j["slowpath_degraded"] = sp_eval.degraded;
+        ojson sp_arr = ojson::array();
+        for (const auto& al : sp_eval.alerts) sp_arr.push_back(al);
+        j["slowpath_alerts"] = std::move(sp_arr);
+    }
 }
 
 void DpRouterServingBackend::append_prometheus_metrics(std::string& out) const {
@@ -772,6 +890,11 @@ void DpRouterServingBackend::append_prometheus_metrics(std::string& out) const {
     pw.add_u64("g2m_active_requests", "Currently active requests.", "gauge",
                uint64_t(std::max(0, counters_.active_gauge.load(std::memory_order_relaxed))));
     pw.add_u64("g2m_pending_requests", "Currently queued pending requests.", "gauge", a.pending_reqs);
+    pw.add_u64("g2m_prefilling_requests", "Currently active requests in prefill phase.", "gauge", a.prefilling_reqs);
+    pw.add_u64("g2m_active_prefill_tokens_done", "Completed prompt tokens across active prefilling requests.", "gauge",
+               a.active_prefill_tokens_done);
+    pw.add_u64("g2m_active_prefill_tokens_total", "Total prompt tokens across active prefilling requests.", "gauge",
+               a.active_prefill_tokens_total);
     pw.add_u64("g2m_requests_total", "Total accepted requests.", "counter",
                counters_.req_counter.load(std::memory_order_relaxed));
     pw.add_u64("g2m_requests_rejected_total", "Total rejected requests (HTTP 429).", "counter",
@@ -790,6 +913,22 @@ void DpRouterServingBackend::append_prometheus_metrics(std::string& out) const {
     pw.add_u64("g2m_hbm_free_bytes", "Minimum free HBM bytes across replicas.", "gauge", a.hbm_free_bytes);
     pw.add_u64("g2m_code_pool_used_bytes", "Max code pool used bytes across replicas.", "gauge",
                a.code_pool_bytes);
+    pw.add_u64("g2m_code_pool_cap_bytes", "Effective code pool hard cap in bytes across replicas.", "gauge",
+               (a.code_pool_cap_bytes > 0u) ? a.code_pool_cap_bytes : cfg_.code_pool_hard_bytes);
+    pw.add_u64("g2m_code_pool_evictions_total", "Total code pool eviction events across replicas.",
+               "counter", a.code_pool_evictions);
+    pw.add_u64("g2m_kv_pages_used", "Paged KV pool pages currently in use across replicas.", "gauge",
+               a.kv_pages_used);
+    pw.add_u64("g2m_kv_pages_total", "Paged KV pool total pages across replicas.", "gauge",
+               a.kv_pages_total);
+    pw.add_u64("g2m_guided_steps_total", "Total guided-decoding token sampling steps across replicas.",
+               "counter", a.guided_steps_total);
+    pw.add_u64("g2m_guided_fast_accepts_total",
+               "Total guided-decoding steps accepted without logit masking across replicas.", "counter",
+               a.guided_fast_accepts_total);
+    pw.add_u64("g2m_slot_release_errors_total",
+               "Total backend release_slot exceptions swallowed by replica finish_slot.", "counter",
+               a.slot_release_errors);
     pw.add_u64("g2m_vision_requests_total", "Total vision encode requests.", "counter",
                vision_client_->request_count());
     pw.add_u64("g2m_vision_failovers_total", "Total vision failovers.", "counter",
@@ -809,6 +948,28 @@ void DpRouterServingBackend::append_prometheus_metrics(std::string& out) const {
     pw.add_u64("g2m_prefix_disk_writes_total", "Total NVMe L2 writes.", "counter", a.pc_disk_writes);
     pw.add_u64("g2m_prefix_disk_corrupt_rejects_total", "Total NVMe L2 corrupt rejects.", "counter",
                a.pc_disk_corrupt);
+    const RoceHealthSnapshot roce = effective_roce_snapshot(a);
+    pw.add_u64("g2m_roce_degraded", "Whether the RoCE/HBL NIC fabric is degraded (1) or healthy (0).", "gauge",
+               roce.degraded ? 1ull : 0ull);
+    pw.add_u64("g2m_roce_uncorrectable_delta", "RoCE uncorrectable hw_counter delta since baseline.", "gauge",
+               roce.uncorrectable_delta);
+    pw.add_u64("g2m_comm_backend_native", "1 if Native RDMA collective backend is active, 0 otherwise.", "gauge",
+               (cfg_.comm_backend == "native") ? 1ull : 0ull);
+    {
+        const SlowPathAlertEval sp_eval = evaluate_router_slowpath(a, roce);
+        pw.add_u64("g2m_slowpath_degraded", "Whether any Layer-2 slow-path degradation alert is active.",
+                   "gauge", sp_eval.degraded ? 1ull : 0ull);
+        const auto alert_names = slowpath_alert_names();
+        out += "# TYPE g2m_slowpath_alert gauge\n";
+        for (size_t k = 0; k < kSlowPathAlertCount; ++k) {
+            out += "g2m_slowpath_alert{alert=\"";
+            out += alert_names[k];
+            out += "\"} ";
+            out += sp_eval.flags[k] ? "1\n" : "0\n";
+        }
+        out += "g2m_slowpath_alert{alert=\"slot_release_error\"} ";
+        out += (a.slot_release_errors > 0u) ? "1\n" : "0\n";
+    }
 }
 
 void DpRouterServingBackend::begin_drain() {
@@ -828,6 +989,7 @@ void DpRouterServingBackend::shutdown() {
     draining_.store(true, std::memory_order_release);
     stop_.store(true, std::memory_order_release);
     if (board_) board_->shutdown_req.store(1u, std::memory_order_release);
+    if (roce_monitor_) roce_monitor_->stop_background();
     if (cancel_thread_.joinable()) cancel_thread_.join();
     for (int g = 0; g < cfg_.topo.dp_size; ++g) {
         std::lock_guard<std::mutex> lk(tx_mus_[size_t(g)]);
@@ -858,6 +1020,9 @@ DpRouterServingBackend::AggStats DpRouterServingBackend::aggregate() const noexc
     for (int g = 0; g < cfg_.topo.dp_size; ++g) {
         const auto& r = board_->replicas[g];
         a.pending_reqs += uint64_t(std::max(0, r.pending_reqs.load(std::memory_order_relaxed)));
+        a.prefilling_reqs += uint64_t(std::max(0, r.prefilling_reqs.load(std::memory_order_relaxed)));
+        a.active_prefill_tokens_done += r.active_prefill_tokens_done.load(std::memory_order_relaxed);
+        a.active_prefill_tokens_total += r.active_prefill_tokens_total.load(std::memory_order_relaxed);
         a.gen_tokens += r.gen_tokens.load(std::memory_order_relaxed);
         a.decode_steps += r.decode_steps.load(std::memory_order_relaxed);
         if (r.spec_enabled.load(std::memory_order_relaxed) != 0u) a.spec_enabled = true;
@@ -889,9 +1054,66 @@ DpRouterServingBackend::AggStats DpRouterServingBackend::aggregate() const noexc
         a.vis_hpu_encodes += r.vis_hpu_encodes.load(std::memory_order_relaxed);
         a.vis_cache_hits += r.vis_cache_hits.load(std::memory_order_relaxed);
         a.vis_cache_misses += r.vis_cache_misses.load(std::memory_order_relaxed);
+        a.guided_steps_total += r.guided_steps_total.load(std::memory_order_relaxed);
+        a.guided_fast_accepts_total += r.guided_fast_accepts_total.load(std::memory_order_relaxed);
+        a.slot_release_errors += r.slot_release_errors.load(std::memory_order_relaxed);
+        if (r.slowpath_degraded.load(std::memory_order_relaxed) != 0u) a.slowpath_degraded = true;
+        a.slowpath_alert_mask |= r.slowpath_alert_mask.load(std::memory_order_relaxed);
+        if (r.roce_degraded.load(std::memory_order_relaxed) != 0u) a.roce_degraded = true;
+        a.roce_uncorrectable_delta += r.roce_uncorrectable_delta.load(std::memory_order_relaxed);
+        a.roce_link_toggles_delta += r.roce_link_toggles_delta.load(std::memory_order_relaxed);
     }
     a.hbm_free_bytes = (min_free == std::numeric_limits<uint64_t>::max()) ? 0u : min_free;
     return a;
+}
+
+// Merges the router's own RoCE monitor snapshot (if configured) with the replica-reported deltas.
+RoceHealthSnapshot DpRouterServingBackend::effective_roce_snapshot(const AggStats& a) const {
+    RoceHealthSnapshot roce{};
+    if (roce_monitor_) roce = roce_monitor_->snapshot();
+    if (a.roce_degraded) roce.degraded = true;
+    if (a.roce_uncorrectable_delta > roce.uncorrectable_delta) {
+        roce.uncorrectable_delta = a.roce_uncorrectable_delta;
+    }
+    if (a.roce_link_toggles_delta > roce.link_toggles_delta) {
+        roce.link_toggles_delta = a.roce_link_toggles_delta;
+    }
+    return roce;
+}
+
+// Layer-2 slow-path degradation evaluation for the DP router (mirrors ServingEngine semantics).
+SlowPathAlertEval DpRouterServingBackend::evaluate_router_slowpath(const AggStats& a,
+                                                                  const RoceHealthSnapshot& roce) const {
+    SlowPathHealthInputs spi{};
+    spi.guided_enabled = cfg_.frontend.guided_decoding_enabled;
+    spi.guided_steps_total = a.guided_steps_total;
+    spi.guided_fast_accepts_total = a.guided_fast_accepts_total;
+    spi.code_pool_used_bytes = a.code_pool_bytes;
+    spi.code_pool_cap_bytes =
+        (a.code_pool_cap_bytes > 0u) ? a.code_pool_cap_bytes : cfg_.code_pool_hard_bytes;
+    spi.code_pool_evictions = a.code_pool_evictions;
+    spi.roce_degraded = roce.degraded;
+    spi.roce_uncorrectable_delta = roce.uncorrectable_delta;
+    spi.roce_link_toggles_delta = roce.link_toggles_delta;
+    SlowPathAlertThresholds thr{};
+    thr.code_pool_warn_ratio = (cfg_.code_pool_soft_bytes > 0u && cfg_.code_pool_hard_bytes > 0u)
+                                   ? code_pool_hyst_.warn_ratio()
+                                   : 0.90;
+    SlowPathAlertEval eval = evaluate_slowpath_alerts(spi, SlowPathAlertLabels{}, thr);
+    // Replica-reported alert bits the router cannot recompute locally (host-table residency,
+    // shared-page indexer batching, native comm slow-path fallback) are merged so DP /health stays consistent.
+    const auto alert_names = slowpath_alert_names();
+    for (size_t k = 0; k < kSlowPathAlertCount; ++k) {
+        if (!eval.flags[k] && ((a.slowpath_alert_mask >> k) & 1u) != 0u) {
+            eval.flags[k] = true;
+            eval.alerts.emplace_back(alert_names[k]);
+        }
+    }
+    if (a.slot_release_errors > 0u) {
+        eval.alerts.emplace_back("slot_release_error");
+    }
+    eval.degraded = !eval.alerts.empty();
+    return eval;
 }
 
 bool DpRouterServingBackend::rpc_hpu_vision(const std::vector<VisionImageReqSpec>& specs,
@@ -1052,6 +1274,9 @@ void DpRouterServingBackend::reader_loop(int g) {
         if (th.prefill_stage_used != 0u) {
             req->prefill_stage_used.store(true, std::memory_order_release);
         }
+        if (th.queue_wait_us > 0u) {
+            req->queue_wait_us.store(th.queue_wait_us, std::memory_order_release);
+        }
         if (th.restore_us > 0u) {
             req->restore_us.store(th.restore_us, std::memory_order_release);
         }
@@ -1061,9 +1286,20 @@ void DpRouterServingBackend::reader_loop(int g) {
         if (th.tail_prefill_us > 0u) {
             req->tail_prefill_us.store(th.tail_prefill_us, std::memory_order_release);
         }
+        if (th.post_restore_gap_us > 0u) {
+            req->post_restore_gap_us.store(th.post_restore_gap_us, std::memory_order_release);
+        }
+        if (th.dec_steps_seen > 0u) {
+            req->dec_steps_seen.store(th.dec_steps_seen, std::memory_order_release);
+        }
+        if (th.dec_act_sum > 0u) {
+            req->dec_act_sum.store(th.dec_act_sum, std::memory_order_release);
+        }
+        if (th.pf_stolen_us > 0u) {
+            req->pf_stolen_us.store(th.pf_stolen_us, std::memory_order_release);
+        }
         if (!req->has_first_tok.load(std::memory_order_acquire) && th.tok >= 0) {
-            req->t_first_tok = std::chrono::steady_clock::now();
-            req->has_first_tok.store(true, std::memory_order_release);
+            req->finalize_first_token_timing(std::chrono::steady_clock::now());
         }
         req->t_last_tok = std::chrono::steady_clock::now();
         req->has_last_tok = true;
@@ -1071,7 +1307,12 @@ void DpRouterServingBackend::reader_loop(int g) {
             if (!plps.empty()) req->prompt_lps = std::move(plps);
             req->release_vl_shm();
             const char* rstr = dp_code_to_reason(th.reason_code);
-            req->push_token(th.tok, /*done=*/true, rstr, th.lp);
+            if (th.error_http_status >= uint16_t(400)) {
+                req->push_error(int(th.error_http_status),
+                                "KV cache capacity temporarily exhausted", rstr);
+            } else {
+                req->push_token(th.tok, /*done=*/true, rstr, th.lp);
+            }
         } else {
             req->push_token(th.tok, /*done=*/false, nullptr, th.lp);
         }

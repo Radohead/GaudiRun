@@ -40,7 +40,7 @@ sys.path.insert(0, str(THIS_DIR))
 
 from security import SecurityError, decode_media_url, fetch_url_safe  # noqa: E402
 from shm_pool import ShmSpanPool  # noqa: E402
-from video_pipeline import VideoPipelineError, extract_video_frames  # noqa: E402
+from video_pipeline import VideoPipelineError, extract_video_frames, extract_video_frames_raw  # noqa: E402
 
 
 def make_test_png(seed: int, w: int = 672, h: int = 420) -> bytes:
@@ -546,9 +546,110 @@ def test_live_sidecar() -> None:
         assert "unique_pids=8" in out_log, f"Barrier warmup failed to reach unique_pids=8:\n{out_log}"
 
 
+def test_nc5_pixtral_preprocess() -> None:
+    from pixtral_model import (
+        _muldiv255,
+        _resize_area_f32,
+        _to_rgb_white_bg_exif,
+        plan_pixtral_grid,
+    )
+
+    # 1. round_ties_even grid boundary alignment (840.5 -> 30 cells, 841.5 -> 31 cells)
+    assert plan_pixtral_grid(3080, 1681, 3080).n_llm_h == 30
+    assert plan_pixtral_grid(3080, 1683, 3080).n_llm_h == 31
+    p_y1 = plan_pixtral_grid(4032, 3024, 3080)
+    assert (p_y1.n_llm_w, p_y1.n_llm_h) == (55, 42)
+
+    # 2. Pillow MULDIV255 alpha composite over white (RGBA + LA)
+    rgba = Image.fromarray(
+        np.array([[[11, 22, 33, 128], [44, 55, 66, 255]], [[77, 88, 99, 0], [100, 110, 120, 200]]], dtype=np.uint8),
+        mode="RGBA",
+    )
+    out_rgb = np.asarray(_to_rgb_white_bg_exif(rgba))
+    exp_00 = (_muldiv255(255, 127) + _muldiv255(np.array([11, 22, 33]), 128)).astype(np.uint8)
+    assert np.array_equal(out_rgb[0, 0], exp_00)
+    assert np.array_equal(out_rgb[0, 1], np.array([44, 55, 66], dtype=np.uint8))
+    assert np.array_equal(out_rgb[1, 0], np.array([255, 255, 255], dtype=np.uint8))
+
+    # 3. EXIF orientation 6 (rot 90 CW) swaps WxH
+    im = Image.new("RGB", (16, 8), (12, 34, 56))
+    exif = im.getexif()
+    exif[0x0112] = 6
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", exif=exif.tobytes())
+    buf.seek(0)
+    with Image.open(buf) as j_im:
+        rot = _to_rgb_white_bg_exif(j_im)
+        assert rot.size == (8, 16), f"EXIF orient=6 failed: got {rot.size}"
+
+    # 4. INTER_AREA 3-branch float32 (identity, fast integer shrink, exact shrink, linear upscale)
+    src = np.arange(4 * 2 * 3, dtype=np.float32).reshape(2, 4, 3)
+    assert np.array_equal(_resize_area_f32(src, 4, 2), src)
+    fast = _resize_area_f32(src, 2, 1)
+    assert np.allclose(fast[0, 0], [7.5, 8.5, 9.5], atol=1e-5)
+    c5 = np.full((5, 5, 3), 123.25, dtype=np.float32)
+    assert np.allclose(_resize_area_f32(c5, 3, 3), 123.25, atol=1e-4)
+    s2 = np.array([[[0, 0, 0], [100, 100, 100]], [[0, 0, 0], [100, 100, 100]]], dtype=np.float32)
+    lin4 = _resize_area_f32(s2, 4, 4)
+    assert np.allclose(lin4[0, :, 0], [0.0, 0.0, 100.0, 100.0], atol=1e-5)
+    lin5 = _resize_area_f32(s2, 5, 5)
+    assert np.allclose(lin5[0, :, 0], [0.0, 0.0, 50.0, 100.0, 100.0], atol=1e-5)
+    print("[PASS] NC-5 pixtral_model.py: round_ties_even + MULDIV255 + EXIF + INTER_AREA 3-branch f32")
+
+
+def test_extract_video_frames_raw() -> None:
+    import hashlib
+    import server as srv_mod
+
+    fd_before = len(os.listdir("/proc/self/fd"))
+    mp4 = make_synthetic_mp4(
+        15, [(0, 5, (180, 20, 20), "R"), (5, 10, (20, 160, 20), "G"), (10, 15, (20, 40, 200), "B")]
+    )
+    raw_plan = extract_video_frames_raw(mp4, max_frames=8)
+    assert len(raw_plan.frames) >= 6
+    for fr in raw_plan.frames:
+        assert len(fr.rgb24) == fr.width * fr.height * 3
+        assert not fr.rgb24.startswith(b"\x89PNG"), "raw RGB24 must not be PNG re-encoded!"
+
+    # Test /extract_video_frames handler directly with a lightweight zero-worker mock engine (zero ViT RAM)
+    with tempfile.TemporaryDirectory(prefix="g2m_raw_vid_") as td:
+        pool = ShmSpanPool(shm_dir=td, ttl_sec=60.0, max_total_bytes=64 * 1024 * 1024)
+
+        class _MockEngine:
+            max_video_bytes = 128 * 1024 * 1024
+            fetch_timeout = 10.0
+            shm_pool = pool
+
+            def extract_video_frames_req(self, body: dict) -> dict:
+                return srv_mod.VisionSidecarEngine.extract_video_frames_req(self, body)
+
+        mock = _MockEngine()
+        vid_uri = "data:video/mp4;base64," + base64.b64encode(mp4).decode("ascii")
+        resp = mock.extract_video_frames_req({"url": vid_uri, "max_frames": 6, "transport": "shm"})
+        assert resp["ok"] and len(resp["frames"]) >= 4
+        paths = []
+        for fr in resp["frames"]:
+            p = Path(fr["shm_path"])
+            data = p.read_bytes()
+            assert len(data) == fr["width"] * fr["height"] * 3 == fr["n_bytes"]
+            assert fr["channels"] == 3 and fr["dtype"] == "uint8"
+            assert not data.startswith(b"\x89PNG")
+            assert hashlib.sha256(data).hexdigest() == fr["sha256"]
+            paths.append(str(p))
+        assert pool.release(paths) == len(paths)
+        assert pool.stats()["active_files"] == 0
+    fd_after = len(os.listdir("/proc/self/fd"))
+    assert fd_after <= fd_before + 1, f"FD leak in raw video extract: {fd_before} -> {fd_after}"
+    print(f"[PASS] /extract_video_frames raw RGB24 (0 PNG re-encode, 0 /dev/shm leak, {len(paths)} frames)")
+
+
 if __name__ == "__main__":
+    skip_live = "--skip-live" in sys.argv
     test_ssrf()
     test_shm_orphan_reclaim()
+    test_nc5_pixtral_preprocess()
     test_video_pipeline()
-    test_live_sidecar()
+    test_extract_video_frames_raw()
+    if not skip_live:
+        test_live_sidecar()
     print("=== ALL SIDECAR UNIT & ADVERSARIAL TESTS PASSED ===")

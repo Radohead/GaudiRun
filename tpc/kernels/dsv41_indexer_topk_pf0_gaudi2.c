@@ -14,7 +14,9 @@
 //   8: stream_topk_val f32 [512, T]
 //   9: stream_cand_val f32 [2048, T]
 // Index space: [T].
-// Params: ratio (2 or 1), is_prefill (1), cand_mode (bits[0..7]=0/1/2, 0x200=stream, 0x400=no_filter, bits[16..23]=seg_idx),
+// Params: ratio (2 or 1), is_prefill (1), cand_mode (bits[0..7]=0/1/2, 0x200=stream, 0x400=no_filter,
+//         0x800=rev, 0x1000=rev_first, 0x2000=vpu_radix, 0x4000=fused_reduce, 0x8000=no_zero_surv,
+//         bits[16..23]=seg_idx, bit 24 reserved for Wave 2A deferred_merge),
 //         topk (512), cand_topk_blocks (2048), phase (0).
 #include "g2m_math_gaudi2.h"
 
@@ -109,7 +111,9 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
     const int rev_first = ((cand_mode & 0x1000) != 0);
     const int vpu_radix = ((cand_mode & 0x2000) != 0);
     const int fused_reduce = ((cand_mode & 0x4000) != 0) && (cm == 0);
+    const int zero_surv_en = ((cand_mode & 0x8000) == 0);
     const int seg_idx = stream_mode ? ((cand_mode >> 16) & 0xff) : 0;
+    const int is_first_seg = stream_mode && (rev_mode ? rev_first : (seg_idx == 0));
     const int k_seg = seg_idx << 16;
     const int b_seg = seg_idx << 13;
 
@@ -293,9 +297,30 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
         }
 
         // 2. Top-512 Threshold & Contiguous Bitmap Packing -> bm_buf + meta_buf
+        // Lossless Zero-Survivor early-exit mode: 7 = skip pf1+pf2 completely, 8 = emit L20 cand_blocks only then skip!
+        const int zmode = (cm == 1 && num_blocks > cand_topk_blocks) ? 8 : 7;
         if (stream_mode && N_eff <= topk) {
+            int64 m3 = (int64)3;  // mode == 3: TAIL_ALL
+            if (zero_surv_en && !is_first_seg && !no_filter) {
+                int5 trc = {21, t, 0, 0, 0};
+                const float tr = s_f32_ld_g((__global__ float*)gen_addr(trc, cand_cnt));
+                if (tr > -0.5e30f) {
+                    const float64 thr_v = (float64)tr;
+                    const bool64 rev_m = v_i32_cmp_neq_b((int64)rev_mode, (int64)0);
+                    int64 any_s = (int64)0;
+#pragma loop_unroll(1)
+                    for (int v = 0; v < nvec; ++v) {
+                        const int j0 = v << 6;
+                        int5 sc = {j0, t, 0, 0, 0};
+                        const float64 rv = v_f32_ld_tnsr_b(sc, scores, SW_L0CS);
+                        const bool64 cmp = v_f32_cmp_grt_b(rv, thr_v) | (rev_m & v_f32_cmp_eq_b(rv, thr_v));
+                        any_s = v_i32_add_vb(any_s, 1, 0, any_s, v_i32_cmp_less_b(lane_id + j0, N_valid) & cmp, 0);
+                    }
+                    m3 = v_i32_sel_eq_i32_b(g2m_sum64_i32(any_s), (int64)0, (int64)zmode, (int64)3);
+                }
+            }
             int64 mv = (int64)0;
-            mv = v_i32_sel_eq_i32_b(lane_id, 32, (int64)3, mv);  // mode == 3: TAIL_ALL
+            mv = v_i32_sel_eq_i32_b(lane_id, 32, m3, mv);
             mv = v_i32_sel_eq_i32_b(lane_id, 34, (int64)b_use_bm, mv);
             mv = v_i32_sel_eq_i32_b(lane_id, 35, gt_b, mv);
             mv = v_i32_sel_eq_i32_b(lane_id, 36, *((const int64*)&b_tnz0), mv);
@@ -339,10 +364,11 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                 const int64 mz = g2m_or32_pair_i32(*((const int64*)&bz));
                 const int64 nz0 = v_i32_mov_dual_group_all_b(mz, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
 
+                const int64 m6 = zero_surv_en ? v_i32_sel_eq_i32_b(cnt_s, (int64)0, (int64)zmode, (int64)6) : (int64)6;
                 int64 mv = (int64)0;
                 mv = v_i32_sel_eq_i32_b(lane_id, 0,  nz0, mv);         // [0]  = 24-bit active chunk mask (0..23)
                 mv = v_i32_sel_eq_i32_b(lane_id, 1,  max_c, mv);       // [1]  = max chunk_cnt across 24 chunks
-                mv = v_i32_sel_eq_i32_b(lane_id, 32, (int64)6, mv);    // [32] = mode == 6: 24-Chunk SQZ_FILTER!
+                mv = v_i32_sel_eq_i32_b(lane_id, 32, m6, mv);          // [32] = mode 6 (SQZ_FILTER) or 7/8 (ZERO_SURVIVOR)
                 mv = v_i32_sel_eq_i32_b(lane_id, 33, cnt_s, mv);       // [33] = total cnt_s
                 mv = v_i32_sel_eq_i32_b(lane_id, 34, (int64)b_use_bm, mv);
                 mv = v_i32_sel_eq_i32_b(lane_id, 35, gt_b, mv);
@@ -416,8 +442,9 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                 meta_u = v_u32_sel_eq_i32_b(lane_id, g, g_tnz, meta_u);
             }
             const int64 cnt_s = g2m_sum64_i32(cnt_acc);
+            const int64 m5 = zero_surv_en ? v_i32_sel_eq_i32_b(cnt_s, (int64)0, (int64)zmode, (int64)5) : (int64)5;
             int64 mv = *((const int64*)&meta_u);
-            mv = v_i32_sel_eq_i32_b(lane_id, 32, (int64)5, mv);  // mode == 5: STREAM_FILTER
+            mv = v_i32_sel_eq_i32_b(lane_id, 32, m5, mv);  // mode 5 (STREAM_FILTER) or 7/8 (ZERO_SURVIVOR)
             mv = v_i32_sel_eq_i32_b(lane_id, 33, cnt_s, mv);
             mv = v_i32_sel_eq_i32_b(lane_id, 34, (int64)b_use_bm, mv);
             mv = v_i32_sel_eq_i32_b(lane_id, 35, gt_b, mv);
@@ -502,16 +529,16 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                 thr16 = v_u16_sel_geq_u16_b(cnt16, (unsigned short)topk, trial, thr16);
             }
         } else {
-            // REGIME 1-EXT: 32,896 < N_eff <= 65,536 -> 2-stage 256-wide hi8+lo8 VLM!
+            // REGIME 1-EXT: 32,896 < N_eff <= 65,536 -> 2-stage 256-wide hi8+lo8 VLM (W2b V1-3d 0-SW_LINEAR + branch-free full tiles)!
             const int nt8_all = (nt16_all + 1) >> 1;  // <= 256
             const int n_vlm8 = (nt8_all < MAX_TILES16) ? nt8_all : MAX_TILES16;
             uchar256 ex8_0 = (uchar256)0, ex8_1 = (uchar256)0, ex8_2 = (uchar256)0, ex8_3 = (uchar256)0;
 #pragma loop_unroll(1)
             for (int ti8 = 0; ti8 < nt8_all; ++ti8) {
                 const int i0 = ti8 << 2;
+                const int j0 = i0 << 6;
                 uint64 h0 = (uint64)0u, h1 = (uint64)0u, h2 = (uint64)0u, h3 = (uint64)0u;
-                if (i0 + 4 <= nvec) {
-                    const int j0 = i0 << 6;
+                if (j0 + 256 <= N_valid) {
                     int5 s0 = {j0,       t, 0, 0, 0};
                     int5 s1 = {j0 +  64, t, 0, 0, 0};
                     int5 s2 = {j0 + 128, t, 0, 0, 0};
@@ -520,10 +547,10 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                     const float64 r1 = v_f32_ld_tnsr_b(s1, scores, SW_L0CS);
                     const float64 r2 = v_f32_ld_tnsr_b(s2, scores, SW_L0CS);
                     const float64 r3 = v_f32_ld_tnsr_b(s3, scores, SW_L0CS);
-                    h0 = v_u32_mov_vb(ord_u16_min256_fast(r0) >> 8, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + j0,        N_valid), 0);
-                    h1 = v_u32_mov_vb(ord_u16_min256_fast(r1) >> 8, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 +  64), N_valid), 0);
-                    h2 = v_u32_mov_vb(ord_u16_min256_fast(r2) >> 8, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 + 128), N_valid), 0);
-                    h3 = v_u32_mov_vb(ord_u16_min256_fast(r3) >> 8, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 + 192), N_valid), 0);
+                    h0 = ord_u16_min256_fast(r0) >> 8;
+                    h1 = ord_u16_min256_fast(r1) >> 8;
+                    h2 = ord_u16_min256_fast(r2) >> 8;
+                    h3 = ord_u16_min256_fast(r3) >> 8;
                 } else {
                     for (int q = 0; q < 4; ++q) {
                         const int iv = i0 + q;
@@ -535,9 +562,9 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                         if (q == 0) h0 = hv; else if (q == 1) h1 = hv; else if (q == 2) h2 = hv; else h3 = hv;
                     }
                 }
-                const ushort128 p01 = convert_uint128_to_ushort128((uint128){h0, h1}, SW_LINEAR);
-                const ushort128 p23 = convert_uint128_to_ushort128((uint128){h2, h3}, SW_LINEAR);
-                const uchar256 pk = convert_ushort256_to_uchar256((ushort256){p01, p23}, SW_LINEAR);
+                const ushort128 p01 = convert_uint128_to_ushort128((uint128){h0, h1}, 0);
+                const ushort128 p23 = convert_uint128_to_ushort128((uint128){h2, h3}, 0);
+                const uchar256 pk = convert_ushort256_to_uchar256((ushort256){p01, p23}, 0);
                 if (ti8 < MAX_TILES16) ((__local__ uchar256*)k16_buf)[ti8] = pk;
                 else {
                     const int e = ti8 - MAX_TILES16;
@@ -599,9 +626,9 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
 #pragma loop_unroll(1)
             for (int ti8 = 0; ti8 < nt8_all; ++ti8) {
                 const int i0 = ti8 << 2;
+                const int j0 = i0 << 6;
                 uint64 l0 = (uint64)0u, l1 = (uint64)0u, l2 = (uint64)0u, l3 = (uint64)0u;
-                if (i0 + 4 <= nvec) {
-                    const int j0 = i0 << 6;
+                if (j0 + 256 <= N_valid) {
                     int5 s0 = {j0,       t, 0, 0, 0};
                     int5 s1 = {j0 +  64, t, 0, 0, 0};
                     int5 s2 = {j0 + 128, t, 0, 0, 0};
@@ -612,10 +639,10 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                     const float64 r3 = v_f32_ld_tnsr_b(s3, scores, SW_L0CS);
                     const uint64 u0 = ord_u16_min256_fast(r0), u1 = ord_u16_min256_fast(r1);
                     const uint64 u2 = ord_u16_min256_fast(r2), u3 = ord_u16_min256_fast(r3);
-                    l0 = v_u32_mov_vb(u0 & 255u, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + j0,        N_valid) & v_u32_cmp_eq_b(u0 >> 8, thr8_u32), 0);
-                    l1 = v_u32_mov_vb(u1 & 255u, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 +  64), N_valid) & v_u32_cmp_eq_b(u1 >> 8, thr8_u32), 0);
-                    l2 = v_u32_mov_vb(u2 & 255u, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 + 128), N_valid) & v_u32_cmp_eq_b(u2 >> 8, thr8_u32), 0);
-                    l3 = v_u32_mov_vb(u3 & 255u, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 + 192), N_valid) & v_u32_cmp_eq_b(u3 >> 8, thr8_u32), 0);
+                    l0 = v_u32_mov_vb(u0 & 255u, 0, (uint64)0u, v_u32_cmp_eq_b(u0 >> 8, thr8_u32), 0);
+                    l1 = v_u32_mov_vb(u1 & 255u, 0, (uint64)0u, v_u32_cmp_eq_b(u1 >> 8, thr8_u32), 0);
+                    l2 = v_u32_mov_vb(u2 & 255u, 0, (uint64)0u, v_u32_cmp_eq_b(u2 >> 8, thr8_u32), 0);
+                    l3 = v_u32_mov_vb(u3 & 255u, 0, (uint64)0u, v_u32_cmp_eq_b(u3 >> 8, thr8_u32), 0);
                 } else {
                     for (int q = 0; q < 4; ++q) {
                         const int iv = i0 + q;
@@ -628,9 +655,9 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                         if (q == 0) l0 = lv; else if (q == 1) l1 = lv; else if (q == 2) l2 = lv; else l3 = lv;
                     }
                 }
-                const ushort128 p01 = convert_uint128_to_ushort128((uint128){l0, l1}, SW_LINEAR);
-                const ushort128 p23 = convert_uint128_to_ushort128((uint128){l2, l3}, SW_LINEAR);
-                const uchar256 pk = convert_ushort256_to_uchar256((ushort256){p01, p23}, SW_LINEAR);
+                const ushort128 p01 = convert_uint128_to_ushort128((uint128){l0, l1}, 0);
+                const ushort128 p23 = convert_uint128_to_ushort128((uint128){l2, l3}, 0);
+                const uchar256 pk = convert_ushort256_to_uchar256((ushort256){p01, p23}, 0);
                 if (ti8 < MAX_TILES16) ((__local__ uchar256*)k16_buf)[ti8] = pk;
                 else {
                     const int e = ti8 - MAX_TILES16;
@@ -667,133 +694,89 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
             thr16 = (thr8_16 << 8) | thr_lo16;
         }
 
-        // Pack contiguous [gt_bm, eq_bm] into bm_buf + 16-word [gt_tnz, eq_tnz] into meta_buf (0 multiplies!)
-        // Hoist use_r1 outside the inner ti loop so tpc-clang eliminates inner branches and schedules cleanly.
+        // Pack contiguous [gt_bm, eq_bm] into bm_buf + 16-word [gt_tnz, eq_tnz] into meta_buf (0 multiplies!).
+        // Single unified packing loop (R1 + R1-EXT share identical pack128_fast/store epilogue to keep .text <= ratchet).
         const uchar256 sh4 = sh_vlm[0], sh2 = sh_vlm[1], sh1 = sh_vlm[2], sh_mod4 = sh_vlm[4];
         int64 gt_acc = (int64)0;
         uint64 meta_u = (uint64)0u;
         const int n_grp = (nt16_all + 31) >> 5;
-        if (use_r1) {
 #pragma loop_unroll(1)
-            for (int g = 0; g < n_grp; ++g) {
-                const int ti_g0 = g << 5;
-                const int ti_g1 = ((ti_g0 + 32) < nt16_all) ? (ti_g0 + 32) : nt16_all;
-                short128 gt_g = (short128)0;
-                uint64 gt_tnz = (uint64)0u;
-                uint64 eq_tnz = (uint64)0u;
-                uint64 g_vec = (uint64)0u;
-                uint64 e_vec = (uint64)0u;
+        for (int g = 0; g < n_grp; ++g) {
+            const int ti_g0 = g << 5;
+            const int ti_g1 = ((ti_g0 + 32) < nt16_all) ? (ti_g0 + 32) : nt16_all;
+            short128 gt_g = (short128)0;
+            uint64 gt_tnz = (uint64)0u;
+            uint64 eq_tnz = (uint64)0u;
+            uint64 g_vec = (uint64)0u;
+            uint64 e_vec = (uint64)0u;
 #pragma loop_unroll(1)
-                for (int ti = ti_g0; ti < ti_g1; ++ti) {
-                    ushort128 ki;
+            for (int ti = ti_g0; ti < ti_g1; ++ti) {
+                ushort128 ki;
+                if (use_r1) {
                     if (ti < MAX_TILES16) ki = k16_buf[ti];
                     else {
                         const int e = ti - MAX_TILES16;
                         ki = (e == 0) ? ex0 : ((e == 1) ? ex1 : ((e == 2) ? ex2 : ((e == 3) ? ex3 : ex4)));
                     }
-                    const bool128 live = v_u16_cmp_grt_b(ki, (unsigned short)0);
-                    const bool128 gp = live & v_u16_cmp_grt_b(ki, thr16);
-                    const bool128 ep = live & v_u16_cmp_eq_b(ki, thr16);
-                    const uint64 gw_u = pack128_fast(gp, lanes_u, sh4, sh2, sh1);
-                    const uint64 ew_u = pack128_fast(ep, lanes_u, sh4, sh2, sh1);
-                    gt_g = v_i16_add_vb(gt_g, 1, 0, gt_g, gp, 0);
-
-                    uint64 g_or = gw_u | v_u32_shuffle_b(gw_u, sh2, 0, gw_u);
-                    g_or = g_or | v_u32_shuffle_b(g_or, sh1, 0, g_or);
-                    gt_tnz = v_u32_or_vb(gt_tnz, 1u << (ti - ti_g0), 0, gt_tnz, v_u32_cmp_neq_b(g_or, 0u), 0);
-
-                    uint64 e_or = ew_u | v_u32_shuffle_b(ew_u, sh2, 0, ew_u);
-                    e_or = e_or | v_u32_shuffle_b(e_or, sh1, 0, e_or);
-                    eq_tnz = v_u32_or_vb(eq_tnz, 1u << (ti - ti_g0), 0, eq_tnz, v_u32_cmp_neq_b(e_or, 0u), 0);
-
-                    uint64 g4 = v_u32_shuffle_b(gw_u, sh_mod4, 0, gw_u);
-                    g4 = v_u32_sel_less_i32_b(lane_id, 8, g4, v_u32_mov_group_b(g4, 0xffffffff, swap_g, g4));
-                    g4 = v_u32_mov_dual_group_all_b(g4, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-                    uint64 e4 = v_u32_shuffle_b(ew_u, sh_mod4, 0, ew_u);
-                    e4 = v_u32_sel_less_i32_b(lane_id, 8, e4, v_u32_mov_group_b(e4, 0xffffffff, swap_g, e4));
-                    e4 = v_u32_mov_dual_group_all_b(e4, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-
-                    const int q = ti & 15;
-                    g_vec = v_u32_sel_eq_i32_b(quad_id, q, g4, g_vec);
-                    e_vec = v_u32_sel_eq_i32_b(quad_id, q, e4, e_vec);
-                    if (q == 15 || ti + 1 == ti_g1) {
-                        int5 gc = {(ti & ~15) << 2, t, 0, 0, 0};
-                        v_f32_st_tnsr(gc, bm_buf, as_float64(g_vec));
-                        gc[0] += 2048;
-                        v_f32_st_tnsr(gc, bm_buf, as_float64(e_vec));
-                        g_vec = (uint64)0u;
-                        e_vec = (uint64)0u;
-                    }
-                }
-                gt_acc = gt_acc + g2m_sum128_i16(gt_g);
-                meta_u = v_u32_sel_eq_i32_b(lane_id, g,      bcast_lane0_u32(gt_tnz), meta_u);
-                meta_u = v_u32_sel_eq_i32_b(lane_id, 16 + g, bcast_lane0_u32(eq_tnz), meta_u);
-            }
-        } else {
-#pragma loop_unroll(1)
-            for (int g = 0; g < n_grp; ++g) {
-                const int ti_g0 = g << 5;
-                const int ti_g1 = ((ti_g0 + 32) < nt16_all) ? (ti_g0 + 32) : nt16_all;
-                short128 gt_g = (short128)0;
-                uint64 gt_tnz = (uint64)0u;
-                uint64 eq_tnz = (uint64)0u;
-                uint64 g_vec = (uint64)0u;
-                uint64 e_vec = (uint64)0u;
-#pragma loop_unroll(1)
-                for (int ti = ti_g0; ti < ti_g1; ++ti) {
-                    const int i0 = ti << 1;
+                } else {
+                    const int j0 = ti << 7;
                     uint64 k0 = (uint64)0u, k1 = (uint64)0u;
-                    {
-                        const int j_base = i0 << 6;
-                        int5 sc = {j_base, t, 0, 0, 0};
-                        const float64 raw = v_f32_ld_tnsr_b(sc, scores, SW_L0CS);
-                        k0 = v_u32_mov_vb(ord_u16_min256_fast(raw), 0, (uint64)0u, v_i32_cmp_less_b(lane_id + j_base, N_valid), 0);
+                    if (j0 + 128 <= N_valid) {
+                        int5 s0 = {j0,      t, 0, 0, 0};
+                        int5 s1 = {j0 + 64, t, 0, 0, 0};
+                        const float64 r0 = v_f32_ld_tnsr_b(s0, scores, SW_L0CS);
+                        const float64 r1 = v_f32_ld_tnsr_b(s1, scores, SW_L0CS);
+                        k0 = ord_u16_min256_fast(r0);
+                        k1 = ord_u16_min256_fast(r1);
+                    } else {
+                        int5 s0 = {j0, t, 0, 0, 0};
+                        const float64 r0 = v_f32_ld_tnsr_b(s0, scores, SW_L0CS);
+                        k0 = v_u32_mov_vb(ord_u16_min256_fast(r0), 0, (uint64)0u, v_i32_cmp_less_b(lane_id + j0, N_valid), 0);
+                        if ((ti << 1) + 1 < nvec) {
+                            int5 s1 = {j0 + 64, t, 0, 0, 0};
+                            const float64 r1 = v_f32_ld_tnsr_b(s1, scores, SW_L0CS);
+                            k1 = v_u32_mov_vb(ord_u16_min256_fast(r1), 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 + 64), N_valid), 0);
+                        }
                     }
-                    if (i0 + 1 < nvec) {
-                        const int j_base = (i0 + 1) << 6;
-                        int5 sc = {j_base, t, 0, 0, 0};
-                        const float64 raw = v_f32_ld_tnsr_b(sc, scores, SW_L0CS);
-                        k1 = v_u32_mov_vb(ord_u16_min256_fast(raw), 0, (uint64)0u, v_i32_cmp_less_b(lane_id + j_base, N_valid), 0);
-                    }
-                    const ushort128 ki = convert_uint128_to_ushort128((uint128){k0, k1}, SW_LINEAR);
-                    const bool128 live = v_u16_cmp_grt_b(ki, (unsigned short)0);
-                    const bool128 gp = live & v_u16_cmp_grt_b(ki, thr16);
-                    const bool128 ep = live & v_u16_cmp_eq_b(ki, thr16);
-                    const uint64 gw_u = pack128_fast(gp, lanes_u, sh4, sh2, sh1);
-                    const uint64 ew_u = pack128_fast(ep, lanes_u, sh4, sh2, sh1);
-                    gt_g = v_i16_add_vb(gt_g, 1, 0, gt_g, gp, 0);
-
-                    uint64 g_or = gw_u | v_u32_shuffle_b(gw_u, sh2, 0, gw_u);
-                    g_or = g_or | v_u32_shuffle_b(g_or, sh1, 0, g_or);
-                    gt_tnz = v_u32_or_vb(gt_tnz, 1u << (ti - ti_g0), 0, gt_tnz, v_u32_cmp_neq_b(g_or, 0u), 0);
-
-                    uint64 e_or = ew_u | v_u32_shuffle_b(ew_u, sh2, 0, ew_u);
-                    e_or = e_or | v_u32_shuffle_b(e_or, sh1, 0, e_or);
-                    eq_tnz = v_u32_or_vb(eq_tnz, 1u << (ti - ti_g0), 0, eq_tnz, v_u32_cmp_neq_b(e_or, 0u), 0);
-
-                    uint64 g4 = v_u32_shuffle_b(gw_u, sh_mod4, 0, gw_u);
-                    g4 = v_u32_sel_less_i32_b(lane_id, 8, g4, v_u32_mov_group_b(g4, 0xffffffff, swap_g, g4));
-                    g4 = v_u32_mov_dual_group_all_b(g4, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-                    uint64 e4 = v_u32_shuffle_b(ew_u, sh_mod4, 0, ew_u);
-                    e4 = v_u32_sel_less_i32_b(lane_id, 8, e4, v_u32_mov_group_b(e4, 0xffffffff, swap_g, e4));
-                    e4 = v_u32_mov_dual_group_all_b(e4, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-
-                    const int q = ti & 15;
-                    g_vec = v_u32_sel_eq_i32_b(quad_id, q, g4, g_vec);
-                    e_vec = v_u32_sel_eq_i32_b(quad_id, q, e4, e_vec);
-                    if (q == 15 || ti + 1 == ti_g1) {
-                        int5 gc = {(ti & ~15) << 2, t, 0, 0, 0};
-                        v_f32_st_tnsr(gc, bm_buf, as_float64(g_vec));
-                        gc[0] += 2048;
-                        v_f32_st_tnsr(gc, bm_buf, as_float64(e_vec));
-                        g_vec = (uint64)0u;
-                        e_vec = (uint64)0u;
-                    }
+                    ki = convert_uint128_to_ushort128((uint128){k0, k1}, SW_LINEAR);
                 }
-                gt_acc = gt_acc + g2m_sum128_i16(gt_g);
-                meta_u = v_u32_sel_eq_i32_b(lane_id, g,      bcast_lane0_u32(gt_tnz), meta_u);
-                meta_u = v_u32_sel_eq_i32_b(lane_id, 16 + g, bcast_lane0_u32(eq_tnz), meta_u);
+                const bool128 live = v_u16_cmp_grt_b(ki, (unsigned short)0);
+                const bool128 gp = live & v_u16_cmp_grt_b(ki, thr16);
+                const bool128 ep = live & v_u16_cmp_eq_b(ki, thr16);
+                const uint64 gw_u = pack128_fast(gp, lanes_u, sh4, sh2, sh1);
+                const uint64 ew_u = pack128_fast(ep, lanes_u, sh4, sh2, sh1);
+                gt_g = v_i16_add_vb(gt_g, 1, 0, gt_g, gp, 0);
+
+                uint64 g_or = gw_u | v_u32_shuffle_b(gw_u, sh2, 0, gw_u);
+                g_or = g_or | v_u32_shuffle_b(g_or, sh1, 0, g_or);
+                gt_tnz = v_u32_or_vb(gt_tnz, 1u << (ti - ti_g0), 0, gt_tnz, v_u32_cmp_neq_b(g_or, 0u), 0);
+
+                uint64 e_or = ew_u | v_u32_shuffle_b(ew_u, sh2, 0, ew_u);
+                e_or = e_or | v_u32_shuffle_b(e_or, sh1, 0, e_or);
+                eq_tnz = v_u32_or_vb(eq_tnz, 1u << (ti - ti_g0), 0, eq_tnz, v_u32_cmp_neq_b(e_or, 0u), 0);
+
+                uint64 g4 = v_u32_shuffle_b(gw_u, sh_mod4, 0, gw_u);
+                g4 = v_u32_sel_less_i32_b(lane_id, 8, g4, v_u32_mov_group_b(g4, 0xffffffff, swap_g, g4));
+                g4 = v_u32_mov_dual_group_all_b(g4, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+                uint64 e4 = v_u32_shuffle_b(ew_u, sh_mod4, 0, ew_u);
+                e4 = v_u32_sel_less_i32_b(lane_id, 8, e4, v_u32_mov_group_b(e4, 0xffffffff, swap_g, e4));
+                e4 = v_u32_mov_dual_group_all_b(e4, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+
+                const int q = ti & 15;
+                g_vec = v_u32_sel_eq_i32_b(quad_id, q, g4, g_vec);
+                e_vec = v_u32_sel_eq_i32_b(quad_id, q, e4, e_vec);
+                if (q == 15 || ti + 1 == ti_g1) {
+                    int5 gc = {(ti & ~15) << 2, t, 0, 0, 0};
+                    v_f32_st_tnsr(gc, bm_buf, as_float64(g_vec));
+                    gc[0] += 2048;
+                    v_f32_st_tnsr(gc, bm_buf, as_float64(e_vec));
+                    g_vec = (uint64)0u;
+                    e_vec = (uint64)0u;
+                }
             }
+            gt_acc = gt_acc + g2m_sum128_i16(gt_g);
+            meta_u = v_u32_sel_eq_i32_b(lane_id, g,      bcast_lane0_u32(gt_tnz), meta_u);
+            meta_u = v_u32_sel_eq_i32_b(lane_id, 16 + g, bcast_lane0_u32(eq_tnz), meta_u);
         }
         int64 mv = *((const int64*)&meta_u);
         mv = v_i32_sel_eq_i32_b(lane_id, 32, (int64)2, mv);  // mode == 2: R1 / R1_EXT

@@ -9,11 +9,15 @@
 #endif
 #include "g2m/guided_decoding.hpp"
 #include "g2m/mistral_chat_codec.hpp"
+#include "g2m/model_backend.hpp"
 #include "g2m/plan_builder.hpp"
 #include "g2m/scal_ring.hpp"
 #include "g2m/serving_control_laws.hpp"
 #include "g2m/serving_frontend.hpp"
 #include "g2m/tokenizer.hpp"
+#include "g2m/unified_scheduler_policy.hpp"
+#include "g2m/serving_control_plane.hpp"
+#include "g2m/step_frame.hpp"
 #include "g2m/weights.hpp"
 #include "httplib/httplib.h"
 
@@ -22,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -151,6 +156,22 @@ private:
     std::shared_ptr<VisionSidecarClient> vl_;
 };
 
+// Minimal concrete ModelBackend used to prove ICD-V2-4 hybrid_step is opt-in / fail-closed.
+class MinimalModelBackend final : public ModelBackend {
+public:
+    const ModelCapabilities& capabilities() const noexcept override { return caps_; }
+    HbmBudgetSnapshot hbm_budget_snapshot() const override { return {}; }
+    void release_slot(int slot) override { (void)slot; }
+    void shutdown() override {}
+    DecodeStepResult decode_step(const DecodeStepRequest& req) override {
+        (void)req;
+        return {};
+    }
+
+private:
+    ModelCapabilities caps_{};
+};
+
 void test_l1_scal_and_plan_builder() {
     ScalRingWindow rw;
     rw.push_chunk(32768);
@@ -229,7 +250,10 @@ void test_l2b_mistral_codec() {
     opt.add_bos = true;
     opt.enable_thinking = true;
     const std::string prompt = mistral_codec::encode_mistral_chat(msgs, nullptr, nullptr, opt);
-    assert(prompt.find("<s>[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT][INST]What is 2+2?[/INST][THINK]") == 0);
+    assert(prompt ==
+           "<s>[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT]"
+           "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+           "[INST]What is 2+2?[/INST][THINK]");
 
     const std::string raw = "[THINK]2+2=4[/THINK]4[TOOL_CALLS]calc[CALL_ID]c1[ARGS]{\"x\":4}</s>";
     const auto parsed = mistral_codec::parse_mistral_completion(raw, true, true, 1, 0);
@@ -238,21 +262,22 @@ void test_l2b_mistral_codec() {
     assert(parsed.tool_calls.size() == 1);
     assert(parsed.tool_calls[0].name == "calc");
     assert(parsed.tool_calls[0].id == "c1");
-    assert(parsed.tool_calls[0].arguments_json == "{\"x\":4}");
+    assert(parsed.tool_calls[0].arguments_json == "{\"x\": 4}");
 
     std::string sr, sc, sn, sa;
+    size_t args_chunks = 0;
     mistral_codec::MistralStreamParser sp(
         true, true, 7,
         {
             [&](const std::string& d) { sr += d; return true; },
             [&](const std::string& d) { sc += d; return true; },
             [&](size_t, const std::string&, const std::string& n) { sn = n; return true; },
-            [&](size_t, const std::string& a) { sa = a; return true; },
+            [&](size_t, const std::string& a) { sa += a; ++args_chunks; return true; },
         });
     for (char ch : raw) sp.push(std::string_view(&ch, 1));
     sp.finish();
-    assert(sr == "2+2=4" && sc == "4" && sn == "calc" && sa == "{\"x\":4}");
-    std::printf("[PASS] L2b MistralChatCodec encode/parse/byte-by-byte stream\n");
+    assert(sr == "2+2=4" && sc == "4" && sn == "calc" && sa == "{\"x\":4}" && args_chunks >= 2u);
+    std::printf("[PASS] L2b MistralChatCodec v15 encode/parse/incremental byte-by-byte stream\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +432,65 @@ void test_m4_vl_shm_map() {
 }
 #endif
 
+// W4.9 + W7-Hybrid Stage 0: unified Layer-2 scheduler policy + ICD-V2-4 freeze.
+void test_w49_stage0_unified_policy_and_icd() {
+    // S9 batch prefill delta cap (iron law: delta > 48 is never a micro batch step).
+    assert(StepPlanRouter::kDpIsPrefillMaxDelta == 48);
+    assert(StepPlanRouter::kOneShotMaxDelta == 512);
+    assert(StepPlanRouter::kLongPrefixYieldTokens == 16384);
+
+    // S10 AdaptivePrefillShareController: 0-step scale-up, N_down=8 cooldown, KV Schmitt latch.
+    AdaptivePrefillShareController share;
+    AdaptivePrefillShareInput si;
+    si.active_decode = 3;
+    si.pending_count = 5;
+    si.oldest_wait_sec = 4.0;
+    si.kv_used_ratio = 0.40;
+    auto sd = share.update(si);
+    assert(sd.share_pct == 85 && share.cur_share_pct == 85);
+    si.active_decode = 9;
+    si.pending_count = 0;
+    si.oldest_wait_sec = 0.0;
+    for (int t = 1; t <= 7; ++t) {
+        sd = share.update(si);
+        assert(sd.share_pct == 85);
+    }
+    sd = share.update(si);
+    assert(sd.share_pct == 35);
+    si.active_decode = 4;
+    si.kv_used_ratio = 0.90;
+    sd = share.update(si);
+    assert(sd.kv_wm_blocked && sd.share_pct <= 35);
+
+    // CL-7 HybridBudgetController: EscapePF at active_decode=0, HybHigh once decode is live.
+    HybridBudgetController hc;
+    HybridBudgetInput hi;
+    hi.active_decode = 0;
+    auto hd = hc.update(hi);
+    assert(hd.mode == HybridMode::EscapePF && hd.escape_to_pure_pf && hd.n_pf_tokens == 0);
+    hi.active_decode = 8;
+    hi.n_dec_tokens = 32;
+    hi.pf_pos_end = 8192;
+    hi.pf_remaining = 8192;
+    hi.last_step_ms = 30.0;
+    hd = hc.update(hi);
+    assert(hd.mode == HybridMode::HybHigh && hd.n_pf_tokens == 192 && hd.t_budget == 256);
+
+    // ICD-V2-4 freeze: ModelBackend::hybrid_step is opt-in and fails closed by default.
+    MinimalModelBackend mb;
+    assert(!mb.supports_hybrid_step());
+    bool threw = false;
+    try {
+        HybridBatchDesc hbd;
+        HybridBatchResult hbr;
+        mb.hybrid_step(hbd, hbr);
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    assert(threw);
+    std::printf("[PASS] W4.9 S0 unified scheduler policy (StepPlanRouter cap=48, AdaptiveShare, CL-7 HybridBudget, ICD-V2-4 hybrid_step)\n");
+}
+
 void test_frontend_http_mock() {
     // Regression guard: default SamplingParams must NOT trigger CPU penalties/logits path
     {
@@ -526,6 +610,29 @@ void test_frontend_http_mock() {
     std::printf("[PASS] L2c MockServingBackend HTTP round-trip (/health, /v1/models, /metrics, /v1/chat/completions)\n");
 }
 
+void test_control_plane_compile_and_usage() {
+    g2m::StepFrameControl ctrl{};
+    ctrl.reset_for(g2m::StepFrameKind::SpecDecodeDp, 7u, 4u, false);
+    assert(ctrl.hdr.abi_ver == g2m::kStepFrameAbiVersion && ctrl.hdr.frame_seq == 7u && ctrl.hdr.is_tree == 0u);
+    g2m::StepFrameResult res{};
+    res.reset();
+    g2m::AdmissionWatermark wm{};
+    wm.set_conservativeness(2.0);
+    assert(wm.reserved_blocks(1, 64) == 4);
+    g2m::OomPreemptionPolicy op{};
+    g2m::OomPreemptionPolicy::RunningSlotView v{};
+    assert(op.evaluate(&v, 1, 0, 2, 0, 1).action ==
+           g2m::OomPreemptionPolicy::OomPreemptAction::TerminateLoneLength);
+    g2m::PrefixWarQueue wq;
+    const uint64_t tid = wq.begin_offload(0, 1, 0x1234);
+    assert(wq.is_hash_protected(0x1234) && !wq.can_recycle_slot(0, 1));
+    assert(wq.complete_offload(tid) && wq.can_recycle_slot(0, 1));
+    g2m::DpSkewCounters sk;
+    sk.completed_reqs[0].fetch_add(1, std::memory_order_relaxed);
+    assert(sk.snapshot_completed_skew(1).sum == 1u);
+    std::printf("[PASS] P2-A Layer-2 StepFrame & control-plane headers (zero dsv41 link)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -538,6 +645,8 @@ int main() {
     test_m4_vl_shm_map();
 #endif
     test_frontend_http_mock();
+    test_w49_stage0_unified_policy_and_icd();
+    test_control_plane_compile_and_usage();
     std::printf("[PASS] ALL S2 runtime/serving/frontend isolation checks succeeded.\n");
     return 0;
 }

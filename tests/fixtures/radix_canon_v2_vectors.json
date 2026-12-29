@@ -1,0 +1,666 @@
+{
+  "fixture_version": 2,
+  "hash_scheme": "utf8_canon_sha256_b256_v2",
+  "canon_spec_version": 2,
+  "canon_block_units": 1024,
+  "cases": {
+    "openai_turn1": {
+      "request": {
+        "model": "deepseek-auto",
+        "enable_thinking": true,
+        "reasoning_effort": "high",
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "read_file",
+              "description": "Read a UTF-8 source file slice from the workspace.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "start_line": {
+                    "type": "integer"
+                  },
+                  "end_line": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "search_code",
+              "description": "Search symbols across repository files.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "glob": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. "
+          },
+          {
+            "role": "user",
+            "content": "Audit /v1/radix_digest keyspace alignment between gateway and engine. 中文多字节边界检查。"
+          }
+        ]
+      },
+      "expected_blocks": [
+        "0a39edca310fd8356546b3cfd397533e",
+        "ebc54b668b62130f675a0212bb344711",
+        "c67feed1d77c779afda85a486b80e658",
+        "dfc0a6269ce2d6129a7aac5c13ebda03"
+      ],
+      "expected_tenant_alpha": [
+        "f1b2b9aadbb9180492339c9754ecbbb6",
+        "bc346e86926154eea4721da9a66bbf35",
+        "9d4fbe4f90879788d15175dbb8199c17",
+        "06fed5739a8db131ab9619c5a82bb2e9"
+      ],
+      "expected_tenant_beta": [
+        "17755cb3449e6df714d89e200dfd256a",
+        "6fe9e494f2f58c6dc810acb4b390f88f",
+        "b4b9e2395a3e1556437bb5c7c8abb982",
+        "c8eea9514b5f2a29927dc4b64c7d5f2e"
+      ],
+      "expected_bloom_512_h4": "AAAAAAABAAAAAAAAAAAAAAAAAAABAAAAIAgAACAAAAIAQgAAgACAAAAABAABAAAAAAAQAAAIAAAAAAAAAARAAA=="
+    },
+    "openai_turn2_reordered_tools_required": {
+      "request": {
+        "model": "deepseek-v4.1-flash-g2m-8c",
+        "enable_thinking": true,
+        "reasoning_effort": "high",
+        "tools": [
+          {
+            "function": {
+              "parameters": {
+                "required": [
+                  "path"
+                ],
+                "properties": {
+                  "end_line": {
+                    "type": "integer"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "start_line": {
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "description": "Read a UTF-8 source file slice from the workspace.",
+              "name": "read_file"
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "name": "search_code",
+              "parameters": {
+                "properties": {
+                  "glob": {
+                    "type": "string"
+                  },
+                  "query": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "type": "object"
+              },
+              "description": "Search symbols across repository files."
+            },
+            "type": "function"
+          }
+        ],
+        "tool_choice": "required",
+        "parallel_tool_calls": false,
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. "
+          },
+          {
+            "role": "user",
+            "content": "Audit /v1/radix_digest keyspace alignment between gateway and engine. 中文多字节边界检查。"
+          },
+          {
+            "role": "assistant",
+            "reasoning_content": "Let me inspect the digest exporter and parser.",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_01",
+                "type": "function",
+                "function": {
+                  "name": "read_file",
+                  "arguments": "{\"start_line\":1,\"path\":\"src/prefix_index.rs\"}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "call_01",
+            "content": "pub const HASH_SCHEME_UTF8_CANON_V2: &str = \"utf8_canon_sha256_b256_v2\";"
+          },
+          {
+            "role": "user",
+            "content": "Summarize the root cause and propose v2 fail-closed validation."
+          }
+        ]
+      },
+      "expected_blocks": [
+        "0a39edca310fd8356546b3cfd397533e",
+        "ebc54b668b62130f675a0212bb344711",
+        "c67feed1d77c779afda85a486b80e658",
+        "dfc0a6269ce2d6129a7aac5c13ebda03",
+        "70affd89bc4cdb434ef9e580d97275b4",
+        "cd4a409e7ea2229a11f236ba1140c120",
+        "c771497a444e2cd2c28238f923502a8d",
+        "74825c5390b06ef5bdfcd7b906c641de"
+      ],
+      "shared_prefix_len": 4
+    },
+    "openai_turn1_tool_choice_none": {
+      "request": {
+        "model": "deepseek-auto",
+        "enable_thinking": true,
+        "reasoning_effort": "high",
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "read_file",
+              "description": "Read a UTF-8 source file slice from the workspace.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "start_line": {
+                    "type": "integer"
+                  },
+                  "end_line": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "search_code",
+              "description": "Search symbols across repository files.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "glob": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "none",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. "
+          },
+          {
+            "role": "user",
+            "content": "Audit /v1/radix_digest keyspace alignment between gateway and engine. 中文多字节边界检查。"
+          }
+        ]
+      },
+      "expected_blocks": [
+        "3fd31b11cb945f8dbaad66f701578ccf",
+        "fd04e2d7aaeeee76e3a60f708ae5c2c4",
+        "99fa8c79c1530abc8b30e8ce0ece3834",
+        "4542e4236ff76c6280925aea37f9d6d8"
+      ]
+    },
+    "anthropic_turn1_equivalent": {
+      "request": {
+        "model": "deepseek-auto",
+        "max_tokens": 16384,
+        "system": [
+          {
+            "type": "text",
+            "text": "You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. You are a systems architect reviewing a heterogeneous inference router. Preserve strict fail-closed invariants, verify cross-layer contracts with non-synthetic payloads, and cite exact source locations before recommending changes. "
+          }
+        ],
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 12000
+        },
+        "tools": [
+          {
+            "name": "read_file",
+            "description": "Read a UTF-8 source file slice from the workspace.",
+            "input_schema": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "start_line": {
+                  "type": "integer"
+                },
+                "end_line": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          {
+            "name": "search_code",
+            "description": "Search symbols across repository files.",
+            "input_schema": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "glob": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "query"
+              ]
+            }
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Audit /v1/radix_digest keyspace alignment between gateway and engine. 中文多字节边界检查。"
+              }
+            ]
+          }
+        ]
+      },
+      "expected_blocks": [
+        "0a39edca310fd8356546b3cfd397533e",
+        "ebc54b668b62130f675a0212bb344711",
+        "c67feed1d77c779afda85a486b80e658",
+        "dfc0a6269ce2d6129a7aac5c13ebda03"
+      ]
+    },
+    "multimodal_openai_compact": {
+      "request": {
+        "model": "deepseek-auto",
+        "messages": [
+          {
+            "role": "system",
+            "content": "Inspect screenshots concisely."
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Compare this architecture diagram."
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected_blocks": [
+        "1533893306c0e99b6c8a5cafb9fe2852",
+        "9e4669c1e388cabd1978bcacbc9d7d0f"
+      ]
+    },
+    "multimodal_openai_wrapped_alias": {
+      "request": {
+        "model": "mistral5",
+        "messages": [
+          {
+            "role": "system",
+            "content": "Inspect screenshots concisely."
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Compare this architecture diagram."
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB\n  CAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected_blocks": [
+        "1533893306c0e99b6c8a5cafb9fe2852",
+        "9e4669c1e388cabd1978bcacbc9d7d0f"
+      ]
+    },
+    "multimodal_openai_different_image": {
+      "request": {
+        "model": "deepseek-auto",
+        "messages": [
+          {
+            "role": "system",
+            "content": "Inspect screenshots concisely."
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Compare this architecture diagram."
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "data:image/png;base64,iVBORw0KGgpESUZGRVJFTlRfSU1BR0VfQllURVNfMTIzNDU2"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected_blocks": [
+        "1533893306c0e99b6c8a5cafb9fe2852",
+        "8e5b54ad04ef8cb884837a71bd4457bb"
+      ]
+    },
+    "multimodal_anthropic_equivalent": {
+      "request": {
+        "model": "deepseek-auto",
+        "max_tokens": 256,
+        "system": [
+          {
+            "type": "text",
+            "text": "Inspect screenshots concisely."
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Compare this architecture diagram."
+              },
+              {
+                "type": "image",
+                "source": {
+                  "type": "base64",
+                  "media_type": "image/png",
+                  "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected_blocks": [
+        "1533893306c0e99b6c8a5cafb9fe2852",
+        "9e4669c1e388cabd1978bcacbc9d7d0f"
+      ]
+    },
+    "long_91k_equiv": {
+      "system_unit": "fn verify_radix_keyspace_block(idx: u64) -> u64 { idx.wrapping_mul(0x9e3779b9) }\n",
+      "system_repeat": 4800,
+      "user_turn1": "Locate the mismatch in export_radix_digest.",
+      "expected_block_count": 381,
+      "expected_head_block": "66dc3cd5c4feea29c511b1e555ff60e1",
+      "expected_mid_block_index": 180,
+      "expected_mid_block": "a6eac4d145b13282c280f942a36373dc",
+      "expected_tail_block": "5340ba7ce549f45c6ae79d30dca9c6c0"
+    },
+    "p1_12_scientific_floats_and_neg_zero": {
+      "request": {
+        "model": "deepseek-auto",
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "optimize_grid",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "eps": {
+                    "type": "number",
+                    "multipleOf": 1e-06,
+                    "minimum": -0.0,
+                    "default": 1e-05
+                  },
+                  "tiny": {
+                    "type": "number",
+                    "minimum": 1e-07,
+                    "exclusiveMinimum": 5e-324
+                  },
+                  "huge": {
+                    "type": "number",
+                    "maximum": 1e+20,
+                    "exclusiveMaximum": 1e+21
+                  },
+                  "unit": {
+                    "type": "number",
+                    "const": 1.0
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "response_format": {
+          "type": "json_schema",
+          "json_schema": {
+            "name": "grid",
+            "schema": {
+              "minimum": -1.5e-06,
+              "maximum": 1.5e+20
+            }
+          }
+        },
+        "messages": [
+          {
+            "role": "system",
+            "content": "Evaluate numeric grid tolerances."
+          },
+          {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_f1",
+                "type": "function",
+                "function": {
+                  "name": "optimize_grid",
+                  "arguments": "{\"z\": 1e-6, \"a\": 1e20, \"neg0\": -0.0, \"small\": 1e-5}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": "Confirm JCS float parity across Rust and C++."
+          }
+        ]
+      },
+      "expected_blocks": [
+        "8173c97bd817e19fa066a2173a2ad7ba",
+        "6eaef51253567f0a6609c55f35134d1b",
+        "c23a7ec5b605b6ddb9c65c7d112d1167"
+      ]
+    },
+    "p1_12_ws_vtab_nbsp_and_nonbool_ptc": {
+      "request": {
+        "model": "deepseek-auto",
+        "parallel_tool_calls": 0,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "read_file",
+              "description": "Read a UTF-8 source file slice from the workspace.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "start_line": {
+                    "type": "integer"
+                  },
+                  "end_line": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "search_code",
+              "description": "Search symbols across repository files.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "glob": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Inspect whitespace edge cases."
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "\u000bhttps://example.com/vtab.png"
+                }
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": " https://example.com/nbsp.png"
+                }
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": " \t\r\n\fhttps://example.com/ascii.png\n"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected_blocks": [
+        "d5ad254c933ee1754080fd4144c84ed5"
+      ]
+    },
+    "p1_13_cjk_over_4096_blocks": {
+      "system_unit": "中文长上下文前缀缓存对齐验证测试数据块。",
+      "system_repeat": 39000,
+      "user_turn1": "确认尾部块未被4096上限截断。",
+      "expected_block_count": 4572,
+      "expected_head_block": "1e3f22e8715627c8e4264cd85849236d",
+      "expected_block_4095": "6545667e564efee66ba1367be65b3193",
+      "expected_block_4096": "0a872e900a7dff13922b59e2e40f501a",
+      "expected_tail_block": "b4e34e41e5a613b301f1639c782dd684"
+    }
+  },
+  "legacy_v1_mismatch_payloads": {
+    "implicit_v1_no_scheme": {
+      "schema_version": 1,
+      "block_tokens": 256,
+      "epoch": 77,
+      "total_cached_blocks": 2,
+      "prefix_hashes": [
+        "0123456789abcdeffedcba9876543210",
+        "deadbeefcafebabe0123456789abcdef"
+      ]
+    },
+    "explicit_v1_token_splitmix64": {
+      "schema_version": 2,
+      "hash_scheme": "token_splitmix64_b256_v1",
+      "block_tokens": 256,
+      "epoch": 88,
+      "total_cached_blocks": 1,
+      "prefix_hashes": [
+        "0123456789abcdeffedcba9876543210"
+      ]
+    }
+  }
+}

@@ -7,10 +7,13 @@
 #include "g2m/ep_comm.hpp"
 #include "g2m/graph.hpp"
 #include "g2m/runtime.hpp"
+#include "g2m/serving_frontend.hpp"
 #include "g2m/shm_coord.hpp"
 #include "g2m/tokenizer.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -18,6 +21,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <sys/wait.h>
@@ -28,7 +32,7 @@ using namespace g2m;
 
 namespace {
 
-std::vector<int> parse_modules(const std::string& s) {
+std::vector<int> parse_modules_csv(const std::string& s) {
     std::vector<int> out;
     std::stringstream ss(s);
     std::string tok;
@@ -36,6 +40,22 @@ std::vector<int> parse_modules(const std::string& s) {
         if (!tok.empty()) out.push_back(std::stoi(tok));
     }
     return out;
+}
+
+// G2-BUG-57: strict base-10 CLI integer parser (rejects empty, signed, whitespace, trailing
+// garbage and overflow) so --sram-code-pool-kb is validated BEFORE forking worker processes.
+bool parse_pure_int_cli(const char* s, int& out) {
+    if (!s || *s == '\0') return false;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (errno == ERANGE || end == s || (end && *end != '\0')) return false;
+    if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) return false;
+    out = static_cast<int>(v);
+    return true;
 }
 
 template <typename T>
@@ -82,6 +102,7 @@ struct TestArgs {
     std::string mme_desc_dir = "./mme_descs";
     std::string oracle_dir = "/dev/shm/g2m/oracle_raw";
     std::string scal_cfg;
+    std::string comm_backend = "hcl";  // --comm-backend auto|hcl|native|native-arc|native-host (default hcl; native opt-in)
     std::string dfly2_dir;
     int dfly2_topk = 3;
     int max_seq_len = 4096;
@@ -108,7 +129,12 @@ struct TestArgs {
     bool test_w3_kc2 = false;   // Phase 4A W3 KC-1/KC-2 direct silicon benchmark: 120K C1 & C16 3x+2sigma (+ 1M KC-1 capacity)
     bool bench_topic2a = false; // Phase 6 W2.1 Topic 2A Apple-to-Apple Unshared vs CoW-Shared 64K/128K parity + speedup
     bool bench_host_remap = false; // Phase 6 W3.1 Host KV Offload 5-stage remap + steady dual-track benchmark (n=3 +-2sigma)
-    bool hcl_fp32 = false;         // Phase 6 W3.2 opt-in CLI (--hcl-fp32): FP32 MoE AR/RS on 8-card Form A
+    bool hcl_fp32 = false;         // Phase 6 W3.2 opt-in CLI (--hcl-fp32): legacy alias for --comm-rs-fp32 1
+    int comm_rs_fp32 = -1;         // Wave 3A CLI (--comm-rs-fp32 0|1): orthogonal FP32 MoE RS/AR (-1 = inherit hcl_fp32)
+    int pf_tbo = 0;                // Wave 3B-P2 opt-in CLI (--pf-tbo 0|1): 8c Fence 59 2x1024 half-layer TBO (default 0)
+    int tbo_debug_stop_layer = -1; // Lane B18 bisect hook (--tbo-debug-stop-layer L; default -1 = off)
+    bool pf_tbo_test_allow_4c = false; // Strictly test-only 4c DP4xEP4 TBO reproducer (--tbo-test-allow-4c)
+    bool skip_oracle = false;          // Opt-in (--skip-oracle): skip Step-1 oracle_raw decode for standalone --bench-prefill
     bool profile_device_tick = false;  // Phase 8 W0.1 opt-in CLI (--profile-device-tick): 50 MHz zero-fence HW Gantt capture
     bool profile_tick_baseline = false; // Phase 8 W0.1 unprofiled baseline on exact same trace for overhead audit
     std::string profile_tick_out = "/tmp/phase8_w0/tick";
@@ -119,11 +145,44 @@ struct TestArgs {
     bool test_gen_tree = false;          // Phase 8 W1.2 arbitrary-tree bit-exactness gate (BIT_EXACT_PASS)
     bool test_batch_tree_parity = false; // Phase 9C W9C-4A multi-stream 0Tr-FGCB-Tree (B=4/8) bit-exactness gate
     bool test_dyn_k_parity = false;      // Post-9 P10-B2 physical dynamic-K shrinking silicon parity gate
+    bool test_b32_dp = false;            // Wave 3A P0-7 DP4/DP8 chunked 2x16 B=32 draft + folded K=3 verify parity gate
     int gen_tree_pos = 0;                // Optional single position override (0 = run {248, 541[, 8190][, 122880]})
     bool c1_exact_moe = false;           // Diagnostic CLI (--c1-exact-moe): force exact MoE path on 4c for bit-exact isolation
     std::string bias_vl_path;            // Phase 9A opt-in CLI (--bias-vl PATH): 60 KiB [40,384] F32 VL router bias
     std::string vl_golden_dir;           // Phase 9A-M1 Golden Logits parity gate (--vl-golden-dir DIR)
     int ep8_dyn_replicas = -1;           // Phase 9C-3 CLI (--ep8-dyn-replicas -1/0/4/8): -1=auto on 8c Track B
+    bool eplb_trickle = false;           // Opt-in CLI (--eplb-trickle 0|1, default 0): E7b Mode S1 micro-drip P2P
+    int pf_hilo_mask = 15;               // Track S CLI (--pf-hilo-mask 0..63): prefill selective HiLo bitmask (auto 63 on 8c DP8xEP8)
+    bool pf_hilo_mask_set = false;
+    bool pf_w2_1pass = false;            // Track S CLI (--pf-w2-1pass 0|1): prefill MoE W2 1-pass FP8
+    int pf_attn_fp8 = 2;                 // W2b V1-1 CLI (--pf-attn-fp8 0|1|2): 0=BF16, 1=QK FP8+PV BF16, 2=QK+PV FP8 W=32 (default)
+    int sram_code_pool_kb = 0;           // G2-BUG-57 CLI (--sram-code-pool-kb 0..2560): SRAM TPC code pool KiB
+    int moe_fp8_143 = -1;                // G2-BUG-57 CLI (--moe-fp8-143 auto|0|1): -1=auto, 0=FP8_152, 1=FP8_143+w2_hilo
+    bool route3b = false;                // G2-BUG-57 CLI (--route3b 0|1): W7.5 Route 3B F32 bmax128 + L20 tau_2047 pruning
+    bool route3b_l20_only = true;        // Wave 1.5 CLI (--route3b-l20-only 0|1): restrict Route 3B bmax128 tail writes to L20
+    bool route1c = false;                // W7.5 Route 1C CLI (--route1c 0|1): persistent FP8_143+F32 k_scale (132 B/row) indexer
+    bool pf_idx_fp8 = false;             // G2-BUG-57 CLI (--pf-idx-fp8 0|1): W7.5-PF FP8_152 Dual-SQZ prefill indexer
+    bool pf_att_sp_dedup = true;         // Wave 1.5 R1-1 CLI (--pf-att-sp-dedup 0|1): 4c pf_att_sp zero-drain subplan dedup
+    bool dsv41_mme_merge = true;         // Wave 1.5 R1-2 CLI (--dsv41-mme-merge 0|1): safe static DSV4.1 DirectPlan MME merge
+    bool dyn_ovf_batch = true;           // Wave 1.5 R1-3 CLI (--dyn-ovf-batch 0|1): W2HiLo cap256 + batched overflow + LPT A/B
+    bool mme_splitk = false;             // Wave 1.5 R1-3 opt-in CLI (--mme-splitk 0|1): deterministic 2-slot FP32 fused Split-K (default 0 per 4c E2E & B6/B12 gate)
+    bool moe_w2_wht64 = false;           // Wave 2A R1-4 CLI (--moe-w2-wht64 0|1)
+    bool moe_w2_wht64_set = false;
+    bool moe_w2_wht32 = false;           // Wave 3A CLI (--moe-w2-wht32 0|1)
+    std::string moe_w2_wht64_scope = "hbm";
+    bool moe_w2_wht64_scope_set = false;
+    std::string moe_w2_wht64_hilo_keep;
+    bool moe_w2_wht64_hilo_keep_set = false;
+    bool pf_idx_zero_survivor = true;    // Wave 2A R1-6 CLI (--pf-idx-zero-survivor 0|1)
+    std::string dense_hilo_layers;       // Wave 2A R1-5 CLI (--dense-hilo-layers spec)
+    std::string sq_calib_path;           // Wave 2A R1-5 CLI (--sq-calib path)
+    bool epilogue_f8_fuse = false;       // Wave 2A R1-5 CLI (--epilogue-f8-fuse 0|1)
+    bool rdec_surplus = true;            // Wave 4A CLI (--rdec-surplus 0|1)
+    bool c1_attn_short_4k = true;        // Wave 4A CLI (--c1-attn-short-4k 0|1)
+    bool engram_l1_prelaunch = true;     // Wave 4A CLI (--engram-l1-prelaunch 0|1)
+    bool draft_tp_moe = false;           // Wave 4A CLI (--draft-tp-moe 0|1)
+    std::string probe_act_sensitivity_out; // Wave 1.5 CLI (--probe-act-sensitivity PATH): dump 40L activation sensitivity JSON
+    std::string dump_chan_amax_out;      // Wave 2A CLI (--dump-chan-amax PATH): dump per-layer per-op chan_amax[K] JSON for SmoothQuant
     std::string engram_pack_path;
     double engram_cache_gb = 0.0;
     bool engram_cache_share = true;
@@ -137,23 +196,31 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
     if (!DirectRuntime::ensure_scal_config(args.scal_cfg))
         throw std::runtime_error("scal-g2m.json not found");
 
+    const CommBackendKind comm_kind =
+        resolve_comm_backend_is_native(args.comm_backend, world_size, CommAutoModel::Dsv41, args.tp_size)
+            ? CommBackendKind::Native
+            : CommBackendKind::Hcl;
+    const bool init_hccl = (world_size <= 1) || (comm_kind != CommBackendKind::Native);
+    const CommOptions comm_opts = make_comm_options(
+        comm_kind, args.modules, resolve_native_transport_kind(args.comm_backend));
     ShmCoord coord(shm_name, world_size, /*owner=*/false);
-    Device dev(module_id);
+    Device dev(module_id, init_hccl);
     Stream syn_st(dev);
     run_direct_anchor(dev, syn_st);
 
-    DirectRuntime rt(dev);
+    DirectRuntime rt(dev, uint64_t(args.sram_code_pool_kb) * 1024ull);
     std::unique_ptr<EpCommunicator> comm, tp_comm, dp_comm;
     if (world_size > 1) {
-        comm = std::make_unique<EpCommunicator>(dev, coord, rank, world_size, /*requested_tier=*/2);
+        comm = std::make_unique<EpCommunicator>(dev, coord, rank, world_size, /*requested_tier=*/2,
+                                                /*group_id=*/-1, comm_opts);
     }
     coord.barrier();
     if (world_size == 8 && args.tp_size == 4) {
         tp_comm = std::make_unique<EpCommunicator>(
-            dev, coord, rank % 4, 4, /*requested_tier=*/2, /*group_id=*/rank / 4);
+            dev, coord, rank % 4, 4, /*requested_tier=*/2, /*group_id=*/rank / 4, comm_opts);
         coord.barrier();
         dp_comm = std::make_unique<EpCommunicator>(
-            dev, coord, rank / 4, 2, /*requested_tier=*/2, /*group_id=*/rank % 4);
+            dev, coord, rank / 4, 2, /*requested_tier=*/2, /*group_id=*/rank % 4, comm_opts);
         coord.barrier();
     }
 
@@ -178,10 +245,43 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
     cfg.host_kv_hbm_rows = args.host_kv_hbm_rows;
     cfg.kv_paged = args.kv_paged;
     cfg.hcl_fp32 = args.hcl_fp32;
+    cfg.comm_rs_fp32 = args.comm_rs_fp32;
+    cfg.pf_tbo = args.pf_tbo;
+    cfg.tbo_debug_stop_layer = args.tbo_debug_stop_layer;
+    cfg.pf_tbo_test_allow_4c = args.pf_tbo_test_allow_4c;
     cfg.profile_device_tick = args.profile_device_tick;
     cfg.c1_exact_moe = args.c1_exact_moe;
     cfg.bias_vl_path = args.bias_vl_path;
     cfg.ep8_dyn_replicas = args.ep8_dyn_replicas;
+    cfg.eplb_trickle = args.eplb_trickle;
+    cfg.pf_hilo_mask = args.pf_hilo_mask;
+    cfg.pf_hilo_mask_set = args.pf_hilo_mask_set;
+    cfg.pf_w2_1pass = args.pf_w2_1pass;
+    cfg.pf_attn_fp8 = args.pf_attn_fp8;
+    cfg.moe_fp8_143 = args.moe_fp8_143;
+    cfg.route3b = args.route3b;
+    cfg.route3b_l20_only = args.route3b_l20_only;
+    cfg.route1c = args.route1c;
+    cfg.pf_idx_fp8 = args.pf_idx_fp8;
+    cfg.pf_att_sp_dedup = args.pf_att_sp_dedup;
+    cfg.dsv41_mme_merge = args.dsv41_mme_merge;
+    cfg.dyn_ovf_batch = args.dyn_ovf_batch;
+    cfg.mme_splitk = args.mme_splitk;
+    cfg.moe_w2_wht64 = args.moe_w2_wht64;
+    cfg.moe_w2_wht64_set = args.moe_w2_wht64_set;
+    cfg.moe_w2_wht32 = args.moe_w2_wht32;
+    cfg.moe_w2_wht64_scope = args.moe_w2_wht64_scope;
+    cfg.moe_w2_wht64_scope_set = args.moe_w2_wht64_scope_set;
+    cfg.moe_w2_wht64_hilo_keep = args.moe_w2_wht64_hilo_keep;
+    cfg.moe_w2_wht64_hilo_keep_set = args.moe_w2_wht64_hilo_keep_set;
+    cfg.pf_idx_zero_survivor = args.pf_idx_zero_survivor;
+    cfg.dense_hilo_layers = args.dense_hilo_layers;
+    cfg.sq_calib_path = args.sq_calib_path;
+    cfg.epilogue_f8_fuse = args.epilogue_f8_fuse;
+    cfg.rdec_surplus = args.rdec_surplus;
+    cfg.c1_attn_short_4k = args.c1_attn_short_4k;
+    cfg.engram_l1_prelaunch = args.engram_l1_prelaunch;
+    cfg.draft_tp_moe = args.draft_tp_moe;
     cfg.max_seq_len = args.max_seq_len;
     if (args.max_slots > 0) {
         cfg.max_slots = args.max_slots;
@@ -200,6 +300,28 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
     }
 
     Dsv41Engine engine(cfg, dev, syn_st, rt, comm.get(), tp_comm.get(), dp_comm.get());
+    if (rank == 0) {
+        const auto em = engine.effective_manifest();
+        std::printf("[g2m_dsv41_test] startup: sram_code_pool_kb=%d kv_quant_sim=%d dp_mme_idx_enabled=%d pf_hilo=%d comm_rs_fp32=%d pf_tbo=%d moe_f8_143=%d coll=%s route3b=%d route3b_l20=%d route1c=%d pf_idx_fp8=%d pf_sp_dedup=%d mme_merge=%d dyn_ovf_b=%d splitk=%d wht_rot=%d wht64=%d(%s,%s,%d/40) wht32=%d(%s,%d/40) zsurv=%d epifuse=%d eplb_trickle=%d rdec=%d(surplus=%d,applied=%d,smir=%d,unbound=%d) c1_r3b=%d c1_short4k=%d(act=%d) eng_pre=%d draft_tp_moe=%d(f=%d,%s)\n",
+                    args.sram_code_pool_kb, args.kv_quant_sim ? 1 : 0,
+                    em.dp_mme_idx_enabled ? 1 : 0, em.pf_hilo_mask, em.comm_rs_fp32 ? 1 : 0,
+                    em.pf_tbo ? 1 : 0, em.use_moe_fp8_143 ? 1 : 0, em.collective_dtype.c_str(),
+                    em.route3b ? 1 : 0, em.route3b_l20_only ? 1 : 0,
+                    em.route1c ? 1 : 0, em.pf_idx_fp8 ? 1 : 0, em.pf_att_sp_dedup ? 1 : 0,
+                    em.dsv41_mme_merge ? 1 : 0, em.dyn_ovf_batch ? 1 : 0, em.mme_splitk ? 1 : 0,
+                    em.moe_w2_wht_rot,
+                    em.moe_w2_wht64 ? 1 : 0, em.moe_w2_wht64_scope.c_str(),
+                    em.layer_wht64_mask_hex.c_str(), em.wht64_layer_count,
+                    em.moe_w2_wht32 ? 1 : 0, em.layer_wht_mask_hex.c_str(), em.moe_w2_wht32_layers,
+                    em.pf_idx_zero_survivor ? 1 : 0, em.epilogue_f8_fuse ? 1 : 0,
+                    em.eplb_trickle ? 1 : 0, em.host_kv_hbm_rows, em.rdec_surplus ? 1 : 0,
+                    em.rdec_surplus_applied ? 1 : 0, em.stream_idx_mirror ? 1 : 0,
+                    em.stream_mir_unbound ? 1 : 0, em.c1_route3b ? 1 : 0,
+                    em.c1_attn_short_4k ? 1 : 0, em.c1_attn_short_4k_active ? 1 : 0,
+                    em.engram_l1_prelaunch ? 1 : 0, em.draft_tp_moe ? 1 : 0, em.draft_tp_moe_f_loc,
+                    em.draft_tp_moe_reason.c_str());
+        std::fflush(stdout);
+    }
     const bool tp4 = engine.tp4_dense_enabled();
     const bool single_dp = (engine.dp_groups() == 1);
     const bool is_dp2 = engine.is_dp2_tp4();
@@ -358,6 +480,227 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
         return (rank == 0 && fails != 0) ? 1 : 0;
     }
 
+    // ---- Wave 1.5: 40-Layer DSV4.1 Real Activation Outlier & Quantization Sensitivity Probe (feeds Wave 2A) ----
+    if (!args.probe_act_sensitivity_out.empty()) {
+        std::vector<std::vector<int32_t>> samples;
+        {
+            std::ifstream jf("/dev/shm/g2m/oracle_ppl_bf16_v41.json");
+            if (jf) {
+                std::string raw((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
+                size_t pos = 0;
+                while ((pos = raw.find("\"ids\"", pos)) != std::string::npos) {
+                    const size_t b = raw.find('[', pos);
+                    const size_t e = (b != std::string::npos) ? raw.find(']', b) : std::string::npos;
+                    if (b == std::string::npos || e == std::string::npos) break;
+                    std::vector<int32_t> ids;
+                    const char* s = raw.c_str() + b + 1;
+                    const char* endp = raw.c_str() + e;
+                    while (s < endp) {
+                        while (s < endp && (*s < '0' || *s > '9')) ++s;
+                        if (s >= endp) break;
+                        char* nxt = nullptr;
+                        long v = std::strtol(s, &nxt, 10);
+                        if (nxt == s) break;
+                        ids.push_back(int32_t(v));
+                        s = nxt;
+                    }
+                    if (!ids.empty()) {
+                        if (ids.size() > 2048u) ids.resize(2048u);
+                        samples.push_back(std::move(ids));
+                    }
+                    pos = e + 1;
+                    if (samples.size() >= 6u) break;
+                }
+            }
+        }
+        if (samples.empty()) {
+            Tokenizer tok(args.ckpt_dir + "/tokenizer.json");
+            const std::vector<std::string> fallback = {
+                "Explain how sparse attention, multi-head latent compression, and mixture-of-experts routing "
+                "interact inside modern large language models. Cover memory bandwidth bottlenecks and numerical "
+                "stability across 40 transformer layers with BF16 weights and FP8 activations.\n",
+                "Write a lock-free SPSC ring buffer in C++20 using std::atomic with acquire-release memory ordering "
+                "and prove why no ABA hazard occurs under bounded capacity.\n",
+            };
+            for (const auto& txt : fallback) {
+                std::vector<int32_t> ids = {tok.bos_id()};
+                auto enc = tok.encode(txt, false);
+                ids.insert(ids.end(), enc.begin(), enc.end());
+                if (ids.size() > 256u) ids.resize(256u);
+                samples.push_back(std::move(ids));
+            }
+        }
+        Dsv41StepDebug probe_dbg;
+        probe_dbg.enabled = true;
+        probe_dbg.capture_act_stats = true;
+        probe_dbg.layers.clear();
+        size_t total_tokens = 0;
+        for (size_t si = 0; si < samples.size(); ++si) {
+            engine.reset_slot(0);
+            engine.prefill(samples[si], /*copy_logits=*/false, &probe_dbg);
+            total_tokens += samples[si].size();
+            coord.barrier();
+        }
+        int reconcile_fails = 0;
+        if (rank == 0) {
+            static const char* kOps[6] = {"wqkv", "wq_b", "wo_a", "wo_b", "sh13", "moe_w2"};
+            struct LayerRank {
+                int layer = 0;
+                double max_fp8_rel_l2 = 0.0;
+                double moe_w2_rel_l2 = 0.0;
+                double max_chan_ratio = 0.0;
+                double max_kurtosis = 0.0;
+                double score = 0.0;
+            };
+            std::vector<LayerRank> ranks(40);
+            std::ofstream ofs(args.probe_act_sensitivity_out);
+            if (!ofs) throw std::runtime_error("cannot open --probe-act-sensitivity output: " + args.probe_act_sensitivity_out);
+            ofs << std::fixed << std::setprecision(6);
+            ofs << "{\n";
+            ofs << "  \"model\": \"DeepSeek-V4.1-Flash\",\n";
+            ofs << "  \"n_samples\": " << samples.size() << ",\n";
+            ofs << "  \"total_tokens\": " << total_tokens << ",\n";
+            ofs << "  \"layers\": [\n";
+            std::printf("\n[ACT_PROBE] 40-Layer Activation Sensitivity Summary (samples=%zu, tokens=%zu):\n",
+                        samples.size(), total_tokens);
+            std::printf("  L  | wqkv_relL2  wq_b_relL2  wo_a_relL2  wo_b_relL2  sh13_relL2  moeW2_relL2 | max_ch_rat  max_kurt\n");
+            for (int l = 0; l < 40; ++l) {
+                ranks[size_t(l)].layer = l;
+                ofs << "    {\"layer\": " << l << ", \"ops\": {\n";
+                double op_rl2[6] = {0, 0, 0, 0, 0, 0};
+                for (int oi = 0; oi < 6; ++oi) {
+                    const std::string key = "l" + std::to_string(l) + "." + kOps[oi];
+                    auto it = probe_dbg.act_stats.find(key);
+                    double g_amax = 0.0, ch_max = 0.0, ch_p99 = 0.0, ch_med = 0.0, ch_ratio = 0.0;
+                    double row_rat_mean = 0.0, row_rat_max = 0.0, kurt = 0.0, fp8_rl2 = 0.0;
+                    uint64_t n_rows = 0, n_elems = 0;
+                    if (it != probe_dbg.act_stats.end() && it->second.n_elems > 0) {
+                        const auto& st = it->second;
+                        g_amax = st.global_amax;
+                        n_rows = st.n_rows;
+                        n_elems = st.n_elems;
+                        row_rat_mean = (n_rows > 0) ? (st.row_ratio_sum / double(n_rows)) : 0.0;
+                        row_rat_max = st.row_ratio_max;
+                        std::vector<float> ca = st.chan_amax;
+                        std::sort(ca.begin(), ca.end());
+                        if (!ca.empty()) {
+                            ch_max = ca.back();
+                            ch_p99 = ca[size_t(std::min<size_t>(ca.size() - 1u, (ca.size() * 99u) / 100u))];
+                            ch_med = ca[ca.size() / 2u];
+                            ch_ratio = (ch_max > 0.0) ? (ch_max / std::max(ch_med, 1.0e-7)) : 0.0;
+                        }
+                        const double n = double(st.n_elems);
+                        const double mu = st.sum_x / n;
+                        const double m2 = st.sum_x2 / n;
+                        const double m3 = st.sum_x3 / n;
+                        const double m4 = st.sum_x4 / n;
+                        const double var = std::max(0.0, m2 - mu * mu);
+                        if (var > 1.0e-18) {
+                            const double mu2 = mu * mu;
+                            const double c4 = m4 - 4.0 * mu * m3 + 6.0 * mu2 * m2 - 3.0 * mu2 * mu2;
+                            kurt = c4 / (var * var) - 3.0;
+                        }
+                        fp8_rl2 = (st.sum_x2 > 1.0e-18) ? std::sqrt(st.fp8_err2 / st.sum_x2) : 0.0;
+                    }
+                    // Fail-closed horizontal reconciliation: dense ops MUST observe all total_tokens rows!
+                    if (oi < 5 && n_rows != total_tokens) {
+                        ++reconcile_fails;
+                        std::fprintf(stderr, "[ACT_PROBE FAIL] %s n_rows=%llu != total_tokens=%zu\n",
+                                     key.c_str(), (unsigned long long)n_rows, total_tokens);
+                    } else if (oi == 5 && n_rows == 0) {
+                        ++reconcile_fails;
+                        std::fprintf(stderr, "[ACT_PROBE FAIL] %s n_rows=0 (no local routed tokens captured)\n",
+                                     key.c_str());
+                    }
+                    op_rl2[oi] = fp8_rl2;
+                    ranks[size_t(l)].max_fp8_rel_l2 = std::max(ranks[size_t(l)].max_fp8_rel_l2, fp8_rl2);
+                    if (oi == 5) ranks[size_t(l)].moe_w2_rel_l2 = fp8_rl2;
+                    ranks[size_t(l)].max_chan_ratio = std::max(ranks[size_t(l)].max_chan_ratio, ch_ratio);
+                    ranks[size_t(l)].max_kurtosis = std::max(ranks[size_t(l)].max_kurtosis, kurt);
+                    ofs << "      \"" << kOps[oi] << "\": {"
+                        << "\"n_rows\": " << n_rows
+                        << ", \"n_elems\": " << n_elems
+                        << ", \"global_amax\": " << g_amax
+                        << ", \"chan_amax_max\": " << ch_max
+                        << ", \"chan_amax_p99\": " << ch_p99
+                        << ", \"chan_amax_median\": " << ch_med
+                        << ", \"chan_outlier_ratio\": " << ch_ratio
+                        << ", \"row_outlier_mean\": " << row_rat_mean
+                        << ", \"row_outlier_max\": " << row_rat_max
+                        << ", \"excess_kurtosis\": " << kurt
+                        << ", \"fp8_1pass_rel_l2\": " << fp8_rl2
+                        << "}" << ((oi + 1 < 6) ? "," : "") << "\n";
+                }
+                // Composite Wave 2A HiLo retention score: combines FP8 1-pass rel_l2 error with
+                // log-scaled channel outlier ratio and heavy-tail excess kurtosis so real outlier
+                // layers (SmoothQuant / WHT / HiLo candidates) rise cleanly above the ~0.0265 Gaussian floor.
+                const double log_ch = std::log10(std::max(1.0, ranks[size_t(l)].max_chan_ratio));
+                const double log_ku = std::log10(std::max(1.0, 1.0 + std::max(0.0, ranks[size_t(l)].max_kurtosis)));
+                ranks[size_t(l)].score = ranks[size_t(l)].max_fp8_rel_l2 + 0.5 * ranks[size_t(l)].moe_w2_rel_l2 +
+                                         0.015 * log_ch + 0.010 * log_ku;
+                ofs << "    }}" << ((l + 1 < 40) ? "," : "") << "\n";
+                std::printf("  L%02d | %10.5f  %10.5f  %10.5f  %10.5f  %10.5f  %11.5f | %10.2f  %8.1f\n",
+                            l, op_rl2[0], op_rl2[1], op_rl2[2], op_rl2[3], op_rl2[4], op_rl2[5],
+                            ranks[size_t(l)].max_chan_ratio, ranks[size_t(l)].max_kurtosis);
+            }
+            std::vector<LayerRank> sorted_ranks = ranks;
+            std::sort(sorted_ranks.begin(), sorted_ranks.end(), [](const LayerRank& a, const LayerRank& b) {
+                return a.score > b.score;
+            });
+            ofs << "  ],\n";
+            ofs << "  \"reconcile_fails\": " << reconcile_fails << ",\n";
+            ofs << "  \"sensitivity_ranking\": [\n";
+            std::printf("[ACT_PROBE] Top-8 Most Sensitive Layers for Hi+Lo Retention (reconcile_fails=%d):\n",
+                        reconcile_fails);
+            for (size_t i = 0; i < sorted_ranks.size(); ++i) {
+                const auto& r = sorted_ranks[i];
+                ofs << "    {\"rank\": " << (i + 1)
+                    << ", \"layer\": " << r.layer
+                    << ", \"score\": " << r.score
+                    << ", \"max_fp8_1pass_rel_l2\": " << r.max_fp8_rel_l2
+                    << ", \"moe_w2_rel_l2\": " << r.moe_w2_rel_l2
+                    << ", \"max_chan_outlier_ratio\": " << r.max_chan_ratio
+                    << ", \"max_excess_kurtosis\": " << r.max_kurtosis
+                    << "}" << ((i + 1 < sorted_ranks.size()) ? "," : "") << "\n";
+                if (i < 8u) {
+                    std::printf("  #%zu: L%02d (score=%.5f, max_fp8_relL2=%.5f, moeW2_relL2=%.5f, max_ch_ratio=%.2f, max_kurt=%.1f)\n",
+                                i + 1, r.layer, r.score, r.max_fp8_rel_l2, r.moe_w2_rel_l2, r.max_chan_ratio, r.max_kurtosis);
+                }
+            }
+            ofs << "  ]\n}\n";
+            ofs.close();
+            std::printf("[ACT_PROBE] Wrote 40-layer sensitivity JSON -> %s\n", args.probe_act_sensitivity_out.c_str());
+            if (!args.dump_chan_amax_out.empty()) {
+                std::ofstream caf(args.dump_chan_amax_out);
+                if (!caf) throw std::runtime_error("cannot open --dump-chan-amax output: " + args.dump_chan_amax_out);
+                caf << std::setprecision(7);
+                caf << "{\n  \"total_tokens\": " << total_tokens << ",\n  \"tensors\": {\n";
+                bool first_t = true;
+                for (int l = 0; l < 40; ++l) {
+                    for (int oi = 0; oi < 6; ++oi) {
+                        const std::string key = "l" + std::to_string(l) + "." + kOps[oi];
+                        auto it = probe_dbg.act_stats.find(key);
+                        if (it == probe_dbg.act_stats.end() || it->second.chan_amax.empty()) continue;
+                        if (!first_t) caf << ",\n";
+                        first_t = false;
+                        caf << "    \"" << key << "\": [";
+                        const auto& v = it->second.chan_amax;
+                        for (size_t ci = 0; ci < v.size(); ++ci) {
+                            if (ci > 0) caf << ",";
+                            caf << v[ci];
+                        }
+                        caf << "]";
+                    }
+                }
+                caf << "\n  }\n}\n";
+                caf.close();
+                std::printf("[ACT_PROBE] Wrote per-channel chan_amax JSON -> %s\n", args.dump_chan_amax_out.c_str());
+            }
+        }
+        coord.barrier();
+        return (rank == 0 && reconcile_fails != 0) ? 1 : 0;
+    }
+
     // ---- Phase 8 Wave 0.1: Clean-Room 50 MHz Zero-Fence Hardware Gantt Capture (--profile-device-tick) ----
     if ((args.profile_device_tick || args.profile_tick_baseline) && !args.bench_prefill) {
         Tokenizer tok(args.ckpt_dir + "/tokenizer.json");
@@ -393,11 +736,29 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
         const bool is_c2 = (args.profile_tick_mode == "c2");
         const bool batch_tree = (args.profile_tick_mode.size() >= 6 &&
                                  args.profile_tick_mode.substr(args.profile_tick_mode.size() - 5) == "_tree");
+        const bool real_ctx = (args.profile_tick_mode.size() >= 6 &&
+                               args.profile_tick_mode.substr(args.profile_tick_mode.size() - 5) == "_real");
         int batch_b = 0;
+        int active_b = 0;
         if (args.profile_tick_mode.size() >= 2 && args.profile_tick_mode[0] == 'b') {
             batch_b = std::atoi(args.profile_tick_mode.c_str() + 1);
-            if (batch_b <= 0 || batch_b > 16) batch_b = 8;
+            if (batch_b <= 0) batch_b = 8;
+            active_b = batch_b;
+            const size_t act_pos = args.profile_tick_mode.find("_act");
+            if (act_pos != std::string::npos) {
+                const int parsed_a = std::atoi(args.profile_tick_mode.c_str() + act_pos + 4);
+                active_b = std::clamp(parsed_a, 1, batch_b);
+            }
         }
+        std::vector<uint8_t> act_mask(size_t(std::max(1, batch_b)), 0u);
+        for (int b = 0; b < active_b; ++b) act_mask[size_t(b)] = 1u;
+        auto draft_plan_b = [](int b) -> int {
+            if (b > 16 && b <= 48) return 32;
+            if (b > 8) return 16;
+            if (b > 4) return 8;
+            if (b > 2) return 4;
+            return b;
+        };
         const int target_pos = args.profile_tick_pos;
 
         std::vector<int> k_runs;
@@ -417,7 +778,7 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
         engine.reset();
         if (batch_b > 0) {
             const int eff_k = (cur_tick_k > 0) ? cur_tick_k : k_fold_for_batch(batch_b);
-            if (eff_k > 1) engine.prepare_dspark_dp(batch_b);
+            if (eff_k > 1 && !(batch_b > 16 && batch_b <= 48 && eff_k <= 2)) engine.prepare_dspark_dp(draft_plan_b(batch_b));
             engine.prepare_dspark_dp(select_verify_plan_batch(batch_b, eff_k));
         } else if (is_c2) engine.prepare_dspark_dp(1);
         else engine.prepare_dspark_c1();
@@ -444,15 +805,70 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
         int32_t anchor = 0;
         int npos = target_pos;
         if (batch_b > 0) {
-            for (int b = 0; b < batch_b; ++b) {
-                const int sid = rank * batch_b + b;
-                const std::string prompt_s = "Stream #" + std::to_string(sid) + " (topic " +
-                    std::to_string((sid * 7 + 3) % 97) + "): " + p_pool[size_t(sid) & 7u];
-                const auto pb = make_nat_256(prompt_s);
-                auto rp = engine.prefill_slot(b, pb, /*dp_mode=*/false, false, nullptr);
-                if (target_pos > 256) engine.seed_long_ctx_kv_for_bench(b, 256, target_pos);
-                anchors[size_t(b)] = rp.next_token;
-                npos_b[size_t(b)] = std::max(256, target_pos);
+            std::vector<int32_t> real_corpus;
+            if (real_ctx && target_pos > 256) {
+                // P1.3 Step 2B: Load genuine non-repeating source/doc corpus for real 1M prefill (zero 256-tok periodicity!).
+                std::vector<std::filesystem::path> files;
+                for (const char* sub : {"src", "include/g2m", "tpc/kernels", "tools", "apps"}) {
+                    std::error_code ec;
+                    if (!std::filesystem::is_directory(sub, ec)) continue;
+                    for (const auto& e : std::filesystem::directory_iterator(sub, ec)) {
+                        if (e.is_regular_file(ec)) files.push_back(e.path());
+                    }
+                }
+                std::sort(files.begin(), files.end());
+                std::string buf;
+                buf.reserve(8ull << 20);
+                for (const auto& fp : files) {
+                    std::ifstream ifs(fp, std::ios::binary);
+                    if (!ifs) continue;
+                    buf += "\n// FILE: " + fp.filename().string() + "\n";
+                    std::string chunk((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    buf += chunk;
+                    if (buf.size() >= (6ull << 20)) break;
+                }
+                if (buf.size() >= 4096) {
+                    real_corpus = tok.encode(buf, false);
+                }
+                if (rank == 0) {
+                    std::printf("[P1.3_REAL_CTX] loaded real corpus: files=%zu bytes=%zu tokens=%zu\n",
+                                files.size(), buf.size(), real_corpus.size());
+                    std::fflush(stdout);
+                }
+            }
+            for (int b = 0; b < active_b; ++b) {
+                const int sid = engine.dp_rank() * batch_b + b;
+                if (real_ctx && target_pos > 256 && real_corpus.size() >= 1024u) {
+                    std::vector<int32_t> pb;
+                    pb.reserve(size_t(target_pos));
+                    pb.push_back(tok.bos_id());
+                    const size_t n_c = real_corpus.size();
+                    const size_t stride_off = (size_t(b) * 97531u) % n_c;
+                    size_t cursor = stride_off;
+                    int seg_id = 0;
+                    while (int(pb.size()) < target_pos) {
+                        const int take = std::min<int>(target_pos - int(pb.size()), int(n_c - cursor));
+                        pb.insert(pb.end(), real_corpus.begin() + ptrdiff_t(cursor),
+                                  real_corpus.begin() + ptrdiff_t(cursor + size_t(take)));
+                        cursor = (cursor + size_t(take) + size_t(seg_id * 131 + b * 17)) % n_c;
+                        ++seg_id;
+                    }
+                    auto rp = engine.prefill_slot(b, pb, /*dp_mode=*/false, false, nullptr);
+                    anchors[size_t(b)] = rp.next_token;
+                    npos_b[size_t(b)] = target_pos;
+                } else {
+                    const std::string prompt_s = "Stream #" + std::to_string(sid) + " (topic " +
+                        std::to_string((sid * 7 + 3) % 97) + "): " + p_pool[size_t(sid) & 7u];
+                    const auto pb = make_nat_256(prompt_s);
+                    auto rp = engine.prefill_slot(b, pb, /*dp_mode=*/false, false, nullptr);
+                    if (target_pos > 256) engine.seed_long_ctx_kv_for_bench(b, 256, target_pos);
+                    anchors[size_t(b)] = rp.next_token;
+                    npos_b[size_t(b)] = std::max(256, target_pos);
+                }
+            }
+            for (int b = active_b; b < batch_b; ++b) {
+                anchors[size_t(b)] = 0;
+                npos_b[size_t(b)] = 0;
             }
             anchor = anchors[0];
         } else if (is_c2) {
@@ -470,10 +886,12 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
         coord.barrier();
 
         int bench_tree_streams = 0, bench_tree_branch_wins = 0;
+        std::string first_step_vtoks;
         auto run_one_step = [&](double& dr_ms, double& vr_ms, double& cm_ms, bool capture_ticks,
                                 std::vector<DirectTickEvent>* out_dr_ev,
                                 std::vector<DirectTickEvent>* out_vr_ev,
-                                double* out_vr_t0_us = nullptr) -> int {
+                                double* out_vr_t0_us = nullptr,
+                                bool capture_vtoks = false) -> int {
             if (batch_b > 0 && batch_tree) {
                 std::vector<uint8_t> is_st(size_t(batch_b), 0);
                 std::vector<float> temps(size_t(batch_b), 0.0f);
@@ -522,6 +940,10 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
                 engine.dspark_commit_batch_gen_tree(npos_b.data(), trees.data(), paths, comm.data(), batch_b);
                 cm_ms = now_ms() - tc0;
                 for (int b = 0; b < batch_b; ++b) npos_b[size_t(b)] += comm[size_t(b)];
+                for (int b = active_b; b < batch_b; ++b) {
+                    anchors[size_t(b)] = 0;
+                    npos_b[size_t(b)] = 0;
+                }
                 anchor = anchors[0];
                 vr_ms = vr.verify_ms;
                 return tot_comm;
@@ -555,12 +977,25 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
                 }
                 if (out_vr_t0_us) *out_vr_t0_us = now_us();
                 const auto vr = engine.dspark_verify_batch(toks_k.data(), npos_b.data(), batch_b,
-                                                           nullptr, nullptr, /*slot_base=*/0,
+                                                           (active_b < batch_b) ? act_mask.data() : nullptr,
+                                                           nullptr, /*slot_base=*/0,
                                                            /*gather_sparse_topk=*/false, /*k_ver_override=*/eff_k);
                 if (capture_ticks && out_vr_ev) *out_vr_ev = rt.collect_device_ticks();
-                std::vector<int32_t> comm(size_t(batch_b), 1);
+                if (capture_vtoks && rank == 0) {
+                    first_step_vtoks.clear();
+                    const int nshow = std::min(active_b, 6);
+                    for (int b = 0; b < nshow; ++b) {
+                        if (b > 0) first_step_vtoks += ";";
+                        first_step_vtoks += "s" + std::to_string(b) + ":";
+                        for (int k = 0; k < eff_k; ++k) {
+                            if (k > 0) first_step_vtoks += ",";
+                            first_step_vtoks += std::to_string(vr.target_tokens[size_t(b) * size_t(eff_k) + size_t(k)]);
+                        }
+                    }
+                }
+                std::vector<int32_t> comm(size_t(batch_b), 0);
                 int tot_comm = 0;
-                for (int b = 0; b < batch_b; ++b) {
+                for (int b = 0; b < active_b; ++b) {
                     int acc = 0;
                     while (acc < eff_k - 1 &&
                            vr.target_tokens[size_t(b) * size_t(eff_k) + size_t(acc)] == dr.draft_tokens[size_t(b) * 5u + size_t(acc)]) {
@@ -573,7 +1008,11 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
                 const double tc0 = now_ms();
                 engine.dspark_commit_batch(npos_b.data(), comm.data(), batch_b, /*slot_base=*/0, /*k_ver_override=*/eff_k);
                 cm_ms = now_ms() - tc0;
-                for (int b = 0; b < batch_b; ++b) npos_b[size_t(b)] += comm[size_t(b)];
+                for (int b = 0; b < active_b; ++b) npos_b[size_t(b)] += comm[size_t(b)];
+                for (int b = active_b; b < batch_b; ++b) {
+                    anchors[size_t(b)] = 0;
+                    npos_b[size_t(b)] = 0;
+                }
                 anchor = anchors[0];
                 dr_ms = dr.draft_ms;
                 vr_ms = vr.verify_ms;
@@ -589,7 +1028,7 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
                 if (capture_ticks && out_dr_ev) *out_dr_ev = rt.collect_device_ticks();
                 int32_t toks6[6] = {anchor, dr.draft_tokens[0], dr.draft_tokens[1],
                                     dr.draft_tokens[2], dr.draft_tokens[3], dr.draft_tokens[4]};
-                bool is_tr = false;
+                bool is_tr = dr.is_tree;
                 sync_c1_verify_in(toks6, is_tr);
                 if (capture_ticks) {
                     coord.barrier();
@@ -597,15 +1036,41 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
                     coord.barrier();
                 }
                 if (out_vr_t0_us) *out_vr_t0_us = now_us();
-                const auto vr = engine.dspark_verify_c1(toks6, npos);
+                const auto vr = engine.dspark_verify_c1(toks6, npos, /*gather_sparse_topk=*/false, is_tr);
                 if (capture_ticks && out_vr_ev) *out_vr_ev = rt.collect_device_ticks();
-                int acc = 0;
-                while (acc < 5 && vr.target_tokens[size_t(acc)] == toks6[1 + acc]) ++acc;
-                int committed = acc + 1, br = 0;
-                int32_t next_a = vr.target_tokens[size_t(acc)];
-                sync_c1_commit(committed, br, next_a);
+                int committed = 1, br = 0;
+                int32_t next_a = 0;
                 const double tc0 = now_ms();
-                engine.dspark_commit_c1(npos, committed);
+                if (is_tr) {
+                    const int32_t t0 = vr.target_tokens[0];
+                    if (t0 == toks6[1]) {
+                        int acc = 1;
+                        while (acc < 3 && vr.target_tokens[size_t(acc)] == toks6[1 + acc]) ++acc;
+                        committed = acc + 1;
+                        next_a = vr.target_tokens[size_t(acc)];
+                    } else if (t0 == toks6[4]) {
+                        br = 1;
+                        if (vr.target_tokens[4] == toks6[5]) {
+                            committed = 3;
+                            next_a = vr.target_tokens[5];
+                        } else {
+                            committed = 2;
+                            next_a = vr.target_tokens[4];
+                        }
+                    } else {
+                        committed = 1;
+                        next_a = t0;
+                    }
+                    sync_c1_commit(committed, br, next_a);
+                    engine.dspark_commit_c1_tree(npos, committed, br);
+                } else {
+                    int acc = 0;
+                    while (acc < 5 && vr.target_tokens[size_t(acc)] == toks6[1 + acc]) ++acc;
+                    committed = acc + 1;
+                    next_a = vr.target_tokens[size_t(acc)];
+                    sync_c1_commit(committed, br, next_a);
+                    engine.dspark_commit_c1(npos, committed);
+                }
                 cm_ms = now_ms() - tc0;
                 anchor = next_a;
                 npos += committed;
@@ -659,19 +1124,20 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
             const int eff_k_log = (batch_b > 0)
                 ? ((cur_tick_k > 0) ? cur_tick_k : k_fold_for_batch(batch_b))
                 : Dsv41Engine::kVerifyBlockK;
+            const uint64_t cp_before_k = engine.hbm_breakdown().code_pool_used_bytes;
             if (batch_b > 0 && ki > 0) {
-                if (eff_k_log > 1) engine.prepare_dspark_dp(batch_b);
+                if (eff_k_log > 1 && !(batch_b > 16 && batch_b <= 48 && eff_k_log <= 2)) engine.prepare_dspark_dp(draft_plan_b(batch_b));
                 engine.prepare_dspark_dp(select_verify_plan_batch(batch_b, eff_k_log));
                 coord.barrier();
             }
 
         double dm = 0, vm = 0, cm = 0;
-        for (int w = 0; w < 4; ++w) (void)run_one_step(dm, vm, cm, false, nullptr, nullptr);
+        for (int w = 0; w < 4; ++w) (void)run_one_step(dm, vm, cm, false, nullptr, nullptr, nullptr, /*capture_vtoks=*/(w == 0));
         bench_tree_streams = 0;
         bench_tree_branch_wins = 0;
         coord.barrier();
 
-        constexpr int kN = 5;
+        constexpr int kN = 8;
         std::vector<double> drs(kN), vrs(kN), cms(kN), tots(kN);
         std::vector<int32_t> step_toks(kN);
         int sum_comm_r = 0;
@@ -695,26 +1161,36 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
             mean_2sd(vrs, mv, sv);
             mean_2sd(cms, mc, sc);
             mean_2sd(tots, mt, st);
-            const int eff_b = (batch_b > 0) ? batch_b : 1;
+            const int eff_b = (batch_b > 0) ? active_b : 1;
+            const int b_plan_log = (batch_b > 0) ? select_verify_plan_batch(batch_b, eff_k_log) : 1;
+            const int t_ver_log = (batch_b > 0) ? (k_fold_for_batch(b_plan_log) * b_plan_log) : Dsv41Engine::kVerifyBlockK;
             const double avg_acc = double(sum_comm_r) / double(kN * eff_b);
-            const double est_agg_tps = (batch_b > 0) ? (double(world_size * batch_b) * avg_acc / (mt * 1e-3)) : (avg_acc / (mt * 1e-3));
-            std::printf("[W01_BENCH mode=%s K=%d W=%d tp=%d pos=%d prof=%d n=%d] "
+            const double stream_tps = avg_acc / (mt * 1e-3);
+            const double est_agg_tps = (batch_b > 0)
+                ? (double(engine.dp_groups() * active_b) * avg_acc / (mt * 1e-3))
+                : stream_tps;
+            std::printf("[W01_BENCH mode=%s B_local=%d B_act=%d B_plan=%d T_ver=%d K=%d W=%d dp=%d tp=%d pos=%d prof=%d n=%d] "
                         "draft=%.3f+-%.3f ms | verify=%.3f+-%.3f ms | commit=%.3f+-%.3f ms | total=%.3f+-%.3f ms | "
-                        "r0_acc=%.2f est_tps=%.1f%s%s | toks=[%d,%d,%d,%d,%d]\n",
-                        args.profile_tick_mode.c_str(), eff_k_log, world_size, engine.tp_size(), target_pos,
+                        "r0_acc=%.2f stream_tps=%.1f est_tps=%.1f%s | toks=[%d,%d,%d,%d,%d] | first_step_vtoks=[%s]\n",
+                        args.profile_tick_mode.c_str(), (batch_b > 0 ? batch_b : 1), eff_b, b_plan_log, t_ver_log,
+                        eff_k_log, world_size, engine.dp_groups(), engine.tp_size(), target_pos,
                         args.profile_device_tick ? 1 : 0, kN, md, sd, mv, sv, mc, sc, mt, st,
-                        avg_acc, est_agg_tps,
+                        avg_acc, stream_tps, est_agg_tps,
                         batch_tree ? (" | tree_streams=" + std::to_string(bench_tree_streams) +
                                       " branch_wins=" + std::to_string(bench_tree_branch_wins)).c_str() : "",
-                        "",
-                        step_toks[0], step_toks[1], step_toks[2], step_toks[3], step_toks[4]);
+                        step_toks[0], step_toks[1], step_toks[2], step_toks[3], step_toks[4],
+                        first_step_vtoks.c_str());
             const auto hb = engine.hbm_breakdown();
-            std::printf("[W01_HBM K=%d] free=%.2f GiB | code_pool=%.2f/%.2f MiB (ev=%llu)\n",
+            const int64_t cp_delta_b = int64_t(hb.code_pool_used_bytes) - int64_t(cp_before_k);
+            std::printf("[W01_HBM K=%d] free=%.2f GiB | code_pool=%.2f/%.2f MiB (used_B=%llu delta_B=%lld ev=%llu)\n",
                         eff_k_log,
                         double(hb.synapse_free_bytes) / double(1ull << 30),
                         double(hb.code_pool_used_bytes) / double(1ull << 20),
                         double(hb.code_pool_cap_bytes) / double(1ull << 20),
+                        static_cast<unsigned long long>(hb.code_pool_used_bytes),
+                        static_cast<long long>(cp_delta_b),
                         static_cast<unsigned long long>(engine.code_pool_eviction_count()));
+            if (rank == 0 && args.route1c) engine.print_r1c_stats();
             std::fflush(stdout);
         }
 
@@ -751,20 +1227,25 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
                     throw std::runtime_error("w01: failed to open tick CSV for write: " + path);
                 }
                 f << "rank,mhz,host_ms,slot,plan_tag,op_name,is_mme,is_dyn,has_end,stage,engines,"
-                     "t_start_min,t_start_max,t_end_min,t_end_max,dur_us,skew_us,rel_start_us,rel_end_us\n";
+                     "t_start_min,t_start_max,t_end_min,t_end_max,dur_us,skew_us,rel_start_us,rel_end_us,"
+                     "sum_core_us,avg_cores\n";
                 const uint32_t t0_ref = evs.empty() ? 0u : evs[0].t_start_min;
                 for (const auto& e : evs) {
                     const double dur_us = e.has_end ? (double(static_cast<int32_t>(e.t_end_max - e.t_start_min)) / mhz) : -1.0;
                     const double skew_us = e.has_end ? (double(static_cast<int32_t>(e.t_end_max - e.t_end_min)) / mhz) : 0.0;
                     const double rs_us = double(static_cast<int32_t>(e.t_start_min - t0_ref)) / mhz;
                     const double re_us = e.has_end ? (double(static_cast<int32_t>(e.t_end_max - t0_ref)) / mhz) : rs_us;
-                    char line[512];
+                    const double sum_core_us = (e.has_end && e.valid_core_count > 0u)
+                        ? (double(e.sum_core_ticks) / mhz) : 0.0;
+                    const double avg_cores = (e.has_end && e.valid_core_count > 0u && dur_us > 0.0)
+                        ? (sum_core_us / dur_us) : 0.0;
+                    char line[640];
                     std::snprintf(line, sizeof(line),
-                                  "%d,%.5f,%.4f,%u,%s,%s,%d,%d,%d,%u,%u,%u,%u,%u,%u,%.3f,%.3f,%.3f,%.3f\n",
+                                  "%d,%.5f,%.4f,%u,%s,%s,%d,%d,%d,%u,%u,%u,%u,%u,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
                                   rank, mhz, host_ms, e.slot_index, e.plan_tag.c_str(), e.op_name.c_str(),
                                   e.is_mme ? 1 : 0, e.is_dyn ? 1 : 0, e.has_end ? 1 : 0, e.stage_idx, e.active_engines,
                                   e.t_start_min, e.t_start_max, e.t_end_min, e.t_end_max,
-                                  dur_us, skew_us, rs_us, re_us);
+                                  dur_us, skew_us, rs_us, re_us, sum_core_us, avg_cores);
                     f << line;
                 }
                 if (!f.good()) {
@@ -1732,7 +2213,7 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
     if (args.test_dyn_k_parity) {
         Tokenizer tok(args.ckpt_dir + "/tokenizer.json");
         if (rank == 0) {
-            std::printf("\n=== Post-9 P10-B2 Physical Dynamic-K Shrinking Silicon Parity Gate (W=%d tp=%d max_seq=%d slots=%d) ===\n",
+            std::printf("\n=== Physical Dynamic-K Shrinking Silicon Parity Gate (W=%d tp=%d max_seq=%d slots=%d) ===\n",
                         world_size, engine.tp_size(), cfg.max_seq_len, cfg.max_slots);
         }
         bool all_ok = true;
@@ -1956,7 +2437,7 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
             }
         }
         if (rank == 0) {
-            std::printf("=== Post-9 P10-B2 Physical Dynamic-K Parity OVERALL: %s ===\n",
+            std::printf("=== Physical Dynamic-K Parity OVERALL: %s ===\n",
                         all_ok ? "BIT_EXACT_PASS" : "FAIL");
         }
         if (world_size > 1) {
@@ -1967,11 +2448,210 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
         return all_ok ? 0 : 1;
     }
 
+    // ---- Wave 3A Target 5 (P0-7): DP4xEP4 / DP8xEP8 Chunked 2x16 B=32 Draft + Folded K=3 Verify Parity Gate ----
+    if (args.test_b32_dp) {
+        if (cfg.max_slots < 32) {
+            if (rank == 0) std::fprintf(stderr, "FATAL: --test-b32-dp requires --max-slots >= 32 (got %d)\n", cfg.max_slots);
+            return 2;
+        }
+        Tokenizer tok(args.ckpt_dir + "/tokenizer.json");
+        const int target_pos = (args.gen_tree_pos > 0) ? args.gen_tree_pos : 320;
+        const int n_steps = 4;
+        if (rank == 0) {
+            std::printf("\n=== B=32 Chunked Draft + Folded K=3 Verify Parity Gate (W=%d tp=%d pos=%d slots=%d steps=%d) ===\n",
+                        world_size, engine.tp_size(), target_pos, cfg.max_slots, n_steps);
+        }
+        const std::string p_seed[8] = {
+            "Explain the key differences between B+ trees and LSM trees in high-write storage engines:\n",
+            "Write a Python implementation of Dijkstra's shortest path algorithm using heapq:\n",
+            "Derive the convergence rate of Nesterov accelerated gradient descent on convex objectives:\n",
+            "Analyze TCP BBR congestion control and pacing behavior under shallow datacenter buffers:\n",
+            "Implement a lock-free SPSC ring buffer in C++20 with acquire-release atomics:\n",
+            "Describe PostgreSQL MVCC tuple visibility, vacuum freeze horizons, and WAL checkpoints:\n",
+            "Compare speculative decoding draft-verify trade-offs across short and long contexts:\n",
+            "Explain how sparse top-k attention indexers prune KV pages beyond 16K sequence length:\n",
+        };
+        auto make_prompt_n = [&](int sid, int len) {
+            std::vector<int32_t> ids = tok.encode("Stream " + std::to_string(sid) + ": " + p_seed[size_t(sid) & 7u], true);
+            const size_t base_n = std::max<size_t>(1, ids.size());
+            while (int(ids.size()) < len) ids.push_back(ids[ids.size() % base_n]);
+            ids.resize(size_t(len));
+            return ids;
+        };
+
+        // 1) Gold reference via 2x B=16 (slot_base=0, K=3) for streams 0..15 and 16..31 on every rank!
+        std::vector<int32_t> gold_draft_s0(32u * 2u, 0);
+        std::vector<std::vector<int32_t>> gold_seq(32);
+        std::vector<float> gold_lg16;
+        for (int half = 0; half < 2; ++half) {
+            engine.reset();
+            std::vector<int32_t> anch(16, 0), npos(16, target_pos);
+            for (int b = 0; b < 16; ++b) {
+                const int sid = engine.dp_rank() * 32 + half * 16 + b;
+                auto pb = make_prompt_n(sid, target_pos);
+                int rmin = 0;
+                auto rp = engine.prefill_slot_range(b, pb, 0, target_pos, rmin, false, false);
+                anch[size_t(b)] = rp.next_token;
+                gold_seq[size_t(half * 16 + b)].push_back(rp.next_token);
+            }
+            coord.barrier();
+            for (int st = 0; st < n_steps; ++st) {
+                const auto dr = engine.dspark_draft_batch(anch.data(), npos.data(), 16, 0, 2);
+                if (st == 0) {
+                    for (int b = 0; b < 16; ++b) {
+                        gold_draft_s0[size_t((half * 16 + b) * 2 + 0)] = dr.draft_tokens[size_t(b * 5 + 0)];
+                        gold_draft_s0[size_t((half * 16 + b) * 2 + 1)] = dr.draft_tokens[size_t(b * 5 + 1)];
+                    }
+                }
+                std::vector<int32_t> tk(16u * 3u, 0);
+                for (int b = 0; b < 16; ++b) {
+                    tk[size_t(b * 3 + 0)] = anch[size_t(b)];
+                    tk[size_t(b * 3 + 1)] = dr.draft_tokens[size_t(b * 5 + 0)];
+                    tk[size_t(b * 3 + 2)] = dr.draft_tokens[size_t(b * 5 + 1)];
+                }
+                const auto vr = engine.dspark_verify_batch(tk.data(), npos.data(), 16, nullptr, nullptr, 0, false, 3);
+                if (half == 1 && st == 0 && rank == 0) engine.download_slot_logits(0, gold_lg16);
+                std::vector<int32_t> comm(16, 1);
+                for (int b = 0; b < 16; ++b) {
+                    int acc = 0;
+                    while (acc < 2 && vr.target_tokens[size_t(b * 3 + acc)] == dr.draft_tokens[size_t(b * 5 + acc)]) ++acc;
+                    comm[size_t(b)] = acc + 1;
+                    for (int k = 0; k < acc; ++k) gold_seq[size_t(half * 16 + b)].push_back(dr.draft_tokens[size_t(b * 5 + k)]);
+                    const int32_t lt = vr.target_tokens[size_t(b * 3 + acc)];
+                    gold_seq[size_t(half * 16 + b)].push_back(lt);
+                    anch[size_t(b)] = lt;
+                }
+                engine.dspark_commit_batch(npos.data(), comm.data(), 16, 0, 3);
+                for (int b = 0; b < 16; ++b) npos[size_t(b)] += comm[size_t(b)];
+            }
+            coord.barrier();
+        }
+
+        // 2) Test B=32 (slots 0..31 simultaneously: 2x16 chunked draft + folded B_plan=16 K=3 verify/commit)!
+        engine.reset();
+        std::vector<int32_t> anch32(32, 0), npos32(32, target_pos);
+        std::vector<std::vector<int32_t>> got_seq(32);
+        for (int b = 0; b < 32; ++b) {
+            const int sid = engine.dp_rank() * 32 + b;
+            auto pb = make_prompt_n(sid, target_pos);
+            int rmin = 0;
+            auto rp = engine.prefill_slot_range(b, pb, 0, target_pos, rmin, false, false);
+            anch32[size_t(b)] = rp.next_token;
+            got_seq[size_t(b)].push_back(rp.next_token);
+        }
+        coord.barrier();
+
+        int draft_mm_h0 = 0, draft_mm_h1 = 0, seq_mm_h0 = 0, seq_mm_h1 = 0, seq_chk = 0;
+        std::vector<float> got_lg16;
+        double sum_drf_ms = 0.0, sum_ver_ms = 0.0;
+        for (int st = 0; st < n_steps; ++st) {
+            const auto dr = engine.dspark_draft_batch(anch32.data(), npos32.data(), 32, 0, 2);
+            sum_drf_ms += dr.draft_ms;
+            if (st == 0) {
+                for (int b = 0; b < 32; ++b) {
+                    for (int k = 0; k < 2; ++k) {
+                        if (dr.draft_tokens[size_t(b * 5 + k)] != gold_draft_s0[size_t(b * 2 + k)]) {
+                            if (b < 16) ++draft_mm_h0; else ++draft_mm_h1;
+                        }
+                    }
+                }
+            }
+            std::vector<int32_t> tk(32u * 3u, 0);
+            for (int b = 0; b < 32; ++b) {
+                tk[size_t(b * 3 + 0)] = anch32[size_t(b)];
+                tk[size_t(b * 3 + 1)] = dr.draft_tokens[size_t(b * 5 + 0)];
+                tk[size_t(b * 3 + 2)] = dr.draft_tokens[size_t(b * 5 + 1)];
+            }
+            const auto vr = engine.dspark_verify_batch(tk.data(), npos32.data(), 32, nullptr, nullptr, 0, false, 3);
+            sum_ver_ms += vr.verify_ms;
+            if (st == 0 && rank == 0) engine.download_slot_logits(16 * 3, got_lg16);
+            std::vector<int32_t> comm(32, 1);
+            for (int b = 0; b < 32; ++b) {
+                int acc = 0;
+                while (acc < 2 && vr.target_tokens[size_t(b * 3 + acc)] == dr.draft_tokens[size_t(b * 5 + acc)]) ++acc;
+                comm[size_t(b)] = acc + 1;
+                for (int k = 0; k < acc; ++k) got_seq[size_t(b)].push_back(dr.draft_tokens[size_t(b * 5 + k)]);
+                const int32_t lt = vr.target_tokens[size_t(b * 3 + acc)];
+                got_seq[size_t(b)].push_back(lt);
+                anch32[size_t(b)] = lt;
+            }
+            engine.dspark_commit_batch(npos32.data(), comm.data(), 32, 0, 3);
+            for (int b = 0; b < 32; ++b) npos32[size_t(b)] += comm[size_t(b)];
+        }
+        for (int b = 0; b < 32; ++b) {
+            const size_t n = std::min(gold_seq[size_t(b)].size(), got_seq[size_t(b)].size());
+            if (gold_seq[size_t(b)].size() != got_seq[size_t(b)].size()) {
+                if (b < 16) ++seq_mm_h0; else ++seq_mm_h1;
+            }
+            for (size_t j = 0; j < n; ++j) {
+                ++seq_chk;
+                if (gold_seq[size_t(b)][j] != got_seq[size_t(b)][j]) {
+                    if (b < 16) ++seq_mm_h0; else ++seq_mm_h1;
+                }
+            }
+        }
+        int down_mm = 0;
+        {
+            // 3) Scale-down parity check: B=32 (left cur_draft_slot_base=16) -> B=16 (must reset slot_base=0!).
+            engine.reset();
+            std::vector<int32_t> anch16(16, 0), npos16(16, target_pos);
+            for (int b = 0; b < 16; ++b) {
+                const int sid = engine.dp_rank() * 32 + b;
+                auto pb = make_prompt_n(sid, target_pos);
+                int rmin = 0;
+                auto rp = engine.prefill_slot_range(b, pb, 0, target_pos, rmin, false, false);
+                anch16[size_t(b)] = rp.next_token;
+            }
+            coord.barrier();
+            const auto dr16 = engine.dspark_draft_batch(anch16.data(), npos16.data(), 16, 0, 2);
+            for (int b = 0; b < 16; ++b) {
+                for (int k = 0; k < 2; ++k) {
+                    if (dr16.draft_tokens[size_t(b * 5 + k)] != gold_draft_s0[size_t(b * 2 + k)]) {
+                        ++down_mm;
+                    }
+                }
+            }
+            coord.barrier();
+        }
+        int tot_d_h0 = draft_mm_h0, tot_d_h1 = draft_mm_h1, tot_s_h0 = seq_mm_h0, tot_s_h1 = seq_mm_h1, tot_down = down_mm;
+        if (world_size > 1) {
+            auto& b0 = coord.board().bcast_i32_banks[0];  // 128 int32 slots (W<=8 -> indices [0..39] strictly in-bounds)
+            b0[rank] = draft_mm_h0;
+            b0[8 + rank] = draft_mm_h1;
+            b0[16 + rank] = seq_mm_h0;
+            b0[24 + rank] = seq_mm_h1;
+            b0[32 + rank] = down_mm;
+            coord.barrier();
+            tot_d_h0 = tot_d_h1 = tot_s_h0 = tot_s_h1 = tot_down = 0;
+            for (int r = 0; r < world_size; ++r) {
+                tot_d_h0 += b0[r];
+                tot_d_h1 += b0[8 + r];
+                tot_s_h0 += b0[16 + r];
+                tot_s_h1 += b0[24 + r];
+                tot_down += b0[32 + r];
+            }
+        }
+        VecStats st16{};
+        if (rank == 0 && !gold_lg16.empty() && !got_lg16.empty()) st16 = compare_f32(got_lg16, gold_lg16);
+        const bool pass = (tot_d_h0 == 0 && tot_d_h1 == 0 && tot_s_h0 == 0 && tot_s_h1 == 0 && tot_down == 0);
+        if (rank == 0) {
+            const auto hb = engine.hbm_breakdown();
+            std::printf("[B32-DP-PARITY W=%d C=%d] draft_mm=(h0:%d,h1:%d)/%d seq_mm=(h0:%d,h1:%d)/%d(r0) down16_mm=%d/%d slot16_cos=%.6f slot16_max=%.4f avg_drf=%.2fms avg_ver=%.2fms cp=%.2fMiB ev=%llu -> %s\n",
+                        world_size, world_size * 32, tot_d_h0, tot_d_h1, world_size * 64,
+                        tot_s_h0, tot_s_h1, seq_chk, tot_down, world_size * 32, st16.cos_sim, st16.max_abs,
+                        sum_drf_ms / double(n_steps), sum_ver_ms / double(n_steps),
+                        double(hb.code_pool_used_bytes) / double(1ull << 20),
+                        static_cast<unsigned long long>(engine.code_pool_eviction_count()),
+                        pass ? "BIT_EXACT_PASS" : "FAIL");
+        }
+        return pass ? 0 : 1;
+    }
+
     // ---- Phase 4A Wave 3 Real-Silicon Gate (--test-w3-paged) ----
     if (args.test_w3_paged) {
         if (rank == 0) {
             const auto b0 = engine.kv_budget();
-            std::printf("\n=== Phase 4A Wave 3 Real-Silicon Gate (paged=%d frames=%d free=%d stage_max=%d) ===\n",
+            std::printf("\n=== Paged KV Real-Silicon Gate (paged=%d frames=%d free=%d stage_max=%d) ===\n",
                         b0.paged_idx ? 1 : 0, b0.total_frames, b0.free_frames, b0.stage_max_seq);
         }
         bool all_ok = true;
@@ -2802,8 +3482,15 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
     }
 
     // ---- 1. Oracle Validation on "The capital of France is" + 4 decode steps ----
-    const auto prompt_ids = read_bin<int32_t>(args.oracle_dir + "/prompt_ids.bin");
-    const auto gold_gen = read_bin<int32_t>(args.oracle_dir + "/generated_ids.bin");
+    std::vector<int32_t> prompt_ids;
+    std::vector<int32_t> gold_gen;
+    int exact_matches = 0;
+    double step_cos[4] = {0, 0, 0, 0};
+    bool step_ok[4] = {false, false, false, false};
+    int pos = 0;
+    if (!args.skip_oracle) {
+    prompt_ids = read_bin<int32_t>(args.oracle_dir + "/prompt_ids.bin");
+    gold_gen = read_bin<int32_t>(args.oracle_dir + "/generated_ids.bin");
 
     if (rank == 0) {
         std::printf("\n=== g2m DSV4.1f %d-Card Direct Oracle Validation ===\n", world_size);
@@ -2821,9 +3508,6 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
     const auto r0 = engine.prefill(prompt_ids, /*copy_logits=*/copy_lg, &dbg0);
     coord.barrier();
 
-    int exact_matches = 0;
-    double step_cos[4] = {0, 0, 0, 0};
-    bool step_ok[4] = {false, false, false, false};
     if (rank == 0) {
         // Check Engram hashes & embedding bit-exactness!
         if (dbg0.enabled) {
@@ -2886,7 +3570,7 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
     // Decode steps 1..3 (feed golden tokens on step 1 if checking layers so we compare s1 apples-to-apples!)
     int32_t cur_tok = r0.next_token;
     sync_c1_tok(cur_tok);
-    int pos = int(prompt_ids.size());
+    pos = int(prompt_ids.size());
     for (int ds = 1; ds < int(gold_gen.size()); ++ds) {
         sync_c1_g1_engram(pos);
         Dsv41StepDebug dbg_s;
@@ -2928,6 +3612,7 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
         sync_c1_tok(cur_tok);
         ++pos;
     }
+    }  // !args.skip_oracle
 
     if (args.profile_c1) {
         engine.profile_c1_breakdown(pos);
@@ -2936,7 +3621,7 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
     }
 
     // ---- 2. Pure C1 8-Card Direct Decode Latency Benchmark ----
-    if (args.bench_steps > 0) {
+    if (!args.skip_oracle && args.bench_steps > 0) {
         engine.reset();
         coord.barrier();
         auto r_p = engine.prefill(prompt_ids, false, nullptr);
@@ -2979,7 +3664,7 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
     }
 
     // ---- 3. Multi-Stream DPxEP Validation & Benchmark (C8, C16, C32, C64 on 8 cards / TP4 C1..C16 on 4 cards) ----
-    if (args.bench_dp) {
+    if (!args.skip_oracle && args.bench_dp) {
         const auto gold_lg1 = (rank == 0) ? read_bin<float>(args.oracle_dir + "/step1_logits.bin") : std::vector<float>{};
         const int eff_world = tp4 ? 1 : world_size;
         if (rank == 0) {
@@ -3673,7 +4358,7 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
         }
 
         if (rank == 0) {
-            std::printf("\n=== Speculative (%s%s) %d-Card Pure-Decode Benchmark (C1, C8, C16, C32, C64 vs 1Cat Target) ===\n",
+            std::printf("\n=== Speculative (%s%s) %d-Card Pure-Decode Benchmark (C1, C8, C16, C32, C64) ===\n",
                         engine.drafter_name(), args.chat_template ? ", dsv41-chat" : "", world_size);
             std::printf("  %-6s | %-5s | %8s | %8s | %8s | %8s | %10s | %10s\n",
                         "Conc", "B_loc", "draft ms", "verif ms", "step p50", "tok/step", "tok/s/usr", "Agg tok/s");
@@ -5369,6 +6054,11 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
         if (args.profile_device_tick) {
             engine.set_prefill_tick_capture_last_chunk(true);
         }
+        const char* sweep_lg_mode = std::getenv("G2M_PREFILL_SWEEP_LOGITS_MODE");
+        const char* sweep_lg_path = std::getenv("G2M_PREFILL_SWEEP_LOGITS_PATH");
+        const bool sweep_lg_save = (sweep_lg_mode && std::strcmp(sweep_lg_mode, "save") == 0 && sweep_lg_path && *sweep_lg_path);
+        const bool sweep_lg_cmp  = (sweep_lg_mode && std::strcmp(sweep_lg_mode, "compare") == 0 && sweep_lg_path && *sweep_lg_path);
+        const bool sweep_copy_lg = copy_lg && (sweep_lg_save || sweep_lg_cmp);
         for (int L : sweep_lens) {
             if (quick_pf && L > 16384) continue;
             if (L > cfg.max_seq_len) continue;
@@ -5379,7 +6069,7 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
                                       std::chrono::steady_clock::now() - t_rst0).count();
             coord.barrier();
             const auto t_start = std::chrono::steady_clock::now();
-            const auto rp = engine.prefill_slot(0, ids_l, /*dp_mode=*/false, /*copy_logits=*/false, nullptr);
+            const auto rp = engine.prefill_slot(0, ids_l, /*dp_mode=*/false, /*copy_logits=*/sweep_copy_lg, nullptr);
             coord.barrier();
             const double wall_ms = std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - t_start)
@@ -5390,6 +6080,36 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
                 const double cp_mib = double(rt.code_pool_used_bytes()) / double(1ull << 20);
                 std::printf("  L=%7d | wall=%9.2f ms (r0=%9.2f ms, rst=%.2f ms) | %9.1f tok/s | %6.1f ms/4K | next_tok=%d | code_pool=%.2f MiB\n",
                             L, wall_ms, rp.step_ms, rst_ms, tps, ms_per_4k, rp.next_token, cp_mib);
+                if (sweep_lg_save && !rp.logits.empty()) {
+                    std::ofstream of(sweep_lg_path, std::ios::binary);
+                    of.write(reinterpret_cast<const char*>(rp.logits.data()),
+                             std::streamsize(rp.logits.size() * sizeof(float)));
+                    std::printf("  [SWEEP_LOGITS_SAVED L=%d n=%zu next_tok=%d path=%s]\n",
+                                L, rp.logits.size(), rp.next_token, sweep_lg_path);
+                } else if (sweep_lg_cmp && !rp.logits.empty()) {
+                    const auto base_lg = read_bin<float>(sweep_lg_path);
+                    const auto stb = compare_f32(rp.logits, base_lg);
+                    size_t bit_diff = 0;
+                    uint32_t max_ulp = 0;
+                    int32_t base_tok = -1;
+                    float base_mx = -1.0e30f;
+                    const size_t n_cmp = std::min(rp.logits.size(), base_lg.size());
+                    for (size_t i = 0; i < n_cmp; ++i) {
+                        if (base_lg[i] > base_mx) { base_mx = base_lg[i]; base_tok = int32_t(i); }
+                        uint32_t a_bits = 0, b_bits = 0;
+                        std::memcpy(&a_bits, &rp.logits[i], sizeof(uint32_t));
+                        std::memcpy(&b_bits, &base_lg[i], sizeof(uint32_t));
+                        if (a_bits != b_bits) {
+                            ++bit_diff;
+                            const uint32_t d = (a_bits > b_bits) ? (a_bits - b_bits) : (b_bits - a_bits);
+                            if (d > max_ulp) max_ulp = d;
+                        }
+                    }
+                    const double dlpb = std::fabs(log_prob_of(rp.logits, rp.next_token) -
+                                                  log_prob_of(base_lg, rp.next_token));
+                    std::printf("  [SWEEP_LOGITS_COMPARE L=%d] cos=%.8f max_abs=%.3e bit_diff=%zu/%zu max_ulp=%u |dlogprob|=%.6f next_tok=%d base_tok=%d\n",
+                                L, stb.cos_sim, stb.max_abs, bit_diff, n_cmp, max_ulp, dlpb, rp.next_token, base_tok);
+                }
             }
             if (args.profile_device_tick) {
                 const auto& evs = engine.last_pf_tick_events();
@@ -5405,7 +6125,8 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
                     std::ofstream f(path);
                     if (f) {
                         f << "rank,L,pos0,chunk_T,mhz,host_ms,slot,plan_tag,op_name,is_mme,is_dyn,has_end,stage,engines,"
-                             "t_start_min,t_start_max,t_end_min,t_end_max,dur_us,skew_us,rel_start_us,rel_end_us\n";
+                             "t_start_min,t_start_max,t_end_min,t_end_max,dur_us,skew_us,rel_start_us,rel_end_us,"
+                             "sum_core_us,avg_cores\n";
                         uint32_t t0_ref = 0u;
                         bool have_ref = false;
                         for (const auto& e : evs) {
@@ -5419,16 +6140,20 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
                             const double skew_us = e.has_end ? (double(int32_t(e.t_end_max - e.t_end_min)) / mhz) : 0.0;
                             const double rs_us = double(int32_t(e.t_start_min - t0_ref)) / mhz;
                             const double re_us = e.has_end ? (double(int32_t(e.t_end_max - t0_ref)) / mhz) : rs_us;
-                            char line[512];
+                            const double sum_core_us = (e.has_end && e.valid_core_count > 0u)
+                                ? (double(e.sum_core_ticks) / mhz) : 0.0;
+                            const double avg_cores = (e.has_end && e.valid_core_count > 0u && dur_us > 0.0)
+                                ? (sum_core_us / dur_us) : 0.0;
+                            char line[640];
                             std::snprintf(line, sizeof(line),
-                                          "%d,%d,%d,%d,%.5f,%.4f,%u,%s,%s,%d,%d,%d,%u,%u,%u,%u,%u,%u,%.3f,%.3f,%.3f,%.3f\n",
+                                          "%d,%d,%d,%d,%.5f,%.4f,%u,%s,%s,%d,%d,%d,%u,%u,%u,%u,%u,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
                                           rank, L, engine.last_pf_tick_chunk_pos0(), engine.last_pf_tick_chunk_T(),
                                           mhz, engine.last_pf_tick_chunk_ms(), e.slot_index,
                                           e.plan_tag.c_str(), e.op_name.c_str(),
                                           e.is_mme ? 1 : 0, e.is_dyn ? 1 : 0, e.has_end ? 1 : 0,
                                           e.stage_idx, e.active_engines,
                                           e.t_start_min, e.t_start_max, e.t_end_min, e.t_end_max,
-                                          dur_us, skew_us, rs_us, re_us);
+                                          dur_us, skew_us, rs_us, re_us, sum_core_us, avg_cores);
                             f << line;
                         }
                     }
@@ -5466,18 +6191,137 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
                     const double mme_ms  = union_us([](const DirectTickEvent& e) { return e.is_mme; }) * 1e-3;
                     const double tpc_ms  = union_us([](const DirectTickEvent& e) { return !e.is_mme; }) * 1e-3;
                     const double act_ms  = union_us([](const DirectTickEvent&) { return true; }) * 1e-3;
+                    const double overlap_ms = std::max(0.0, (mme_ms + tpc_ms) - act_ms);
                     const double idle_ms = std::max(0.0, span_ms - act_ms);
-                    const double qkv_ms  = union_us([&](const DirectTickEvent& e) { return has_pfx(e.plan_tag, "pf_qkv") || has_pfx(e.plan_tag, "pf_comp") || has_pfx(e.plan_tag, "pf_engram") || has_pfx(e.plan_tag, "pf_sp4_stage"); }) * 1e-3;
-                    const double idx_ms  = union_us([&](const DirectTickEvent& e) { return has_pfx(e.plan_tag, "pf_idx_"); }) * 1e-3;
-                    const double att_ms  = union_us([&](const DirectTickEvent& e) { return has_pfx(e.plan_tag, "pf_att_") || has_pfx(e.plan_tag, "pf_win_sync"); }) * 1e-3;
-                    const double pa_ms   = union_us([&](const DirectTickEvent& e) { return has_pfx(e.plan_tag, "pf_post_attn"); }) * 1e-3;
-                    const double moe_ms  = union_us([&](const DirectTickEvent& e) { return has_pfx(e.plan_tag, "pf_moe_") || has_pfx(e.plan_tag, "pf_dyn_") || has_pfx(e.plan_tag, "pf_flat_"); }) * 1e-3;
-                    const double sh_ms   = union_us([&](const DirectTickEvent& e) { return has_pfx(e.plan_tag, "pf_sh_") || has_pfx(e.plan_tag, "pf_post_moe"); }) * 1e-3;
-                    std::printf("    [50MHz_GANTT L=%d pos0=%d T=%d ev=%zu drop=%u] span=%.2fms (host=%.2fms) | MME=%.2fms TPC=%.2fms active=%.2fms IDLE/RoCE=%.2fms (%.1f%%) | qkv=%.2f idx=%.2f att=%.2f postA=%.2f moe=%.2f sh+pm=%.2f\n",
+                    auto p_qkv = [&](const DirectTickEvent& e) { return has_pfx(e.plan_tag, "pf_qkv") || has_pfx(e.plan_tag, "pf_comp") || has_pfx(e.plan_tag, "pf_engram") || has_pfx(e.plan_tag, "pf_sp4_stage"); };
+                    auto p_idx = [&](const DirectTickEvent& e) { return has_pfx(e.plan_tag, "pf_idx_"); };
+                    auto p_att = [&](const DirectTickEvent& e) { return has_pfx(e.plan_tag, "pf_att_") || has_pfx(e.plan_tag, "pf_win_sync"); };
+                    auto p_pa  = [&](const DirectTickEvent& e) { return has_pfx(e.plan_tag, "pf_post_attn"); };
+                    auto p_moe = [&](const DirectTickEvent& e) { return has_pfx(e.plan_tag, "pf_moe_") || has_pfx(e.plan_tag, "pf_dyn_") || has_pfx(e.plan_tag, "pf_flat_"); };
+                    auto p_sh  = [&](const DirectTickEvent& e) { return has_pfx(e.plan_tag, "pf_sh_") || has_pfx(e.plan_tag, "pf_post_moe"); };
+                    const double qkv_ms  = union_us(p_qkv) * 1e-3;
+                    const double idx_ms  = union_us(p_idx) * 1e-3;
+                    const double att_ms  = union_us(p_att) * 1e-3;
+                    const double pa_ms   = union_us(p_pa) * 1e-3;
+                    const double moe_ms  = union_us(p_moe) * 1e-3;
+                    const double sh_ms   = union_us(p_sh) * 1e-3;
+                    std::printf("    [50MHz_GANTT L=%d pos0=%d T=%d ev=%zu drop=%u] span=%.2fms (host=%.2fms) | MME=%.2fms TPC=%.2fms overlap=%.2fms active=%.2fms IDLE/RoCE=%.2fms (%.1f%%) | qkv=%.2f idx=%.2f att=%.2f postA=%.2f moe=%.2f sh+pm=%.2f\n",
                                 L, engine.last_pf_tick_chunk_pos0(), engine.last_pf_tick_chunk_T(),
                                 evs.size(), dropped, span_ms, engine.last_pf_tick_chunk_ms(),
-                                mme_ms, tpc_ms, act_ms, idle_ms, (span_ms > 0 ? 100.0 * idle_ms / span_ms : 0.0),
+                                mme_ms, tpc_ms, overlap_ms, act_ms, idle_ms, (span_ms > 0 ? 100.0 * idle_ms / span_ms : 0.0),
                                 qkv_ms, idx_ms, att_ms, pa_ms, moe_ms, sh_ms);
+                    // ---- NC-1 Item 2b: per-core utilization, inter-op gaps, and "alone" time per prefill stage ----
+                    const auto valid_core = [](const DirectTickEvent& e) {
+                        return e.has_end && e.valid_core_count > 0u && int32_t(e.t_end_max - e.t_start_min) > 0;
+                    };
+                    const auto avg_cores_over = [&](auto pred) -> double {
+                        double sum_us = 0.0;
+                        bool any = false;
+                        for (const auto& e : evs) {
+                            if (!valid_core(e) || !pred(e)) continue;
+                            sum_us += double(e.sum_core_ticks) / mhz;
+                            any = true;
+                        }
+                        if (!any) return -1.0;
+                        const double denom = union_us([&](const DirectTickEvent& e) { return valid_core(e) && pred(e); });
+                        return (denom > 0.0) ? (sum_us / denom) : -1.0;
+                    };
+                    const double tpc_avg_cores = avg_cores_over([](const DirectTickEvent& e) { return !e.is_mme; });
+                    const double mme_avg_cores = avg_cores_over([](const DirectTickEvent& e) { return e.is_mme; });
+                    // Merged busy-interval gap distribution (us) over sorted valid has_end intervals (t > s).
+                    std::vector<std::pair<double, double>> all_ivs;
+                    all_ivs.reserve(evs.size());
+                    for (const auto& e : evs) {
+                        if (!e.has_end) continue;
+                        const double s = double(int32_t(e.t_start_min - t_min)) / mhz;
+                        const double t = double(int32_t(e.t_end_max - t_min)) / mhz;
+                        if (t > s) all_ivs.emplace_back(s, t);
+                    }
+                    std::sort(all_ivs.begin(), all_ivs.end());
+                    std::vector<double> gaps_us;
+                    {
+                        bool have_iv = false;
+                        double cur_end = 0.0;
+                        for (const auto& iv : all_ivs) {
+                            if (!have_iv) { cur_end = iv.second; have_iv = true; continue; }
+                            if (iv.first <= cur_end) {
+                                cur_end = std::max(cur_end, iv.second);
+                            } else {
+                                gaps_us.push_back(iv.first - cur_end);
+                                cur_end = iv.second;
+                            }
+                        }
+                    }
+                    const size_t gap_n = gaps_us.size();
+                    double gap_mean_us = 0.0, gap_max_us = 0.0, gap_p95_us = 0.0;
+                    if (gap_n > 0) {
+                        double gsum = 0.0;
+                        for (const double g : gaps_us) {
+                            gsum += g;
+                            gap_max_us = std::max(gap_max_us, g);
+                        }
+                        gap_mean_us = gsum / double(gap_n);
+                        std::sort(gaps_us.begin(), gaps_us.end());
+                        const size_t p95_idx = std::min(gap_n - 1, size_t(std::ceil(0.95 * double(gap_n))) - 1);
+                        gap_p95_us = gaps_us[p95_idx];
+                    }
+                    // "Alone" time: part of a subsystem's union that is not overlapped by complementary work.
+                    const auto alone_us = [&](auto pred) -> double {
+                        bool has_mme = false, has_tpc = false;
+                        for (const auto& e : evs) {
+                            if (!e.has_end || !pred(e)) continue;
+                            const double s = double(int32_t(e.t_start_min - t_min)) / mhz;
+                            const double t = double(int32_t(e.t_end_max - t_min)) / mhz;
+                            if (t <= s) continue;
+                            if (e.is_mme) has_mme = true; else has_tpc = true;
+                        }
+                        if (!has_mme && !has_tpc) return 0.0;
+                        double v = 0.0;
+                        if (has_tpc && !has_mme) {
+                            v = union_us([&](const DirectTickEvent& e) { return pred(e) || e.is_mme; })
+                                - union_us([](const DirectTickEvent& e) { return e.is_mme; });
+                        } else if (has_mme && !has_tpc) {
+                            v = union_us([&](const DirectTickEvent& e) { return pred(e) || !e.is_mme; })
+                                - union_us([](const DirectTickEvent& e) { return !e.is_mme; });
+                        } else {
+                            v = union_us([](const DirectTickEvent&) { return true; })
+                                - union_us([&](const DirectTickEvent& e) { return !pred(e); });
+                        }
+                        return std::max(0.0, v);
+                    };
+                    // Per-subsystem avg cores: TPC matching events if any, else MME matching events (-1.0 if none).
+                    const auto sub_avg_cores = [&](auto pred) -> double {
+                        const double tpc_c = avg_cores_over([&](const DirectTickEvent& e) { return pred(e) && !e.is_mme; });
+                        if (tpc_c >= 0.0) return tpc_c;
+                        return avg_cores_over([&](const DirectTickEvent& e) { return pred(e) && e.is_mme; });
+                    };
+                    const auto fmt_c = [](double c) -> std::string {
+                        if (c < 0.0) return std::string("-");
+                        char buf[512];
+                        std::snprintf(buf, sizeof(buf), "%.2f", c);
+                        return std::string(buf);
+                    };
+                    const double qkv_alone_ms = alone_us(p_qkv) * 1e-3;
+                    const double idx_alone_ms = alone_us(p_idx) * 1e-3;
+                    const double att_alone_ms = alone_us(p_att) * 1e-3;
+                    const double pa_alone_ms  = alone_us(p_pa) * 1e-3;
+                    const double moe_alone_ms = alone_us(p_moe) * 1e-3;
+                    const double sh_alone_ms  = alone_us(p_sh) * 1e-3;
+                    const std::string tpc_c_s = fmt_c(tpc_avg_cores);
+                    const std::string mme_c_s = fmt_c(mme_avg_cores);
+                    const std::string qkv_c_s = fmt_c(sub_avg_cores(p_qkv));
+                    const std::string idx_c_s = fmt_c(sub_avg_cores(p_idx));
+                    const std::string att_c_s = fmt_c(sub_avg_cores(p_att));
+                    const std::string pa_c_s  = fmt_c(sub_avg_cores(p_pa));
+                    const std::string moe_c_s = fmt_c(sub_avg_cores(p_moe));
+                    const std::string sh_c_s  = fmt_c(sub_avg_cores(p_sh));
+                    std::printf("      [50MHz_CORES L=%d] TPC_avg_c=%s MME_avg_c=%s | gaps n=%zu mean=%.1fus max=%.1fus p95=%.1fus | "
+                                "alone_ms/avg_c: qkv=%.2f/%s idx=%.2f/%s att=%.2f/%s postA=%.2f/%s moe=%.2f/%s sh+pm=%.2f/%s\n",
+                                L, tpc_c_s.c_str(), mme_c_s.c_str(),
+                                gap_n, gap_mean_us, gap_max_us, gap_p95_us,
+                                qkv_alone_ms, qkv_c_s.c_str(), idx_alone_ms, idx_c_s.c_str(),
+                                att_alone_ms, att_c_s.c_str(), pa_alone_ms, pa_c_s.c_str(),
+                                moe_alone_ms, moe_c_s.c_str(), sh_alone_ms, sh_c_s.c_str());
                 }
             }
         }
@@ -5495,15 +6339,129 @@ int run_worker(const TestArgs& args, int rank, int world_size, int module_id, co
     if (rank == 0 && engine.host_kv_offload_enabled()) {
         engine.print_host_kv_stats_v2("dsv41_test");
     }
-    const bool oracle_pass = (exact_matches == int(gold_gen.size())) ||
+    const bool oracle_pass = args.skip_oracle ||
+                             (exact_matches == int(gold_gen.size())) ||
                              (step_ok[0] && step_ok[1] && step_cos[0] >= 0.92 && step_cos[1] >= 0.92 && step_cos[2] >= 0.92);
     const bool pass = oracle_pass && eat_gates_ok;
     if (rank == 0) {
-        std::printf("\nOracle greedy token match: %d/%zu (step0..2 cos=%.4f/%.4f/%.4f -> %s)\n",
-                    exact_matches, gold_gen.size(), step_cos[0], step_cos[1], step_cos[2],
-                    pass ? "PASS" : "FAIL");
+        if (args.skip_oracle) {
+            std::printf("\nOracle Step-1 skipped (--skip-oracle); gates -> %s\n", pass ? "PASS" : "FAIL");
+        } else {
+            std::printf("\nOracle greedy token match: %d/%zu (step0..2 cos=%.4f/%.4f/%.4f -> %s)\n",
+                        exact_matches, gold_gen.size(), step_cos[0], step_cos[1], step_cos[2],
+                        pass ? "PASS" : "FAIL");
+        }
     }
     return (rank == 0 && !pass) ? 1 : 0;
+}
+
+void print_usage(const char* argv0) {
+    std::printf(
+        "Usage: %s [OPTIONS]\n"
+        "\n"
+        "GaudiRun g2m_dsv41_test - DeepSeek-V4.1-Flash multi-card (4c DP4xEP4 / 8c DP8xEP8 / 8c DP2xTP4xEP8)\n"
+        "end-to-end accuracy gate and silicon benchmark harness for Intel Gaudi2.\n"
+        "(--help / -h prints this summary and exits 0 immediately, before ShmCoord or /dev/accel are opened)\n"
+        "\n"
+        "Model paths & topology:\n"
+        "  --modules LIST                 Comma-separated Gaudi2 module IDs (default: 0,1,2,3,4,5,6,7)\n"
+        "  --weights DIR                  Packed .g2w weight shards directory\n"
+        "  --ckpt DIR                     Model checkpoint directory (tokenizer + metadata)\n"
+        "  --engram-meta FILE             Auxiliary lookup metadata binary (model-specific)\n"
+        "  --mme-desc, --mme-desc-dir DIR Captured MME descriptor directory (default: ./mme_descs)\n"
+        "  --oracle DIR                   Golden Oracle reference logits directory\n"
+        "  --scal-cfg FILE                SCAL config JSON\n"
+        "  --tp-size N                    Dense TP degree override: 0(auto), 1, 2, 4 (4 on 8 cards -> DP2xTP4xEP8)\n"
+        "  --comm-backend MODE            Collective transport: auto|hcl|native|native-arc|native-host (default: hcl)\n"
+        "  --hcl-fp32                     Legacy alias for --comm-rs-fp32 1 (FP32 MoE collectives)\n"
+        "  --comm-rs-fp32 0|1             Orthogonal FP32 MoE RS/AR collectives (default: 1 on 8-card EP8, 0 on <=4-card)\n"
+        "  --pf-tbo 0|1                   8-card Fence 59 2x1024 half-layer Prefill TBO (default: 0; Fail-Closed on 4c/TP4)\n"
+        "  --max-seq-len N                Max context length (default: 4096)\n"
+        "  --max-slots N                  Max concurrent local slots (0 = auto: 16 on 4c <=16K ctx, else 8)\n"
+        "\n"
+        "Precision, KV & prefill control (fail-closed CLI):\n"
+        "  --no-kv-quant                  Disable exact FP8/FP4 KV quant-dequant sim. WARNING: also turns off\n"
+        "                                 compact_kv/compact_idx -> dp_mme_idx_seg OFF -> ~16.8x slower TPC fallback\n"
+        "  --kv-paged 0|1                 Paged KV + host-RAM offload toggle (default: auto)\n"
+        "  --moe-fp8-143 auto|0|1         MoE FP8_143+w2_hilo override (auto=engine default, 0=FP8_152, 1=FP8_143)\n"
+        "  --pf-hilo-mask MASK            Prefill selective HiLo bitmask [0..63] (default: 15)\n"
+        "  --pf-w2-1pass 0|1              Prefill MoE W2 single-pass FP8 (default: 0)\n"
+        "  --pf-attn-fp8 0|1|2            Prefill attention FP8_143 MME: 0=BF16, 1=QK FP8, 2=QK+PV FP8 (default: 2)\n"
+        "  --route3b 0|1                  Indexer F32 block-max128 + L20 threshold pruning (default: 0)\n"
+        "  --route3b-l20-only 0|1         Restrict indexer block-max128 tail writes to L20 (default: 1)\n"
+        "  --route1c 0|1                  Persistent FP8_143+F32 k_scale (132 B/row) indexer (default: 0)\n"
+        "  --pf-idx-fp8 0|1               FP8_152 dual-scale prefill indexer (default: 0)\n"
+        "  --pf-att-sp-dedup 0|1          4-card sequence-parallel attention zero-drain subplan dedup (default: 1)\n"
+        "  --dsv41-mme-merge 0|1          Safe static DSV4.1 DirectPlan MME merge (default: 1)\n"
+        "  --dyn-ovf-batch 0|1            W2HiLo cap256 + batched overflow + LPT A/B scheduling (default: 1)\n"
+        "  --mme-splitk 0|1               Deterministic 2-slot FP32 fused Split-K (default: 0)\n"
+        "  --moe-w2-wht64 0|1             WHT-64 1-Pass FP8_143 MoE W2 rotation (default: 0)\n"
+        "  --moe-w2-wht32 0|1             WHT-32 (rot=2) 1-Pass FP8_143 MoE W2 for TP8 F_loc=288 (default: 0)\n"
+        "  --moe-w2-wht64-scope hbm|all40 WHT layer scope (alias: --moe-w2-wht-scope, default: hbm)\n"
+        "  --moe-w2-wht64-hilo-keep SPEC  Layers kept on W2HiLo (CSV/ranges/hex, alias: --moe-w2-wht-hilo-keep)\n"
+        "  --pf-idx-zero-survivor 0|1     1M Indexer zero-survivor early exit (default: 1)\n"
+        "  --dense-hilo-layers SPEC       Symmetric 40L Dense HiLo precision overrides\n"
+        "  --sq-calib PATH                Offline SmoothQuant static-fold calibration JSON\n"
+        "  --epilogue-f8-fuse 0|1         Fused pre-norm 1-Pass FP8 epilogue (default: 0)\n"
+        "  --rdec-surplus 0|1             Long-context (120K+) decode-row ladder & surplus HBM auto-sizing (default: 1)\n"
+        "  --c1-attn-short-4k 0|1         Fused linear short-context single-stream attention (default: 1)\n"
+        "  --engram-l1-prelaunch 0|1      Draft-to-Verify host lookup L1 pre-launch (default: 1)\n"
+        "  --draft-tp-moe 0|1             3-layer speculative draft TP-MME MoE (default: 0)\n"
+        "  --probe-act-sensitivity FILE   Run 40L activation outlier & sensitivity probe and save JSON\n"
+        "  --dump-chan-amax FILE          Dump per-channel chan_amax JSON alongside --probe-act-sensitivity\n"
+        "  --ep8-dyn-replicas N           Dynamic EP hot-replica count: -1(auto), 0, 4, 8\n"
+        "  --eplb-trickle 0|1             Background micro-drip EPLB P2P expert migration with A+S staging (default: 0)\n"
+        "  --sram-code-pool-kb N          SRAM TPC code pool in KiB [0..2560] (pure integer, default: 0)\n"
+        "  --host-kv-hbm-rows N           Per-slot decode hot HBM rows (power of 2 >= 1024)\n"
+        "  --kv-trace FILE                Diagnostic KV trace output file (default: off)\n"
+        "\n"
+        "Engram / host lookup-table cache (optional):\n"
+        "  --engram-pack PATH             Optional compact single-file lookup table\n"
+        "  --engram-cache-gb F            Tiered row cache host RAM budget in GiB (default: 0)\n"
+        "  --engram-cache-share 0|1       Share tiered row cache across ranks via MAP_SHARED (default: 1)\n"
+        "  --engram-io-engine MODE        NVMe IO engine: auto|uring|pread (default: auto)\n"
+        "  --engram-direct-io MODE        O_DIRECT mode: auto|on|off (default: auto)\n"
+        "  --engram-io-qd N               Per-worker io_uring queue depth [0..256] (0=auto, default: 0)\n"
+        "\n"
+        "Benchmarks & validation gates:\n"
+        "  --bench-steps N                Decode benchmark steps (default: 32)\n"
+        "  --no-layer-check               Disable per-layer Golden Oracle logits comparison\n"
+        "  --profile-c1                   C1 decode profiling mode\n"
+        "  --bench-dp                     Data-parallel serving benchmark\n"
+        "  --bench-dspark                 DSpark speculative decode benchmark\n"
+        "  --bench-prefill                Prefill latency benchmark\n"
+        "  --skip-oracle                  Skip Step-1 oracle_raw decode (for standalone --bench-prefill)\n"
+        "  --bench-long-ctx               Long-context benchmark\n"
+        "  --bench-eat, --bench-eat-dspark                 EAT acceptance gate (plain / DSpark)\n"
+        "  --bench-eat-lc512k, --bench-eat-lc512k-dspark   EAT gate at 512K context (plain / DSpark)\n"
+        "  --bench-topic2a                Unshared vs CoW-shared 64K/128K parity + speedup\n"
+        "  --bench-host-remap             Host KV offload 5-stage remap + steady dual-track benchmark\n"
+        "  --chat-template                Apply chat template to prompts\n"
+        "  --dfly2-dir DIR                External DFly2 drafter weight directory\n"
+        "  --dfly2-topk N                 External drafter top-k candidates (default: 3)\n"
+        "  --test-w3-paged                Paged KV silicon gate: kv_move_slot + C1 Tree 8192 boundary + page leak\n"
+        "  --test-w3-kc2                  Long-context paged KV silicon benchmark (120K C1 & C16 + 1M capacity)\n"
+        "  --c1-exact-moe                 Disable 4c kcap=8 MoE split for bit-exact isolation\n"
+        "  --bias-vl FILE                 Optional 60 KiB [40,384] F32 VL MoE routing bias\n"
+        "  --vl-golden-dir DIR            Official 3-case VL golden logits parity gate\n"
+        "\n"
+        "Speculative / tree gates:\n"
+        "  --test-gen-tree                Arbitrary-tree bit-exactness gate (BIT_EXACT_PASS)\n"
+        "  --test-batch-tree-parity       Multi-stream 0Tr-FGCB-Tree (B=4/8) bit-exactness gate\n"
+        "  --test-dyn-k-parity            Physical dynamic-K shrinking silicon parity gate\n"
+        "  --test-b32-dp                  DP4/DP8 B=32 chunked draft + K=3 verify parity gate\n"
+        "  --gen-tree-pos N               Optional single tree-gate position override (0 = default sweep)\n"
+        "\n"
+        "Device tick profiling (50 MHz zero-fence HW Gantt):\n"
+        "  --profile-device-tick          Enable 50 MHz device tick capture\n"
+        "  --profile-tick-baseline        Unprofiled baseline on the exact same trace (overhead audit)\n"
+        "  --profile-tick-mode MODE       Capture mode: c1 | c2 | bN | bN_tree | ..._real (default: c1)\n"
+        "  --profile-tick-pos N           Capture decode position (default: 4096)\n"
+        "  --profile-tick-out DIR         Tick trace output directory\n"
+        "  --profile-tick-k K[,K...]      Capture K sweep (1|2|3|4|6, comma-separated list)\n"
+        "\n"
+        "  -h, --help                     Show this help message and exit 0 immediately\n",
+        argv0);
 }
 
 }  // namespace
@@ -5512,7 +6470,11 @@ int main(int argc, char** argv) {
     TestArgs args;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--modules" && i + 1 < argc) args.modules = parse_modules(argv[++i]);
+        if (a == "-h" || a == "--help") {
+            print_usage(argv[0]);
+            return 0;
+        }
+        if (a == "--modules" && i + 1 < argc) args.modules = parse_modules_csv(argv[++i]);
         else if (a == "--weights" && i + 1 < argc) args.weight_dir = argv[++i];
         else if (a == "--ckpt" && i + 1 < argc) args.ckpt_dir = argv[++i];
         else if (a == "--engram-meta" && i + 1 < argc) args.engram_meta = argv[++i];
@@ -5543,6 +6505,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-eat-lc512k") args.bench_eat_lc512k = true;
         else if (a == "--bench-eat-lc512k-dspark") args.bench_eat_lc512k_dspark = true;
         else if (a == "--bench-prefill") args.bench_prefill = true;
+        else if (a == "--skip-oracle") args.skip_oracle = true;
         else if (a == "--kv-trace" && i + 1 < argc) args.kv_trace_path = argv[++i];
         else if (a == "--host-kv-hbm-rows") {
             if (i + 1 >= argc) {
@@ -5577,6 +6540,32 @@ int main(int argc, char** argv) {
             args.test_w3_kc2 = true;
         } else if (a == "--hcl-fp32") {
             args.hcl_fp32 = true;
+        } else if (a == "--comm-rs-fp32") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "FATAL: --comm-rs-fp32 requires 0 or 1\n");
+                return 2;
+            }
+            try {
+                args.comm_rs_fp32 = g2m::parse_comm_rs_fp32_cli(argv[++i]);
+            } catch (const std::invalid_argument& e) {
+                std::fprintf(stderr, "FATAL: %s\n", e.what());
+                return 2;
+            }
+        } else if (a == "--pf-tbo") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "FATAL: --pf-tbo requires 0 or 1\n");
+                return 2;
+            }
+            try {
+                args.pf_tbo = g2m::parse_pf_tbo_cli(argv[++i]);
+            } catch (const std::invalid_argument& e) {
+                std::fprintf(stderr, "FATAL: %s\n", e.what());
+                return 2;
+            }
+        } else if (a == "--tbo-debug-stop-layer" && i + 1 < argc) {
+            args.tbo_debug_stop_layer = std::atoi(argv[++i]);
+        } else if (a == "--tbo-test-allow-4c") {
+            args.pf_tbo_test_allow_4c = true;
         } else if (a == "--profile-device-tick") {
             args.profile_device_tick = true;
         } else if (a == "--profile-tick-baseline") {
@@ -5601,6 +6590,8 @@ int main(int argc, char** argv) {
             args.test_batch_tree_parity = true;
         } else if (a == "--test-dyn-k-parity") {
             args.test_dyn_k_parity = true;
+        } else if (a == "--test-b32-dp") {
+            args.test_b32_dp = true;
         } else if (a == "--gen-tree-pos" && i + 1 < argc) {
             args.gen_tree_pos = std::atoi(argv[++i]);
         } else if (a == "--c1-exact-moe") {
@@ -5611,6 +6602,277 @@ int main(int argc, char** argv) {
             args.vl_golden_dir = argv[++i];
         } else if (a == "--ep8-dyn-replicas" && i + 1 < argc) {
             args.ep8_dyn_replicas = std::atoi(argv[++i]);
+        } else if (a == "--eplb-trickle") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "FATAL: --eplb-trickle requires 0 or 1\n");
+                return 2;
+            }
+            const std::string v = argv[++i];
+            if (v == "0") args.eplb_trickle = false;
+            else if (v == "1") args.eplb_trickle = true;
+            else {
+                std::fprintf(stderr, "FATAL: invalid --eplb-trickle '%s' (expected 0 or 1)\n", v.c_str());
+                return 2;
+            }
+        } else if (a == "--pf-hilo-mask" && i + 1 < argc) {
+            args.pf_hilo_mask = std::clamp(std::atoi(argv[++i]), 0, 63);
+            args.pf_hilo_mask_set = true;
+        } else if (a == "--pf-w2-1pass" && i + 1 < argc) {
+            args.pf_w2_1pass = (std::atoi(argv[++i]) != 0);
+        } else if (a == "--pf-attn-fp8" && i + 1 < argc) {
+            args.pf_attn_fp8 = std::clamp(std::atoi(argv[++i]), 0, 2);
+        } else if (a == "--sram-code-pool-kb") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "FATAL: --sram-code-pool-kb requires an integer in [0, 2560]\n");
+                return 2;
+            }
+            const char* raw = argv[++i];
+            int kb = 0;
+            if (!parse_pure_int_cli(raw, kb) || kb < 0 || kb > 2560) {
+                std::fprintf(stderr, "FATAL: invalid --sram-code-pool-kb '%s' (expected pure integer in [0, 2560])\n", raw);
+                return 2;
+            }
+            args.sram_code_pool_kb = kb;
+        } else if (a == "--moe-fp8-143") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "FATAL: --moe-fp8-143 requires auto|0|1\n");
+                return 2;
+            }
+            const std::string raw = argv[++i];
+            std::string v = raw;
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v == "auto" || v == "-1") args.moe_fp8_143 = -1;
+            else if (v == "0") args.moe_fp8_143 = 0;
+            else if (v == "1") args.moe_fp8_143 = 1;
+            else {
+                std::fprintf(stderr, "FATAL: invalid --moe-fp8-143 '%s' (expected auto|0|1)\n", raw.c_str());
+                return 2;
+            }
+        } else if (a == "--route3b") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "FATAL: --route3b requires 0 or 1\n");
+                return 2;
+            }
+            const std::string v = argv[++i];
+            if (v == "0") args.route3b = false;
+            else if (v == "1") args.route3b = true;
+            else {
+                std::fprintf(stderr, "FATAL: invalid --route3b '%s' (expected 0 or 1)\n", v.c_str());
+                return 2;
+            }
+        } else if (a == "--route3b-l20-only") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "FATAL: --route3b-l20-only requires 0 or 1\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "0") args.route3b_l20_only = false;
+            else if (v == "1") args.route3b_l20_only = true;
+            else { std::fprintf(stderr, "FATAL: invalid --route3b-l20-only '%s'\n", v.c_str()); return 2; }
+        } else if (a == "--route1c") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "FATAL: --route1c requires 0 or 1\n");
+                return 2;
+            }
+            const std::string v = argv[++i];
+            if (v == "0") args.route1c = false;
+            else if (v == "1") args.route1c = true;
+            else {
+                std::fprintf(stderr, "FATAL: invalid --route1c '%s' (expected 0 or 1)\n", v.c_str());
+                return 2;
+            }
+        } else if (a == "--pf-idx-fp8") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "FATAL: --pf-idx-fp8 requires 0 or 1\n");
+                return 2;
+            }
+            const std::string v = argv[++i];
+            if (v == "0") args.pf_idx_fp8 = false;
+            else if (v == "1") args.pf_idx_fp8 = true;
+            else {
+                std::fprintf(stderr, "FATAL: invalid --pf-idx-fp8 '%s' (expected 0 or 1)\n", v.c_str());
+                return 2;
+            }
+        } else if (a == "--pf-att-sp-dedup") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "FATAL: --pf-att-sp-dedup requires 0 or 1\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "0") args.pf_att_sp_dedup = false;
+            else if (v == "1") args.pf_att_sp_dedup = true;
+            else { std::fprintf(stderr, "FATAL: invalid --pf-att-sp-dedup '%s'\n", v.c_str()); return 2; }
+        } else if (a == "--dsv41-mme-merge") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "FATAL: --dsv41-mme-merge requires 0 or 1\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "0") args.dsv41_mme_merge = false;
+            else if (v == "1") args.dsv41_mme_merge = true;
+            else { std::fprintf(stderr, "FATAL: invalid --dsv41-mme-merge '%s'\n", v.c_str()); return 2; }
+        } else if (a == "--dyn-ovf-batch") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "FATAL: --dyn-ovf-batch requires 0 or 1\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "0") args.dyn_ovf_batch = false;
+            else if (v == "1") args.dyn_ovf_batch = true;
+            else { std::fprintf(stderr, "FATAL: invalid --dyn-ovf-batch '%s'\n", v.c_str()); return 2; }
+        } else if (a == "--mme-splitk") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "FATAL: --mme-splitk requires 0 or 1\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "0") args.mme_splitk = false;
+            else if (v == "1") args.mme_splitk = true;
+            else { std::fprintf(stderr, "FATAL: invalid --mme-splitk '%s'\n", v.c_str()); return 2; }
+        } else if (a == "--moe-w2-wht64") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "FATAL: --moe-w2-wht64 requires 0 or 1\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "0") args.moe_w2_wht64 = false;
+            else if (v == "1") args.moe_w2_wht64 = true;
+            else { std::fprintf(stderr, "FATAL: invalid --moe-w2-wht64 '%s'\n", v.c_str()); return 2; }
+            args.moe_w2_wht64_set = true;
+        } else if (a == "--moe-w2-wht32") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "FATAL: --moe-w2-wht32 requires 0 or 1\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "0") args.moe_w2_wht32 = false;
+            else if (v == "1") args.moe_w2_wht32 = true;
+            else { std::fprintf(stderr, "FATAL: invalid --moe-w2-wht32 '%s'\n", v.c_str()); return 2; }
+        } else if (a == "--moe-w2-wht64-scope" || a == "--moe-w2-wht-scope") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "FATAL: %s requires hbm or all40\n", a.c_str()); return 2; }
+            args.moe_w2_wht64_scope = argv[++i];
+            args.moe_w2_wht64_scope_set = true;
+        } else if (a == "--moe-w2-wht64-hilo-keep" || a == "--moe-w2-wht-hilo-keep") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "FATAL: %s requires csv|hex\n", a.c_str()); return 2; }
+            args.moe_w2_wht64_hilo_keep = argv[++i];
+            args.moe_w2_wht64_hilo_keep_set = true;
+        } else if (a == "--pf-idx-zero-survivor") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "FATAL: --pf-idx-zero-survivor requires 0 or 1\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "0") args.pf_idx_zero_survivor = false;
+            else if (v == "1") args.pf_idx_zero_survivor = true;
+            else { std::fprintf(stderr, "FATAL: invalid --pf-idx-zero-survivor '%s'\n", v.c_str()); return 2; }
+        } else if (a == "--dense-hilo-layers" && i + 1 < argc) {
+            args.dense_hilo_layers = argv[++i];
+        } else if (a == "--sq-calib" && i + 1 < argc) {
+            args.sq_calib_path = argv[++i];
+        } else if (a == "--epilogue-f8-fuse") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "FATAL: --epilogue-f8-fuse requires 0 or 1\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "0") args.epilogue_f8_fuse = false;
+            else if (v == "1") args.epilogue_f8_fuse = true;
+            else { std::fprintf(stderr, "FATAL: invalid --epilogue-f8-fuse '%s'\n", v.c_str()); return 2; }
+        } else if (a == "--rdec-surplus") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "FATAL: --rdec-surplus requires 0 or 1\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "0") args.rdec_surplus = false;
+            else if (v == "1") args.rdec_surplus = true;
+            else { std::fprintf(stderr, "FATAL: invalid --rdec-surplus '%s'\n", v.c_str()); return 2; }
+        } else if (a == "--c1-attn-short-4k") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "FATAL: --c1-attn-short-4k requires 0 or 1\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "0") args.c1_attn_short_4k = false;
+            else if (v == "1") args.c1_attn_short_4k = true;
+            else { std::fprintf(stderr, "FATAL: invalid --c1-attn-short-4k '%s'\n", v.c_str()); return 2; }
+        } else if (a == "--engram-l1-prelaunch") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "FATAL: --engram-l1-prelaunch requires 0 or 1\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "0") args.engram_l1_prelaunch = false;
+            else if (v == "1") args.engram_l1_prelaunch = true;
+            else { std::fprintf(stderr, "FATAL: invalid --engram-l1-prelaunch '%s'\n", v.c_str()); return 2; }
+        } else if (a == "--draft-tp-moe") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "FATAL: --draft-tp-moe requires 0 or 1\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "0") args.draft_tp_moe = false;
+            else if (v == "1") args.draft_tp_moe = true;
+            else { std::fprintf(stderr, "FATAL: invalid --draft-tp-moe '%s'\n", v.c_str()); return 2; }
+        } else if (a == "--probe-act-sensitivity" && i + 1 < argc) {
+            args.probe_act_sensitivity_out = argv[++i];
+        } else if (a == "--dump-chan-amax" && i + 1 < argc) {
+            args.dump_chan_amax_out = argv[++i];
+        } else if (a == "--comm-backend") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "FATAL: --comm-backend requires auto|hcl|native|native-arc|native-host\n");
+                return 2;
+            }
+            std::string v = argv[++i];
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v != "auto" && v != "hcl" && v != "native" && v != "native-arc" && v != "native-host") {
+                std::fprintf(stderr, "FATAL: invalid --comm-backend '%s' (expected auto|hcl|native|native-arc|native-host)\n", v.c_str());
+                return 2;
+            }
+            args.comm_backend = v;
+        }
+    }
+
+    if (!args.kv_quant_sim) {
+        std::fprintf(stderr,
+                     "[WARN] ============================================================================\n"
+                     "[WARN] --no-kv-quant disables compact_kv/compact_idx -> dp_mme_idx_seg is OFF and the\n"
+                     "[WARN] ~16.8x slower TPC dsv41_indexer_score_gaudi2 fallback runs instead.\n"
+                     "[WARN] Omit --no-kv-quant for the fast MME dp_mme_idx_seg verify path.\n"
+                     "[WARN] ============================================================================\n");
+        std::fflush(stderr);
+    }
+
+    // Wave 3A + Lane B18 (#1A) Fail-Fast: validate resolved defaults BEFORE opening ShmCoord or forking workers.
+    {
+        const int W_pre = int(args.modules.size());
+        const bool tp4_pre = (args.tp_size == 4 && (W_pre == 4 || W_pre == 8)) || (args.tp_size == 0 && W_pre == 4);
+        if (!g2m::dsv41_tbo_debug_stop_layer_valid(args.tbo_debug_stop_layer)) {
+            std::fprintf(stderr, "FATAL: invalid --tbo-debug-stop-layer %d (expected -1 or 0..19)\n",
+                         args.tbo_debug_stop_layer);
+            return 2;
+        }
+        const auto dp8_def = g2m::resolve_dp8_default_track(
+            g2m::make_dp8_default_track_input(
+                W_pre, tp4_pre, !args.dfly2_dir.empty(),
+                args.moe_fp8_143,
+                args.moe_w2_wht64, args.moe_w2_wht64_set,
+                args.moe_w2_wht32,
+                args.pf_hilo_mask, args.pf_hilo_mask_set,
+                args.comm_rs_fp32,
+                args.pf_tbo,
+                args.moe_w2_wht64_hilo_keep_set, args.moe_w2_wht64_hilo_keep,
+                args.moe_w2_wht64_scope_set, args.moe_w2_wht64_scope));
+        const auto rs_pol = g2m::resolve_dsv41_comm_rs_fp32_default({
+            W_pre, g2m::dsv41_default_ep_size(W_pre), tp4_pre, args.comm_rs_fp32, args.hcl_fp32,
+            /*use_pf_1cat_moe=*/!tp4_pre});
+        if (!rs_pol.valid) {
+            std::fprintf(stderr, "FATAL: invalid --comm-rs-fp32/--hcl-fp32: %s\n", rs_pol.reason);
+            return 2;
+        }
+        {
+            const bool is_nat_arc_pre =
+                g2m::resolve_comm_backend_is_native(args.comm_backend, W_pre, g2m::CommAutoModel::Dsv41, args.tp_size) &&
+                (g2m::resolve_native_transport_kind(args.comm_backend) == g2m::NativeTransportKind::ScaleUpArc);
+            const bool allow_4c_test = args.pf_tbo_test_allow_4c && (W_pre == 4) && !tp4_pre && is_nat_arc_pre;
+            if (!allow_4c_test) {
+                const auto tbo_pol = g2m::resolve_pf_tbo_policy({
+                    W_pre, tp4_pre, dp8_def.pf_tbo, is_nat_arc_pre ? 2u : 1u, /*bridge_lanes=*/2u});
+                if (!tbo_pol.valid) {
+                    std::fprintf(stderr, "FATAL: invalid --pf-tbo: %s\n", tbo_pol.reason);
+                    return 2;
+                }
+            }
+        }
+        const auto wht_sel = g2m::resolve_moe_w2_wht_cli(dp8_def.moe_w2_wht64, args.moe_w2_wht32);
+        if (!wht_sel.valid) {
+            std::fprintf(stderr, "FATAL: invalid WHT CLI flags: %s\n", wht_sel.reason);
+            return 2;
+        }
+        const auto wht_fp8 = g2m::validate_wht_cli_fp8_143_compat(wht_sel.rot, dp8_def.moe_fp8_143);
+        if (!wht_fp8.valid) {
+            std::fprintf(stderr, "FATAL: invalid WHT/--moe-fp8-143 combination: %s\n", wht_fp8.reason);
+            return 2;
+        }
+        try {
+            (void)g2m::parse_wht64_scope(dp8_def.moe_w2_wht64_scope);
+            if (!dp8_def.moe_w2_wht64_hilo_keep.empty()) {
+                (void)g2m::parse_layer_mask40(dp8_def.moe_w2_wht64_hilo_keep);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "FATAL: invalid WHT scope/mask: %s\n", e.what());
+            return 2;
+        }
+    }
+
+    // P0-5 Fail-Fast: validate --profile-tick-pos 256 alignment BEFORE spawning multi-card cold boot.
+    if (args.profile_device_tick) {
+        try {
+            g2m::validate_profile_tick_pos(args.profile_tick_mode, args.profile_tick_pos, args.max_seq_len);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "FATAL: %s\n", e.what());
+            return 2;
         }
     }
 

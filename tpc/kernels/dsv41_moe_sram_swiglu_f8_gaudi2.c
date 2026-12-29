@@ -1,7 +1,8 @@
 // DSV4.1f 24-TPC Fused Rescaled Clamped SwiGLU * top_w + Dynamic Per-Row PoT FP8_143 Quant for Active-Only SRAM MoE!
 // For each active expert k and token row m = par, par + p_step, ...:
 //   Pass 1: loads y_w13 (9 x 512 BF16) + c_scale_w13 (256-col interleave matching y_w13 -> 0 shuffles!),
-//           rescales by (c_scale * exp_sx[m, e]), evaluates clamped SwiGLU * tw, tracks row amax, and caches BF16 in sw_buf[18].
+//           rescales by (c_scale * exp_sx[m, e]), evaluates clamped SwiGLU * tw via 2-wide lockstep SWIGLU_F32_PAIR
+//           (bit-exact 3-iter NR sigmoid, 0 compiler spills), tracks row amax, and caches BF16 in sw_buf[18].
 //   Pass 2: computes tight PoT scale exp_as[m, e] and writes natural FP8_143 act_exp[F, m, e] via g2m_bf16_pair_to_f8_143_fast.
 //
 // Tensors (TPC dim 0 fastest):
@@ -19,11 +20,39 @@
 
 __local__ bfloat128 sw_buf[18];
 
-static inline float64 swiglu64(float64 g, float64 u, float limit, float tw) {
-    const float64 gc = v_f32_min_b(g, limit);
-    const float64 uct = v_f32_min_b(v_f32_max_b(u, -limit), limit) * tw;
-    return (gc * g2m_sigmoid(gc)) * uct;
-}
+// 2-wide lockstep clamped SwiGLU * tw (bit-exact to 2x swiglu64, 3-iter NR exact for d in [1,2], 0 compiler spills!).
+#define SWIGLU_F32_PAIR(G0, U0, G1, U1, LIM, TW, O0, O1) do { \
+        const float64 gc0_ = v_f32_min_b((G0), (LIM)); \
+        const float64 gc1_ = v_f32_min_b((G1), (LIM)); \
+        const float64 t0_ = v_f32_max_b(-v_f32_abs_b(gc0_), -87.0f) * 1.4426950408889634f; \
+        const float64 t1_ = v_f32_max_b(-v_f32_abs_b(gc1_), -87.0f) * 1.4426950408889634f; \
+        const int64 n0_ = v_convert_f32_to_i32_b(t0_, SW_RHNE); \
+        const int64 n1_ = v_convert_f32_to_i32_b(t1_, SW_RHNE); \
+        const float64 f0_ = t0_ - v_convert_i32_to_f32_b(n0_, 0); \
+        const float64 f1_ = t1_ - v_convert_i32_to_f32_b(n1_, 0); \
+        float64 p0_ = v_f32_mac_b((float64)0.0013333558f, f0_, 0.0096181291f); \
+        float64 p1_ = v_f32_mac_b((float64)0.0013333558f, f1_, 0.0096181291f); \
+        p0_ = v_f32_mac_b(p0_, f0_, 0.0555041087f); p1_ = v_f32_mac_b(p1_, f1_, 0.0555041087f); \
+        p0_ = v_f32_mac_b(p0_, f0_, 0.2402265070f); p1_ = v_f32_mac_b(p1_, f1_, 0.2402265070f); \
+        p0_ = v_f32_mac_b(p0_, f0_, 0.6931471806f); p1_ = v_f32_mac_b(p1_, f1_, 0.6931471806f); \
+        p0_ = v_f32_mac_b(p0_, f0_, 1.0f);          p1_ = v_f32_mac_b(p1_, f1_, 1.0f); \
+        const float64 e0_ = p0_ * as_float64((n0_ + 127) << 23); \
+        const float64 e1_ = p1_ * as_float64((n1_ + 127) << 23); \
+        const float64 d0_ = 1.0f + e0_, d1_ = 1.0f + e1_; \
+        float64 r0_ = as_float64((int64)0x7ef311c3 - as_int64(d0_)); \
+        float64 r1_ = as_float64((int64)0x7ef311c3 - as_int64(d1_)); \
+        r0_ = r0_ * v_f32_mac_b(-d0_, r0_, 2.0f); r1_ = r1_ * v_f32_mac_b(-d1_, r1_, 2.0f); \
+        r0_ = r0_ * v_f32_mac_b(-d0_, r0_, 2.0f); r1_ = r1_ * v_f32_mac_b(-d1_, r1_, 2.0f); \
+        r0_ = v_f32_mac_b(r0_, v_f32_mac_b(-d0_, r0_, 1.0f), r0_); \
+        r1_ = v_f32_mac_b(r1_, v_f32_mac_b(-d1_, r1_, 1.0f), r1_); \
+        const float64 s0_ = v_f32_sel_less_f32_b(gc0_, 0.0f, e0_ * r0_, r0_); \
+        const float64 s1_ = v_f32_sel_less_f32_b(gc1_, 0.0f, e1_ * r1_, r1_); \
+        const float64 nlim_ = -(LIM); \
+        const float64 uct0_ = v_f32_min_b(v_f32_max_b((U0), nlim_), (LIM)) * (TW); \
+        const float64 uct1_ = v_f32_min_b(v_f32_max_b((U1), nlim_), (LIM)) * (TW); \
+        (O0) = (gc0_ * s0_) * uct0_; \
+        (O1) = (gc1_ * s1_) * uct1_; \
+    } while (0)
 
 void main(tensor y_w13, tensor c_scale_w13, tensor exp_cnt, tensor exp_tw, tensor exp_sx,
           tensor exp_meta, tensor act_exp, tensor exp_as,
@@ -38,6 +67,7 @@ void main(tensor y_w13, tensor c_scale_w13, tensor exp_cnt, tensor exp_tw, tenso
     const int KC = direct ? 1 : k_chunk;
     const int hilo = (par_shift >> 8) & 1;
     const int flat_mode = ((par_shift >> 10) & 1) && !direct;
+    const int use_wht64 = (par_shift >> G2M_SWIGLU_WHT64_BIT) & 1;
     const int p_sh_raw = par_shift & 0xff;
     const int p_sh = (p_sh_raw > 0) ? p_sh_raw : 0;
     const int p_step = 1 << p_sh;
@@ -108,9 +138,10 @@ void main(tensor y_w13, tensor c_scale_w13, tensor exp_cnt, tensor exp_tw, tenso
             int5 ic = {0, m, k, 0, 0};
             int5 csc = {0, g_e, 0, 0, 0};
 
+            const int NB2 = NB << 1;
 #pragma loop_unroll(1)
-            for (int b = 0; b < NB; ++b) {
-                const int in0 = b << 9;
+            for (int b2 = 0; b2 < NB2; ++b2) {
+                const int in0 = b2 << 8;
                 ic[0] = in0;       csc[0] = in0;
                 const bfloat128 y0 = v_bf16_ld_tnsr_b(ic, y_w13, SW_L0CS);
                 const bfloat128 c0 = v_bf16_ld_tnsr_b(csc, c_scale_w13);
@@ -120,32 +151,18 @@ void main(tensor y_w13, tensor c_scale_w13, tensor exp_cnt, tensor exp_tw, tenso
 
                 const float64_pair_t f0 = v_convert_bf16_to_f32_all_b(y0);
                 const float64_pair_t s0 = v_convert_bf16_to_f32_all_b(c0);
-                const float64 o0 = swiglu64(f0.v1 * s0.v1 * sx, f0.v2 * s0.v2 * sx, limit, tw);
-                amax = v_f32_max_b(amax, v_f32_abs_b(o0));
-
                 const float64_pair_t f1 = v_convert_bf16_to_f32_all_b(y1);
                 const float64_pair_t s1 = v_convert_bf16_to_f32_all_b(c1);
-                const float64 o1 = swiglu64(f1.v1 * s1.v1 * sx, f1.v2 * s1.v2 * sx, limit, tw);
-                amax = v_f32_max_b(amax, v_f32_abs_b(o1));
-                sw_buf[(b << 1) + 0] = g2m_f32_pair_to_bf16_fast(o0, o1);
-
-                ic[0] = in0 + 256; csc[0] = in0 + 256;
-                const bfloat128 y2 = v_bf16_ld_tnsr_b(ic, y_w13, SW_L0CS);
-                const bfloat128 c2 = v_bf16_ld_tnsr_b(csc, c_scale_w13);
-                ic[0] = in0 + 384; csc[0] = in0 + 384;
-                const bfloat128 y3 = v_bf16_ld_tnsr_b(ic, y_w13, SW_L0CS);
-                const bfloat128 c3 = v_bf16_ld_tnsr_b(csc, c_scale_w13);
-
-                const float64_pair_t f2 = v_convert_bf16_to_f32_all_b(y2);
-                const float64_pair_t s2 = v_convert_bf16_to_f32_all_b(c2);
-                const float64 o2 = swiglu64(f2.v1 * s2.v1 * sx, f2.v2 * s2.v2 * sx, limit, tw);
-                amax = v_f32_max_b(amax, v_f32_abs_b(o2));
-
-                const float64_pair_t f3 = v_convert_bf16_to_f32_all_b(y3);
-                const float64_pair_t s3 = v_convert_bf16_to_f32_all_b(c3);
-                const float64 o3 = swiglu64(f3.v1 * s3.v1 * sx, f3.v2 * s3.v2 * sx, limit, tw);
-                amax = v_f32_max_b(amax, v_f32_abs_b(o3));
-                sw_buf[(b << 1) + 1] = g2m_f32_pair_to_bf16_fast(o2, o3);
+                float64 o0, o1;
+                SWIGLU_F32_PAIR(f0.v1 * s0.v1 * sx, f0.v2 * s0.v2 * sx,
+                                f1.v1 * s1.v1 * sx, f1.v2 * s1.v2 * sx,
+                                limit, tw, o0, o1);
+                if (use_wht64) {
+                    o0 = g2m_wht64_f32(o0);
+                    o1 = g2m_wht64_f32(o1);
+                }
+                amax = v_f32_max_b(amax, v_f32_max_b(v_f32_abs_b(o0), v_f32_abs_b(o1)));
+                sw_buf[b2] = g2m_f32_pair_to_bf16_fast(o0, o1);
             }
 
             if (hilo) {
@@ -170,17 +187,19 @@ void main(tensor y_w13, tensor c_scale_w13, tensor exp_cnt, tensor exp_tw, tenso
                     v_u8_st_tnsr(oc_lo, act_exp, hl.lo);
                 }
             } else {
-                const g2m_pot_scale_t ps = g2m_exact_scale_from_amax(g2m_max64(amax));
+                const g2m_f32_scale_t ps = g2m_exact_scale_f32_from_amax(g2m_max64(amax));
                 int5 asc = {0, m, e, 0, 0};
                 v_f32_st_tnsr(asc, exp_as, ps.scale);
 
                 int5 oc = {0, m, e, 0, 0};
-#pragma loop_unroll(3)
+#pragma loop_unroll(1)
                 for (int b = 0; b < NB; ++b) {
                     oc[0] = b << 8;
-                    const bfloat128 p0 = sw_buf[(b << 1) + 0] * ps.inv_bf16;
-                    const bfloat128 p1 = sw_buf[(b << 1) + 1] * ps.inv_bf16;
-                    v_u8_st_tnsr(oc, act_exp, g2m_bf16_pair_to_f8_143_fast_sub(p0, p1));
+                    const float64_pair_t f0 = v_convert_bf16_to_f32_all_b(sw_buf[(b << 1) + 0]);
+                    const float64_pair_t f1 = v_convert_bf16_to_f32_all_b(sw_buf[(b << 1) + 1]);
+                    v_u8_st_tnsr(oc, act_exp,
+                                 g2m_f32_quad_to_f8_143_sub_safe(f0.v1 * ps.inv, f0.v2 * ps.inv,
+                                                                 f1.v1 * ps.inv, f1.v2 * ps.inv));
                 }
             }
             if (flat_mode) row += 24;

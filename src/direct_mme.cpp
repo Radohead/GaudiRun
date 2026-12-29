@@ -2,9 +2,62 @@
 // PDMA transfers, ELF loader, and 50 MHz HW tick profiler.
 #include "direct_mme_internal.hpp"
 
+#include <charconv>
+#include <string.h>
+#include <string_view>
+#ifdef __linux__
+#include <sched.h>
+#endif
+
 namespace g2m {
 
 namespace {
+
+inline bool checked_range(uint64_t off, uint64_t sz, uint64_t total) noexcept {
+    return off <= total && sz <= total - off;
+}
+
+template <typename Ehdr, typename Shdr>
+std::vector<char> extract_elf_text_typed(const std::vector<char>& buf, const std::string& path,
+                                         const char* kind) {
+    if (buf.size() < sizeof(Ehdr))
+        throw std::runtime_error(std::string("direct_mme: truncated ") + kind + " " + path);
+    Ehdr eh{};
+    std::memcpy(&eh, buf.data(), sizeof(Ehdr));
+    if (eh.e_shnum == 0 || eh.e_shentsize < sizeof(Shdr) || eh.e_shstrndx >= eh.e_shnum)
+        throw std::runtime_error(std::string("direct_mme: invalid ") + kind + " section header table in " + path);
+    const uint64_t tot = static_cast<uint64_t>(buf.size());
+    if (static_cast<uint64_t>(eh.e_shnum) > tot / static_cast<uint64_t>(eh.e_shentsize))
+        throw std::runtime_error(std::string("direct_mme: section table size overflow in ") + path);
+    const uint64_t sh_table_sz = static_cast<uint64_t>(eh.e_shnum) * static_cast<uint64_t>(eh.e_shentsize);
+    if (!checked_range(static_cast<uint64_t>(eh.e_shoff), sh_table_sz, tot))
+        throw std::runtime_error(std::string("direct_mme: section table out of bounds in ") + path);
+    const size_t sh_base = static_cast<size_t>(eh.e_shoff);
+    const size_t shent = static_cast<size_t>(eh.e_shentsize);
+    Shdr str_sh{};
+    std::memcpy(&str_sh, buf.data() + sh_base + static_cast<size_t>(eh.e_shstrndx) * shent, sizeof(Shdr));
+    if (!checked_range(static_cast<uint64_t>(str_sh.sh_offset), static_cast<uint64_t>(str_sh.sh_size), tot))
+        throw std::runtime_error("direct_mme: invalid .shstrtab bounds in " + path);
+    const char* shstr = buf.data() + static_cast<size_t>(str_sh.sh_offset);
+    const size_t shstr_sz = static_cast<size_t>(str_sh.sh_size);
+    for (uint16_t i = 0; i < eh.e_shnum; ++i) {
+        Shdr sh{};
+        std::memcpy(&sh, buf.data() + sh_base + static_cast<size_t>(i) * shent, sizeof(Shdr));
+        if (static_cast<uint64_t>(sh.sh_name) >= shstr_sz) continue;
+        const char* name = shstr + static_cast<size_t>(sh.sh_name);
+        const size_t avail = shstr_sz - static_cast<size_t>(sh.sh_name);
+        const size_t nlen = ::strnlen(name, avail);
+        if (nlen == avail) continue;
+        if (nlen == 5u && std::memcmp(name, ".text", 5u) == 0) {
+            if (!checked_range(static_cast<uint64_t>(sh.sh_offset), static_cast<uint64_t>(sh.sh_size), tot))
+                throw std::runtime_error("direct_mme: invalid .text bounds in " + path);
+            const auto first = buf.begin() + static_cast<std::ptrdiff_t>(sh.sh_offset);
+            const auto last = first + static_cast<std::ptrdiff_t>(sh.sh_size);
+            return std::vector<char>(first, last);
+        }
+    }
+    throw std::runtime_error("direct_mme: .text section not found in " + path);
+}
 
 std::vector<char> extract_elf_text(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -12,46 +65,112 @@ std::vector<char> extract_elf_text(const std::string& path) {
     std::vector<char> buf((std::istreambuf_iterator<char>(f)), {});
     if (buf.size() < EI_NIDENT || std::memcmp(buf.data(), ELFMAG, SELFMAG) != 0)
         throw std::runtime_error("direct_mme: not an ELF file " + path);
-    if (buf[EI_CLASS] == ELFCLASS32) {
-        if (buf.size() < sizeof(Elf32_Ehdr)) throw std::runtime_error("direct_mme: truncated ELF32 " + path);
-        const auto* eh = reinterpret_cast<const Elf32_Ehdr*>(buf.data());
-        const auto* shs = reinterpret_cast<const Elf32_Shdr*>(buf.data() + eh->e_shoff);
-        const char* shstr = buf.data() + shs[eh->e_shstrndx].sh_offset;
-        for (uint16_t i = 0; i < eh->e_shnum; ++i) {
-            if (std::strcmp(shstr + shs[i].sh_name, ".text") == 0) {
-                if (shs[i].sh_offset + shs[i].sh_size > buf.size())
-                    throw std::runtime_error("direct_mme: invalid .text bounds in " + path);
-                return std::vector<char>(buf.begin() + shs[i].sh_offset, buf.begin() + shs[i].sh_offset + shs[i].sh_size);
-            }
-        }
-    } else if (buf[EI_CLASS] == ELFCLASS64) {
-        if (buf.size() < sizeof(Elf64_Ehdr)) throw std::runtime_error("direct_mme: truncated ELF64 " + path);
-        const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(buf.data());
-        const auto* shs = reinterpret_cast<const Elf64_Shdr*>(buf.data() + eh->e_shoff);
-        const char* shstr = buf.data() + shs[eh->e_shstrndx].sh_offset;
-        for (uint16_t i = 0; i < eh->e_shnum; ++i) {
-            if (std::strcmp(shstr + shs[i].sh_name, ".text") == 0) {
-                if (shs[i].sh_offset + shs[i].sh_size > buf.size())
-                    throw std::runtime_error("direct_mme: invalid .text bounds in " + path);
-                return std::vector<char>(buf.begin() + shs[i].sh_offset, buf.begin() + shs[i].sh_offset + shs[i].sh_size);
-            }
-        }
-    } else {
-        throw std::runtime_error("direct_mme: unsupported ELF class in " + path);
+    const unsigned char elf_class = static_cast<unsigned char>(buf[EI_CLASS]);
+    if (elf_class == ELFCLASS32) {
+        return extract_elf_text_typed<Elf32_Ehdr, Elf32_Shdr>(buf, path, "ELF32");
     }
-    throw std::runtime_error("direct_mme: .text section not found in " + path);
+    if (elf_class == ELFCLASS64) {
+        return extract_elf_text_typed<Elf64_Ehdr, Elf64_Shdr>(buf, path, "ELF64");
+    }
+    throw std::runtime_error("direct_mme: unsupported ELF class in " + path);
 }
 
-std::array<uint32_t, 182> parse_mme_desc_text(const std::string& text) {
-    std::array<uint32_t, 182> words{};
-    auto set = [&](uint32_t off, uint32_t val) { words[(off - 8) / 4] = val; };
+inline bool is_ident_char(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
 
-    auto slice = [&](const char* start, const char* end) -> std::string {
-        const auto p0 = text.find(start);
-        if (p0 == std::string::npos) throw std::runtime_error(std::string("mme_desc: missing ") + start);
-        const auto p1 = text.find(end, p0 + std::strlen(start));
-        if (p1 == std::string::npos) throw std::runtime_error(std::string("mme_desc: missing ") + end);
-        return text.substr(p0 + std::strlen(start), p1 - (p0 + std::strlen(start)));
+inline void skip_ascii_ws(std::string_view sv, size_t& pos) noexcept {
+    while (pos < sv.size() &&
+           (sv[pos] == ' ' || sv[pos] == '\t' || sv[pos] == '\r' ||
+            sv[pos] == '\n' || sv[pos] == '\v' || sv[pos] == '\f')) {
+        ++pos;
+    }
+}
+
+inline bool parse_u32_dec(std::string_view sv, size_t& pos, uint32_t& out) noexcept {
+    if (pos >= sv.size() || sv[pos] < '0' || sv[pos] > '9') return false;
+    const char* begin = sv.data() + pos;
+    const char* end = sv.data() + sv.size();
+    uint32_t val = 0;
+    const auto [ptr, ec] = std::from_chars(begin, end, val, 10);
+    if (ec != std::errc{} || ptr == begin) return false;
+    pos = static_cast<size_t>(ptr - sv.data());
+    out = val;
+    return true;
+}
+
+inline bool parse_u32_hex(std::string_view sv, size_t& pos, uint32_t& out) noexcept {
+    if (pos >= sv.size() || (sv.size() - pos) <= 2u || sv[pos] != '0' || sv[pos + 1u] != 'x')
+        return false;
+    const char* begin = sv.data() + pos + 2u;
+    const char* end = sv.data() + sv.size();
+    uint64_t val = 0;
+    const auto [ptr, ec] = std::from_chars(begin, end, val, 16);
+    if (ec != std::errc{} || ptr == begin) return false;
+    pos = static_cast<size_t>(ptr - sv.data());
+    out = static_cast<uint32_t>(val);
+    return true;
+}
+
+inline bool parse_i64_dec_exact(std::string_view sv, int64_t& out) noexcept {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                           sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                           sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    if (sv.empty()) return false;
+    const char* begin = sv.data();
+    const char* end = sv.data() + sv.size();
+    int64_t val = 0;
+    const auto [ptr, ec] = std::from_chars(begin, end, val, 10);
+    if (ec != std::errc{} || ptr != end) return false;
+    out = val;
+    return true;
+}
+
+inline bool parse_desc_filename(std::string_view fname, uint32_t& act, uint32_t& engine) noexcept {
+    constexpr std::string_view kPrefix = "act_";
+    constexpr std::string_view kMid = "_mme_descriptor_dump_";
+    constexpr std::string_view kSuffix = ".txt";
+    if (!fname.starts_with(kPrefix) || !fname.ends_with(kSuffix)) return false;
+    const std::string_view inner =
+        fname.substr(kPrefix.size(), fname.size() - kPrefix.size() - kSuffix.size());
+    const size_t sep = inner.find(kMid);
+    if (sep == std::string_view::npos) return false;
+    const std::string_view act_sv = inner.substr(0u, sep);
+    const std::string_view eng_sv = inner.substr(sep + kMid.size());
+    if (act_sv.empty() || eng_sv.empty()) return false;
+    uint32_t a = 0, e = 0;
+    const auto ra = std::from_chars(act_sv.data(), act_sv.data() + act_sv.size(), a, 10);
+    if (ra.ec != std::errc{} || ra.ptr != act_sv.data() + act_sv.size()) return false;
+    const auto re = std::from_chars(eng_sv.data(), eng_sv.data() + eng_sv.size(), e, 10);
+    if (re.ec != std::errc{} || re.ptr != eng_sv.data() + eng_sv.size()) return false;
+    act = a;
+    engine = e;
+    return true;
+}
+
+std::array<uint32_t, 182> parse_mme_desc_text(std::string_view text) {
+    std::array<uint32_t, 182> words{};
+    auto set = [&](uint32_t off, uint32_t val) {
+        if (off < 8u || ((off - 8u) % 4u) != 0u || ((off - 8u) / 4u) >= words.size())
+            throw std::runtime_error("mme_desc: register offset out of range");
+        words[(off - 8u) / 4u] = val;
+    };
+
+    auto slice = [&](std::string_view start, std::string_view end) -> std::string_view {
+        const size_t p0 = text.find(start);
+        if (p0 == std::string_view::npos)
+            throw std::runtime_error(std::string("mme_desc: missing ").append(start));
+        const size_t body = p0 + start.size();
+        const size_t p1 = text.find(end, body);
+        if (p1 == std::string_view::npos)
+            throw std::runtime_error(std::string("mme_desc: missing ").append(end));
+        return text.substr(body, p1 - body);
     };
 
     const struct { const char* s; const char* e; uint32_t off; uint32_t cnt; } sections[] = {
@@ -63,75 +182,173 @@ std::array<uint32_t, 182> parse_mme_desc_text(const std::string& text) {
         {"Tensor: tensorCout", "SyncObject:", 0xF0, 22},
         {"SyncObject:", "AguIn:", 0x148, 5},
     };
-    const std::regex dw_re(R"(dw\[(\d+)\]\s*:\s*0x([0-9a-fA-F]+))");
     for (const auto& sec : sections) {
-        const std::string blk = slice(sec.s, sec.e);
+        const std::string_view blk = slice(sec.s, sec.e);
         uint32_t got = 0;
-        for (std::sregex_iterator it(blk.begin(), blk.end(), dw_re), end; it != end; ++it) {
-            const uint32_t idx = std::stoul((*it)[1]);
-            const uint32_t val = uint32_t(std::stoull((*it)[2], nullptr, 16));
+        size_t pos = 0;
+        while (pos < blk.size()) {
+            const size_t hit = blk.find("dw[", pos);
+            if (hit == std::string_view::npos) break;
+            size_t cur = hit + 3u;
+            uint32_t idx = 0;
+            if (!parse_u32_dec(blk, cur, idx) || cur >= blk.size() || blk[cur] != ']') {
+                pos = hit + 3u;
+                continue;
+            }
+            ++cur;
+            skip_ascii_ws(blk, cur);
+            if (cur >= blk.size() || blk[cur] != ':') {
+                pos = hit + 3u;
+                continue;
+            }
+            ++cur;
+            skip_ascii_ws(blk, cur);
+            uint32_t val = 0;
+            if (!parse_u32_hex(blk, cur, val)) {
+                pos = hit + 3u;
+                continue;
+            }
             if (idx >= sec.cnt) throw std::runtime_error("mme_desc: dw index out of range");
-            set(sec.off + idx * 4, val);
+            set(sec.off + idx * 4u, val);
             ++got;
+            pos = cur;
         }
         if (got != sec.cnt) throw std::runtime_error(std::string("mme_desc: incomplete section ") + sec.s);
     }
 
-    auto parse_agu = [&](const char* tag, uint32_t base, uint32_t cnt) {
-        const std::regex agu_re(std::string(tag) + R"(\[(\d+)\]\[(MASTER|SLAVE)\]:\s*\[([^\]]+)\])");
+    auto parse_agu = [&](std::string_view tag, uint32_t base, uint32_t cnt) {
         uint32_t got = 0;
-        for (std::sregex_iterator it(text.begin(), text.end(), agu_re), end; it != end; ++it) {
-            const uint32_t i = std::stoul((*it)[1]);
-            const bool slave = (*it)[2] == "SLAVE";
-            const std::string arr = (*it)[3];
+        size_t pos = 0;
+        while (pos < text.size()) {
+            const size_t hit = text.find(tag, pos);
+            if (hit == std::string_view::npos) break;
+            size_t cur = hit + tag.size();
+            if (cur >= text.size() || text[cur] != '[') {
+                pos = hit + tag.size();
+                continue;
+            }
+            ++cur;
+            uint32_t i = 0;
+            if (!parse_u32_dec(text, cur, i) || cur >= text.size() || text[cur] != ']') {
+                pos = hit + tag.size();
+                continue;
+            }
+            ++cur;
+            bool slave = false;
+            const std::string_view rem = text.substr(cur);
+            if (rem.starts_with("[MASTER]:")) {
+                slave = false;
+                cur += 9u;
+            } else if (rem.starts_with("[SLAVE]:")) {
+                slave = true;
+                cur += 8u;
+            } else {
+                pos = hit + tag.size();
+                continue;
+            }
+            skip_ascii_ws(text, cur);
+            if (cur >= text.size() || text[cur] != '[') {
+                pos = hit + tag.size();
+                continue;
+            }
+            ++cur;
+            const size_t rb = text.find(']', cur);
+            if (rb == std::string_view::npos) break;
+            if (i >= cnt) throw std::runtime_error("mme_desc: AGU index out of range");
+            const std::string_view arr = text.substr(cur, rb - cur);
             uint32_t j = 0;
-            size_t pos = 0;
-            while (pos < arr.size() && j < 5) {
-                while (pos < arr.size() && (arr[pos] == ' ' || arr[pos] == ',')) ++pos;
-                size_t next = arr.find(',', pos);
-                if (next == std::string::npos) next = arr.size();
-                const int64_t v = std::stoll(arr.substr(pos, next - pos));
-                set(base + i * 40 + (slave ? 20u : 0u) + j * 4, uint32_t(v));
-                pos = next + 1;
+            size_t apos = 0;
+            while (apos < arr.size() && j < 5u) {
+                while (apos < arr.size() && (arr[apos] == ' ' || arr[apos] == '\t' || arr[apos] == ','))
+                    ++apos;
+                if (apos >= arr.size()) break;
+                size_t next = arr.find(',', apos);
+                if (next == std::string_view::npos) next = arr.size();
+                int64_t v = 0;
+                if (!parse_i64_dec_exact(arr.substr(apos, next - apos), v))
+                    throw std::runtime_error("mme_desc: invalid AGU integer");
+                set(base + i * 40u + (slave ? 20u : 0u) + j * 4u, static_cast<uint32_t>(v));
+                apos = (next < arr.size()) ? (next + 1u) : arr.size();
                 ++j;
             }
-            if (j != 5) throw std::runtime_error("mme_desc: AGU entry != 5 values");
+            if (j != 5u) throw std::runtime_error("mme_desc: AGU entry != 5 values");
             ++got;
+            pos = rb + 1u;
         }
-        if (got != cnt * 2) throw std::runtime_error(std::string("mme_desc: incomplete ") + tag);
+        if (got != cnt * 2u) throw std::runtime_error(std::string("mme_desc: incomplete ").append(tag));
     };
     parse_agu("aguIn", 0x15C, 5);
     parse_agu("aguOut", 0x22C, 2);
 
-    auto find_hex = [&](const std::string& s, const std::string& pat) -> uint32_t {
-        std::smatch m;
-        if (!std::regex_search(s, m, std::regex(pat))) throw std::runtime_error("mme_desc: missing " + pat);
-        return uint32_t(std::stoull(m[1], nullptr, 16));
+    auto find_hex = [&](std::string_view s, std::string_view key, bool ws_before_colon) -> uint32_t {
+        size_t pos = 0;
+        while (pos < s.size()) {
+            const size_t hit = s.find(key, pos);
+            if (hit == std::string_view::npos) break;
+            if (hit > 0u && is_ident_char(s[hit - 1u])) {
+                pos = hit + 1u;
+                continue;
+            }
+            size_t cur = hit + key.size();
+            if (ws_before_colon) skip_ascii_ws(s, cur);
+            if (cur < s.size() && s[cur] == ':') {
+                ++cur;
+                skip_ascii_ws(s, cur);
+                uint32_t val = 0;
+                if (parse_u32_hex(s, cur, val)) return val;
+            }
+            pos = hit + 1u;
+        }
+        throw std::runtime_error(std::string("mme_desc: missing ").append(key));
     };
-    set(0x224, find_hex(text, R"(spatialSizeMinus1A\s*:\s*0x([0-9a-fA-F]+))"));
-    set(0x228, find_hex(text, R"(spatialSizeMinus1B\s*:\s*0x([0-9a-fA-F]+))"));
-    set(0x27C, find_hex(text, R"(spatialSizeMinus1Cout\s*:\s*0x([0-9a-fA-F]+))"));
+    set(0x224, find_hex(text, "spatialSizeMinus1A", true));
+    set(0x228, find_hex(text, "spatialSizeMinus1B", true));
+    set(0x27C, find_hex(text, "spatialSizeMinus1Cout", true));
 
-    const std::string conv = slice("Conv:", "OuterLoop:");
-    set(0x280, find_hex(conv, R"(dw\[0\]:\s*0x([0-9a-fA-F]+))"));
+    const std::string_view conv = slice("Conv:", "OuterLoop:");
+    set(0x280, find_hex(conv, "dw[0]", false));
     uint32_t h[4] = {};
-    const std::regex w_re(R"(w\[([1-4])\]:\s*0x([0-9a-fA-F]+))");
-    for (std::sregex_iterator it(conv.begin(), conv.end(), w_re), end; it != end; ++it)
-        h[std::stoul((*it)[1]) - 1] = uint32_t(std::stoull((*it)[2], nullptr, 16));
+    {
+        size_t pos = 0;
+        while (pos < conv.size()) {
+            const size_t hit = conv.find("w[", pos);
+            if (hit == std::string_view::npos) break;
+            if (hit > 0u && is_ident_char(conv[hit - 1u])) {
+                pos = hit + 2u;
+                continue;
+            }
+            size_t cur = hit + 2u;
+            if (cur + 2u >= conv.size() || conv[cur] < '1' || conv[cur] > '4' ||
+                conv[cur + 1u] != ']' || conv[cur + 2u] != ':') {
+                pos = hit + 2u;
+                continue;
+            }
+            const uint32_t wi = static_cast<uint32_t>(conv[cur] - '1');
+            cur += 3u;
+            skip_ascii_ws(conv, cur);
+            uint32_t val = 0;
+            if (!parse_u32_hex(conv, cur, val)) {
+                pos = hit + 2u;
+                continue;
+            }
+            h[wi] = val;
+            pos = cur;
+        }
+    }
     set(0x284, h[0] | (h[1] << 16));
     set(0x288, h[2] | (h[3] << 16));
 
-    const std::string outer = slice("OuterLoop:", "numIterationsMinus1");
-    set(0x28C, find_hex(outer, R"(dw:\s*0x([0-9a-fA-F]+))"));
-    set(0x290, find_hex(text, R"(numIterationsMinus1\s*:\s*0x([0-9a-fA-F]+))"));
+    const std::string_view outer = slice("OuterLoop:", "numIterationsMinus1");
+    set(0x28C, find_hex(outer, "dw", false));
+    set(0x290, find_hex(text, "numIterationsMinus1", true));
 
-    const std::string rep = slice("SBRepeat:", "Fp8Bias:");
-    set(0x294, find_hex(rep, R"(dw:\s*0x([0-9a-fA-F]+))"));
+    const std::string_view rep = slice("SBRepeat:", "Fp8Bias:");
+    set(0x294, find_hex(rep, "dw", false));
 
-    const std::string bias = slice("Fp8Bias:", "AxiUserData:");
-    const uint32_t ba = find_hex(bias, R"(a:\s*0x([0-9a-fA-F]+))");
-    const uint32_t bb = find_hex(bias, R"(b:\s*0x([0-9a-fA-F]+))");
-    const uint32_t bo = find_hex(bias, R"(out:\s*0x([0-9a-fA-F]+))");
+    const std::string_view bias = slice("Fp8Bias:", "AxiUserData:");
+    const uint32_t ba = find_hex(bias, "a", false);
+    const uint32_t bb = find_hex(bias, "b", false);
+    const uint32_t bo = find_hex(bias, "out", false);
     set(0x298, (ba & 0xfu) | ((bb & 0xfu) << 4) | ((bo & 0x1fu) << 8));
     set(0x29C, kRateLimiter);
 
@@ -147,17 +364,20 @@ MmeTemplate MmeTemplate::load_dir(const std::string& dir) {
     const std::filesystem::path dp(dir);
     t.name = dp.filename().string();
     if (t.name.empty() || t.name == "mme_debug") t.name = dp.parent_path().filename().string();
-    const std::regex fn_re(R"(act_(\d+)_mme_descriptor_dump_(\d+)\.txt$)");
     for (const auto& entry : std::filesystem::directory_iterator(dir)) {
         if (!entry.is_regular_file()) continue;
         const std::string name = entry.path().filename().string();
-        std::smatch m;
-        if (!std::regex_search(name, m, fn_re)) continue;
+        uint32_t act = 0, eng = 0;
+        if (!parse_desc_filename(name, act, eng)) continue;
+        if (eng >= 2u) {
+            throw std::runtime_error("direct_mme: invalid MME engine index in " + name +
+                                     " (expected 0 or 1, got " + std::to_string(eng) + ")");
+        }
         std::ifstream f(entry.path());
         std::string text((std::istreambuf_iterator<char>(f)), {});
         MmeDesc d;
-        d.act = uint32_t(std::stoul(m[1]));
-        d.engine = uint32_t(std::stoul(m[2]));
+        d.act = act;
+        d.engine = eng;
         d.words = parse_mme_desc_text(text);
         if (d.signals()) ++t.signal_count;
         t.engine_mask |= (1u << d.engine);
@@ -701,7 +921,7 @@ bool DirectRuntime::ensure_scal_config(const std::string& explicit_path) {
     return false;
 }
 
-DirectRuntime::DirectRuntime(const Device& dev) : impl_(std::make_unique<Impl>()) {
+DirectRuntime::DirectRuntime(const Device& dev, uint64_t sram_code_pool_bytes) : impl_(std::make_unique<Impl>()) {
     auto& s = *impl_;
     set_options(Options{});
     s.dev_id = dev.id();
@@ -716,6 +936,31 @@ DirectRuntime::DirectRuntime(const Device& dev) : impl_(std::make_unique<Impl>()
     s.sram_usable = s.sram_size;
     if (const uint32_t scal_sram = scal_get_sram_size(s.scal); scal_sram > 0 && uint64_t(scal_sram) < s.sram_size)
         s.sram_usable = scal_sram;
+    if (sram_code_pool_bytes > 0ull) {
+        const uint64_t raw_sram = s.sram_usable;
+        const SramCodePoolPlan sp = compute_sram_code_pool_plan(s.sram_base, raw_sram, sram_code_pool_bytes);
+        if (sp.code_bytes > 0ull) {
+            if (raw_sram == s.sram_size) {
+                std::fprintf(stderr,
+                             "[WARN][DirectRuntime] sram_code_pool requested with full %llu B SRAM "
+                             "(tpc_barrier_in_sram likely false); pair with tools/scal-g2m-sram-code.json "
+                             "to avoid HI-window I-cache wipes (Pitfall #41)\n",
+                             static_cast<unsigned long long>(raw_sram));
+            }
+            s.sram_usable = sp.data_sram_bytes;
+            s.sram_code_pool = std::make_shared<SramCodeBumpPool>(sp.code_base, sp.code_bytes, sp.data_sram_bytes);
+            std::fprintf(stderr,
+                         "[direct_mme] sram_code_pool enabled: raw_sram=%llu data_sram_usable=%llu (%.4f MiB) "
+                         "code_base=0x%llx code_bytes=%llu (%.2f MiB, HI=0x%llx)\n",
+                         static_cast<unsigned long long>(raw_sram),
+                         static_cast<unsigned long long>(sp.data_sram_bytes),
+                         double(sp.data_sram_bytes) / 1048576.0,
+                         static_cast<unsigned long long>(sp.code_base),
+                         static_cast<unsigned long long>(sp.code_bytes),
+                         double(sp.code_bytes) / 1048576.0,
+                         static_cast<unsigned long long>(sp.code_base >> 32));
+        }
+    }
     if (scal_get_stream_handle_by_name(s.scal, "mme_attention0", &s.stream))
         throw std::runtime_error("direct_mme: stream 'mme_attention0' not found (set SCAL_CFG_FILE_PATH=tools/scal-g2m.json)");
     if (scal_get_pool_handle_by_name(s.scal, "host_shared", &s.host_pool) ||
@@ -765,6 +1010,8 @@ DirectRuntime::DirectRuntime(const Device& dev) : impl_(std::make_unique<Impl>()
     s.host_sob_addr64 = mmDCORE2_SYNC_MNGR_OBJS_BASE + uint64_t(s.host_sob) * 4ull;
     s.chain_sob = s.sob_base + s.sob_count - 1;
     s.gather_sob = s.sob_base + s.sob_count - 2;
+    s.chain_mon_hcl1_fence = s.mon_base + s.mon_count - 15;
+    s.chain_mon_hcl1_host = s.mon_base + s.mon_count - 13;
     s.chain_mon_gather = s.mon_base + s.mon_count - 11;
     s.chain_mon_fence = s.mon_base + s.mon_count - 10;
     s.chain_mon_host = s.mon_base + s.mon_count - 9;
@@ -772,6 +1019,7 @@ DirectRuntime::DirectRuntime(const Device& dev) : impl_(std::make_unique<Impl>()
     s.chain_mon_hcl = s.mon_base + s.mon_count - 6;
     s.chain_mon_hcl_fence = s.mon_base + s.mon_count - 5;
     s.chain_mon_hcl_host = s.mon_base + s.mon_count - 3;
+    s.chain_mon_hcl1 = s.mon_base + s.mon_count - 1;
     s.ensure_pdma_dyn_buf(512u << 10);
 
     // 2-iteration NOP+SOB warmup.
@@ -853,41 +1101,295 @@ DirectRuntime::DirectRuntime(const Device& dev) : impl_(std::make_unique<Impl>()
                 lsi.info.smIndex == 3 && smi.info.smIndex == 3 &&
                 (lsi.info.baseIdx % 8) == 0 && (smi.info.baseIdx % 8) == 0 &&
                 smi.info.size >= 4) {
-                s.hcl_out_long_so = lsi.info.baseIdx;
-                s.hcl_out_long_so_addr64 = mmDCORE3_SYNC_MNGR_OBJS_BASE + uint64_t(s.hcl_out_long_so) * 4ull;
-                s.hcl_wait_sm3_mon = smi.info.baseIdx;
+                s.hcl_out_long_so[0] = lsi.info.baseIdx;
+                s.hcl_out_long_so_addr64[0] = mmDCORE3_SYNC_MNGR_OBJS_BASE + uint64_t(s.hcl_out_long_so[0]) * 4ull;
+                s.hcl_wait_sm3_mon[0] = smi.info.baseIdx;
                 s.wa_sob_addr64 = mmDCORE0_SYNC_MNGR_OBJS_BASE + uint64_t(wasi.info.baseIdx) * 4ull;
+
+                // Probe Lane 1 SM3 LongSO + SM3 LongMonitor (Fence 59, zero scal-g2m.json change required):
+                //   - hcl_wait_sm3_mon[1] = mme_attention_sm3_monitors.base + 4 (4-aligned per ScalMonitorBase,
+                //     disjoint from Lane 0 [+0..+3] and comm_tpc_sm3_mon [+8..+11]).
+                //   - hcl_out_long_so[1] = mme_attention_long_sos.base + 16 if size >= 24, otherwise the tail
+                //     8-aligned LongSO of SM3 `long_sos` (1472 + 448 - 8 = 1912, 248 SOs above SCAL CQs [1472..1599]
+                //     and Comm [1600..1663]).
+                uint32_t probed_lanes = 1u;
+                if (smi.info.size >= 8u) {
+                    uint32_t lane1_so = 0u;
+                    if (lsi.info.size >= 24u) {
+                        lane1_so = lsi.info.baseIdx + 16u;
+                    } else {
+                        scal_so_pool_handle_t gen_long_sos = nullptr;
+                        struct { scal_so_pool_info info; char pad[512]; } glsi{};
+                        if (scal_get_so_pool_handle_by_name(s.scal, "long_sos", &gen_long_sos) == SCAL_SUCCESS &&
+                            scal_so_pool_get_info(gen_long_sos, &glsi.info) == SCAL_SUCCESS &&
+                            glsi.info.smIndex == 3 && (glsi.info.baseIdx % 8) == 0 &&
+                            (glsi.info.size % 8) == 0 && glsi.info.size >= 256u) {
+                            const uint32_t tail_so = glsi.info.baseIdx + glsi.info.size - 8u;
+                            if (tail_so >= glsi.info.baseIdx + 192u && tail_so != s.hcl_out_long_so[0] &&
+                                tail_so != s.hcl_out_long_so[0] + 8u) {
+                                lane1_so = tail_so;
+                            }
+                        }
+                    }
+                    if (lane1_so != 0u) {
+                        s.hcl_out_long_so[1] = lane1_so;
+                        s.hcl_out_long_so_addr64[1] =
+                            mmDCORE3_SYNC_MNGR_OBJS_BASE + uint64_t(s.hcl_out_long_so[1]) * 4ull;
+                        s.hcl_wait_sm3_mon[1] = smi.info.baseIdx + 4u;
+                        probed_lanes = 2u;
+                    }
+                }
+
+                // Fail-closed static audit of the resolved dual-lane SM2/SM3/Fence configuration BEFORE touching HW.
+                s.hcl_bridge_lanes = probed_lanes;
+                {
+                    const auto bridge_rep = g2m::audit_hcl_bridge_config(s.make_hcl_bridge_audit_config());
+                    if (!bridge_rep.ok) {
+                        std::string msg = "direct_mme: dual-lane HCL bridge config audit failed:";
+                        for (const auto& e : bridge_rep.errors) msg += "\n  - " + e;
+                        throw std::runtime_error(msg);
+                    }
+                }
 
                 sched_mon_exp_fence_t fmsg63{};
                 fmsg63.opcode = MON_EXP_FENCE_UPDATE;
                 fmsg63.fence_id = Impl::kChainFenceId;
 
                 const uint64_t sm2 = mmDCORE2_SYNC_MNGR_OBJS_BASE;
-                const uint64_t sm3 = mmDCORE3_SYNC_MNGR_OBJS_BASE;
                 s.begin();
-                // Configure SM2 -> SM3 LongSO (+1 in 60-bit mode: 0x81000001) chain monitors.
-                s.cfg_chain_monitor_1(s.chain_mon_hcl, s.chain_sob, s.hcl_out_long_so_addr64, 0x81000001u);
-                s.cfg_chain_monitor_2(s.chain_mon_hcl_fence, s.chain_sob, s.hcl_out_long_so_addr64, 0x81000001u,
+                // Configure Lane 0 SM2 -> SM3 LongSO (+1 in 60-bit mode: 0x81000001) chain monitors.
+                s.cfg_chain_monitor_1(s.chain_mon_hcl, s.chain_sob, s.hcl_out_long_so_addr64[0], 0x81000001u);
+                s.cfg_chain_monitor_2(s.chain_mon_hcl_fence, s.chain_sob, s.hcl_out_long_so_addr64[0], 0x81000001u,
                                       s.sched_dccm_mq, fmsg63.raw);
-                s.cfg_chain_monitor_2(s.chain_mon_hcl_host, s.chain_sob, s.hcl_out_long_so_addr64, 0x81000001u,
+                s.cfg_chain_monitor_2(s.chain_mon_hcl_host, s.chain_sob, s.hcl_out_long_so_addr64[0], 0x81000001u,
                                       s.host_sob_addr64, 0x80000001u);
-                // Reset SM3 hcl_out_long_so to 0 (Op=0, Long=1, val=0 => 0x01000000).
-                s.lbw(sm3 + s.hcl_out_long_so * 4, 0x01000000u);
-                // Hardware self-test: SM2 chain_sob -> SM2 chain_mon_hcl -> SM3 LongSO(+1) -> SM3 LongMonitor(SW-67146) -> FENCE_WAIT(62)
+                // Full 60-bit reset of SM3 hcl_out_long_so[0] (all 4 words) before & after self-test.
+                s.emit_reset_sm3_long_so(s.hcl_out_long_so[0]);
+                // Hardware self-test Lane 0: SM2 chain_sob -> chain_mon_hcl -> SM3 LongSO[0](+1) -> SM3 LongMon[0] -> FENCE_WAIT(62)
                 s.lbw(sm2 + s.chain_sob * 4, 0);
                 s.arm_only(s.chain_mon_hcl, s.chain_sob, 1);
                 s.lbw(sm2 + s.chain_sob * 4, 0x80000001u);
-                s.emit_arm_sm3_long_monitor(s.hcl_out_long_so, 1);
+                s.emit_arm_sm3_long_monitor_lane_raw(0u, s.hcl_out_long_so[0], 1);
                 s.fence_wait(Impl::kHclWaitFenceId, 1);
-                // Reset SM3 hcl_out_long_so back to 0 for live runs.
-                s.lbw(sm3 + s.hcl_out_long_so * 4, 0x01000000u);
+                s.emit_reset_sm3_long_so(s.hcl_out_long_so[0]);
+
+                if (probed_lanes >= 2u) {
+                    // Configure Lane 1 SM2 -> SM3 LongSO[1] chain monitors (tail slots -15..-12 & -1).
+                    s.cfg_chain_monitor_1(s.chain_mon_hcl1, s.chain_sob, s.hcl_out_long_so_addr64[1], 0x81000001u);
+                    s.cfg_chain_monitor_2(s.chain_mon_hcl1_fence, s.chain_sob, s.hcl_out_long_so_addr64[1], 0x81000001u,
+                                          s.sched_dccm_mq, fmsg63.raw);
+                    s.cfg_chain_monitor_2(s.chain_mon_hcl1_host, s.chain_sob, s.hcl_out_long_so_addr64[1], 0x81000001u,
+                                          s.host_sob_addr64, 0x80000001u);
+                    // Hardware self-test Lane 1: SM2 chain_sob -> chain_mon_hcl1 -> SM3 LongSO[1](+1) -> SM3 LongMon[1] -> FENCE_WAIT(59)
+                    s.emit_reset_sm3_long_so(s.hcl_out_long_so[1]);
+                    s.lbw(sm2 + s.chain_sob * 4, 0);
+                    s.arm_only(s.chain_mon_hcl1, s.chain_sob, 1);
+                    s.lbw(sm2 + s.chain_sob * 4, 0x80000001u);
+                    s.emit_arm_sm3_long_monitor_lane_raw(1u, s.hcl_out_long_so[1], 1);
+                    s.fence_wait(Impl::kHclWaitFenceId1, 1);
+                    s.emit_reset_sm3_long_so(s.hcl_out_long_so[1]);
+                }
+
                 s.lbw(sm2 + s.host_sob * 4, 0x80000001u);
                 s.submit();
                 s.wait_fence(1, 2000000, "init_hcl_bridge_selftest");
-                s.sm3_mon_configured_so = ~0u;
-                s.sm3_mon_prev_target = 0;
-                s.hcl_out_seq = 0;
+                s.sm3_mon_configured_so.fill(~0u);
+                s.sm3_mon_prev_target.fill(0ull);
+                for (auto& sq : s.hcl_out_seq) sq.store(0ull, std::memory_order_release);
                 s.hcl_bridge_enabled = true;
+
+                // Dedicated async `mme_attention1` TPC-reduce lane (disjoint SM2 SFG tail SOB/monitors,
+                // SM3 LongSO +8, SM3 LongMonitor +8, scheduler fences 60/61, and recipe_base=5)
+                // so native comm TPC reductions overlap `mme_attention0` MME plans (e.g. shared_dn || RS)
+                // without shrinking mme_attention_sos (254) or mme_attention_monitors (1409).
+                if (lsi.info.size >= 16u && smi.info.size >= 12u) {
+                    scal_sm_info_t sm3i{};
+                    scal_stream_handle_t c2_stream = nullptr;
+                    scal_so_pool_handle_t sfg_sos = nullptr;
+                    scal_monitor_pool_handle_t sfg_mons = nullptr;
+                    struct { scal_so_pool_info info; char pad[512]; } sfg_si{};
+                    struct { scal_monitor_pool_info info; char pad[512]; } sfg_mi{};
+                    const int rc_sm3 = scal_get_sm_info(s.scal, 3u, &sm3i);
+                    const int rc_st = scal_get_stream_handle_by_name(s.scal, "mme_attention1", &c2_stream);
+                    const int rc_sfg_so = scal_get_so_pool_handle_by_name(s.scal, "compute_completion_queues_sfg_sos", &sfg_sos);
+                    const int rc_sfg_mo = scal_get_so_monitor_handle_by_name(s.scal, "compute_completion_queue_sfg_monitors", &sfg_mons);
+                    const int rc_sfg_si = (rc_sfg_so == SCAL_SUCCESS) ? scal_so_pool_get_info(sfg_sos, &sfg_si.info) : -99;
+                    const int rc_sfg_mi = (rc_sfg_mo == SCAL_SUCCESS) ? scal_monitor_pool_get_info(sfg_mons, &sfg_mi.info) : -99;
+                    if (rc_sm3 == SCAL_SUCCESS && sm3i.objs &&
+                        rc_st == SCAL_SUCCESS && c2_stream &&
+                        rc_sfg_si == SCAL_SUCCESS && rc_sfg_mi == SCAL_SUCCESS &&
+                        sfg_si.info.smIndex == 2 && sfg_mi.info.smIndex == 2 &&
+                        sfg_si.info.size >= 16u && sfg_mi.info.size >= 16u) {
+                        s.comm_tpc_sob = sfg_si.info.baseIdx + sfg_si.info.size - 1u;
+                        s.comm_tpc_mon = sfg_mi.info.baseIdx + sfg_mi.info.size - 2u;
+                        scal_buffer_handle_t c2_buf = nullptr;
+                        void* c2_host = nullptr;
+                        uint32_t c2_init_pi = 0u;
+                        bool c2_reused = false;
+                        struct { scal_stream_info_t info; unsigned char pad[512]; } st2_pre{}, st2{};
+                        const int rc_pre = scal_stream_get_info(c2_stream, &st2_pre.info);
+                        if (rc_pre == SCAL_SUCCESS && st2_pre.info.control_core_buffer != nullptr) {
+                            // Stream already bound on this Device (G2-BUG-05): reuse its live CCB
+                            // and persisted monotonic PI instead of double-binding.
+                            {
+                                std::lock_guard<std::mutex> lk(direct_detail::bound_comm_tpc_ccb_mu());
+                                auto it = direct_detail::bound_comm_tpc_ccb_map().find(c2_stream);
+                                if (it != direct_detail::bound_comm_tpc_ccb_map().end() &&
+                                    it->second.buf == st2_pre.info.control_core_buffer &&
+                                    it->second.host != nullptr) {
+                                    c2_buf = it->second.buf;
+                                    c2_host = it->second.host;
+                                    c2_init_pi = it->second.pi;
+                                    c2_reused = true;
+                                }
+                            }
+                            if (!c2_reused) {
+                                scal_buffer_info_t bi{};
+                                if (scal_buffer_get_info(st2_pre.info.control_core_buffer, &bi) == SCAL_SUCCESS &&
+                                    bi.host_address && bi.pool == s.host_pool) {
+                                    c2_buf = st2_pre.info.control_core_buffer;
+                                    c2_host = bi.host_address;
+                                    c2_init_pi = st2_pre.info.current_pi;
+                                    c2_reused = true;
+                                }
+                            }
+                            st2 = st2_pre;
+                        }
+                        int rc_bi = SCAL_SUCCESS;
+                        int rc_set = SCAL_SUCCESS;
+                        int rc_pri = SCAL_SUCCESS;
+                        int rc_gi = SCAL_SUCCESS;
+                        if (!c2_reused) {
+                            const int rc_alloc = scal_allocate_buffer(s.host_pool, kOwnRing, &c2_buf);
+                            if (rc_alloc == SCAL_SUCCESS && c2_buf) {
+                                scal_buffer_info_t bi{};
+                                rc_bi = scal_buffer_get_info(c2_buf, &bi);
+                                if (rc_bi == SCAL_SUCCESS && bi.host_address) {
+                                    std::memset(bi.host_address, 0, kOwnRing);
+                                    rc_set = scal_stream_set_commands_buffer(c2_stream, c2_buf);
+                                    rc_pri = (rc_set == SCAL_SUCCESS)
+                                                 ? scal_stream_set_priority(c2_stream, SCAL_HIGH_PRIORITY_STREAM)
+                                                 : -99;
+                                    rc_gi = (rc_set == SCAL_SUCCESS)
+                                                ? scal_stream_get_info(c2_stream, &st2.info)
+                                                : -99;
+                                    if (rc_set == SCAL_SUCCESS && rc_gi == SCAL_SUCCESS) {
+                                        c2_host = bi.host_address;
+                                        c2_init_pi = st2.info.current_pi;
+                                        std::lock_guard<std::mutex> lk(direct_detail::bound_comm_tpc_ccb_mu());
+                                        direct_detail::bound_comm_tpc_ccb_map()[c2_stream] =
+                                            direct_detail::BoundCommTpcCcb{c2_buf, c2_host, c2_init_pi};
+                                    } else if (rc_set != SCAL_SUCCESS) {
+                                        scal_free_buffer(c2_buf);
+                                        c2_buf = nullptr;
+                                    }
+                                } else {
+                                    scal_free_buffer(c2_buf);
+                                    c2_buf = nullptr;
+                                }
+                            } else {
+                                std::fprintf(stderr, "[direct_mme] comm_tpc alloc failed: rc=%d\n", rc_alloc);
+                                rc_set = -99;
+                            }
+                        }
+                        if (c2_buf && c2_host && rc_bi == SCAL_SUCCESS &&
+                            rc_set == SCAL_SUCCESS && rc_gi == SCAL_SUCCESS) {
+                            s.comm_tpc_stream = c2_stream;
+                            s.comm_tpc_cmd_buf = c2_buf;
+                            s.comm_tpc_commands = c2_host;
+                            s.comm_tpc_pi = c2_init_pi;
+                            s.comm_tpc_cmd_align = st2.info.command_alignment ? st2.info.command_alignment : 64u;
+                            s.comm_tpc_sub_align = st2.info.submission_alignment ? st2.info.submission_alignment : 1u;
+                            s.comm_tpc_long_so = s.hcl_out_long_so[0] + 8u;
+                            s.comm_tpc_long_so_addr64 = mmDCORE3_SYNC_MNGR_OBJS_BASE + uint64_t(s.comm_tpc_long_so) * 4ull;
+                            s.comm_tpc_sm3_mon = s.hcl_wait_sm3_mon[0] + 8u;
+                            s.sm3_objs = sm3i.objs;
+                            {
+                                g2m::HclBridgeFenceConfig ccfg = s.make_hcl_bridge_audit_config();
+                                ccfg.comm_tpc_enabled = true;
+                                const auto rep = g2m::audit_hcl_bridge_config(ccfg);
+                                if (!rep.ok) {
+                                    std::string msg = "direct_mme: comm_tpc vs dual-lane HCL bridge audit failed:";
+                                    for (const auto& e : rep.errors) msg += " " + e + ";";
+                                    throw std::runtime_error(msg);
+                                }
+                            }
+
+                            // Configure SM2 comm_tpc_mon (2 writes: SM3 comm_tpc_long_so++ + fence61) on mme_attention0.
+                            sched_mon_exp_fence_t fmsg61{};
+                            fmsg61.opcode = MON_EXP_FENCE_UPDATE;
+                            fmsg61.fence_id = Impl::kCommTpcDoneFenceId;
+                            s.begin();
+                            s.cfg_chain_monitor_2(s.comm_tpc_mon, s.comm_tpc_sob,
+                                                  s.comm_tpc_long_so_addr64, 0x81000001u,
+                                                  s.sched_dccm_mq, fmsg61.raw);
+                            s.lbw(sm2 + s.host_sob * 4, 0x80000001u);
+                            s.submit();
+                            s.wait_fence(1, 2000000, "init_comm_tpc_mon_cfg");
+
+                            // Reset SM3 comm_tpc_long_so (all 4 x 15-bit words) and self-test mme_attention1 end-to-end.
+                            for (uint32_t k = 1u; k < 4u; ++k) {
+                                scal_write_mapped_reg(&s.sm3_objs[s.comm_tpc_long_so + k], 0u);
+                            }
+                            scal_write_mapped_reg(&s.sm3_objs[s.comm_tpc_long_so], 0x01000000u);
+                            s.comm_tpc_lbw(s.comm_tpc_long_so_addr64, 0x81000001u);  // becomes 1 (proves stream runs!)
+                            s.comm_tpc_lbw(sm2 + s.comm_tpc_sob * 4, 0u);
+                            s.comm_tpc_lbw(sm2 + 0xe000 + s.comm_tpc_mon * 4, build_sm_arm_val(s.comm_tpc_sob, 1u));
+                            s.comm_tpc_lbw(sm2 + s.comm_tpc_sob * 4, 0x80000001u);  // becomes 2 via comm_tpc_mon!
+                            s.comm_tpc_fence_wait(Impl::kCommTpcDoneFenceId, 1u);
+                            s.comm_tpc_arm_sm3_long_monitor(s.comm_tpc_long_so, 2u);
+                            s.comm_tpc_fence_wait(Impl::kCommTpcWaitFenceId, 1u);
+                            s.comm_tpc_lbw(s.comm_tpc_long_so_addr64, 0x81000001u);  // becomes 3
+                            s.comm_tpc_submit();
+
+                            bool st_ok = false;
+                            uint32_t last_v = 0u;
+                            const auto st_t0 = std::chrono::steady_clock::now();
+                            while (true) {
+                                last_v = scal_read_mapped_reg(&s.sm3_objs[s.comm_tpc_long_so]) & 0x7FFFu;
+                                if (last_v >= 3u) { st_ok = true; break; }
+                                if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - st_t0).count() > 2000) {
+                                    break;
+                                }
+#if defined(__x86_64__) || defined(_M_X64)
+                                __builtin_ia32_pause();
+#endif
+                            }
+                            if (st_ok) {
+                                for (uint32_t k = 1u; k < 4u; ++k) {
+                                    scal_write_mapped_reg(&s.sm3_objs[s.comm_tpc_long_so + k], 0u);
+                                }
+                                scal_write_mapped_reg(&s.sm3_objs[s.comm_tpc_long_so], 0x01000000u);
+                                s.comm_tpc_sm3_cfg_so = ~0u;
+                                s.comm_tpc_sm3_prev_target = 0;
+                                s.comm_tpc_seq.store(0ull, std::memory_order_release);
+                                s.comm_tpc_enabled = true;
+                            } else {
+                                std::fprintf(stderr,
+                                             "[direct_mme] comm_tpc selftest timed out: last_v=%u reused=%d pre_ccb=%p pre_pi=%u pre_pri=%u rc_pri=%d post_pi=%u pi=%u cal=%u sal=%u\n",
+                                             last_v, c2_reused ? 1 : 0,
+                                             static_cast<void*>(st2_pre.info.control_core_buffer),
+                                             st2_pre.info.current_pi, st2_pre.info.priority, rc_pri,
+                                             st2.info.current_pi, s.comm_tpc_pi, s.comm_tpc_cmd_align, s.comm_tpc_sub_align);
+                                // Do NOT scal_free_buffer(c2_buf) once bound to c2_stream (G2-BUG-05).
+                                s.comm_tpc_cmd_buf = nullptr;
+                                s.comm_tpc_commands = nullptr;
+                                s.comm_tpc_stream = nullptr;
+                            }
+                        } else if (!c2_reused && rc_set != -99) {
+                            std::fprintf(stderr,
+                                         "[direct_mme] comm_tpc stream bind failed: rc_bi=%d rc_set=%d rc_gi=%d\n",
+                                         rc_bi, rc_set, rc_gi);
+                        }
+                    } else {
+                        std::fprintf(stderr,
+                                     "[direct_mme] comm_tpc query failed: sm3=%d st=%d sfg_so=%d sfg_mo=%d si=%d(sm=%u,sz=%u) mi=%d(sm=%u,sz=%u)\n",
+                                     rc_sm3, rc_st, rc_sfg_so, rc_sfg_mo,
+                                     rc_sfg_si, sfg_si.info.smIndex, sfg_si.info.size,
+                                     rc_sfg_mi, sfg_mi.info.smIndex, sfg_mi.info.size);
+                    }
+                }
             }
         }
     }
@@ -930,15 +1432,58 @@ void DirectRuntime::set_code_pool_watermarks(CodePoolWatermarks wm) {
     if (impl_->code_pool_alloc) impl_->code_pool_alloc->set_watermarks(wm);
 }
 bool DirectRuntime::hcl_bridge_enabled() const { return impl_->hcl_bridge_enabled; }
-uint32_t DirectRuntime::hcl_out_long_so() const { return impl_->hcl_out_long_so; }
-uint64_t DirectRuntime::hcl_out_seq() const { return impl_->hcl_out_seq; }
+uint32_t DirectRuntime::hcl_bridge_lanes() const {
+    return impl_->hcl_bridge_enabled ? impl_->hcl_bridge_lanes : 0u;
+}
+uint32_t DirectRuntime::hcl_out_long_so(uint32_t comm_lane) const {
+    g2m::validate_hcl_bridge_lane(comm_lane, "DirectRuntime::hcl_out_long_so");
+    return impl_->hcl_out_long_so[comm_lane];
+}
+uint64_t DirectRuntime::hcl_out_seq(uint32_t comm_lane) const {
+    g2m::validate_hcl_bridge_lane(comm_lane, "DirectRuntime::hcl_out_seq");
+    return impl_->hcl_out_seq[comm_lane].load(std::memory_order_acquire);
+}
+uint32_t DirectRuntime::hcl_wait_fence_id(uint32_t comm_lane) const {
+    return g2m::hcl_wait_fence_id_for_lane(comm_lane);
+}
+bool DirectRuntime::comm_tpc_lane_enabled() const { return impl_->comm_tpc_enabled; }
+uint32_t DirectRuntime::comm_tpc_long_so() const {
+    return impl_->comm_tpc_enabled ? impl_->comm_tpc_long_so : impl_->hcl_out_long_so[0];
+}
+uint64_t DirectRuntime::comm_tpc_seq() const {
+    return impl_->comm_tpc_enabled ? impl_->comm_tpc_seq.load(std::memory_order_acquire)
+                                   : impl_->hcl_out_seq[0].load(std::memory_order_acquire);
+}
 
-static uint64_t upload_tpc_text_locked(DirectRuntime::Impl& s, const std::string& cache_key,
-                                       std::span<const uint8_t> isa, const std::string& debug_name) {
+static uint64_t upload_tpc_text_locked(DirectRuntime& self, DirectRuntime::Impl& s, const std::string& cache_key,
+                                       std::span<const uint8_t> isa, const std::string& debug_name,
+                                       bool pin_in_sram) {
     if (auto it = s.isa_cache.find(cache_key); it != s.isa_cache.end()) return it->second;
-    const uint64_t cap = (uint64_t(isa.size()) + 65535) / 65536 * 65536;
     if (isa.empty() || isa.size() > 4 * 65536)
         throw std::runtime_error("direct_mme: TPC ISA size out of range: " + std::to_string(isa.size()));
+    const bool sram_pool_on = (s.sram_code_pool && s.sram_code_pool->enabled());
+    const uint64_t pad_align = sram_pool_on ? uint64_t(kSramCodePoolAlign) : 65536ull;
+    const uint64_t cap = (uint64_t(isa.size()) + pad_align - 1ull) / pad_align * pad_align;
+    if (sram_pool_on) {
+        if (const uint64_t dedup = s.sram_code_pool->find_dedup(isa.data(), isa.size()); dedup != 0ull) {
+            s.isa_cache[cache_key] = dedup;
+            return dedup;
+        }
+        if (pin_in_sram) {
+            if (const uint64_t sram_addr = s.sram_code_pool->try_alloc(size_t(cap)); sram_addr != 0ull) {
+                std::vector<uint8_t> padded(size_t(cap), 0u);
+                std::memcpy(padded.data(), isa.data(), isa.size());
+                self.pdma_h2d_sync(padded.data(), sram_addr, padded.size());
+                s.sram_code_pool->record_dedup(isa.data(), isa.size(), sram_addr);
+                s.isa_cache[cache_key] = sram_addr;
+                s.isa_names[sram_addr] = debug_name.empty() ? cache_key : debug_name;
+                return sram_addr;
+            }
+            s.sram_code_pool->record_hbm_spill(size_t(cap));
+        } else {
+            s.sram_code_pool->record_hbm_spill(size_t(cap));
+        }
+    }
     scal_buffer_handle_t buf = nullptr;
     if (scal_allocate_aligned_buffer(s.bin_pool, cap, 256, &buf))
         throw std::runtime_error("direct_mme: hbm_binary alloc failed");
@@ -956,22 +1501,25 @@ static uint64_t upload_tpc_text_locked(DirectRuntime::Impl& s, const std::string
     check(synStreamSynchronize(upload), "direct_mme sync TPC ISA");
     synStreamDestroy(upload);
     synHostFree(s.dev_id, host, 0);
+    if (sram_pool_on) {
+        s.sram_code_pool->record_dedup(isa.data(), isa.size(), bi.device_address);
+    }
     s.isa_cache[cache_key] = bi.device_address;
     s.isa_names[bi.device_address] = debug_name.empty() ? cache_key : debug_name;
     return bi.device_address;
 }
 
-uint64_t DirectRuntime::load_tpc_elf(const std::string& obj_path) {
+uint64_t DirectRuntime::load_tpc_elf(const std::string& obj_path, bool pin_in_sram) {
     auto& s = *impl_;
     std::lock_guard<std::mutex> lk(s.isa_mu);
     if (auto it = s.isa_cache.find(obj_path); it != s.isa_cache.end()) return it->second;
     const auto isa = extract_elf_text(obj_path);
     const std::span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(isa.data()), isa.size());
-    return upload_tpc_text_locked(s, obj_path, bytes, std::filesystem::path(obj_path).stem().string());
+    return upload_tpc_text_locked(*this, s, obj_path, bytes, std::filesystem::path(obj_path).stem().string(), pin_in_sram);
 }
 
 uint64_t DirectRuntime::load_tpc_binary(const std::string& cache_key, std::span<const uint8_t> text_bytes,
-                                        const std::string& debug_name) {
+                                        const std::string& debug_name, bool pin_in_sram) {
     if (cache_key.empty())
         throw std::invalid_argument("direct_mme: load_tpc_binary empty cache_key");
     if (text_bytes.empty() || (text_bytes.size() % 16u) != 0u || text_bytes.size() > 4u * 65536u)
@@ -979,10 +1527,19 @@ uint64_t DirectRuntime::load_tpc_binary(const std::string& cache_key, std::span<
                                     std::to_string(text_bytes.size()));
     auto& s = *impl_;
     std::lock_guard<std::mutex> lk(s.isa_mu);
-    return upload_tpc_text_locked(s, cache_key, text_bytes, debug_name);
+    return upload_tpc_text_locked(*this, s, cache_key, text_bytes, debug_name, pin_in_sram);
+}
+
+SramCodePoolStats DirectRuntime::sram_code_pool_stats() const noexcept {
+    if (impl_->sram_code_pool) return impl_->sram_code_pool->stats();
+    SramCodePoolStats s;
+    s.data_sram_usable_bytes = impl_->sram_usable;
+    return s;
 }
 
 void DirectRuntime::copy_sync(uint64_t src, uint64_t dst, uint64_t bytes) const {
+    require_edma_non_host_pmmu(src, dst, bytes, "DirectRuntime::copy_sync");
+    if (bytes == 0ull) return;
     synStreamHandle st = nullptr;
     check(synStreamCreateGeneric(&st, impl_->dev_id, 0), "direct_mme copy stream");
     check(synMemCopyAsync(st, src, bytes, dst, DRAM_TO_DRAM), "direct_mme copy");
@@ -995,25 +1552,43 @@ void DirectRuntime::download_sync(uint64_t src_dev_addr, void* dst_host, size_t 
 }
 
 void DirectRuntime::pdma_d2h_sync(uint64_t src_dev_addr, void* dst_host, size_t bytes) {
+    if (bytes == 0u) return;
+    if (!dst_host) throw std::invalid_argument("direct_mme: pdma_d2h_sync null dst_host");
     auto& s = *impl_;
-    s.ensure_pdma_buf(bytes);
-    s.ensure_ring_room(128u, "pdma_d2h_sync_ring");
-    s.begin();
-    s.emit_pdma_1(SCAL_PDMA_RX_GROUP, PDMA_DIR_DEV2HOST, src_dev_addr, s.pdma_dev, uint32_t(bytes), s.host_sob);
-    s.submit();
-    s.wait_fence_own(1, Impl::kDefaultWaitTimeoutUs, "pdma_d2h_sync");
-    std::memcpy(dst_host, s.pdma_host, bytes);
+    // Bounce staging uses SCAL host_shared (128 MiB total pool), so cap each bounce chunk
+    // below 1 GiB (64 MiB max) to prevent uint32_t truncation and pool exhaustion on huge copies.
+    constexpr size_t kBounceMaxChunk = std::min<size_t>(kPdmaMaxSingleChunkBytes, 64ull << 20);
+    pdma_copy_chunked(
+        src_dev_addr, reinterpret_cast<uint64_t>(dst_host), bytes,
+        [&](uint64_t cur_src, uint64_t cur_dst_host, size_t chunk) {
+            s.ensure_pdma_buf(chunk);
+            s.ensure_ring_room(128u, "pdma_d2h_sync_ring");
+            s.begin();
+            s.emit_pdma_1(SCAL_PDMA_RX_GROUP, PDMA_DIR_DEV2HOST, cur_src, s.pdma_dev, uint32_t(chunk), s.host_sob);
+            s.submit();
+            s.wait_fence_own(1, Impl::kDefaultWaitTimeoutUs, "pdma_d2h_sync");
+            std::memcpy(reinterpret_cast<void*>(cur_dst_host), s.pdma_host, chunk);
+        },
+        kBounceMaxChunk);
 }
 
 void DirectRuntime::pdma_h2d_sync(const void* src_host, uint64_t dst_dev_addr, size_t bytes) {
+    if (bytes == 0u) return;
+    if (!src_host) throw std::invalid_argument("direct_mme: pdma_h2d_sync null src_host");
     auto& s = *impl_;
-    s.ensure_pdma_buf(bytes);
-    std::memcpy(s.pdma_host, src_host, bytes);
-    s.ensure_ring_room(128u, "pdma_h2d_sync_ring");
-    s.begin();
-    s.emit_pdma_1(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, s.pdma_dev, dst_dev_addr, uint32_t(bytes), s.host_sob);
-    s.submit();
-    s.wait_fence_own(1, Impl::kDefaultWaitTimeoutUs, "pdma_h2d_sync");
+    constexpr size_t kBounceMaxChunk = std::min<size_t>(kPdmaMaxSingleChunkBytes, 64ull << 20);
+    pdma_copy_chunked(
+        reinterpret_cast<uint64_t>(src_host), dst_dev_addr, bytes,
+        [&](uint64_t cur_src_host, uint64_t cur_dst, size_t chunk) {
+            s.ensure_pdma_buf(chunk);
+            std::memcpy(s.pdma_host, reinterpret_cast<const void*>(cur_src_host), chunk);
+            s.ensure_ring_room(128u, "pdma_h2d_sync_ring");
+            s.begin();
+            s.emit_pdma_1(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, s.pdma_dev, cur_dst, uint32_t(chunk), s.host_sob);
+            s.submit();
+            s.wait_fence_own(1, Impl::kDefaultWaitTimeoutUs, "pdma_h2d_sync");
+        },
+        kBounceMaxChunk);
 }
 
 void DirectRuntime::pdma_h2d_scatter_sync(std::span<const PdmaH2D> xfers) {
@@ -1154,12 +1729,16 @@ void DirectRuntime::pdma_h2d_scatter_with_devva_sync(std::span<const PdmaH2D> ho
     if (total > 0) s.ensure_pdma_buf(total);
     std::vector<sched_arc_pdma_commands_params_t> ps;
     ps.reserve(host_xfers.size() + devva_xfers.size() + 8u);
+    const bool prof_pdma = s.pdma_scatter_stats.enabled;
+    const auto t_cp0 = prof_pdma ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    uint64_t prof_host_b = 0, prof_dirty_b = 0, prof_devva_b = 0;
     size_t off = 0;
     for (const auto& x : host_xfers) {
         if (!x.bytes) continue;
         std::memcpy(static_cast<char*>(s.pdma_host) + off, x.src, x.bytes);
         ps.push_back({x.bytes, s.pdma_dev + off, x.dst});
         off += (size_t(x.bytes) + 7) & ~size_t(7);
+        prof_host_b += x.bytes;
     }
     if (s.opt.pdma_patches) {
         for (DirectPlan* pl : dirty_plans) {
@@ -1181,6 +1760,7 @@ void DirectRuntime::pdma_h2d_scatter_with_devva_sync(std::span<const PdmaH2D> ho
                     ecb->dirty = false;
                 }
                 ps.push_back({uint32_t(run_bytes), s.pdma_dev + src_off0, dst0});
+                prof_dirty_b += run_bytes;
             }
             p.dirty_ecbs.clear();
             p.any_dirty = false;
@@ -1189,6 +1769,7 @@ void DirectRuntime::pdma_h2d_scatter_with_devva_sync(std::span<const PdmaH2D> ho
     constexpr uint32_t kMaxSingleB = 4u << 20;  // 4 MiB max per PDMA descriptor
     for (const auto& x : devva_xfers) {
         if (!x.bytes) continue;
+        prof_devva_b += x.bytes;
         uint32_t rem = x.bytes;
         uint64_t src = x.src_va;
         uint64_t dst = x.dst_va;
@@ -1201,6 +1782,7 @@ void DirectRuntime::pdma_h2d_scatter_with_devva_sync(std::span<const PdmaH2D> ho
         }
     }
     if (ps.empty()) return;
+    const auto t_cp1 = prof_pdma ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // ONE begin/submit/wait in the common case (<= 512 xfers); chunk only when huge so the
     // 64 KiB SCAL command ring budget is never exceeded.
     constexpr size_t kMaxBatchXfers = 512u;
@@ -1216,6 +1798,19 @@ void DirectRuntime::pdma_h2d_scatter_with_devva_sync(std::span<const PdmaH2D> ho
         }
         s.submit();
         s.wait_fence_own(sigs, Impl::kDefaultWaitTimeoutUs, "pdma_h2d_scatter_with_devva_sync");
+    }
+    if (prof_pdma) {
+        const auto t_sw1 = std::chrono::steady_clock::now();
+        s.pdma_scatter_stats.calls += 1u;
+        s.pdma_scatter_stats.memcpy_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(t_cp1 - t_cp0).count());
+        s.pdma_scatter_stats.submit_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(t_sw1 - t_cp1).count());
+        s.pdma_scatter_stats.host_bytes += prof_host_b;
+        s.pdma_scatter_stats.devva_bytes += prof_devva_b;
+        s.pdma_scatter_stats.dirty_bytes += prof_dirty_b;
+        if (ps.size() > s.pdma_scatter_stats.max_xfers) s.pdma_scatter_stats.max_xfers = ps.size();
+#ifdef __linux__
+        s.pdma_scatter_stats.last_cpu = sched_getcpu();
+#endif
     }
 }
 
@@ -1380,7 +1975,50 @@ uint32_t DirectRuntime::submit_pdma_h2d_devva_scatter(std::span<const PdmaDevVaX
 uint64_t DirectRuntime::map_host_pcie(void* host_ptr, size_t bytes) {
     auto& s = *impl_;
     if (s.fd < 0 || !host_ptr || bytes == 0) return 0ull;
-    return hlthunk_host_memory_map(s.fd, host_ptr, 0ull, uint64_t(bytes));
+    HostPcieMapOutcome outcome{};
+    const uint64_t va = map_host_pcie_with_thp_recovery(
+        host_ptr, bytes,
+        [&](void* ptr, size_t n) -> uint64_t {
+            return hlthunk_host_memory_map(s.fd, ptr, 0ull, uint64_t(n));
+        },
+        [&](uint64_t old_va) -> bool {
+            return (old_va != 0ull) && (hlthunk_memory_unmap(s.fd, old_va) == 0);
+        },
+        [](void* ptr, size_t n) -> HostThpPromoteResult {
+            return promote_host_thp_2m(ptr, n, /*max_attempts=*/2);
+        },
+        [](const void* ptr, size_t n) -> bool {
+            return is_host_private_anon_vma(ptr, n);
+        },
+        s.pcie_map_counters,
+        &outcome);
+    if (outcome.should_warn || outcome.thp_remap_failed) {
+        const uint32_t prev = s.pcie_4k_warn_count.fetch_add(1u, std::memory_order_relaxed);
+        if (prev < 8u) {
+            const uintptr_t hp = reinterpret_cast<uintptr_t>(host_ptr);
+            std::fprintf(
+                stderr,
+                "[WARN][DirectRuntime] map_host_pcie degraded off 2 MiB THP pool (0x1ffe1): "
+                "dev_va=0x%llx tag=0x%llx bytes=%zu host_2m_aligned=%d size_2m_aligned=%d "
+                "priv_anon=%d thp_retry=%d unmap_fail=%d remap_fail=%d collapse_ok=%d collapse_errno=%d (G2-BUG-31)\n",
+                static_cast<unsigned long long>(va),
+                static_cast<unsigned long long>(va >> 47),
+                bytes,
+                ((hp & (kGaudi2HugePageBytes - 1u)) == 0u) ? 1 : 0,
+                ((bytes & (kGaudi2HugePageBytes - 1u)) == 0u) ? 1 : 0,
+                outcome.thp_skipped_non_private_anon ? 0 : 1,
+                outcome.thp_retry_attempted ? 1 : 0,
+                outcome.thp_unmap_failed ? 1 : 0,
+                outcome.thp_remap_failed ? 1 : 0,
+                outcome.promote.succeeded ? 1 : 0,
+                outcome.promote.last_errno);
+        }
+    }
+    return va;
+}
+
+HostPcieMapStats DirectRuntime::host_pcie_map_stats() const noexcept {
+    return impl_->pcie_map_counters.snapshot();
 }
 
 void DirectRuntime::unmap_host_pcie(uint64_t dev_va) {
@@ -1436,16 +2074,35 @@ uint32_t DirectRuntime::device_tick_dropped() const {
     return impl_->tick_prof ? impl_->tick_prof->dropped : 0u;
 }
 
+void DirectRuntime::set_pdma_scatter_stats_enabled(bool enable) noexcept {
+    impl_->pdma_scatter_stats.enabled = enable;
+}
+
+void DirectRuntime::reset_pdma_scatter_stats() noexcept {
+    const bool en = impl_->pdma_scatter_stats.enabled;
+    impl_->pdma_scatter_stats = PdmaScatterStats{};
+    impl_->pdma_scatter_stats.enabled = en;
+}
+
+DirectRuntime::PdmaScatterStats DirectRuntime::pdma_scatter_stats() const noexcept {
+    return impl_->pdma_scatter_stats;
+}
+
 void DirectRuntime::reset_device_tick_buffer() {
     auto& s = *impl_;
     if (!s.tick_prof || !s.tick_prof->enabled) return;
     auto& tp = *s.tick_prof;
     // Restore any previously rebound DirectPlans back to their original static slots so an
     // unrebound execution in the next capture can never overwrite an unrelated dynamic slot.
-    for (auto& kv : tp.rebound_restorers) {
+    std::unordered_map<void*, std::function<void()>> restorers;
+    {
+        std::lock_guard<std::mutex> lk(tp.mu);
+        restorers = std::move(tp.rebound_restorers);
+        tp.rebound_restorers.clear();
+    }
+    for (auto& kv : restorers) {
         if (kv.second) kv.second();
     }
-    tp.rebound_restorers.clear();
     tp.dyn_used = 0;
     tp.dyn_meta.clear();
     tp.dropped = 0;
@@ -1480,10 +2137,19 @@ std::vector<DirectTickEvent> DirectRuntime::collect_device_ticks() {
                 bool have_s = false, have_e = false;
                 uint32_t s_anchor = 0u, e_anchor = 0u;
                 int32_t s_min_d = 0, s_max_d = 0, e_min_d = 0, e_max_d = 0;
+                uint64_t sum_core_ticks = 0u;
+                uint32_t valid_core_count = 0u;
                 for (uint32_t e = 0u; e < n_eng; ++e) {
                     if ((m.engine_mask & (1u << e)) == 0u) continue;
                     const uint32_t ts = w[e];
                     const uint32_t te = w[32u + e];
+                    if (ts != Impl::TickProfState::kSentinel && te != Impl::TickProfState::kSentinel) {
+                        const uint32_t dt = static_cast<uint32_t>(te - ts);
+                        if (static_cast<int32_t>(dt) >= 0) {
+                            sum_core_ticks += uint64_t(dt);
+                            ++valid_core_count;
+                        }
+                    }
                     if (ts != Impl::TickProfState::kSentinel) {
                         if (!have_s) {
                             have_s = true;
@@ -1522,6 +2188,8 @@ std::vector<DirectTickEvent> DirectRuntime::collect_device_ticks() {
                     ev.t_end_max = have_e ? (e_anchor + static_cast<uint32_t>(e_max_d)) : ev.t_start_max;
                     ev.has_end = have_e;
                     ev.valid = true;
+                    ev.sum_core_ticks = sum_core_ticks;
+                    ev.valid_core_count = valid_core_count;
                     out.push_back(std::move(ev));
                 }
             }

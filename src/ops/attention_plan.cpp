@@ -345,25 +345,29 @@ size_t AttentionPlan::paged_gather_index_count() const {
   return kv_tiles.size() * static_cast<size_t>(cfg.num_kv_heads) * tile_k;
 }
 
-std::vector<int32_t> AttentionPlan::build_paged_gather_indices(
+Expected<std::vector<int32_t>, Error> AttentionPlan::try_build_paged_gather_indices(
     const std::vector<int32_t>& page_table,
     uint32_t page_size,
     uint32_t max_slots) const {
   if (page_size == 0) {
-    throw std::invalid_argument("build_paged_gather_indices: page_size must be > 0");
+    return Unexpected(make_error(ErrCode::InvalidArg,
+                                 "build_paged_gather_indices: page_size must be > 0"));
   }
   const bool kv_is_hnd = (cfg.kv_layout == KvLayout::HND);
   if (kv_is_hnd && (max_slots % page_size) != 0u) {
-    throw std::invalid_argument(
-        "build_paged_gather_indices: HND layout requires max_slots to be a multiple of page_size");
+    return Unexpected(make_error(
+        ErrCode::InvalidArg,
+        "build_paged_gather_indices: HND layout requires max_slots to be a multiple of page_size"));
   }
   const uint32_t needed_pages = div_ceil_u32(cfg.kv_len, page_size);
   if (page_table.size() < needed_pages) {
-    throw std::invalid_argument("build_paged_gather_indices: page_table too short for kv_len");
+    return Unexpected(make_error(ErrCode::InvalidArg,
+                                 "build_paged_gather_indices: page_table too short for kv_len"));
   }
   if (page_table[0] < 0 ||
       static_cast<uint64_t>(page_table[0]) * page_size >= max_slots) {
-    throw std::invalid_argument("build_paged_gather_indices: page_table[0] out of range");
+    return Unexpected(make_error(ErrCode::OutOfBounds,
+                                 "build_paged_gather_indices: page_table[0] out of range"));
   }
   const uint32_t safe_page0 = static_cast<uint32_t>(page_table[0]);
 
@@ -379,13 +383,15 @@ std::vector<int32_t> AttentionPlan::build_paged_gather_indices(
         const uint32_t k_pos = tr.start + j;
         const int32_t page_i32 = page_table[k_pos / page_size];
         if (page_i32 < 0) {
-          throw std::invalid_argument("build_paged_gather_indices: negative physical page id");
+          return Unexpected(make_error(ErrCode::InvalidArg,
+                                       "build_paged_gather_indices: negative physical page id"));
         }
         page = static_cast<uint32_t>(page_i32);
         off = k_pos % page_size;
         const uint64_t s64 = static_cast<uint64_t>(page) * page_size + off;
         if (s64 >= max_slots) {
-          throw std::invalid_argument("build_paged_gather_indices: resolved slot >= max_slots");
+          return Unexpected(make_error(ErrCode::OutOfBounds,
+                                       "build_paged_gather_indices: resolved slot >= max_slots"));
         }
       }
       const uint64_t slot = static_cast<uint64_t>(page) * page_size + off;
@@ -394,13 +400,25 @@ std::vector<int32_t> AttentionPlan::build_paged_gather_indices(
             ? ((static_cast<uint64_t>(page) * n_kv_heads + h) * page_size + off)
             : (slot * n_kv_heads + h);
         if (flat > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
-          throw std::invalid_argument("build_paged_gather_indices: flat index exceeds INT32_MAX");
+          return Unexpected(make_error(ErrCode::Overflow,
+                                       "build_paged_gather_indices: flat index exceeds INT32_MAX"));
         }
         out[tile_base + static_cast<size_t>(h) * tile_k + j] = static_cast<int32_t>(flat);
       }
     }
   }
   return out;
+}
+
+std::vector<int32_t> AttentionPlan::build_paged_gather_indices(
+    const std::vector<int32_t>& page_table,
+    uint32_t page_size,
+    uint32_t max_slots) const {
+  auto res = try_build_paged_gather_indices(page_table, page_size, max_slots);
+  if (!res) {
+    throw std::invalid_argument(res.error().ctx ? res.error().ctx : "build_paged_gather_indices failed");
+  }
+  return std::move(*res);
 }
 
 BatchAttentionPlan BatchAttentionPlan::plan(

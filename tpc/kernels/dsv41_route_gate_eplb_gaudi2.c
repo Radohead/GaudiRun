@@ -6,6 +6,9 @@
 //     else (le & 0xff) | (((n_rep - 1) & 3) << 8) | ((my_ord & 3) << 12), n_rep in {1, 2, 4}.
 //   idx_local = (entry >= 0 && (((e_start < 0 ? (ge + (-e_start - 1)) : t) & rmask) == rord)) ? le : -1
 //
+// Wave W4 C1: 3-step log2-butterfly across lanes 0..7 (replaces 7-step serial broadcast: -57% butterfly ops,
+// zero extra VLM spills, 100% bit-exact ascending-index tie-breaking!).
+//
 // Tensors (TPC dim 0 fastest):
 //   logits    f32 [E, T]     (E = 384)
 //   bias      f32 [E]
@@ -20,6 +23,7 @@ __local__ float64 lut_v[6];
 __local__ float64 bv_loc[6];
 __local__ float64 sv_loc[6];
 __local__ float64 vv_loc[6];
+__local__ volatile int c1_slm[1];
 
 // 2-wide lockstep sqrt(softplus(x)) — 100% bit-exact with g2m_sqrt(g2m_softplus(x)), 2x VPU IPC.
 #define SQRT_SOFTPLUS_PAIR(X0, X1, S0, S1) do { \
@@ -78,8 +82,12 @@ __local__ float64 vv_loc[6];
 } while (0)
 
 void main(tensor logits, tensor bias, tensor eplb_lut, tensor idx_local, tensor top_w, tensor idx_glob,
-          float route_scale, int k_top, int e_start, int e_count)
+          float route_scale, int k_top_cfg, int e_start, int e_count)
 {
+    c1_slm[0] = 0;
+    const int split_k2 = (k_top_cfg >> 16) & 1;
+    const int k_top = k_top_cfg & 0xffff;
+    const int sk_off = split_k2 ? (get_dim_size(logits, 1) >> 1) : 0;
     const int identity_freeze = (e_start <= -1000000);
     const int home_base = identity_freeze ? (-1000000 - e_start) : 0;
     const int home_cnt = (e_count >= 96) ? 96 : ((e_count >= 48) ? 48 : 16);
@@ -112,8 +120,14 @@ void main(tensor logits, tensor bias, tensor eplb_lut, tensor idx_local, tensor 
         for (int v = 0; v < NV; v += 2) {
             int5 lc0 = {v << 6, t, 0, 0, 0};
             int5 lc1 = {(v + 1) << 6, t, 0, 0, 0};
-            const float64 l0 = v_f32_ld_tnsr_b(lc0, logits);
-            const float64 l1 = v_f32_ld_tnsr_b(lc1, logits);
+            float64 l0 = v_f32_ld_tnsr_b(lc0, logits);
+            float64 l1 = v_f32_ld_tnsr_b(lc1, logits);
+            if (split_k2) {
+                int5 lc0b = {v << 6, t + sk_off, 0, 0, 0};
+                int5 lc1b = {(v + 1) << 6, t + sk_off, 0, 0, 0};
+                l0 += v_f32_ld_tnsr_b(lc0b, logits);
+                l1 += v_f32_ld_tnsr_b(lc1b, logits);
+            }
             float64 s0, s1;
             SQRT_SOFTPLUS_PAIR(l0, l1, s0, s1);
             sv_loc[v]     = s0;
@@ -122,7 +136,17 @@ void main(tensor logits, tensor bias, tensor eplb_lut, tensor idx_local, tensor 
             vv_loc[v + 1] = s1 + bv_loc[v + 1];
         }
 
-        // Phase 8 W2.3: 1-pass fused mask + single 6-step argmax butterfly carrying (mv, mi, ms, ml) simultaneously!
+        // Phase-barriered log2-butterfly masks (SLM barrier keeps shuf4/2/1 out of SQRT_SOFTPLUS_PAIR VRF!).
+        const uint64 lz = lanes_u + (unsigned int)c1_slm[0];
+        const uint64 l8 = lz & 7u;
+        const uint64 g1_bit = (lz & 8u) << 2;
+        const uint64 u4 = ((l8 ^ 4u) | g1_bit | 0x80u) * 0x01010101u;
+        const uint64 u2 = ((l8 ^ 2u) | g1_bit | 0x80u) * 0x01010101u;
+        const uint64 u1 = ((l8 ^ 1u) | g1_bit | 0x80u) * 0x01010101u;
+        const uchar256 shuf4 = *((const uchar256*)&u4);
+        const uchar256 shuf2 = *((const uchar256*)&u2);
+        const uchar256 shuf1 = *((const uchar256*)&u1);
+
         int64 out_e = (int64)0, out_lut = (int64)(-1);
         float64 out_w = 0.0f;
         int64 prev_pick = (int64)(-1);
@@ -168,25 +192,33 @@ void main(tensor logits, tensor bias, tensor eplb_lut, tensor idx_local, tensor 
                 const int64   lb = v_i32_mov_group_b(ml, 0xffffffff, 63, 0);
                 RGE_ARGMAX_STEP(mv, mi, ms, ml, vb, ib, sb, lb);
             }
-            // Immediate broadcast reduction across lanes 0..7 (0 vector shuffle masks -> 0 VLM spills!)
-            float64 rv = v_f32_shuffle_b(mv, (uchar256)0x80, 0, mv);
-            int64   ri = as_int64(v_f32_shuffle_b(as_float64(mi), (uchar256)0x80, 0, as_float64(mi)));
-            float64 rs = v_f32_shuffle_b(ms, (uchar256)0x80, 0, ms);
-            int64   rl = as_int64(v_f32_shuffle_b(as_float64(ml), (uchar256)0x80, 0, as_float64(ml)));
-#pragma loop_unroll(7)
-            for (int l = 1; l < 8; ++l) {
-                const uchar256 bc = (unsigned char)(0x80 | l);
-                const float64 vb = v_f32_shuffle_b(mv, bc, 0, mv);
-                const int64   ib = as_int64(v_f32_shuffle_b(as_float64(mi), bc, 0, as_float64(mi)));
-                const float64 sb = v_f32_shuffle_b(ms, bc, 0, ms);
-                const int64   lb = as_int64(v_f32_shuffle_b(as_float64(ml), bc, 0, as_float64(ml)));
-                RGE_ARGMAX_STEP(rv, ri, rs, rl, vb, ib, sb, lb);
+            // 3-step log2 butterfly across lanes 0..7 (12 shuffles vs 28!).
+            {
+                const float64 vb = v_f32_shuffle_b(mv, shuf4, 0, mv);
+                const int64   ib = as_int64(v_f32_shuffle_b(as_float64(mi), shuf4, 0, as_float64(mi)));
+                const float64 sb = v_f32_shuffle_b(ms, shuf4, 0, ms);
+                const int64   lb = as_int64(v_f32_shuffle_b(as_float64(ml), shuf4, 0, as_float64(ml)));
+                RGE_ARGMAX_STEP(mv, mi, ms, ml, vb, ib, sb, lb);
+            }
+            {
+                const float64 vb = v_f32_shuffle_b(mv, shuf2, 0, mv);
+                const int64   ib = as_int64(v_f32_shuffle_b(as_float64(mi), shuf2, 0, as_float64(mi)));
+                const float64 sb = v_f32_shuffle_b(ms, shuf2, 0, ms);
+                const int64   lb = as_int64(v_f32_shuffle_b(as_float64(ml), shuf2, 0, as_float64(ml)));
+                RGE_ARGMAX_STEP(mv, mi, ms, ml, vb, ib, sb, lb);
+            }
+            {
+                const float64 vb = v_f32_shuffle_b(mv, shuf1, 0, mv);
+                const int64   ib = as_int64(v_f32_shuffle_b(as_float64(mi), shuf1, 0, as_float64(mi)));
+                const float64 sb = v_f32_shuffle_b(ms, shuf1, 0, ms);
+                const int64   lb = as_int64(v_f32_shuffle_b(as_float64(ml), shuf1, 0, as_float64(ml)));
+                RGE_ARGMAX_STEP(mv, mi, ms, ml, vb, ib, sb, lb);
             }
 
-            prev_pick = ri;
-            out_e   = v_i32_sel_eq_i32_b(lane_i, k, ri, out_e);
-            out_w   = v_f32_sel_eq_i32_b(lane_i, k, rs, out_w);
-            out_lut = v_i32_sel_eq_i32_b(lane_i, k, rl, out_lut);
+            prev_pick = mi;
+            out_e   = v_i32_sel_eq_i32_b(lane_i, k, mi, out_e);
+            out_w   = v_f32_sel_eq_i32_b(lane_i, k, ms, out_w);
+            out_lut = v_i32_sel_eq_i32_b(lane_i, k, ml, out_lut);
         }
 
         const float64 wsum = g2m_sum64(v_f32_mov_vb(out_w, 0, 0.0f, v_i32_cmp_less_b(lane_i, k_top), 0)) + 1.0e-20f;

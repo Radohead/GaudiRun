@@ -10,6 +10,7 @@
 //     HTTP/1.1 `Transfer-Encoding: chunked` responses.
 
 #include "g2m/prefix_radix_cache.hpp"
+#include "g2m/vision_meta_cache.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -17,12 +18,14 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <netdb.h>
 #ifdef h_addr
@@ -268,12 +271,112 @@ public:
         std::string& err, int& out_http_status, std::string& used_endpoint,
         bool& allow_sidecar_fallback)>;
 
+    using LocalVideoEncoderFn = std::function<bool(
+        const VisionVideoReqSpec& spec,
+        VisionEncodedVideo& out_vid,
+        std::string& err, int& out_http_status, std::string& used_endpoint,
+        bool& allow_sidecar_fallback)>;
+
     // Registered once at startup (before the HTTP listener starts).
     void set_local_image_encoder(LocalImageEncoderFn fn, std::string label) {
         std::lock_guard<std::mutex> lk(local_mu_);
         local_image_encoder_ = fn;
         local_label_ = label;
         has_local_encoder_.store(bool(local_image_encoder_), std::memory_order_release);
+    }
+
+    // Optional owner-thread inline encoder (avoids self-deadlock when scheduler thread materializes tail spans).
+    void set_local_image_encoder_inline(LocalImageEncoderFn fn) {
+        std::lock_guard<std::mutex> lk(local_mu_);
+        local_image_encoder_inline_ = std::move(fn);
+    }
+
+    void set_local_video_encoder(LocalVideoEncoderFn fn) {
+        std::lock_guard<std::mutex> lk(local_mu_);
+        local_video_encoder_ = std::move(fn);
+        has_local_video_encoder_.store(bool(local_video_encoder_), std::memory_order_release);
+    }
+
+    // Optional raw-bytes inline image encoder for deferred materialization (skips base64 re-encode).
+    using LocalRawImageEncoderFn = std::function<bool(
+        const uint8_t* raw_data, size_t raw_len, int max_n_token,
+        VisionEncodedSpan& out_span, std::string& err, int& out_http_status,
+        std::string& used_endpoint, bool& allow_sidecar_fallback)>;
+
+    void set_local_raw_image_encoder_inline(LocalRawImageEncoderFn fn) {
+        std::lock_guard<std::mutex> lk(local_mu_);
+        local_raw_img_inline_ = std::move(fn);
+    }
+
+    void set_meta_cache(std::shared_ptr<VisionMetaCache> cache) {
+        std::lock_guard<std::mutex> lk(local_mu_);
+        meta_cache_ = std::move(cache);
+    }
+    std::shared_ptr<VisionMetaCache> meta_cache() const {
+        std::lock_guard<std::mutex> lk(local_mu_);
+        return meta_cache_;
+    }
+    VisionDeferredRawBudget& deferred_raw_budget() noexcept { return deferred_raw_budget_; }
+    const VisionDeferredRawBudget& deferred_raw_budget() const noexcept { return deferred_raw_budget_; }
+
+    void note_deferred_skip() noexcept { deferred_skips_.fetch_add(1u, std::memory_order_relaxed); }
+    void note_deferred_materialize() noexcept { deferred_materializes_.fetch_add(1u, std::memory_order_relaxed); }
+    void note_encoder_call() noexcept { encoder_invocations_.fetch_add(1u, std::memory_order_relaxed); }
+    void set_backend_info(std::string hpu_mode, std::string video_backend) {
+        std::lock_guard<std::mutex> lk(local_mu_);
+        hpu_mode_label_ = std::move(hpu_mode);
+        video_backend_label_ = std::move(video_backend);
+    }
+    std::string hpu_mode_label() const {
+        std::lock_guard<std::mutex> lk(local_mu_);
+        return hpu_mode_label_;
+    }
+    std::string video_backend_label() const {
+        std::lock_guard<std::mutex> lk(local_mu_);
+        return video_backend_label_;
+    }
+    uint64_t deferred_skips() const noexcept { return deferred_skips_.load(std::memory_order_relaxed); }
+    uint64_t deferred_materializes() const noexcept { return deferred_materializes_.load(std::memory_order_relaxed); }
+    uint64_t encoder_invocations() const noexcept { return encoder_invocations_.load(std::memory_order_relaxed); }
+
+    bool encode_raw_image_inline(const uint8_t* raw_data, size_t raw_len, int max_n_token,
+                                 VisionEncodedSpan& out_span, std::string& err,
+                                 int& out_http_status, std::string& used_endpoint) {
+        LocalRawImageEncoderFn fn;
+        {
+            std::lock_guard<std::mutex> lk(local_mu_);
+            fn = local_raw_img_inline_;
+        }
+        if (fn) {
+            encoder_invocations_.fetch_add(1u, std::memory_order_relaxed);
+            bool allow_fb = false;
+            if (fn(raw_data, raw_len, max_n_token, out_span, err, out_http_status, used_endpoint, allow_fb)) {
+                return true;
+            }
+            if (!(allow_fb && has_remote_endpoint())) return false;
+            failovers_.fetch_add(1, std::memory_order_relaxed);
+        }
+        // Fallback: base64-encode raw bytes and call standard remote/sidecar encode_images.
+        static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string uri = "data:application/octet-stream;base64,";
+        uri.reserve(uri.size() + ((raw_len + 2u) / 3u) * 4u);
+        for (size_t i = 0; i < raw_len; i += 3u) {
+            const uint32_t b0 = raw_data[i];
+            const uint32_t b1 = (i + 1u < raw_len) ? raw_data[i + 1u] : 0u;
+            const uint32_t b2 = (i + 2u < raw_len) ? raw_data[i + 2u] : 0u;
+            const uint32_t v = (b0 << 16) | (b1 << 8) | b2;
+            uri.push_back(kB64[(v >> 18) & 63u]);
+            uri.push_back(kB64[(v >> 12) & 63u]);
+            uri.push_back((i + 1u < raw_len) ? kB64[(v >> 6) & 63u] : '=');
+            uri.push_back((i + 2u < raw_len) ? kB64[v & 63u] : '=');
+        }
+        std::vector<VisionEncodedSpan> spans;
+        if (!encode_images({VisionImageReqSpec{std::move(uri), max_n_token}}, spans, err, out_http_status, used_endpoint) ||
+            spans.empty()) {
+            return false;
+        }
+        out_span = std::move(spans[0]);
+        return true;
     }
 
     bool enabled() const noexcept {
@@ -301,6 +404,7 @@ public:
         }
         if (has_local_encoder_.load(std::memory_order_acquire)) {
             requests_.fetch_add(1, std::memory_order_relaxed);
+            encoder_invocations_.fetch_add(1, std::memory_order_relaxed);
             bool allow_fb = false;
             if (local_image_encoder_(specs, out_spans, err, out_http_status, used_endpoint, allow_fb)) {
                 return true;
@@ -372,6 +476,31 @@ public:
                       VisionEncodedVideo& out_vid,
                       std::string& err, int& out_http_status, std::string& used_endpoint) {
         out_vid = VisionEncodedVideo{};
+        if (has_local_video_encoder_.load(std::memory_order_acquire)) {
+            requests_.fetch_add(1, std::memory_order_relaxed);
+            encoder_invocations_.fetch_add(1, std::memory_order_relaxed);
+            bool allow_fb = false;
+            LocalVideoEncoderFn fn;
+            {
+                std::lock_guard<std::mutex> lk(local_mu_);
+                fn = local_video_encoder_;
+            }
+            if (fn && fn(spec, out_vid, err, out_http_status, used_endpoint, allow_fb)) {
+                return true;
+            }
+            if (!(allow_fb && has_remote_endpoint())) {
+                if (err.empty()) err = "local video encoder failed";
+                if (out_http_status < 400 || out_http_status >= 600) out_http_status = 500;
+                return false;
+            }
+            failovers_.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(stderr, "[vision_client] local video encoder failed (%s); failing over to remote sidecar\n",
+                         err.c_str());
+            std::fflush(stderr);
+            out_vid = VisionEncodedVideo{};
+            err.clear();
+            used_endpoint.clear();
+        }
         if (has_local_encoder_.load(std::memory_order_acquire)) {
             if (primary_.empty() && fallback_.empty()) {
                 err = "video_url requires a vision sidecar endpoint";
@@ -770,10 +899,39 @@ private:
         return false;
     }
 
+    struct UniqueFd {
+        int fd = -1;
+        explicit UniqueFd(int f = -1) noexcept : fd(f) {}
+        UniqueFd(const UniqueFd&) = delete;
+        UniqueFd& operator=(const UniqueFd&) = delete;
+        UniqueFd(UniqueFd&& o) noexcept : fd(o.fd) { o.fd = -1; }
+        UniqueFd& operator=(UniqueFd&& o) noexcept {
+            if (this != &o) {
+                reset(o.fd);
+                o.fd = -1;
+            }
+            return *this;
+        }
+        ~UniqueFd() noexcept { reset(); }
+        void reset(int f = -1) noexcept {
+            if (fd >= 0) ::close(fd);
+            fd = f;
+        }
+        int get() const noexcept { return fd; }
+        explicit operator bool() const noexcept { return fd >= 0; }
+    };
+
+    struct AddrInfoDeleter {
+        void operator()(addrinfo* p) const noexcept {
+            if (p) ::freeaddrinfo(p);
+        }
+    };
+    using UniqueAddrInfo = std::unique_ptr<addrinfo, AddrInfoDeleter>;
+
     static bool http_post_raw(const std::string& endpoint, const std::string& route,
                               const std::string& body, int timeout_ms,
                               int& out_status, std::string& out_body, std::string& err) {
-        int fd = -1;
+        UniqueFd fd;
         std::string host_hdr = "localhost";
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(100, timeout_ms));
         const int conn_to = std::min(timeout_ms, 5000);
@@ -784,14 +942,13 @@ private:
                 err = "invalid unix socket path: " + endpoint;
                 return false;
             }
-            fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-            if (fd < 0) { err = "socket(AF_UNIX) failed"; return false; }
+            fd.reset(::socket(AF_UNIX, SOCK_STREAM, 0));
+            if (!fd) { err = "socket(AF_UNIX) failed"; return false; }
             sockaddr_un un{};
             un.sun_family = AF_UNIX;
-            std::strncpy(un.sun_path, sock_path.c_str(), sizeof(un.sun_path) - 1);
-            if (!connect_with_timeout(fd, reinterpret_cast<const sockaddr*>(&un), sizeof(un), conn_to)) {
+            std::memcpy(un.sun_path, sock_path.data(), sock_path.size() + 1u);
+            if (!connect_with_timeout(fd.get(), reinterpret_cast<const sockaddr*>(&un), sizeof(un), conn_to)) {
                 err = std::string("connect ") + endpoint + " failed: " + std::strerror(errno);
-                ::close(fd);
                 return false;
             }
         } else if (endpoint.rfind("http://", 0) == 0) {
@@ -800,26 +957,26 @@ private:
                 err = "malformed http vision endpoint: " + endpoint;
                 return false;
             }
-            struct addrinfo hints{}, *res = nullptr;
+            struct addrinfo hints{}, *raw_res = nullptr;
             hints.ai_family = AF_UNSPEC;
             hints.ai_socktype = SOCK_STREAM;
-            const int gai = ::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res);
-            if (gai != 0 || !res) {
+            const int gai = ::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &raw_res);
+            if (gai != 0 || !raw_res) {
                 err = std::string("DNS failed for ") + host + ": " + ::gai_strerror(gai);
                 return false;
             }
+            UniqueAddrInfo res(raw_res);
             int last_errno = ECONNREFUSED;
-            for (auto* p = res; p; p = p->ai_next) {
-                fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-                if (fd < 0) continue;
+            for (auto* p = res.get(); p; p = p->ai_next) {
+                fd.reset(::socket(p->ai_family, p->ai_socktype, p->ai_protocol));
+                if (!fd) continue;
                 const int cto = std::min(conn_to, std::max(1, remaining_ms(deadline)));
-                if (connect_with_timeout(fd, p->ai_addr, p->ai_addrlen, cto)) break;
+                if (connect_with_timeout(fd.get(), p->ai_addr, p->ai_addrlen, cto)) break;
                 last_errno = errno;
-                ::close(fd);
-                fd = -1;
+                fd.reset();
             }
-            ::freeaddrinfo(res);
-            if (fd < 0) {
+            res.reset();
+            if (!fd) {
                 err = std::string("connect ") + endpoint + " failed: " + std::strerror(last_errno);
                 return false;
             }
@@ -831,8 +988,8 @@ private:
         struct timeval tv{};
         tv.tv_sec = timeout_ms / 1000;
         tv.tv_usec = (timeout_ms % 1000) * 1000;
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        ::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
         std::string req;
         req.reserve(body.size() + 256);
@@ -843,9 +1000,8 @@ private:
         req += "Connection: close\r\n\r\n";
         req += body;
 
-        if (!write_all_fd(fd, req.data(), req.size(), deadline)) {
+        if (!write_all_fd(fd.get(), req.data(), req.size(), deadline)) {
             err = std::string("send failed to ") + endpoint + ": " + std::strerror(errno);
-            ::close(fd);
             return false;
         }
 
@@ -856,38 +1012,33 @@ private:
             const int rem = remaining_ms(deadline);
             if (rem <= 0) {
                 err = std::string("total timeout waiting for response from ") + endpoint;
-                ::close(fd);
                 return false;
             }
-            struct pollfd pfd{fd, POLLIN, 0};
+            struct pollfd pfd{fd.get(), POLLIN, 0};
             const int pr = ::poll(&pfd, 1, rem);
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 err = std::string("poll failed on ") + endpoint;
-                ::close(fd);
                 return false;
             }
             if (pr == 0) {
                 err = std::string("timeout waiting for response from ") + endpoint;
-                ::close(fd);
                 return false;
             }
-            const ssize_t r = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+            const ssize_t r = ::recv(fd.get(), buf, sizeof(buf), MSG_DONTWAIT);
             if (r < 0) {
                 if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                 err = std::string("recv failed from ") + endpoint + ": " + std::strerror(errno);
-                ::close(fd);
                 return false;
             }
             if (r == 0) break;
             raw.append(buf, size_t(r));
             if (raw.size() > 256u * 1024u * 1024u) {
                 err = "vision sidecar response exceeded 256 MiB safety cap";
-                ::close(fd);
                 return false;
             }
         }
-        ::close(fd);
+        fd.reset();
 
         const size_t sep = raw.find("\r\n\r\n");
         if (sep == std::string::npos) {
@@ -901,7 +1052,19 @@ private:
             err = "missing HTTP status code from vision sidecar";
             return false;
         }
-        out_status = std::atoi(status_line.c_str() + sp1 + 1);
+        size_t code_pos = sp1 + 1u;
+        while (code_pos < status_line.size() && status_line[code_pos] == ' ') ++code_pos;
+        int code = 0;
+        const char* cbegin = status_line.data() + code_pos;
+        const char* cend = status_line.data() + status_line.size();
+        const auto [cptr, cec] = std::from_chars(cbegin, cend, code, 10);
+        if (cec != std::errc{} || cptr == cbegin ||
+            (cptr != cend && *cptr != ' ' && *cptr != '\t' && *cptr != '\r') ||
+            code < 100 || code > 599) {
+            err = "invalid HTTP status code from vision sidecar";
+            return false;
+        }
+        out_status = code;
         const std::string raw_body = raw.substr(sep + 4);
         if (headers_indicate_chunked(hdr_block)) {
             if (!decode_http_chunked_body(raw_body, out_body)) {
@@ -920,12 +1083,23 @@ private:
     uint64_t hidden_dim_ = 5120u;
     std::atomic<uint64_t> failovers_{0};
     std::atomic<uint64_t> requests_{0};
+    std::atomic<uint64_t> encoder_invocations_{0};
+    std::atomic<uint64_t> deferred_skips_{0};
+    std::atomic<uint64_t> deferred_materializes_{0};
+    VisionDeferredRawBudget deferred_raw_budget_{kVisionMaxDeferredRawBytes};
     std::mutex cli_shm_mu_;
     std::unordered_set<std::string> cli_shm_files_;
-    std::mutex local_mu_;
+    mutable std::mutex local_mu_;
     LocalImageEncoderFn local_image_encoder_;
+    LocalImageEncoderFn local_image_encoder_inline_;
+    LocalVideoEncoderFn local_video_encoder_;
+    LocalRawImageEncoderFn local_raw_img_inline_;
+    std::shared_ptr<VisionMetaCache> meta_cache_;
     std::string local_label_;
+    std::string hpu_mode_label_ = "none";
+    std::string video_backend_label_ = "none";
     std::atomic<bool> has_local_encoder_{false};
+    std::atomic<bool> has_local_video_encoder_{false};
 };
 
 // RAII zero-copy /dev/shm mapper for worker ranks during CMD_PREFILL_SINGLE / CMD_PREFILL_SLICE

@@ -4,17 +4,64 @@
 #include "g2m/direct_plan_cache.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
+#include <thread>
 
 namespace g2m {
 
 namespace {
+std::mutex g_wm_write_mu;
+std::atomic<uint64_t> g_wm_seq{0};
+
 void validate_watermarks(const CodePoolWatermarks& wm) {
     if (wm.hard_bytes == 0u || wm.soft_bytes > wm.hard_bytes || wm.target_bytes > wm.soft_bytes) {
         throw std::invalid_argument(
             "DirectCodePoolAllocator: require 0 < hard_bytes and target_bytes <= soft_bytes <= hard_bytes");
     }
 }
+
+// Seqlock-protected coherent snapshot of (soft, hard, target) without adding a mutex to the fast path.
+CodePoolWatermarks load_watermarks_consistent(const std::atomic<uint64_t>& soft_a,
+                                              const std::atomic<uint64_t>& hard_a,
+                                              const std::atomic<uint64_t>& target_a) noexcept {
+    CodePoolWatermarks wm{};
+    uint32_t spins = 0u;
+    for (;;) {
+        const uint64_t s1 = g_wm_seq.load(std::memory_order_acquire);
+        if ((s1 & 1ull) != 0ull) {
+            if ((++spins & 63u) == 0u) std::this_thread::yield();
+            continue;
+        }
+        wm.soft_bytes = soft_a.load(std::memory_order_acquire);
+        wm.hard_bytes = hard_a.load(std::memory_order_acquire);
+        wm.target_bytes = target_a.load(std::memory_order_acquire);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t s2 = g_wm_seq.load(std::memory_order_relaxed);
+        if (s1 == s2) return wm;
+        if ((++spins & 63u) == 0u) std::this_thread::yield();
+    }
+}
+
+#if defined(__has_feature)
+#define G2M_LOCAL_HAS_ASAN __has_feature(address_sanitizer)
+#else
+#define G2M_LOCAL_HAS_ASAN 0
+#endif
+
+void check_accounting_invariant(bool cond, const char* msg) noexcept {
+#if !defined(NDEBUG) || defined(__SANITIZE_ADDRESS__) || G2M_LOCAL_HAS_ASAN
+    if (!cond) {
+        std::fprintf(stderr, "[FATAL] %s\n", msg);
+        std::abort();
+    }
+#else
+    (void)cond;
+    (void)msg;
+#endif
+}
+#undef G2M_LOCAL_HAS_ASAN
 }  // namespace
 
 DirectCodePoolAllocator::DirectCodePoolAllocator(CodePoolWatermarks wm) {
@@ -23,17 +70,18 @@ DirectCodePoolAllocator::DirectCodePoolAllocator(CodePoolWatermarks wm) {
 
 void DirectCodePoolAllocator::set_watermarks(CodePoolWatermarks wm) {
     validate_watermarks(wm);
-    soft_bytes_.store(wm.soft_bytes, std::memory_order_relaxed);
-    hard_bytes_.store(wm.hard_bytes, std::memory_order_relaxed);
-    target_bytes_.store(wm.target_bytes, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_wm_write_mu);
+    const uint64_t s = g_wm_seq.load(std::memory_order_relaxed);
+    g_wm_seq.store(s + 1ull, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+    soft_bytes_.store(wm.soft_bytes, std::memory_order_release);
+    hard_bytes_.store(wm.hard_bytes, std::memory_order_release);
+    target_bytes_.store(wm.target_bytes, std::memory_order_release);
+    g_wm_seq.store(s + 2ull, std::memory_order_release);
 }
 
 CodePoolWatermarks DirectCodePoolAllocator::watermarks() const noexcept {
-    return CodePoolWatermarks{
-        soft_bytes_.load(std::memory_order_relaxed),
-        hard_bytes_.load(std::memory_order_relaxed),
-        target_bytes_.load(std::memory_order_relaxed),
-    };
+    return load_watermarks_consistent(soft_bytes_, hard_bytes_, target_bytes_);
 }
 
 uint64_t DirectCodePoolAllocator::register_reclaimer(std::string name, ReclaimFn fn) {
@@ -61,9 +109,10 @@ void DirectCodePoolAllocator::unregister_reclaimer(uint64_t id) noexcept {
 }
 
 bool DirectCodePoolAllocator::ensure_headroom(uint64_t incoming_bytes) {
-    const uint64_t soft = soft_bytes_.load(std::memory_order_relaxed);
-    const uint64_t hard = hard_bytes_.load(std::memory_order_relaxed);
-    const uint64_t target = target_bytes_.load(std::memory_order_relaxed);
+    const CodePoolWatermarks wm = load_watermarks_consistent(soft_bytes_, hard_bytes_, target_bytes_);
+    const uint64_t soft = wm.soft_bytes;
+    const uint64_t hard = wm.hard_bytes;
+    const uint64_t target = wm.target_bytes;
     uint64_t cur = used_bytes_.load(std::memory_order_acquire);
 
     // Lock-free zero-overhead fast path when comfortably under soft watermark.
@@ -165,30 +214,41 @@ void DirectCodePoolAllocator::on_alloc(uint64_t bytes, bool is_plan) noexcept {
 
 void DirectCodePoolAllocator::on_free(uint64_t bytes, bool is_plan) noexcept {
     if (bytes > 0ull) {
-        uint64_t prev = used_bytes_.load(std::memory_order_relaxed);
+        uint64_t prev = used_bytes_.load(std::memory_order_acquire);
         while (true) {
-            const uint64_t next = (prev >= bytes) ? (prev - bytes) : 0ull;
+            const bool underflow = (prev < bytes);
+            const uint64_t next = underflow ? 0ull : (prev - bytes);
             if (used_bytes_.compare_exchange_weak(prev, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                check_accounting_invariant(
+                    !underflow, "DirectCodePoolAllocator::on_free: used_bytes underflow (accounting imbalance)");
                 break;
             }
         }
         total_frees_.fetch_add(1u, std::memory_order_relaxed);
     }
     if (is_plan) {
-        uint64_t prev = live_plans_.load(std::memory_order_relaxed);
-        while (prev > 0ull &&
-               !live_plans_.compare_exchange_weak(prev, prev - 1u, std::memory_order_relaxed, std::memory_order_relaxed)) {
+        uint64_t prev = live_plans_.load(std::memory_order_acquire);
+        while (true) {
+            if (prev == 0ull) {
+                check_accounting_invariant(
+                    false, "DirectCodePoolAllocator::on_free: live_plans underflow (accounting imbalance)");
+                break;
+            }
+            if (live_plans_.compare_exchange_weak(prev, prev - 1u, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                break;
+            }
         }
     }
 }
 
 CodePoolStats DirectCodePoolAllocator::stats() const noexcept {
+    const CodePoolWatermarks wm = load_watermarks_consistent(soft_bytes_, hard_bytes_, target_bytes_);
     CodePoolStats st{};
     st.used_bytes = used_bytes_.load(std::memory_order_acquire);
     st.peak_bytes = peak_bytes_.load(std::memory_order_acquire);
-    st.soft_bytes = soft_bytes_.load(std::memory_order_relaxed);
-    st.hard_bytes = hard_bytes_.load(std::memory_order_relaxed);
-    st.target_bytes = target_bytes_.load(std::memory_order_relaxed);
+    st.soft_bytes = wm.soft_bytes;
+    st.hard_bytes = wm.hard_bytes;
+    st.target_bytes = wm.target_bytes;
     st.total_allocs = total_allocs_.load(std::memory_order_relaxed);
     st.total_frees = total_frees_.load(std::memory_order_relaxed);
     st.soft_triggers = soft_triggers_.load(std::memory_order_relaxed);

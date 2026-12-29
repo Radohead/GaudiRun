@@ -4,7 +4,9 @@
 // execute the exact same storage, CoW, residency, and fallback logic.
 #pragma once
 
+#include "g2m/expected.hpp"
 #include "g2m/numa_thread_pool.hpp"
+#include "g2m/pmmu_guards.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -24,6 +26,13 @@
 #endif
 
 namespace g2m {
+
+// Strongly typed non-zero host PCIe DMA virtual address handle.
+struct HostPcieMap {
+    uint64_t raw = 0;
+    constexpr explicit operator bool() const noexcept { return raw != 0; }
+    constexpr bool operator==(const HostPcieMap&) const noexcept = default;
+};
 
 // Phase 6 W1.3 (P0-3): 2 MiB-aligned 18 MiB (= 8 x 2.25 MiB = 9 x 2 MiB) Host KV Slab Arena.
 // Guarantees 100% 0x1ffe1 (2 MiB PMMU pool) hits and 0 0x1ffe0 (4 KiB fallback) on Gaudi2 while keeping
@@ -46,6 +55,7 @@ struct HostKvSlabArena {
         bool pcie_tried = false;
         uint8_t used_mask = 0;
         uint8_t dirty_mask = 0;
+        int owner_slot = -1;
     };
 
     HostKvSlabArena() = default;
@@ -61,28 +71,36 @@ struct HostKvSlabArena {
         if (bytes == 0) return nullptr;
         const size_t msz = (bytes + k2M - 1u) & ~(k2M - 1u);
 #if !defined(_WIN32)
-        {
+        // Up to 2 attempts to secure a 100% 2 MiB THP-backed VMA before exposing the pointer
+        // (eliminates silent thp_fault_fallback -> 0x1ffe0 4 KiB PMMU degradation; G2-BUG-31).
+        constexpr int kMaxThpAttempts = 2;
+        for (int attempt = 0; attempt < kMaxThpAttempts; ++attempt) {
             const size_t req = msz + k2M;
             void* raw = ::mmap(nullptr, req, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (raw != MAP_FAILED) {
-                const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw);
-                const uintptr_t aligned_addr = (raw_addr + k2M - 1u) & ~(k2M - 1u);
-                const size_t head = size_t(aligned_addr - raw_addr);
-                const size_t tail = req - head - msz;
-                if (head > 0) ::munmap(raw, head);
-                if (tail > 0) ::munmap(reinterpret_cast<void*>(aligned_addr + msz), tail);
-                void* ptr = reinterpret_cast<void*>(aligned_addr);
+            if (raw == MAP_FAILED) break;
+            const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw);
+            const uintptr_t aligned_addr = (raw_addr + k2M - 1u) & ~(k2M - 1u);
+            const size_t head = size_t(aligned_addr - raw_addr);
+            const size_t tail = req - head - msz;
+            if (head > 0) ::munmap(raw, head);
+            if (tail > 0) ::munmap(reinterpret_cast<void*>(aligned_addr + msz), tail);
+            void* ptr = reinterpret_cast<void*>(aligned_addr);
 #ifdef MADV_HUGEPAGE
-                if (msz >= (2ull << 20)) (void)::madvise(ptr, msz, MADV_HUGEPAGE);
+            if (msz >= (2ull << 20)) (void)::madvise(ptr, msz, MADV_HUGEPAGE);
 #endif
-                if (fault_2m) {
-                    auto* p = static_cast<volatile uint8_t*>(ptr);
-                    for (size_t off = 0; off < msz; off += k2M) p[off] = 0;
+            if (fault_2m) {
+                auto* p = static_cast<volatile uint8_t*>(ptr);
+                for (size_t off = 0; off < msz; off += k2M) p[off] = 0;
+                const auto pres = promote_host_thp_2m(ptr, msz, /*max_attempts=*/2);
+                if (pres.attempted && !pres.succeeded && attempt + 1 < kMaxThpAttempts &&
+                    (pres.last_errno == EAGAIN || pres.last_errno == ENOMEM || pres.last_errno == EBUSY)) {
+                    ::munmap(ptr, msz);
+                    continue;
                 }
-                out_alloc_bytes = msz;
-                out_mmap = true;
-                return static_cast<uint8_t*>(ptr);
             }
+            out_alloc_bytes = msz;
+            out_mmap = true;
+            return static_cast<uint8_t*>(ptr);
         }
 #endif
         void* ptr = nullptr;
@@ -93,6 +111,9 @@ struct HostKvSlabArena {
 #endif
         if (!ptr) throw std::bad_alloc();
         std::memset(ptr, 0, msz);
+        if (fault_2m) {
+            (void)promote_host_thp_2m(ptr, msz, /*max_attempts=*/1);
+        }
         out_alloc_bytes = msz;
         out_mmap = false;
         return static_cast<uint8_t*>(ptr);
@@ -113,10 +134,12 @@ struct HostKvSlabArena {
 #endif
     }
 
-    uint8_t* alloc_slot(int& out_slab_id, int& out_slot_idx) {
+    uint8_t* alloc_slot(int& out_slab_id, int& out_slot_idx, int owner_slot = -1) {
+        // M1 P1-2: Strict owner_slot affinity prevents cross-slot chunk mixing inside an 18 MiB slab
+        // (eliminates 8x slab pinning when 7/8 interleaved conversation slots finish and release).
         for (size_t i = 0; i < slabs_.size(); ++i) {
             auto& sl = slabs_[i];
-            if (sl.base && sl.used_mask != 0xffu) {
+            if (sl.base && sl.used_mask != 0xffu && sl.owner_slot == owner_slot) {
                 int slot = 0;
                 while (slot < kSlotsPerSlab && ((sl.used_mask >> slot) & 1u)) ++slot;
                 const uint8_t bit = uint8_t(1u << slot);
@@ -156,6 +179,7 @@ struct HostKvSlabArena {
         sl.is_mmap = new_is_mmap;
         sl.used_mask = 1u;
         sl.dirty_mask = 0u;
+        sl.owner_slot = owner_slot;
         ++active_slabs_;
         out_slab_id = sid;
         out_slot_idx = 0;
@@ -270,6 +294,7 @@ struct HostKvChunkStorage {
     std::vector<TailChunk> chunks;
     size_t private_bytes = 0;
     HostKvSlabArena* arena = nullptr;
+    int owner_slot = -1;
 
     HostKvChunkStorage() = default;
     ~HostKvChunkStorage() noexcept { release_all({}); }
@@ -282,11 +307,13 @@ struct HostKvChunkStorage {
           shared_blocks(std::move(o.shared_blocks)),
           chunks(std::move(o.chunks)),
           private_bytes(o.private_bytes),
-          arena(o.arena) {
+          arena(o.arena),
+          owner_slot(o.owner_slot) {
         o.logical_cap = 0;
         o.shared_rows = 0;
         o.private_bytes = 0;
         o.arena = nullptr;
+        o.owner_slot = -1;
         o.chunks.clear();
     }
     HostKvChunkStorage& operator=(HostKvChunkStorage&& o) noexcept {
@@ -299,10 +326,12 @@ struct HostKvChunkStorage {
             chunks = std::move(o.chunks);
             private_bytes = o.private_bytes;
             arena = o.arena;
+            owner_slot = o.owner_slot;
             o.logical_cap = 0;
             o.shared_rows = 0;
             o.private_bytes = 0;
             o.arena = nullptr;
+            o.owner_slot = -1;
             o.chunks.clear();
         }
         return *this;
@@ -356,9 +385,11 @@ struct HostKvChunkStorage {
 #endif
     }
 
-    void configure(int lcap, int blk_rows, const UnmapFn& unmap_fn = {}, HostKvSlabArena* slab_arena = nullptr) {
+    void configure(int lcap, int blk_rows, const UnmapFn& unmap_fn = {},
+                   HostKvSlabArena* slab_arena = nullptr, int slot_affinity = -1) {
         release_all(unmap_fn);
         arena = slab_arena;
+        owner_slot = slot_affinity;
         logical_cap = std::max(0, lcap);
         shared_blk_rows = std::max(1, blk_rows);
         shared_blocks.clear();
@@ -387,7 +418,7 @@ struct HostKvChunkStorage {
         auto& c = chunks[size_t(ci)];
         if (c.buf) return 0;
         if (arena) {
-            c.buf = arena->alloc_slot(c.slab_id, c.slab_slot);
+            c.buf = arena->alloc_slot(c.slab_id, c.slab_slot, owner_slot);
             c.alloc_bytes = kChunkTotalBytes;
             c.is_mmap = false;
         } else {
@@ -399,7 +430,7 @@ struct HostKvChunkStorage {
         return c.alloc_bytes;
     }
 
-    uint64_t ensure_chunk_pcie_mapped(int ci, const MapFn& map_fn, size_t* out_added_bytes = nullptr) {
+    [[nodiscard]] uint64_t ensure_chunk_pcie_mapped(int ci, const MapFn& map_fn, size_t* out_added_bytes = nullptr) {
         const size_t added = ensure_chunk_alloc(ci);
         if (out_added_bytes) *out_added_bytes += added;
         auto& c = chunks[size_t(ci)];
@@ -414,6 +445,19 @@ struct HostKvChunkStorage {
             c.pcie_va = map_fn(c.buf, c.alloc_bytes);
         }
         return c.pcie_va;
+    }
+
+    // Non-throwing Expected wrapper eliminating raw 0-VA sentinel overload.
+    [[nodiscard]] Expected<HostPcieMap, Error> try_ensure_chunk_pcie_mapped(
+        int ci, const MapFn& map_fn, size_t* out_added_bytes = nullptr) {
+        if (ci < 0 || size_t(ci) >= chunks.size()) {
+            return Unexpected(make_error(ErrCode::OutOfBounds, "HostKvChunkStorage: chunk index out of range"));
+        }
+        const uint64_t va = ensure_chunk_pcie_mapped(ci, map_fn, out_added_bytes);
+        if (va == 0ull) {
+            return Unexpected(make_error(ErrCode::Io, "HostKvChunkStorage: PCIe map returned 0"));
+        }
+        return HostPcieMap{va};
     }
 
     // Ensure rows [start_row .. start_row + count) are backed by writable private TailChunks.
@@ -464,7 +508,7 @@ struct HostKvChunkStorage {
 
     // Fast read-only pointer resolution for a single logical row `lrow`.
     // Returns false if the row is unallocated (implicitly zero).
-    bool get_read_row(int lrow, const uint8_t*& out_data, const uint8_t*& out_sc) const noexcept {
+    [[nodiscard]] bool get_read_row(int lrow, const uint8_t*& out_data, const uint8_t*& out_sc) const noexcept {
         if (lrow < 0 || lrow >= logical_cap) {
             out_data = nullptr;
             out_sc = nullptr;
@@ -668,35 +712,88 @@ struct HostKvMissItem {
     int prow = -1;
 };
 
+// Phase 4A W4.8 (E5-P0): Pure-CPU dual-buffer fence63 ring state machine (0 device dependency).
+// Slot 0/1 alternate; if the slot about to be reused is still in flight on the chain fence63, the caller
+// must drain_fence63_sync() before writing, guaranteeing zero cross-layer staging overwrite.
+struct HostKvFence63RingState {
+    bool in_flight[2] = {false, false};
+    uint8_t next_buf = 0;
+    uint64_t sync_drains = 0;  // telemetry counter (L0 tests assert 0 in steady state)
+
+    uint8_t acquire_slot(bool& out_need_drain) noexcept {
+        const uint8_t buf = uint8_t(next_buf & 1u);
+        if (in_flight[buf]) {
+            out_need_drain = true;
+            in_flight[0] = false;
+            in_flight[1] = false;
+            ++sync_drains;
+        } else {
+            out_need_drain = false;
+        }
+        return buf;
+    }
+    void commit_slot(uint8_t buf) noexcept {
+        in_flight[buf & 1u] = true;
+        next_buf = uint8_t((buf ^ 1u) & 1u);
+    }
+    void mark_drained() noexcept {
+        in_flight[0] = false;
+        in_flight[1] = false;
+    }
+    bool any_in_flight() const noexcept { return in_flight[0] || in_flight[1]; }
+    void reset() noexcept {
+        in_flight[0] = false;
+        in_flight[1] = false;
+        next_buf = 0;
+        sync_drains = 0;
+    }
+};
+
 struct HostKvSlotMeta {
+    // Phase 4A W4.8 (E5-P0): Physical Block Clock-LRU geometry (B = 16 rows per physical block).
+    static constexpr int kPhysBlkShift = 4;
+    static constexpr int kPhysBlkRows = 16;
+
     bool wrapped = false;
     int logical_cap = 0;
     int hbm_cap = 0;
     int valid_len = 0;
     int linear_filled = 0;       // strictly contiguous identity prefix [0 .. linear_filled)
     uint32_t alloc_cursor = 0;
+    uint32_t blk_cursor = 0;     // Physical Block Clock-LRU scan cursor (in blocks)
+    int32_t frontier_blk = -1;   // open contiguous-allocation frontier block (-1 = closed)
+    uint8_t frontier_off = 0;    // next free row offset inside frontier_blk
     uint16_t cur_pin_epoch = 1;  // 16-bit epoch -> pin_epoch is 64 KiB @ R_dec=32768 (half L2 footprint!)
     uint32_t cur_miss_gen = 1;   // encoded as -int32_t(cur_miss_gen) inside logical_to_hbm (eliminates miss_epoch!)
     HostKvChunkStorage storage;
     std::vector<int32_t> logical_to_hbm;  // >= 0: resident physical row; < 0: absent (== -cur_miss_gen if missed this call)
     std::vector<int32_t> hbm_to_logical;  // size = hbm_cap
     std::vector<uint16_t> pin_epoch;      // size = hbm_cap
+    std::vector<uint16_t> blk_pin_epoch;  // size = hbm_cap >> kPhysBlkShift (per-block pin epoch)
+    std::vector<uint8_t> blk_ref;         // size = hbm_cap >> kPhysBlkShift (clock second-chance bit)
 
     void configure_meta(int lcap, int hcap, int blk_rows,
                         const HostKvChunkStorage::UnmapFn& unmap_fn = {},
-                        HostKvSlabArena* slab_arena = nullptr) {
+                        HostKvSlabArena* slab_arena = nullptr,
+                        int slot_affinity = -1) {
         wrapped = false;
         logical_cap = std::max(0, lcap);
         hbm_cap = std::max(0, hcap);
         valid_len = 0;
         linear_filled = 0;
         alloc_cursor = 0u;
+        blk_cursor = 0u;
+        frontier_blk = -1;
+        frontier_off = 0u;
         cur_pin_epoch = 1u;
         cur_miss_gen = 1u;
-        storage.configure(logical_cap, blk_rows, unmap_fn, slab_arena);
+        storage.configure(logical_cap, blk_rows, unmap_fn, slab_arena, slot_affinity);
         logical_to_hbm.assign(size_t(logical_cap), -1);
         hbm_to_logical.assign(size_t(hbm_cap), -1);
         pin_epoch.assign(size_t(hbm_cap), uint16_t(0));
+        const size_t nblk = size_t(hbm_cap >> kPhysBlkShift);
+        blk_pin_epoch.assign(nblk, uint16_t(0));
+        blk_ref.assign(nblk, uint8_t(0));
     }
 
     void clear_mappings() {
@@ -707,12 +804,18 @@ struct HostKvSlotMeta {
         }
         std::fill(hbm_to_logical.begin(), hbm_to_logical.end(), -1);
         std::fill(pin_epoch.begin(), pin_epoch.end(), uint16_t(0));
+        const size_t nblk = size_t(hbm_cap >> kPhysBlkShift);
+        blk_pin_epoch.assign(nblk, uint16_t(0));
+        blk_ref.assign(nblk, uint8_t(0));
         cur_pin_epoch = 1u;
         advance_miss_gen();
         valid_len = 0;
         linear_filled = 0;
         wrapped = false;
         alloc_cursor = 0u;
+        blk_cursor = 0u;
+        frontier_blk = -1;
+        frontier_off = 0u;
     }
 
     void resize_hbm_cap(int new_hcap) {
@@ -724,16 +827,36 @@ struct HostKvSlotMeta {
         hbm_cap = std::max(0, new_hcap);
         hbm_to_logical.assign(size_t(hbm_cap), -1);
         pin_epoch.assign(size_t(hbm_cap), uint16_t(0));
+        const size_t nblk = size_t(hbm_cap >> kPhysBlkShift);
+        blk_pin_epoch.assign(nblk, uint16_t(0));
+        blk_ref.assign(nblk, uint8_t(0));
         cur_pin_epoch = 1u;
         advance_miss_gen();
         alloc_cursor = 0u;
+        blk_cursor = 0u;
+        frontier_blk = -1;
+        frontier_off = 0u;
         linear_filled = 0;
     }
 
     void advance_pin_epoch() {
         if (++cur_pin_epoch == 0u) {
             std::fill(pin_epoch.begin(), pin_epoch.end(), uint16_t(0));
+            std::fill(blk_pin_epoch.begin(), blk_pin_epoch.end(), uint16_t(0));
             cur_pin_epoch = 1u;
+        }
+    }
+
+    // Phase 4A W4.8: record an out-of-band direct write into physical row `prow` (decode ingest):
+    // marks the containing physical block referenced (clock second chance) and closes an open frontier
+    // so Tier-1 contiguous allocation never overwrites a freshly written row.
+    void note_direct_prow_write(int prow) noexcept {
+        if (prow < 0) return;
+        const int blk = prow >> kPhysBlkShift;
+        if (size_t(blk) < blk_ref.size()) blk_ref[size_t(blk)] = 1u;
+        if (frontier_blk == blk) {
+            frontier_blk = -1;
+            frontier_off = 0u;
         }
     }
 
@@ -955,6 +1078,9 @@ inline HostKvRemapOutcome host_kv_remap_batch(TableGetter&& get_table,
         const int32_t m_tag = -int32_t(tbl.cur_miss_gen);
         int32_t* __restrict l2h = tbl.logical_to_hbm.data();
         uint16_t* __restrict pep = tbl.pin_epoch.data();
+        const size_t nblk_u = size_t(tbl.hbm_cap >> HostKvSlotMeta::kPhysBlkShift);
+        uint16_t* __restrict bpep = nblk_u ? tbl.blk_pin_epoch.data() : nullptr;
+        uint8_t* __restrict bref = nblk_u ? tbl.blk_ref.data() : nullptr;
         const uint32_t lcap_u = uint32_t(tbl.logical_cap);
         auto& sm = sc.per_slot_misses[ai];
         sm.clear();
@@ -983,6 +1109,13 @@ inline HostKvRemapOutcome host_kv_remap_batch(TableGetter&& get_table,
                         pep[size_t(val)] = p_ep;
                         ++pinned;
                     }
+                    if (nblk_u > 0u) {
+                        const uint32_t vb = uint32_t(val) >> HostKvSlotMeta::kPhysBlkShift;
+                        if (size_t(vb) < nblk_u) {
+                            bpep[vb] = p_ep;
+                            bref[vb] = 1u;
+                        }
+                    }
                     ++hits;
                 } else if (val != m_tag) {
                     l2h[size_t(lrow)] = m_tag;
@@ -1010,34 +1143,123 @@ inline HostKvRemapOutcome host_kv_remap_batch(TableGetter&& get_table,
         uint16_t* __restrict pep = tbl.pin_epoch.data();
         uint32_t cursor = tbl.alloc_cursor;
         auto& sm = sc.per_slot_misses[ai];
+        const size_t nblk_u = size_t(hcap >> HostKvSlotMeta::kPhysBlkShift);
+        uint16_t* __restrict bpep = nblk_u ? tbl.blk_pin_epoch.data() : nullptr;
+        uint8_t* __restrict bref = nblk_u ? tbl.blk_ref.data() : nullptr;
+        uint32_t blk_cursor = tbl.blk_cursor;
+        int32_t frontier_blk = tbl.frontier_blk;
+        uint8_t frontier_off = tbl.frontier_off;
 
-        for (auto& m : sm) {
-            int prow = -1;
-            for (int probe = 0; probe < hcap; ++probe) {
-                const int cand = int(cursor);
-                if (++cursor == hcap_u) cursor = 0u;
-                if (pep[size_t(cand)] != p_ep) {
-                    prow = cand;
-                    break;
+        if (!sm.empty()) {
+            // Phase 4A W4.8 (E5-P0): Physical Block Clock-LRU (Tier-1) + single-row Clock-LRU fallback (Tier-2).
+            if (nblk_u > 0u) {
+                if (frontier_blk >= 0 && size_t(frontier_blk) < nblk_u &&
+                    frontier_off < uint8_t(HostKvSlotMeta::kPhysBlkRows)) {
+                    if (bpep[size_t(frontier_blk)] != p_ep) {
+                        // Fresh this step: pin the block now so rows [frontier_off .. 16) are allocatable.
+                        bpep[size_t(frontier_blk)] = p_ep;
+                        bref[size_t(frontier_blk)] = 1u;
+                    } else {
+                        // A row in this block was hit this step -> close so no pinned row is overwritten.
+                        frontier_blk = -1;
+                        frontier_off = 0u;
+                    }
+                } else {
+                    frontier_blk = -1;
+                    frontier_off = 0u;
                 }
+            } else {
+                frontier_blk = -1;
+                frontier_off = 0u;
             }
-            if (prow < 0) {
-                throw std::runtime_error("host_kv_offload: internal clock-LRU allocation invariant violated");
+            auto pick_cold_block = [&]() -> int32_t {
+                if (nblk_u == 0u) return -1;
+                const uint32_t nb = uint32_t(nblk_u);
+                uint32_t bcur = blk_cursor;
+                // Pass 0: Clock second-chance — first unpinned block whose reference bit is already 0.
+                for (uint32_t i = 0; i < nb; ++i) {
+                    const uint32_t b = bcur;
+                    if (++bcur == nb) bcur = 0u;
+                    if (bpep[b] == p_ep) continue;
+                    if (bref[b] == 0u) {
+                        blk_cursor = bcur;
+                        return int32_t(b);
+                    }
+                    bref[b] = 0u;  // consume second chance on skipped unpinned blocks
+                }
+                // Pass 1: any unpinned block.
+                for (uint32_t i = 0; i < nb; ++i) {
+                    const uint32_t b = bcur;
+                    if (++bcur == nb) bcur = 0u;
+                    if (bpep[b] != p_ep) {
+                        blk_cursor = bcur;
+                        return int32_t(b);
+                    }
+                }
+                return -1;
+            };
+            for (auto& m : sm) {
+                int prow = -1;
+                if (nblk_u > 0u) {
+                    if (frontier_blk < 0 || frontier_off >= uint8_t(HostKvSlotMeta::kPhysBlkRows)) {
+                        const int32_t nb = pick_cold_block();
+                        if (nb >= 0) {
+                            bpep[size_t(nb)] = p_ep;
+                            bref[size_t(nb)] = 1u;
+                            frontier_blk = nb;
+                            frontier_off = 0u;
+                        }
+                    }
+                    if (frontier_blk >= 0 && frontier_off < uint8_t(HostKvSlotMeta::kPhysBlkRows)) {
+                        prow = (frontier_blk << HostKvSlotMeta::kPhysBlkShift) + int(frontier_off);
+                        frontier_off = uint8_t(frontier_off + 1u);
+                        if (frontier_off >= uint8_t(HostKvSlotMeta::kPhysBlkRows)) {
+                            frontier_blk = -1;
+                            frontier_off = 0u;
+                        }
+                    }
+                }
+                if (prow < 0) {
+                    // Tier-2 single-row Clock-LRU fallback (every block has >= 1 pinned row, or nblk == 0).
+                    for (int probe = 0; probe < hcap; ++probe) {
+                        const int cand = int(cursor);
+                        if (++cursor == hcap_u) cursor = 0u;
+                        if (pep[size_t(cand)] != p_ep) {
+                            prow = cand;
+                            break;
+                        }
+                    }
+                    if (prow < 0) {
+                        throw std::runtime_error("host_kv_offload: internal clock-LRU allocation invariant violated");
+                    }
+                    const int pblk = prow >> HostKvSlotMeta::kPhysBlkShift;
+                    if (size_t(pblk) < nblk_u) {
+                        bpep[size_t(pblk)] = p_ep;
+                        bref[size_t(pblk)] = 1u;
+                    }
+                    if (frontier_blk == pblk) {
+                        frontier_blk = -1;
+                        frontier_off = 0u;
+                    }
+                }
+                const int old_l = h2l[size_t(prow)];
+                if (old_l >= 0 && l2h[size_t(old_l)] == prow) {
+                    l2h[size_t(old_l)] = -1;
+                }
+                if (prow != m.lrow || (old_l >= 0 && old_l != m.lrow)) {
+                    tbl.wrapped = true;
+                    tbl.linear_filled = 0;
+                }
+                h2l[size_t(prow)] = m.lrow;
+                l2h[size_t(m.lrow)] = prow;
+                pep[size_t(prow)] = p_ep;
+                m.prow = prow;
             }
-            const int old_l = h2l[size_t(prow)];
-            if (old_l >= 0 && l2h[size_t(old_l)] == prow) {
-                l2h[size_t(old_l)] = -1;
-            }
-            if (prow != m.lrow || (old_l >= 0 && old_l != m.lrow)) {
-                tbl.wrapped = true;
-                tbl.linear_filled = 0;
-            }
-            h2l[size_t(prow)] = m.lrow;
-            l2h[size_t(m.lrow)] = prow;
-            pep[size_t(prow)] = p_ep;
-            m.prow = prow;
         }
         tbl.alloc_cursor = cursor;
+        tbl.blk_cursor = blk_cursor;
+        tbl.frontier_blk = frontier_blk;
+        tbl.frontier_off = frontier_off;
 
         if (sm.size() > 1u) {
             std::sort(sm.begin(), sm.end(), [](const HostKvMissItem& a, const HostKvMissItem& b) {

@@ -7,6 +7,7 @@
 #include "g2m/ep_comm.hpp"
 #include "g2m/kv_pages.hpp"
 #include "g2m/mistral5_prefix_cache.hpp"
+#include "g2m/mistral5_weightpack_3d.hpp"
 #include "g2m/model_backend.hpp"
 #include "g2m/plan_builder.hpp"
 #include "g2m/prefix_radix_cache.hpp"
@@ -137,6 +138,7 @@ struct M5KernelSet {
     uint64_t mqa_gather_kv = 0;
     uint64_t mqa_softmax = 0;
     uint64_t route512 = 0;
+    uint64_t f32_to_bf16 = 0;
     uint64_t moe_up_mxfp4 = 0;
     uint64_t moe_dn_mxfp4 = 0;
     uint64_t moe_combine_norm = 0;
@@ -220,6 +222,7 @@ struct M5ScratchAddrs {
     uint64_t moe_ys = 0;
     uint64_t moe_comb = 0;
     uint64_t moe_exp_ids = 0;
+    uint64_t moe_cur_layer = 0;
     uint64_t moe_gather_tok = 0;
     uint64_t moe_scatter_pos = 0;
     uint64_t moe_x_sorted = 0;
@@ -228,6 +231,16 @@ struct M5ScratchAddrs {
     uint64_t moe_y_sorted = 0;
     uint64_t sh_h1 = 0;
     uint64_t sh_a1 = 0;
+    // Commit 1 (Y3): decode-only MoE scratch (overlay tail, disjoint from GDP/MQA/Dense/MoE branches).
+    uint64_t dec_moe_gd_f32 = 0;
+    uint64_t dec_moe_lat = 0;
+    uint64_t dec_moe_grp_i32 = 0;
+    uint64_t dec_moe_meta_i32 = 0;
+    uint64_t dec_moe_act = 0;
+    uint64_t dec_moe_ys = 0;
+    uint64_t dec_moe_comb = 0;
+    uint64_t dec_sh_h1 = 0;
+    uint64_t dec_sh_a1 = 0;
     uint64_t h_final = 0;
     uint64_t logits_lo = 0;        // [B, 131072] F32
     uint64_t logits_hi = 0;        // [B, 131072] F32
@@ -345,12 +358,15 @@ struct M5SlotState {
     DeviceBuffer last_h_final;  // BF16 [3072] (allocated when has_mtp)
     std::vector<uint16_t> last_h_host;  // BF16 [3072] host mirror (6 KiB/slot for batched draft packing)
     bool has_last_h = false;
+    // NC-4: Host-RAM token history for repetition / presence / frequency penalties (+0 B HBM).
+    SamplingPenaltyHistory history;
 };
 
 struct M5GdpPatchSet;
 struct M5CachedDecodeChain;
 struct M5CachedMtpChain;
 struct M5CachedMqaTok;
+struct M5CachedMqaTokPair;
 struct M5CachedDsaTok;
 struct M5CachedDsaVerify4;
 struct M5CachedDensePf32;
@@ -358,13 +374,22 @@ struct M5CachedDsaPf32;
 struct M5CachedGdpWy;
 struct M5CachedPrefillChain;
 
-// Wave P5.4: per-slot stochastic sampling config for MTP decode (T<=1e-4 => greedy argmax).
+// Wave P5.4 + NC-4: per-slot sampling & penalty config for MTP/batched decode (T<=1e-4 => greedy argmax).
 struct M5MtpSampleConfig {
-    float temperature = 0.0f;  // <= 1e-4f => greedy argmax (zero-download path)
+    float temperature = 0.0f;  // <= 1e-4f => greedy argmax (zero-download path unless penalized)
     int32_t top_k = 0;         // <= 0 => disabled
     float top_p = 1.0f;        // >= 1.0f => disabled
     uint64_t seed = 0;         // deterministic per-step seed
-    float min_p = 0.0f;        // <= 0.0f => disabled
+    int32_t stop_burst_tok = -1;  // >= 0 => burst stops right after emitting this token
+    float min_p = 0.0f;        // NC-4: min_p threshold in [0, 1] (applied before top_k & top_p)
+    float repetition_penalty = 1.0f;
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+
+    SamplingPenaltyParams penalty_params() const noexcept {
+        return SamplingPenaltyParams{repetition_penalty, presence_penalty, frequency_penalty};
+    }
+    bool has_penalties() const noexcept { return penalty_params().has_penalties(); }
 };
 
 class Mistral5Engine {
@@ -388,7 +413,8 @@ public:
                    int tp_rank = 0,
                    int tp_world = 1,
                    ShmCoord* coord = nullptr,
-                   CommOptions comm_opts = {});
+                   CommOptions comm_opts = {},
+                   uint32_t draft_vocab_limit = 0u);
     ~Mistral5Engine();
     Mistral5Engine(const Mistral5Engine&) = delete;
     Mistral5Engine& operator=(const Mistral5Engine&) = delete;
@@ -402,6 +428,16 @@ public:
     uint32_t kv_cap() const noexcept { return kv_cap_; }
     int tp_rank() const noexcept { return tp_rank_; }
     int tp_world() const noexcept { return tp_world_; }
+    bool comm_is_native() const noexcept {
+        return comm_ && tp_world_ > 1 && comm_->backend_kind() == CommBackendKind::Native;
+    }
+    const char* comm_backend_name() const noexcept {
+        if (!comm_ || tp_world_ <= 1) return "single";
+        return comm_is_native() ? "native" : "hcl";
+    }
+    CommStats comm_stats() const noexcept {
+        return comm_ ? comm_->comm_stats() : CommStats{};
+    }
     uint32_t slot_position(uint32_t slot) const;
     bool slot_mtp_ready(uint32_t slot) const noexcept;
     bool can_admit_slot_tokens(uint32_t min_tokens) const noexcept;
@@ -409,6 +445,7 @@ public:
 
     bool has_mtp() const noexcept { return has_mtp_; }
     uint32_t mtp_depth() const noexcept { return has_mtp_ ? cfg_.mtp_depth : 0u; }
+    uint32_t draft_vocab() const noexcept { return draft_vocab_; }
     M5MtpStats mtp_stats() const noexcept { return mtp_stats_; }
 
     // 50 MHz DEVICE_TICK hardware profiler pass-throughs (0 overhead when disabled).
@@ -426,7 +463,44 @@ public:
     uint32_t last_pf_tick_chunk_T() const;
     uint32_t last_pf_tick_chunk_pos0() const;
 
+    // Opt-in host timing stats for Rolling-SRAM MoE (zero overhead when disabled).
+    struct M5SramMoeHostStats {
+        bool enabled = false;
+        uint64_t d2h_calls = 0;
+        uint64_t d2h_us = 0;
+        uint64_t d2h_bytes = 0;
+        uint64_t prep_calls = 0;
+        uint64_t prep_us = 0;
+        uint64_t prep_dyn_us = 0;
+        uint64_t prep_overlapped_calls = 0;
+        uint64_t commit_calls = 0;
+        uint64_t commit_us = 0;
+        uint64_t pdma_memcpy_us = 0;
+        uint64_t pdma_submit_wait_us = 0;
+        uint64_t pdma_host_bytes = 0;
+        uint64_t pdma_devva_bytes = 0;
+        uint64_t pdma_dirty_bytes = 0;
+        uint64_t pdma_max_xfers = 0;
+        int last_cpu = -1;
+        uint32_t max_n_act = 0;
+        uint32_t max_m_pad = 0;
+        uint32_t max_waves = 0;
+    };
+    void set_sram_moe_host_stats_enabled(bool enable) noexcept {
+        sram_host_stats_.enabled = enable;
+        if (rt_) rt_->set_pdma_scatter_stats_enabled(enable);
+    }
+    void reset_sram_moe_host_stats() noexcept {
+        const bool en = sram_host_stats_.enabled;
+        sram_host_stats_ = M5SramMoeHostStats{};
+        sram_host_stats_.enabled = en;
+        if (rt_) rt_->reset_pdma_scatter_stats();
+    }
+    const M5SramMoeHostStats& sram_moe_host_stats() const noexcept { return sram_host_stats_; }
+
     void reset_slot(uint32_t slot);
+    // NC-4: Seed host-side penalty history after a prefix-cache restore (+0 B HBM).
+    void reset_slot_prompt_history(uint32_t slot, std::span<const int32_t> prompt_tokens);
 
     // Wave P4.2: Content-hashed prefix cache snapshot/restore API (strict MTP row-index invariant).
     M5PrefixLayout prefix_layout() const noexcept;
@@ -620,6 +694,14 @@ private:
     M5CachedDecodeChain& ensure_verify_chain(uint32_t B, uint32_t k_steps = 4u);
     M5CachedMtpChain& ensure_mtp_chain(uint32_t T);
     M5CachedMqaTok& ensure_mqa_tok_plan(uint32_t mi, uint32_t t, uint32_t Sb);
+    M5CachedMqaTokPair& ensure_mqa_tok_pair_plan(uint32_t mi, uint32_t pair_slot, uint32_t Sb);
+    void emit_mqa_tok_range(uint32_t mi,
+                            uint32_t t_begin, uint32_t t_end,
+                            std::span<const uint32_t> slots_arr,
+                            std::span<const uint32_t> pos_arr,
+                            uint32_t& pair_slot,
+                            std::vector<DirectPlan*>& cur_seg,
+                            std::vector<TpSegment>& segs);
     void emit_mqa_tok_dsa(uint32_t sl, uint32_t mi, uint32_t t, uint32_t pos,
                           std::vector<DirectPlan*>& cur_seg, std::vector<TpSegment>& segs);
     void emit_mqa_verify4_dsa(uint32_t sl, uint32_t mi, uint32_t t_base, uint32_t pos0,
@@ -628,6 +710,8 @@ private:
     M5CachedPrefillChain& ensure_prefill_chain(uint32_t T);
     void ensure_sram_moe_plans();
     struct SramMoePrepared {
+        uint32_t b = 0;
+        int32_t moe_layer = 0;
         int ti = 0;
         size_t bi = 0;
         uint32_t n_chunks = 0;
@@ -646,7 +730,9 @@ private:
                                   bool want_argmax,
                                   int32_t* out_argmax,
                                   bool want_h_final,
-                                  uint32_t T_pad = 0u);
+                                  uint32_t T_pad = 0u,
+                                  bool want_logits = false,
+                                  std::vector<float>* out_logits = nullptr);
     void run_cached_decode(std::span<const uint32_t> slots_pad,
                            std::span<const int32_t> tokens_pad,
                            uint32_t n_real,
@@ -662,10 +748,11 @@ private:
                               uint64_t out_mh_final_addr,
                               std::vector<float>* out_logits_vec = nullptr,
                               std::vector<M5TopKCert>* out_certs = nullptr);
-    void download_batch_logits(uint32_t T_chain, uint32_t n_real, std::vector<float>& out_logits);
+    void download_batch_logits(uint32_t T_chain, uint32_t n_real, std::vector<float>& out_logits,
+                               uint32_t vocab_override = 0u);
     uint32_t topk_part_count_for(uint32_t T) const noexcept;
     void emit_logits_topk_stages(PlanBuilder& pb, uint32_t T, bool use_wsc, uint64_t x_sc_addr,
-                                 SobHandle wait_sob, SobHandle sig_sob);
+                                 SobHandle wait_sob, SobHandle sig_sob, uint32_t vocab_override = 0u);
     void download_topk_certs(uint32_t T_chain, uint32_t n_real, std::vector<M5TopKCert>& out_certs);
     void extract_argmax_from_topk(uint32_t T_chain, uint32_t n_real, std::vector<int32_t>& out_toks);
     void run_cached_mtp_step(uint32_t slot,
@@ -709,13 +796,19 @@ private:
     CommOptions comm_opts_{};
     uint32_t max_slots_ = 8;
     uint32_t kv_cap_ = 32768;
+    uint32_t draft_vocab_limit_ = 0;
+    uint32_t draft_vocab_ = 0;
     uint32_t dummy_slot_ = 0;
+    uint32_t draft_vocab_loc() const noexcept { return draft_vocab_ / uint32_t(tp_world_); }
     uint32_t n_gdp_ = 0;
     uint32_t n_mqa_ = 0;
     bool has_mtp_ = false;
     M5MtpStats mtp_stats_{};
     std::vector<int> gdp_idx_;
     std::vector<int> mqa_idx_;
+    std::vector<uint32_t> moe_blocks_;
+    std::vector<int> moe_layer_idx_;
+    M5PackedMoe3dLayout moe_3d_layout_{};
 
     uint64_t embed_w_ = 0;
     uint64_t readout_logit_ = 0;
@@ -744,28 +837,29 @@ private:
     std::unique_ptr<M5CachedDecodeChain> verify_large_chain_; // B in {4,5} (T=16/20), single-slot evicting
     std::array<std::unique_ptr<M5CachedMtpChain>, 4> mtp_chains_;
     std::array<std::unique_ptr<M5CachedMqaTok>, 9 * 4 * 4 + 9 * (kMaxVerifyTokens - 4)> mqa_tok_cache_;
+    std::array<std::unique_ptr<M5CachedMqaTokPair>, 9 * 2 * 4 + 9 * (kMaxVerifyTokens / 2 - 2)> mqa_tok_pair_cache_;
     std::unique_ptr<M5CachedDsaTok> dsa_tok_shared_;
     std::unique_ptr<M5CachedDsaVerify4> dsa_verify4_shared_;
     std::array<std::unique_ptr<M5CachedPrefillChain>, 4> prefill_chains_;  // [0]=128, [1]=512, [2]=2048, [3]=4096
 
-    // Wave P2.3: Rolling-SRAM BF16 MXFP4 MoE ping-pong engine (reused across all 28 MoE layers).
+    // Wave P2.3 + Lane B11: Rolling-SRAM BF16 MXFP4 MoE ping-pong engine backed by
+    // a single contiguous 28-layer 3D trunk WeightPack tensor (0 B w1/w2 dirty, 1 shared plan pair).
     struct M5SramChunkPlan {
         uint32_t wave_base = 0;
         uint32_t wave_cnt = 0;
         uint32_t stage_base = 0;
         std::unique_ptr<DirectPlan> plan;
-        std::vector<int> h_wq;
-        std::vector<int> h_bs;
     };
     bool sram_moe_ready_ = false;
     uint32_t sram_moe_W_ = 0;
     uint64_t sram_moe_exp_bytes_ = 0;
     uint64_t sram_moe_buf_[2] = {0, 0};
     std::unique_ptr<DirectDynMmeSet> sram_moe_dyn_;
-    std::vector<M5SramChunkPlan> sram_w1_plans_;  // [ci]: stage_base=ci*43, 43 waves
-    std::vector<M5SramChunkPlan> sram_w2_plans_;  // [ci]: stage_base=(n_chunk_plans+ci)*43, 43 waves
+    std::vector<M5SramChunkPlan> sram_w1_plans_;  // [ci]: stage_base=ci*43, 43 waves (shared across all 28 MoE layers)
+    std::vector<M5SramChunkPlan> sram_w2_plans_;  // [ci]: stage_base=(n_chunk_plans+ci)*43, 43 waves (shared across all 28 MoE layers)
     std::vector<uint32_t> sram_mpad_buckets_;
     struct M5SramHostScratch {
+        int32_t cur_layer_idx = 0;
         std::vector<int32_t> top_idx_host;
         std::array<uint32_t, 512> counts{};
         std::array<uint32_t, 513> offsets{};
@@ -888,6 +982,7 @@ private:
     double last_pf_tick_chunk_ms_ = 0.0;
     uint32_t last_pf_tick_chunk_T_ = 0;
     uint32_t last_pf_tick_chunk_pos0_ = 0;
+    M5SramMoeHostStats sram_host_stats_{};
 
     // Wave P5.4: persistent host scratch buffers (zero per-step mmap/munmap page faults).
     std::vector<float> host_logits_gat_;
@@ -951,6 +1046,14 @@ struct M5CachedMqaTok {
     AddrPatchHandle h_ik{};
 };
 
+// G6-A: 2-token paired dense MQA plan (Dual-MME mme_pair QK/PV + overlapped TPC layernorm).
+struct M5CachedMqaTokPair {
+    uint32_t sb = 0;
+    std::unique_ptr<DirectPlan> plan;
+    AddrPatchHandle h_qkv0{}, h_pos0{}, h_q0{}, h_k0{}, h_v0{}, h_ikw0{}, h_ik0{}, h_o0{};
+    AddrPatchHandle h_qkv1{}, h_pos1{}, h_q1{}, h_k1{}, h_v1{}, h_ikw1{}, h_ik1{}, h_o1{};
+};
+
 struct M5CachedDsaTok {
     uint32_t chunks_sig = 0;
     std::vector<std::unique_ptr<DirectPlan>> plans;
@@ -999,9 +1102,11 @@ struct M5CachedDensePf32 {
 
 struct M5CachedDsaPf32 {
     uint32_t s_total = 0;
+    bool hoisted_iq = false;
     std::vector<std::unique_ptr<DirectPlan>> score_plans;
     AddrPatchHandle h_x_attn{};
     AddrPatchHandle h_qn_w{}, h_qn_b{}, h_wq{};
+    std::vector<AddrPatchHandle> h_iq_plan;
     std::vector<AddrPatchHandle> h_ikw_plan;
     std::vector<AddrPatchHandle> h_pos_plan;
     std::vector<AddrPatchHandle> h_ik_chunks;
@@ -1058,6 +1163,10 @@ struct M5PfMqaCommitPlan {
     AddrPatchHandle h_k{}, h_v{}, h_ik_nw{}, h_ik_nb{}, h_ik_dst{};
     SrfPatchHandle h_n_valid{};
 };
+struct M5PfMqaIdxIqPlan {
+    std::unique_ptr<DirectPlan> plan;
+    AddrPatchHandle h_qn_w{}, h_qn_b{}, h_wq{};
+};
 struct M5PfMqaWoPlan {
     std::unique_ptr<DirectPlan> plan;
     AddrPatchHandle h_wo{};
@@ -1101,6 +1210,7 @@ struct M5CachedPrefillChain {
     std::array<M5PfGdpPostPlan, 2> gdp_post;                 // [slot]
     std::array<M5PfMqaPrePlan, 2> mqa_pre;                   // [is_moe]
     M5PfMqaCommitPlan mqa_commit;
+    M5PfMqaIdxIqPlan mqa_idx_iq;
     M5PfMqaWoPlan mqa_wo;
     std::array<M5PfWideWritePlan, 2> mix_post_ar;            // [slot] TP>1
     std::array<M5PfDenseFfnPlan, 2> dense_ffn;               // [slot]

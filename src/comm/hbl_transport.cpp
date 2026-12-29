@@ -13,6 +13,7 @@
 #endif
 
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -34,6 +35,10 @@
 #pragma GCC diagnostic pop
 #endif
 
+#ifndef HBL_IB_MTU_8192
+#define HBL_IB_MTU_8192 6
+#endif
+
 namespace g2m::comm_detail {
 
 namespace {
@@ -45,6 +50,7 @@ struct HblApi {
   int (*close_device)(struct ibv_context*) = nullptr;
   struct ibv_pd* (*alloc_pd)(struct ibv_context*) = nullptr;
   int (*dealloc_pd)(struct ibv_pd*) = nullptr;
+  int (*query_port)(struct ibv_context*, uint8_t, struct ibv_port_attr*) = nullptr;
   struct ibv_qp* (*create_qp)(struct ibv_pd*, struct ibv_qp_init_attr*) = nullptr;
   int (*destroy_qp)(struct ibv_qp*) = nullptr;
   int (*destroy_cq)(struct ibv_cq*) = nullptr;
@@ -103,6 +109,8 @@ struct HblApi {
     create_qp           = reinterpret_cast<decltype(create_qp)>(sym_ibv("hlibv_create_qp"));
     destroy_qp          = reinterpret_cast<decltype(destroy_qp)>(sym_ibv("hlibv_destroy_qp"));
     destroy_cq          = reinterpret_cast<decltype(destroy_cq)>(sym_ibv("hlibv_destroy_cq"));
+    // Optional symbol: gracefully falls back to hw_ports_mask_ if absent.
+    query_port          = reinterpret_cast<decltype(query_port)>(::dlsym(ibv_handle, "hlibv_query_port"));
 
     dv_open_device      = reinterpret_cast<decltype(dv_open_device)>(sym_hbl("hbldv_open_device"));
     dv_query_device     = reinterpret_cast<decltype(dv_query_device)>(sym_hbl("hbldv_query_device"));
@@ -130,8 +138,14 @@ std::mutex& process_transport_mu() {
   return *mu;
 }
 
-std::unordered_map<int, std::unique_ptr<HblTransport>>& process_transports() {
-  static auto* transports = new std::unordered_map<int, std::unique_ptr<HblTransport>>();
+struct ProcessTransportSlot {
+  std::unique_ptr<HblTransport> transport;
+  uint32_t active_comms = 0u;
+  uint32_t quarantined_comms = 0u;
+};
+
+std::unordered_map<int, ProcessTransportSlot>& process_transports() {
+  static auto* transports = new std::unordered_map<int, ProcessTransportSlot>();
   return *transports;
 }
 
@@ -310,6 +324,74 @@ uint32_t HblTransport::hw_to_ib_port(uint32_t hw_port) const {
   return hw_to_ib_port_locked(hw_port);
 }
 
+uint32_t HblTransport::query_active_hw_ports_mask() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (!ctx_ || local_module_id_ >= 8u) return 0u;
+  uint32_t fallback = 0u;
+  for (uint32_t hw = 0u; hw < 24u; ++hw) {
+    if ((hw_ports_mask_ & (1ULL << hw)) != 0ULL && kHls2Peer[local_module_id_][hw] >= 0) {
+      fallback |= (1u << hw);
+    }
+  }
+  HblApi& api = hbl_api();
+  if (!api.query_port) return fallback;
+  auto* ctx = static_cast<struct ibv_context*>(ctx_);
+  uint32_t active = 0u;
+  bool any_ok = false;
+  for (uint32_t hw = 0u; hw < 24u; ++hw) {
+    if ((fallback & (1u << hw)) == 0u || hw_to_ib_port_[hw] == 0u) continue;
+    struct ibv_port_attr pa{};
+    if (api.query_port(ctx, static_cast<uint8_t>(hw_to_ib_port_[hw]), &pa) == 0) {
+      any_ok = true;
+      if (pa.state == IBV_PORT_ACTIVE) {
+        active |= (1u << hw);
+      }
+    }
+  }
+  return any_ok ? active : fallback;
+}
+
+UsrFifoHandle HblTransport::alloc_port_usr_fifo(uint32_t hw_port, bool prefer_dedicated,
+                                                uint32_t wq_size) {
+  if (wq_size == 0u || (wq_size & (wq_size - 1u)) != 0u) {
+    throw std::invalid_argument("HblTransport: wq_size must be a power of 2");
+  }
+  std::lock_guard<std::mutex> lk(mu_);
+  if (!ctx_) throw std::logic_error("HblTransport: not open");
+  validate_hls2_port_allowed(local_module_id_, hw_port, allowed_card_mask_);
+  ensure_port_ready_locked(hw_port, wq_size);
+  const uint32_t ib_port = hw_to_ib_port_locked(hw_port);
+  if (prefer_dedicated) {
+    HblApi& api = hbl_api();
+    if (api.dv_create_usr_fifo) {
+      struct hbldv_usr_fifo_attr fa{};
+      fa.port_num = ib_port;
+      fa.usr_fifo_type = HBLDV_USR_FIFO_TYPE_DB;
+      struct hbldv_usr_fifo* uf =
+          api.dv_create_usr_fifo(static_cast<struct ibv_context*>(ctx_), &fa);
+      if (uf != nullptr) {
+        return UsrFifoHandle{uf, hw_port,
+                             nic_db_lbu(hw_port, uf->usr_fifo_num, uf->regs_offset), true};
+      }
+      // Graceful fallback on kernel limit (ENOSPC / EBUSY / null).
+    }
+  }
+  return UsrFifoHandle{nullptr, hw_port, port_db_lbu_[hw_port], false};
+}
+
+void HblTransport::release_port_usr_fifo(UsrFifoHandle& handle) noexcept {
+  if (handle.owned && handle.uf != nullptr) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (ctx_) {
+      HblApi& api = hbl_api();
+      if (api.dv_destroy_usr_fifo) {
+        (void)api.dv_destroy_usr_fifo(static_cast<struct hbldv_usr_fifo*>(handle.uf));
+      }
+    }
+  }
+  handle = UsrFifoHandle{};
+}
+
 uint32_t HblTransport::hw_to_ib_port_locked(uint32_t hw_port) const {
   if (hw_port >= 24u || hw_to_ib_port_[hw_port] == 0u) {
     throw std::invalid_argument(
@@ -336,8 +418,9 @@ void HblTransport::ensure_port_ready_locked(uint32_t hw_port, uint32_t wq_size) 
   struct hbldv_port_ex_attr pa{};
   pa.port_num = ib_port;
   pa.caps = HBLDV_PORT_CAP_ADVANCED;
-  // Support up to 16 concurrent QPs per physical NIC port for overlapping sub-communicators.
-  pa.wq_arr_attr[HBLDV_WQ_ARRAY_TYPE_GENERIC].max_num_of_wqs = 16u;
+  // Support up to 32 concurrent QPs per physical NIC port for overlapping sub-communicators
+  // + dual-QP per-port striping (32 * 2048 * 32B = 2 MiB <= 4 MiB DMA_COHERENT_MAX_SIZE -> MMU bypass ON).
+  pa.wq_arr_attr[HBLDV_WQ_ARRAY_TYPE_GENERIC].max_num_of_wqs = 32u;
   pa.wq_arr_attr[HBLDV_WQ_ARRAY_TYPE_GENERIC].max_num_of_wqes_in_wq = wq_size;
   pa.wq_arr_attr[HBLDV_WQ_ARRAY_TYPE_GENERIC].mem_id = HBLDV_MEM_HOST;
   pa.wq_arr_attr[HBLDV_WQ_ARRAY_TYPE_GENERIC].swq_granularity = HBLDV_SWQE_GRAN_32B;
@@ -378,7 +461,8 @@ void HblTransport::ensure_port_ready_locked(uint32_t hw_port, uint32_t wq_size) 
   configured_hw_ports_mask_ |= (1ULL << hw_port);
 }
 
-void HblTransport::create_init_qp(QpLink& out_qp, uint32_t hw_port, uint32_t wq_size) {
+void HblTransport::create_init_qp(QpLink& out_qp, uint32_t hw_port, uint32_t wq_size,
+                                  uint64_t override_db_lbu) {
   if (wq_size == 0u || (wq_size & (wq_size - 1u)) != 0u) {
     throw std::invalid_argument("HblTransport: wq_size must be a power of 2");
   }
@@ -397,7 +481,7 @@ void HblTransport::create_init_qp(QpLink& out_qp, uint32_t hw_port, uint32_t wq_
   out_qp.wq_size = port_wq_size_[hw_port];
   out_qp.wq_mask = out_qp.wq_size - 1u;
   out_qp.sq_pi = 0;
-  out_qp.db_lbu = port_db_lbu_[hw_port];
+  out_qp.db_lbu = (override_db_lbu != 0u) ? override_db_lbu : port_db_lbu_[hw_port];
 
   struct ibv_qp_init_attr qia{};
   qia.send_cq = static_cast<struct ibv_cq*>(port_cq_[hw_port]);
@@ -460,7 +544,7 @@ void HblTransport::connect_qp_scaleup(QpLink& ql, uint32_t remote_qpn) {
   struct ibv_qp_attr qa{};
   struct hbldv_qp_attr hqa{};
   qa.qp_state = IBV_QPS_RTR;
-  qa.path_mtu = IBV_MTU_4096;
+  qa.path_mtu = static_cast<enum ibv_mtu>(HBL_IB_MTU_8192);
   qa.dest_qp_num = remote_qpn;
   qa.rq_psn = 0;
   qa.max_dest_rd_atomic = 1;
@@ -470,17 +554,24 @@ void HblTransport::connect_qp_scaleup(QpLink& ql, uint32_t remote_qpn) {
   hqa.local_key = 0;
   hqa.priority = 2;
 
+  const int rtr_mask =
+      int(IBV_QP_STATE) | int(IBV_QP_AV) | int(IBV_QP_PATH_MTU) | int(IBV_QP_DEST_QPN) |
+      int(IBV_QP_RQ_PSN) | int(IBV_QP_MAX_DEST_RD_ATOMIC) | int(IBV_QP_MIN_RNR_TIMER);
   int rc = 0;
   for (int attempt = 0; attempt < 8; ++attempt) {
-    rc = api.dv_modify_qp(
-        qp, &qa,
-        int(IBV_QP_STATE) | int(IBV_QP_AV) | int(IBV_QP_PATH_MTU) | int(IBV_QP_DEST_QPN) |
-            int(IBV_QP_RQ_PSN) | int(IBV_QP_MAX_DEST_RD_ATOMIC) | int(IBV_QP_MIN_RNR_TIMER),
-        &hqa);
+    rc = api.dv_modify_qp(qp, &qa, rtr_mask, &hqa);
     if (rc == 0 || (rc != ETIMEDOUT && rc != EAGAIN && rc != EHOSTUNREACH && rc != ENETUNREACH)) {
       break;
     }
     ::usleep(50000);
+  }
+  if (rc == EINVAL) {
+    std::fprintf(stderr,
+                 "[HblTransport] warning: modify_qp(RTR, port=%u) rejected HBL_IB_MTU_8192 "
+                 "with EINVAL; retrying once with IBV_MTU_4096\n",
+                 ib_port);
+    qa.path_mtu = IBV_MTU_4096;
+    rc = api.dv_modify_qp(qp, &qa, rtr_mask, &hqa);
   }
   if (rc != 0) {
     throw std::runtime_error("HblTransport: modify_qp(RTR, port=" +
@@ -561,8 +652,8 @@ HblTransport& get_process_hbl_transport(int core_fd, uint32_t local_module_id,
   std::lock_guard<std::mutex> lk(process_transport_mu());
   auto& transports = process_transports();
   auto it = transports.find(core_fd);
-  if (it != transports.end() && it->second && it->second->is_open()) {
-    HblTransport& existing = *it->second;
+  if (it != transports.end() && it->second.transport && it->second.transport->is_open()) {
+    HblTransport& existing = *it->second.transport;
     if (existing.local_module_id() != local_module_id ||
         existing.allowed_card_mask() != allowed_card_mask) {
       throw std::invalid_argument(
@@ -577,20 +668,88 @@ HblTransport& get_process_hbl_transport(int core_fd, uint32_t local_module_id,
     return existing;
   }
 
-  if (it != transports.end() && it->second) {
+  if (it != transports.end() && it->second.transport) {
     // Present but closed: reopen the same instance so existing references stay valid.
-    HblTransport& t = *it->second;
+    HblTransport& t = *it->second.transport;
     t.open(HblTransport::resolve_ib_dev_name(core_fd), core_fd, local_module_id,
            allowed_card_mask, allow_all_modules);
     return t;
   }
 
-  auto fresh = std::make_unique<HblTransport>();
-  fresh->open(HblTransport::resolve_ib_dev_name(core_fd), core_fd, local_module_id,
-              allowed_card_mask, allow_all_modules);
-  HblTransport& ref = *fresh;
-  transports.emplace(core_fd, std::move(fresh));
+  ProcessTransportSlot slot;
+  slot.transport = std::make_unique<HblTransport>();
+  slot.transport->open(HblTransport::resolve_ib_dev_name(core_fd), core_fd, local_module_id,
+                       allowed_card_mask, allow_all_modules);
+  HblTransport& ref = *slot.transport;
+  transports.emplace(core_fd, std::move(slot));
   return ref;
+}
+
+HblTransport& acquire_process_hbl_transport(int core_fd, uint32_t local_module_id,
+                                            uint32_t allowed_card_mask,
+                                            bool allow_all_modules) {
+  validate_allowed_card_mask(allowed_card_mask, allow_all_modules);
+  if (local_module_id >= 8u) {
+    throw std::invalid_argument(
+        "g2m Comm: local_module_id " + std::to_string(local_module_id) +
+        " is outside the 8-module HLS2 scale-up domain [0..7]");
+  }
+  if ((allowed_card_mask & (1u << local_module_id)) == 0u) {
+    throw std::invalid_argument(
+        "g2m Comm: local_module_id " + std::to_string(local_module_id) +
+        " is not permitted by allowed_card_mask " +
+        comm_mask_detail::hex32(allowed_card_mask));
+  }
+
+  std::lock_guard<std::mutex> lk(process_transport_mu());
+  auto& transports = process_transports();
+  auto it = transports.find(core_fd);
+  if (it != transports.end() && it->second.transport && it->second.transport->is_open()) {
+    HblTransport& existing = *it->second.transport;
+    if (existing.local_module_id() != local_module_id ||
+        (allowed_card_mask & ~existing.allowed_card_mask()) != 0u) {
+      throw std::invalid_argument(
+          "g2m Comm: process HblTransport for core_fd " + std::to_string(core_fd) +
+          " is already open with local_module_id=" +
+          std::to_string(existing.local_module_id()) + " and allowed_card_mask=" +
+          comm_mask_detail::hex32(existing.allowed_card_mask()) +
+          " which does not cover requested local_module_id=" +
+          std::to_string(local_module_id) + " and allowed_card_mask=" +
+          comm_mask_detail::hex32(allowed_card_mask));
+    }
+    ++it->second.active_comms;
+    return existing;
+  }
+
+  if (it != transports.end() && it->second.transport) {
+    HblTransport& t = *it->second.transport;
+    t.open(HblTransport::resolve_ib_dev_name(core_fd), core_fd, local_module_id,
+           allowed_card_mask, allow_all_modules);
+    ++it->second.active_comms;
+    return t;
+  }
+
+  ProcessTransportSlot slot;
+  slot.transport = std::make_unique<HblTransport>();
+  slot.transport->open(HblTransport::resolve_ib_dev_name(core_fd), core_fd, local_module_id,
+                       allowed_card_mask, allow_all_modules);
+  slot.active_comms = 1u;
+  HblTransport& ref = *slot.transport;
+  transports.emplace(core_fd, std::move(slot));
+  return ref;
+}
+
+void release_process_hbl_transport(int core_fd, bool quarantined) noexcept {
+  std::lock_guard<std::mutex> lk(process_transport_mu());
+  auto& transports = process_transports();
+  auto it = transports.find(core_fd);
+  if (it == transports.end()) return;
+  if (it->second.active_comms > 0u) --it->second.active_comms;
+  if (quarantined) ++it->second.quarantined_comms;
+  if (it->second.active_comms == 0u && it->second.quarantined_comms == 0u) {
+    if (it->second.transport) it->second.transport->close();
+    transports.erase(it);
+  }
 }
 
 }  // namespace g2m::comm_detail

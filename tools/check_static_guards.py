@@ -155,6 +155,72 @@ def main() -> int:
         print(f"  [FAIL:[16*]        {item}")
         failures.append(f"forbidden [16* hardcoded buffer: {item}")
 
+    # 6. Forbid nested double-offsetting `attn_sink_addr(.*.attn_sink)` (la.attn_sink is already pre-offset!)
+    sink_double_pat = re.compile(r"\battn_sink_addr\s*\([^)]*\.attn_sink\b")
+    for p in sorted(list((root / "src").glob("*.cpp")) + list((root / "include" / "g2m").glob("*.hpp"))):
+        for idx, ln in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if sink_double_pat.search(ln) and not ln.lstrip().startswith("//"):
+                failures.append(f"double-offset attn_sink_addr at {p.relative_to(root)}:{idx}: {ln.strip()}")
+
+    # 7. Forbid passing fixed kChunk/k_chunk instead of e_cnt to moe_sram_swiglu* in
+    #    emit_sram_moe_chunks / emit_sram_moe_bucket_tails (prevents moe_meta[128+k] OOB on e_loc=100 tails).
+    emit_cpp = root / "src" / "dsv41_dspark_emit.cpp"
+    if not emit_cpp.is_file():
+        failures.append("missing src/dsv41_dspark_emit.cpp")
+    else:
+        emit_lines = emit_cpp.read_text(encoding="utf-8", errors="replace").splitlines()
+        cur_fn = ""
+        kchunk_pat = re.compile(r"\b(?:kChunk|k_chunk)\b")
+        fn_pat = re.compile(r"\b(?:emit_sram_moe_chunks|emit_sram_moe_bucket_tails)\s*\(")
+        for idx, ln in enumerate(emit_lines):
+            if fn_pat.search(ln):
+                cur_fn = "emit_sram_moe_bucket_tails" if "emit_sram_moe_bucket_tails" in ln else "emit_sram_moe_chunks"
+            elif re.match(r"^(?:void|bool|int|uint32_t|std::|Dsv41Engine::)\S.*::\w+\s*\(", ln) and not fn_pat.search(ln):
+                cur_fn = ""
+            if cur_fn and "add_tpc_grid(k_.moe_sram_swiglu" in ln:
+                lo = max(0, idx - 12)
+                hi = min(len(emit_lines), idx + 2)
+                for w in range(lo, hi):
+                    wln = emit_lines[w]
+                    if wln.lstrip().startswith("//"):
+                        continue
+                    if kchunk_pat.search(wln):
+                        failures.append(
+                            f"{cur_fn} uses kChunk/k_chunk instead of e_cnt in moe_sram_swiglu* at "
+                            f"src/dsv41_dspark_emit.cpp:{w + 1}: {wln.strip()}"
+                        )
+
+    # 8. W5.5 SSOT guard: forbid legacy hardcoded T_loc == 24 || T_loc == 48 in dsv41_dspark_emit.cpp
+    #    and legacy hardcoded (T_ver <= 48) in dsv41_dspark_plans.cpp (must use w55_*_t_allowed SSOT).
+    if emit_cpp.is_file():
+        etxt = emit_cpp.read_text(encoding="utf-8", errors="replace")
+        if "T_loc == 24 || T_loc == 48" in etxt:
+            failures.append("src/dsv41_dspark_emit.cpp still contains hardcoded 'T_loc == 24 || T_loc == 48'")
+        if "w55_mme_hcmix_sh13_t_allowed(T_loc)" not in etxt:
+            failures.append("src/dsv41_dspark_emit.cpp missing w55_mme_hcmix_sh13_t_allowed(T_loc) SSOT call")
+    plans_cpp = root / "src" / "dsv41_dspark_plans.cpp"
+    if not plans_cpp.is_file():
+        failures.append("missing src/dsv41_dspark_plans.cpp")
+    else:
+        ptxt = plans_cpp.read_text(encoding="utf-8", errors="replace")
+        for idx, ln in enumerate(ptxt.splitlines(), 1):
+            if ln.lstrip().startswith("//"):
+                continue
+            if "(T_ver <= 48)" in ln or "T_ver <= 48" in ln:
+                failures.append(
+                    f"src/dsv41_dspark_plans.cpp:{idx}: legacy hardcoded T_ver <= 48 (must use w55_ep8_hcmix_t_allowed): {ln.strip()}"
+                )
+        if "w55_ep8_hcmix_t_allowed(" not in ptxt:
+            failures.append("src/dsv41_dspark_plans.cpp missing w55_ep8_hcmix_t_allowed(...) SSOT call")
+
+    # 9. P0-7 Big-slots SSOT guard: both frontend and worker must use allow_big_slots_for_* helpers.
+    srv_dsv = root / "apps" / "g2m_server_dsv41.cpp"
+    srv_wrk = root / "apps" / "g2m_server_dsv41_worker.cpp"
+    if srv_dsv.is_file() and "allow_big_slots_for_server(" not in srv_dsv.read_text(encoding="utf-8", errors="replace"):
+        failures.append("apps/g2m_server_dsv41.cpp missing allow_big_slots_for_server SSOT call")
+    if srv_wrk.is_file() and "allow_big_slots_for_engine(" not in srv_wrk.read_text(encoding="utf-8", errors="replace"):
+        failures.append("apps/g2m_server_dsv41_worker.cpp missing allow_big_slots_for_engine SSOT call")
+
     if failures:
         print("\n[FAIL] Phase 4A static guard violations:")
         for f in failures:

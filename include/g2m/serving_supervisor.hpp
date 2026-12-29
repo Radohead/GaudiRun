@@ -103,6 +103,6 @@ struct SupervisorHooks {
 
 // Fork `world_size` children, manage SIGINT/SIGTERM graceful teardown with timeout SIGKILL escalation,
 // and propagate unexpected worker crashes so rank 0 never hangs waiting at a barrier.
-int run_multi_rank_supervisor(int world_size, int shutdown_timeout_sec, const SupervisorHooks& hooks);
+[[nodiscard]] int run_multi_rank_supervisor(int world_size, int shutdown_timeout_sec, const SupervisorHooks& hooks);
 
 }  // namespace g2m

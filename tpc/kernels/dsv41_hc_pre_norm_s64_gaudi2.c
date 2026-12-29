@@ -15,7 +15,10 @@
 //   pre_out  f32  [4, T]
 //   post_out f32  [4, T]
 //   comb_t   f32  [T, 16]      (transposed [T, 16] for 100%-VPU 64-lane zero-shuffle Sinkhorn!)
-// Index space: [T]. Params: norm_eps (1e-20f), hc_eps (1e-6f), cfg (div_h_rms ? 0x100 : 0).
+//   x_f8     u8   [5120, T]    (optional 1-pass dynamic FP8_143 output when cfg & 0x400; 100% bit-exact w/ bf16_to_f8_dyn!)
+//   x_scale  f32  [64, T]      (optional per-token F32 scale written at lane 0 when cfg & 0x400)
+// Index space: [T]. Params: norm_eps (1e-20f), hc_eps (1e-6f),
+//   cfg (0x100=div_h_rms, 0x200=split_k2, 0x400=emit_f8_epilogue, 0x800=skip_bf16_xnorm).
 #include "g2m_math_gaudi2.h"
 
 __local__ bfloat128 xb_loc[40];
@@ -28,6 +31,7 @@ static inline float64 pre_bcast_dg0(float64 v) {
 
 void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base, tensor norm_w,
           tensor x_norm, tensor pre_out, tensor post_out, tensor comb_t,
+          tensor x_f8, tensor x_scale,
           float norm_eps, float hc_eps, int cfg)
 {
     const int5 start = get_index_space_offset();
@@ -37,6 +41,10 @@ void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base
     const float inv_d = g2m_srecip((float)D);
     const float inv_4d = g2m_srecip((float)(D << 2));
     const int div_h_rms = (cfg >> 8) & 1;
+    const int split_k2 = (cfg >> 9) & 1;
+    const int emit_f8 = (cfg >> 10) & 1;
+    const int skip_bf16 = emit_f8 && ((cfg >> 11) & 1);
+    const int sk_off = split_k2 ? (get_dim_size(mixes, 1) >> 1) : 0;
 
     for (int t = start[0]; t < end[0]; ++t) {
         // 1. Vector-load pre_in[0..3, t] (eliminates 4x s_f32_ld_g stalls per token!)
@@ -93,43 +101,71 @@ void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base
             ss_tot = ss_tot + (ss0 + ss1);
         }
 
-        // Write normalized x_norm directly from VLM (2-tile pipelined L0 norm_w loads + HBM stores, 0 spills!)
+        // Write normalized x_norm directly from VLM (2-tile pipelined L0 norm_w loads + HBM stores, st_l_v=1, ld_l_v=3, 0 compiler spills!)
+        const float64 h_inv = div_h_rms ? g2m_rsqrt(g2m_sum64(hs0 + hs1) * inv_4d + norm_eps) : (float64)1.0f;
         const float64 r = g2m_rsqrt(g2m_sum64(ss_tot) * inv_d + norm_eps);
-        int tile = 0;
+        float64 vmax0 = 0.0f, vmax1 = 0.0f;
+        const int NT2 = NT & ~1;
 #pragma loop_unroll(1)
-        for (; tile + 2 <= NT; tile += 2) {
+        for (int tile = 0; tile < NT2; tile += 2) {
             const int d0 = tile << 7;
             int5 wc0 = {d0, 0, 0, 0, 0}, wc1 = {d0 + 128, 0, 0, 0, 0};
             const bfloat128 bw0 = v_bf16_ld_tnsr_b(wc0, norm_w);
             const bfloat128 bw1 = v_bf16_ld_tnsr_b(wc1, norm_w);
-            int5 xc = {d0, t, 0, 0, 0};
+            bfloat128 yb0, yb1;
             {
                 const float64_pair_t xf = v_convert_bf16_to_f32_all_b(xb_loc[tile + 0]);
                 const float64_pair_t wf = v_convert_bf16_to_f32_all_b(bw0);
                 float64_pair_t y = {(xf.v1 * r) * wf.v1, (xf.v2 * r) * wf.v2};
-                v_bf16_st_tnsr(xc, x_norm, v_convert_f32_to_bf16_all_b(y));
+                yb0 = v_convert_f32_to_bf16_all_b(y);
             }
             {
                 const float64_pair_t xf = v_convert_bf16_to_f32_all_b(xb_loc[tile + 1]);
                 const float64_pair_t wf = v_convert_bf16_to_f32_all_b(bw1);
                 float64_pair_t y = {(xf.v1 * r) * wf.v1, (xf.v2 * r) * wf.v2};
-                xc[0] = d0 + 128; v_bf16_st_tnsr(xc, x_norm, v_convert_f32_to_bf16_all_b(y));
+                yb1 = v_convert_f32_to_bf16_all_b(y);
+            }
+            if (!skip_bf16) {
+                int5 xc = {d0, t, 0, 0, 0};
+                v_bf16_st_tnsr(xc, x_norm, yb0);
+                xc[0] = d0 + 128;
+                v_bf16_st_tnsr(xc, x_norm, yb1);
+            }
+            if (emit_f8) {
+                const float64_pair_t yf0 = v_convert_bf16_to_f32_all_b(yb0);
+                const float64_pair_t yf1 = v_convert_bf16_to_f32_all_b(yb1);
+                vmax0 = g2m_finite_max_f32(vmax0, yf0.v1);
+                vmax1 = g2m_finite_max_f32(vmax1, yf0.v2);
+                vmax0 = g2m_finite_max_f32(vmax0, yf1.v1);
+                vmax1 = g2m_finite_max_f32(vmax1, yf1.v2);
             }
         }
-        for (; tile < NT; ++tile) {
-            const int d0 = tile << 7;
-            int5 xc = {d0, t, 0, 0, 0};
-            int5 wc = {d0, 0, 0, 0, 0};
-            const float64_pair_t xf = v_convert_bf16_to_f32_all_b(xb_loc[tile]);
-            const float64_pair_t wf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, norm_w));
-            float64_pair_t y;
-            y.v1 = (xf.v1 * r) * wf.v1;
-            y.v2 = (xf.v2 * r) * wf.v2;
-            v_bf16_st_tnsr(xc, x_norm, v_convert_f32_to_bf16_all_b(y));
+        if (emit_f8) {
+            const float64 amax = g2m_max64(v_f32_max_b(vmax0, vmax1));
+            const g2m_f32_scale_t ps = g2m_exact_scale_f32_from_amax(amax);
+            int5 fsc = {0, t, 0, 0, 0};
+            v_f32_st_tnsr(fsc, x_scale, ps.scale);
+            int5 fc = {0, t, 0, 0, 0};
+            float64_pair_t f0 = {(float64)0.0f, (float64)0.0f};
+#pragma loop_unroll(1)
+            for (int k = 0; k < NT2; ++k) {
+                const int d0 = k << 7;
+                int5 wc = {d0, 0, 0, 0, 0};
+                const float64_pair_t xf = v_convert_bf16_to_f32_all_b(xb_loc[k]);
+                const float64_pair_t wf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, norm_w));
+                const float64_pair_t y = {(xf.v1 * r) * wf.v1, (xf.v2 * r) * wf.v2};
+                const float64_pair_t fcur = v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(y));
+                if ((k & 1) == 0) {
+                    f0 = fcur;
+                } else {
+                    fc[0] = (k - 1) << 7;
+                    v_u8_st_tnsr(fc, x_f8, g2m_f32_quad_to_f8_143_sub_safe(
+                        f0.v1 * ps.inv, f0.v2 * ps.inv, fcur.v1 * ps.inv, fcur.v2 * ps.inv));
+                }
+            }
         }
 
         // 2. Vector-load hc_scale[0..2] & hc_base & mixes sequentially (0 VLM spills!)
-        const float64 h_inv = div_h_rms ? g2m_rsqrt(g2m_sum64(hs0 + hs1) * inv_4d + norm_eps) : (float64)1.0f;
         int5 sc0 = {0, 0, 0, 0, 0};
         const float64 sv = v_f32_ld_tnsr_b(sc0, hc_scale);
         int5 oc = {0, t, 0, 0, 0};
@@ -139,6 +175,7 @@ void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base
             int5 mc = {0, t, 0, 0, 0};
             const float64 bp = v_f32_ld_tnsr_b(bc, hc_base);
             float64 mp = v_f32_ld_tnsr_b(mc, mixes);
+            if (split_k2) { int5 mc1 = {0, t + sk_off, 0, 0, 0}; mp += v_f32_ld_tnsr_b(mc1, mixes); }
             if (div_h_rms) mp *= h_inv;
             const float64 pre_v = g2m_sigmoid(mp * s0 + bp) + hc_eps;
             v_f32_st_tnsr_partial(oc, pre_out, pre_v, 3, 0);
@@ -149,6 +186,7 @@ void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base
             int5 mc = {4, t, 0, 0, 0};
             const float64 bq = v_f32_ld_tnsr_b(bc, hc_base);
             float64 mq = v_f32_ld_tnsr_b(mc, mixes);
+            if (split_k2) { int5 mc1 = {4, t + sk_off, 0, 0, 0}; mq += v_f32_ld_tnsr_b(mc1, mixes); }
             if (div_h_rms) mq *= h_inv;
             const float64 post_v = 2.0f * g2m_sigmoid(mq * s1 + bq);
             v_f32_st_tnsr_partial(oc, post_out, post_v, 3, 0);
@@ -160,6 +198,7 @@ void main(tensor h, tensor pre_in, tensor mixes, tensor hc_scale, tensor hc_base
             int5 mc = {8, t, 0, 0, 0};
             const float64 bm = v_f32_ld_tnsr_b(bc, hc_base);
             float64 mm = v_f32_ld_tnsr_b(mc, mixes);
+            if (split_k2) { int5 mc1 = {8, t + sk_off, 0, 0, 0}; mm += v_f32_ld_tnsr_b(mc1, mixes); }
             if (div_h_rms) mm *= h_inv;
             comb = mm * s2 + bm;
         }

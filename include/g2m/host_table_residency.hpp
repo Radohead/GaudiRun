@@ -18,6 +18,8 @@
 //     process does not duplicate the lock or re-read the whole table.
 #pragma once
 
+#include "g2m/expected.hpp"
+
 #include <sys/types.h>
 
 #include <atomic>
@@ -104,6 +106,17 @@ class HostTableResidency {
                const HostTableResidencyConfig& cfg,
                std::string* err_out = nullptr);
 
+    // Non-breaking Expected wrapper over start() for control-plane callers.
+    [[nodiscard]] Expected<HostTableResidencyStats, Error> try_start(
+        const std::vector<HostTableExtent>& extents,
+        const HostTableResidencyConfig& cfg) {
+        std::string err;
+        if (!start(extents, cfg, &err)) {
+            return Unexpected(make_error(ErrCode::Residency, "HostTableResidency::start failed"));
+        }
+        return stats();
+    }
+
     // Idempotent. Sets stop_, notifies the CV, joins the watchdog FIRST, then munmap/close.
     void stop() noexcept;
 
@@ -146,8 +159,8 @@ class HostTableResidency {
 
     void watchdog_loop();
     void watchdog_tick();
-    bool run_prewarm(std::string* err);
-    bool apply_mlock(bool strict, std::string* err);
+    [[nodiscard]] bool run_prewarm(std::string* err);
+    [[nodiscard]] bool apply_mlock(bool strict, std::string* err);
     void release_mappings() noexcept;
 
     std::vector<MappedExtent> extents_;

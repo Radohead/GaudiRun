@@ -10,6 +10,5 @@ mme_descs/
 .idea/
 .work/
 work_*/
-eat/log/.supervisor_*
 __pycache__/
 *.pyc

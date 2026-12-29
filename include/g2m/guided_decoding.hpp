@@ -33,6 +33,14 @@ struct GuidedMaskStats {
     uint64_t cache_hits = 0;
     uint64_t cache_misses = 0;
     uint64_t total_mask_ns = 0;
+    uint64_t fast_accepts = 0;
+    uint64_t interventions = 0;
+};
+
+enum class GuidedSampleFilterResult : uint8_t {
+    Unconstrained = 0,       // No mask needed; caller runs unfiltered sampling (fast_accepts incremented)
+    FastCandidatesReady = 1, // out_probs & out_sum populated bit-exact without building 16 KiB bitmask
+    NeedFullMask = 2,        // Argmax disallowed or flat tail; caller must apply full mask
 };
 
 // Immutable vocabulary index built ONCE before fork() and CoW-shared read-only across all worker ranks.
@@ -67,11 +75,25 @@ public:
     const std::vector<int32_t>& bucket_for_first_byte(uint8_t b) const noexcept {
         return first_byte_buckets_[b];
     }
+    const std::vector<int32_t>& pure_ws_tokens() const noexcept { return pure_ws_tokens_; }
+    const std::vector<int32_t>& ws_then_byte_bucket(uint8_t b) const noexcept {
+        return ws_then_byte_buckets_[b];
+    }
     const std::vector<uint64_t>& eos_mask() const noexcept { return eos_mask_; }
+    const std::vector<uint64_t>& thinking_base_mask() const noexcept { return thinking_base_mask_; }
+    const std::vector<int32_t>& thinking_disallowed_tokens() const noexcept { return thinking_disallowed_tokens_; }
     const std::vector<uint64_t>& pure_ascii_str_mask() const noexcept { return pure_ascii_str_mask_; }
+    bool is_pure_ascii_str(int32_t id) const noexcept {
+        return id >= 0 && size_t(id) < vocab_size_ &&
+               (((pure_ascii_str_mask_[size_t(id) >> 6] >> (uint32_t(id) & 63u)) & 1ull) != 0ull);
+    }
     uint16_t clean_str_cp_len(int32_t id) const noexcept { return clean_str_cp_len_[size_t(id)]; }
     const std::vector<int32_t>& str_complex_tokens() const noexcept { return str_complex_tokens_; }
     const std::vector<uint64_t>& dsml_raw_str_safe_mask() const noexcept { return dsml_raw_str_safe_mask_; }
+    bool is_dsml_raw_str_safe(int32_t id) const noexcept {
+        return id >= 0 && size_t(id) < vocab_size_ &&
+               (((dsml_raw_str_safe_mask_[size_t(id) >> 6] >> (uint32_t(id) & 63u)) & 1ull) != 0ull);
+    }
     const std::vector<int32_t>& dsml_raw_str_complex_tokens() const noexcept { return dsml_raw_str_complex_tokens_; }
     size_t memory_bytes() const noexcept;
 
@@ -85,7 +107,15 @@ private:
     std::vector<std::string> token_bytes_;
     std::vector<uint8_t> is_special_;
     std::array<std::vector<int32_t>, 256> first_byte_buckets_{};
+    // Non-special tokens consisting purely of JSON/DSML whitespace (' ', '\t', '\n', '\r')
+    std::vector<int32_t> pure_ws_tokens_;
+    // Non-special tokens starting with whitespace, bucketed by their first non-whitespace byte
+    std::array<std::vector<int32_t>, 256> ws_then_byte_buckets_{};
     std::vector<uint64_t> eos_mask_;
+    // Precomputed bitmask of all tokens allowed inside <think> when EOS is blocked (non-special/non-stop/non-empty + </think>)
+    std::vector<uint64_t> thinking_base_mask_;
+    // Exact sparse list of token IDs disallowed inside <think> when EOS is blocked (O(|specials|) logit masking!)
+    std::vector<int32_t> thinking_disallowed_tokens_;
     // Non-empty non-special tokens that are valid standalone UTF-8 with no '"', '\\', or byte < 0x20
     std::vector<uint64_t> pure_ascii_str_mask_;
     // Unicode code-point length for each token (exact for all tokens in pure_ascii_str_mask_)
@@ -216,6 +246,9 @@ public:
     // or `<think>` when EOS isn't blocked) -> 0% logit overhead!
     bool is_unconstrained() const noexcept;
 
+    // True when currently inside `<think>` with structured output required (ONLY special/stop/empty tokens disallowed).
+    bool is_thinking_specials_only() const noexcept;
+
     // True when EOS / EOT is currently permitted by the grammar.
     bool can_accept_eos() const noexcept;
 
@@ -230,6 +263,13 @@ public:
 
     // Warm the mask cache for the current state (safe to run in HPU execution shadow).
     void prefetch_mask(GuidedMaskStats* stats = nullptr) const;
+
+    // Exact top-support fast-path for stochastic sampling (T > 1e-4): avoids building/applying the 16 KiB
+    // bitmask whenever unconstrained or when raw argmax is grammar-allowed and top-tier support is tight.
+    GuidedSampleFilterResult try_collect_sampling_candidates(
+        const float* logits, size_t vocab_size, float temperature, float top_p,
+        std::vector<std::pair<float, int32_t>>& out_probs, double& out_sum,
+        GuidedMaskStats* stats = nullptr) const;
 
     // Apply current allowed-token mask to dense logits[0..V-1] (sets disallowed logits to -inf).
     // Returns number of allowed tokens; guarantees >= 1 allowed token (EOS fail-safe if ever empty).

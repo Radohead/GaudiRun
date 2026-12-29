@@ -50,7 +50,7 @@ struct ModelsMetadata {
     bool supports_function_calling = true;
     bool supports_prompt_logprobs = true;
     bool spec_decoding = false;
-    float default_temperature = 1.0f;
+    float default_temperature = 0.0f;
     float default_top_p = 1.0f;
 };
 

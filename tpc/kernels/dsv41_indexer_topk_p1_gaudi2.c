@@ -1006,6 +1006,19 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                                      (use_vlm ? (nt16 <= BMAX_OFF) : (use_bm2 && nt8 <= BMAX_OFF2)) &&
                                      max_nb_t16 <= bmax_slots);
             const int last_blk = (((gt_act && ratio == 1) ? clen_act : clen) - 1) >> 3;
+            const int has_bmax128 = (!stream_mode && use_bm2 && ((cand_mode & 0x800) != 0) &&
+                                     N_valid <= 1056768 && get_dim_size(scores, 0) > 8256);
+            const int sti_lo = v0 >> 8;
+            const int sb_base = sti_lo << 7;
+            if (has_bmax128 && nv > 0) {
+                const int n_kw = (((((v1 - 1) >> 1) >> 7) - sti_lo) + 1) << 2;
+#pragma loop_unroll(1)
+                for (int wi = 0; wi < n_kw; ++wi) {
+                    int5 kc = {48 + wi, p, t, 0, 0};
+                    p1_masks[wi] = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(kc, tmp_cnt));
+                }
+            }
+#define R3B_KEEP(V_IDX) (((p1_masks[(((V_IDX) >> 1) - sb_base) >> 5] >> ((((V_IDX) >> 1) - sb_base) & 31)) & 1u) != 0u)
 
             int64 vmin = (int64)POS_INF_KEY;
             int64 vmax = (int64)NEG_INF_KEY;
@@ -1021,22 +1034,31 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                 for (int hf = 0; hf < 2; ++hf) {
                     const int i = i0 + hf;
                     if (i >= nv) break;
+                    const int r3b_skip = has_bmax128 && !R3B_KEEP(v0 + i);
                     const int j_base = (v0 + i) << 6;
-                    int5 sc = {j_base, t, 0, 0, 0};
-                    const float64 raw = v_f32_ld_tnsr_b(sc, scores, SW_L0CS);
                     const int64 idx_v = lane_id + j_base;
-                    const float64 sv = v_f32_sel_less_i32_b(idx_v, N_valid, raw, (float64)(-1.0e30f));
+                    float64 raw = (float64)(-1.0e30f);
+                    float64 sv = (float64)(-1.0e30f);
+                    if (!r3b_skip) {
+                        int5 sc = {j_base, t, 0, 0, 0};
+                        raw = v_f32_ld_tnsr_b(sc, scores, SW_L0CS);
+                        sv = v_f32_sel_less_i32_b(idx_v, N_valid, raw, (float64)(-1.0e30f));
+                    }
 
                     if (need_bmax) {
-                        const float64 m8 = compute_bmax8(sv, sh_vlm[0], sh_vlm[1], sh_vlm[2], sh_vlm[3], l8_i, swap_g);
+                        const float64 m8 = r3b_skip ? (float64)(-1.0e30f)
+                                                    : compute_bmax8(sv, sh_vlm[0], sh_vlm[1], sh_vlm[2], sh_vlm[3], l8_i, swap_g);
                         int5 bc = {(v0 + i) << 3, t, 0, 0, 0};
                         v_f32_st_tnsr_partial(bc, cand_bmax, m8, 7, 0);
 
                         if (do_b_bounds) {
-                            uint64 bmu = g2m_f32_to_ord_u16(m8);
-                            const uint64 bmu_g1 = v_u32_mov_group_b(bmu, 0xffffffff, swap_g, bmu);
-                            bmu = v_u32_sel_less_i32_b(grp_id & 1, 1, bmu, bmu_g1);
-                            const uint64 bm_bc = v_u32_mov_dual_group_all_b(bmu, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+                            uint64 bm_bc = (uint64)0u;
+                            if (!r3b_skip) {
+                                uint64 bmu = g2m_f32_to_ord_u16(m8);
+                                const uint64 bmu_g1 = v_u32_mov_group_b(bmu, 0xffffffff, swap_g, bmu);
+                                bmu = v_u32_sel_less_i32_b(grp_id & 1, 1, bmu, bmu_g1);
+                                bm_bc = v_u32_mov_dual_group_all_b(bmu, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+                            }
                             const int g_slot = i & 7;
                             b_acc = v_u32_sel_eq_i32_b(grp_id, g_slot, bm_bc, b_acc);
                             if (g_slot == 7 || i + 1 == nv) {
@@ -1059,6 +1081,7 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                         }
                     }
 
+                    if (r3b_skip) continue;
                     if (use_vlm) {
                         const bool64 valid = v_i32_cmp_less_b(idx_v, j_end);
                         const uint64 ku = v_u32_mov_vb(g2m_f32_to_ord_u16(raw), 0, (uint64)0u, valid, 0);
@@ -1240,7 +1263,7 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                 for (int ti8 = 0; ti8 < nt8; ++ti8) {
                     const int i0 = ti8 << 2;
                     uint64 l0 = (uint64)0u, l1 = (uint64)0u, l2 = (uint64)0u, l3 = (uint64)0u;
-                    if (i0 + 4 <= nv) {
+                    if (!has_bmax128 && i0 + 4 <= nv) {
                         const int j0 = (v0 + i0) << 6;
                         int5 s0 = {j0,       t, 0, 0, 0};
                         int5 s1 = {j0 +  64, t, 0, 0, 0};
@@ -1255,9 +1278,11 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                         l2 = v_u32_mov_vb(u2 & 255u, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 + 128), j_end) & v_u32_cmp_eq_b(u2 >> 8, thr8_u32), 0);
                         l3 = v_u32_mov_vb(u3 & 255u, 0, (uint64)0u, v_i32_cmp_less_b(lane_id + (j0 + 192), j_end) & v_u32_cmp_eq_b(u3 >> 8, thr8_u32), 0);
                     } else {
+#pragma loop_unroll(1)
                         for (int q = 0; q < 4; ++q) {
                             const int iv = i0 + q;
                             if (iv >= nv) break;
+                            if (has_bmax128 && !R3B_KEEP(v0 + iv)) continue;
                             const int j_base = (v0 + iv) << 6;
                             int5 sc = {j_base, t, 0, 0, 0};
                             const uint64 u = g2m_ord_u16_min256(v_f32_ld_tnsr_b(sc, scores, SW_L0CS));
@@ -1340,9 +1365,11 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                         uint64 m0 = (uint64)0u, m1 = (uint64)0u, m2 = (uint64)0u, m3 = (uint64)0u;
                         int64 eq_tile = (int64)0;
                         const bool64 want_eq = v_i32_cmp_grt_b(ties_rem, 0);
+#pragma loop_unroll(1)
                         for (int q = 0; q < 4; ++q) {
                             const int iv = i0 + q;
                             if (iv >= nv) break;
+                            if (has_bmax128 && !R3B_KEEP(v0 + iv)) continue;
                             const int j_base = (v0 + iv) << 6;
                             int5 sc = {j_base, t, 0, 0, 0};
                             const uint64 u = v_u32_mov_vb(g2m_ord_u16_min256(v_f32_ld_tnsr_b(sc, scores, SW_L0CS)), 0, (uint64)0u,
@@ -1422,6 +1449,7 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                 meta = v_i32_sel_eq_i32_b(lane_id, 2, g2m_sum64_i32(gt0), meta);
                 meta = v_i32_sel_eq_i32_b(lane_id, 12, lo_v, meta);
             }
+#undef R3B_KEEP
             if (do_b_bounds) {
                 ushort128 t_b86, t_b256;
                 FIND_THR16_VLM_2(bmax_off, nb_t16, 86, 256, t_b86, t_b256);
@@ -1499,6 +1527,7 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                     p1_cached_gt_tot = gt_total_cached;
                 }
             }
+            int sg_out_k = -1;
             if (stream_mode) {
                 if (mode == 4) continue;  // SEG_EMPTY
                 if (mode == 3) {          // TAIL_ALL (0 < seg_len <= topk)
@@ -1581,61 +1610,7 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                             int5 oc = {out_k & ~63, p, t, 0, 0};
                             v_i32_st_tnsr(oc, tmp_idx, oi);
                         }
-                        // 8-way unrolled MLP HBM score gather (8 independent s_f32_ld_g in flight!)
-                        if (out_k > 0) {
-                            float64 ov = (float64)(-1.0e30f);
-                            int c = 0;
-#pragma loop_unroll(1)
-                            for (; c + 8 <= out_k; c += 8) {
-                                int5 sc0 = {(int)p1_masks[c + 0], t, 0, 0, 0};
-                                int5 sc1 = {(int)p1_masks[c + 1], t, 0, 0, 0};
-                                int5 sc2 = {(int)p1_masks[c + 2], t, 0, 0, 0};
-                                int5 sc3 = {(int)p1_masks[c + 3], t, 0, 0, 0};
-                                int5 sc4 = {(int)p1_masks[c + 4], t, 0, 0, 0};
-                                int5 sc5 = {(int)p1_masks[c + 5], t, 0, 0, 0};
-                                int5 sc6 = {(int)p1_masks[c + 6], t, 0, 0, 0};
-                                int5 sc7 = {(int)p1_masks[c + 7], t, 0, 0, 0};
-                                const float sv0 = s_f32_ld_g((__global__ float*)gen_addr(sc0, scores));
-                                const float sv1 = s_f32_ld_g((__global__ float*)gen_addr(sc1, scores));
-                                const float sv2 = s_f32_ld_g((__global__ float*)gen_addr(sc2, scores));
-                                const float sv3 = s_f32_ld_g((__global__ float*)gen_addr(sc3, scores));
-                                const float sv4 = s_f32_ld_g((__global__ float*)gen_addr(sc4, scores));
-                                const float sv5 = s_f32_ld_g((__global__ float*)gen_addr(sc5, scores));
-                                const float sv6 = s_f32_ld_g((__global__ float*)gen_addr(sc6, scores));
-                                const float sv7 = s_f32_ld_g((__global__ float*)gen_addr(sc7, scores));
-                                const int sl = c & 63;
-                                ov = v_f32_sel_eq_i32_b(lane_id, sl + 0, sv0, ov);
-                                ov = v_f32_sel_eq_i32_b(lane_id, sl + 1, sv1, ov);
-                                ov = v_f32_sel_eq_i32_b(lane_id, sl + 2, sv2, ov);
-                                ov = v_f32_sel_eq_i32_b(lane_id, sl + 3, sv3, ov);
-                                ov = v_f32_sel_eq_i32_b(lane_id, sl + 4, sv4, ov);
-                                ov = v_f32_sel_eq_i32_b(lane_id, sl + 5, sv5, ov);
-                                ov = v_f32_sel_eq_i32_b(lane_id, sl + 6, sv6, ov);
-                                ov = v_f32_sel_eq_i32_b(lane_id, sl + 7, sv7, ov);
-                                if (sl == 56) {
-                                    int5 oc = {c - 56, p, t, 0, 0};
-                                    v_f32_st_tnsr(oc, tmp_val, ov);
-                                    ov = (float64)(-1.0e30f);
-                                }
-                            }
-                            for (; c < out_k; ++c) {
-                                int5 sc = {(int)p1_masks[c], t, 0, 0, 0};
-                                const float sv = s_f32_ld_g((__global__ float*)gen_addr(sc, scores));
-                                const int sl = c & 63;
-                                ov = v_f32_sel_eq_i32_b(lane_id, sl, sv, ov);
-                                if (sl == 63) {
-                                    int5 oc = {c - 63, p, t, 0, 0};
-                                    v_f32_st_tnsr(oc, tmp_val, ov);
-                                    ov = (float64)(-1.0e30f);
-                                }
-                            }
-                            if ((out_k & 63) != 0) {
-                                int5 oc = {out_k & ~63, p, t, 0, 0};
-                                v_f32_st_tnsr(oc, tmp_val, ov);
-                            }
-                        }
-                        mc[0] = 0;
-                        v_i32_st_tnsr_partial(mc, tmp_cnt, (int64)out_k, 0, 0);
+                        sg_out_k = out_k;
                     } else {
                         // Ultra-rare adversarial overflow guard (cnt_p > 512 in a single <=2752-key slice):
                         // Exact 32-bit F32 scalar binary search emitting exact slice Top-512 (guaranteed superset!).
@@ -1693,10 +1668,14 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                         }
                         mc[0] = 0;
                         v_i32_st_tnsr_partial(mc, tmp_cnt, (int64)out_k, 0, 0);
+                        continue;
                     }
-                    continue;
+                    if (sg_out_k < 0) continue;
                 }
             }
+            int N_eff = 0, N_valid = 0, nvec = 0;
+            int pruned = 0, fold_gt = 0, gt_vis_p = 0;
+            if (sg_out_k < 0) {
             if (n_blk_pruned == -2) {
                 n_blk_pruned = -1;
                 if (!stream_mode && cm == 2) {
@@ -1705,9 +1684,8 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                 }
                 p1_cached_n_blk = n_blk_pruned;
             }
-            const int pruned = (!stream_mode) && (n_blk_pruned >= 0);
-            const int fold_gt = pruned && gt_act && (ratio == 1);
-            int gt_vis_p = 0;
+            pruned = (!stream_mode) && (n_blk_pruned >= 0);
+            fold_gt = pruned && gt_act && (ratio == 1);
             if (fold_gt) {
                 if (is_mtree) {
                     const int bm = g2m_div_k_fold(t, 6);
@@ -1720,11 +1698,11 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
             const int rem_k_p1 = clen - k_seg;
             const int seg_len_p1 = (rem_k_p1 <= 0) ? 0 : ((rem_k_p1 < 65536) ? rem_k_p1 : 65536);
             const int clen_v_p1 = fold_gt ? clen_act : clen;
-            const int N_eff = stream_mode ? seg_len_p1 : (pruned ? (n_blk_pruned << 3) : clen);
-            const int N_valid = (pruned && n_blk_pruned > 0)
+            N_eff = stream_mode ? seg_len_p1 : (pruned ? (n_blk_pruned << 3) : clen);
+            N_valid = (pruned && n_blk_pruned > 0)
                                     ? (((n_blk_pruned - 1) << 3) + (((clen_v_p1 - 1) & 7) + 1))
                                     : N_eff;
-            const int nvec = (N_eff + 63) >> 6;
+            nvec = (N_eff + 63) >> 6;
 
             if (mode == 2) {
                 // Regime 1 Direct Emit with tile-nonzero bitmask skip + cached token metadata (ZERO zero-tile HBM loads!)
@@ -1815,11 +1793,15 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                     int5 oc = {out_k & ~63, p, t, 0, 0};
                     v_i32_st_tnsr(oc, tmp_idx, oi);
                 }
-                if (stream_mode && out_k > 0) {
+                sg_out_k = out_k;
+            }
+            }
+            if (sg_out_k >= 0) {
+                if (stream_mode && sg_out_k > 0) {
                     float64 ov = (float64)(-1.0e30f);
                     int c = 0;
 #pragma loop_unroll(1)
-                    for (; c + 8 <= out_k; c += 8) {
+                    for (; c + 8 <= sg_out_k; c += 8) {
                         int5 sc0 = {(int)p1_masks[c + 0], t, 0, 0, 0};
                         int5 sc1 = {(int)p1_masks[c + 1], t, 0, 0, 0};
                         int5 sc2 = {(int)p1_masks[c + 2], t, 0, 0, 0};
@@ -1851,7 +1833,7 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                             ov = (float64)(-1.0e30f);
                         }
                     }
-                    for (; c < out_k; ++c) {
+                    for (; c < sg_out_k; ++c) {
                         int5 sc = {(int)p1_masks[c], t, 0, 0, 0};
                         const float sv = s_f32_ld_g((__global__ float*)gen_addr(sc, scores));
                         const int sl = c & 63;
@@ -1862,13 +1844,13 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                             ov = (float64)(-1.0e30f);
                         }
                     }
-                    if ((out_k & 63) != 0) {
-                        int5 oc = {out_k & ~63, p, t, 0, 0};
+                    if ((sg_out_k & 63) != 0) {
+                        int5 oc = {sg_out_k & ~63, p, t, 0, 0};
                         v_f32_st_tnsr(oc, tmp_val, ov);
                     }
                 }
                 int5 mc = {0, p, t, 0, 0};
-                v_i32_st_tnsr_partial(mc, tmp_cnt, (int64)out_k, 0, 0);
+                v_i32_st_tnsr_partial(mc, tmp_cnt, (int64)sg_out_k, 0, 0);
                 continue;
             }
 
@@ -1979,6 +1961,7 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                                         const int bit = s_u32_find_first(half_m, SW_FIND_ONE | SW_LSB);
                                         half_m &= (half_m - 1u);
                                         const int l0 = bit << 2;
+#pragma loop_unroll(1)
                                         for (int r = 0; r < 4 && out_k < topk; ++r) {
                                             const int s = j_base + l0 + r;
                                             if (s >= j_end) break;
@@ -1999,134 +1982,41 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                             }
                         }
                     } else {
-                        // Phase 9C-4B: Register-only 2-group HBM MLP (8 scalar regs, 0 stack/SLM spills!)
-                        int n_g = 0;
-#pragma loop_unroll(1)
-                        for (int m = 0; m < n_wnz8 && out_k < topk; ++m) {
-                            unsigned int wm = wnz_slm[m];
-                            while (wm != 0u && out_k < topk) {
+                        // Single-flush 2-group HBM MLP across sparse bitmasks (zero duplicate emit loops).
+                        int m = 0, w_base = 0, n_g = 0, done_scan = 0;
+                        unsigned int wm = 0u, active = 0u;
+                        while (!done_scan && out_k < topk) {
+                            while (active == 0u && !done_scan) {
+                                while (wm == 0u && m < n_wnz8) wm = wnz_slm[m++];
+                                if (wm == 0u) { done_scan = 1; break; }
                                 const int wb = s_u32_find_first(wm, SW_FIND_ONE | SW_LSB);
                                 wm &= (wm - 1u);
-                                const int w = (m << 5) + wb;
-                                unsigned int active = p1_masks[w];
-                                const int w_base = (v0 << 6) + (w << 7);
-                                while (active != 0u && out_k < topk) {
-                                    const int bit = s_u32_find_first(active, SW_FIND_ONE | SW_LSB);
-                                    active &= (active - 1u);
-                                    const int g_base = w_base + (bit << 2);
-                                    if (g_base >= j_end) break;
-                                    if (g_base + 4 <= j_end) {
-                                        cs_slm[n_g++] = g_base;
-                                        if (n_g == 2) {
-                                            const int g0 = cs_slm[0], g1 = cs_slm[1];
-                                            int5 a0 = {g0, t, 0, 0, 0}, a1 = {g1, t, 0, 0, 0};
-                                            float s00 = s_f32_ld_g((__global__ float*)gen_addr(a0, scores));
-                                            float s10 = s_f32_ld_g((__global__ float*)gen_addr(a1, scores));
-                                            a0[0] = g0 + 1; a1[0] = g1 + 1;
-                                            float s01 = s_f32_ld_g((__global__ float*)gen_addr(a0, scores));
-                                            float s11 = s_f32_ld_g((__global__ float*)gen_addr(a1, scores));
-                                            a0[0] = g0 + 2; a1[0] = g1 + 2;
-                                            float s02 = s_f32_ld_g((__global__ float*)gen_addr(a0, scores));
-                                            float s12 = s_f32_ld_g((__global__ float*)gen_addr(a1, scores));
-                                            a0[0] = g0 + 3; a1[0] = g1 + 3;
-                                            float s03 = s_f32_ld_g((__global__ float*)gen_addr(a0, scores));
-                                            float s13 = s_f32_ld_g((__global__ float*)gen_addr(a1, scores));
-                                            float svs[8] = {s00, s01, s02, s03, s10, s11, s12, s13};
-                                            for (int r = 0; r < 8 && out_k < topk; ++r) {
-                                                const float sv = svs[r];
-                                                unsigned int k16 = g2m_s_f32_to_ord_u16(sv);
-                                                if (k16 < 256u) k16 = 256u;
-                                                if (k16 < eff_thr) continue;
-                                                if (k16 == eff_thr) {
-                                                    if (ties_left <= 0) continue;
-                                                    --ties_left;
-                                                }
-                                                const int s = ((r < 4) ? g0 : g1) + (r & 3);
-                                                const int slot = out_k & 63;
-                                                ov = v_f32_sel_eq_i32_b(lane_id, slot, sv, ov);
-                                                oi = v_i32_sel_eq_i32_b(lane_id, slot, stream_mode ? (k_seg + s) : s, oi);
-                                                ++out_k;
-                                                if ((out_k & 63) == 0) {
-                                                    int5 oc = {out_k - 64, p, t, 0, 0};
-                                                    v_f32_st_tnsr(oc, tmp_val, ov);
-                                                    v_i32_st_tnsr(oc, tmp_idx, oi);
-                                                    ov = (float64)(-1.0e30f);
-                                                    oi = (int64)(-1);
-                                                }
-                                            }
-                                            n_g = 0;
-                                        }
-                                    } else {
-                                        if (n_g > 0 && out_k < topk) {
-                                            const int g0 = cs_slm[0];
-                                            int5 sc0 = {g0 + 0, t, 0, 0, 0}, sc1 = {g0 + 1, t, 0, 0, 0};
-                                            int5 sc2 = {g0 + 2, t, 0, 0, 0}, sc3 = {g0 + 3, t, 0, 0, 0};
-                                            float svs[4];
-                                            svs[0] = s_f32_ld_g((__global__ float*)gen_addr(sc0, scores));
-                                            svs[1] = s_f32_ld_g((__global__ float*)gen_addr(sc1, scores));
-                                            svs[2] = s_f32_ld_g((__global__ float*)gen_addr(sc2, scores));
-                                            svs[3] = s_f32_ld_g((__global__ float*)gen_addr(sc3, scores));
-                                            for (int r = 0; r < 4 && out_k < topk; ++r) {
-                                                const float sv = svs[r];
-                                                unsigned int k16 = g2m_s_f32_to_ord_u16(sv);
-                                                if (k16 < 256u) k16 = 256u;
-                                                if (k16 < eff_thr) continue;
-                                                if (k16 == eff_thr) {
-                                                    if (ties_left <= 0) continue;
-                                                    --ties_left;
-                                                }
-                                                const int slot = out_k & 63;
-                                                ov = v_f32_sel_eq_i32_b(lane_id, slot, sv, ov);
-                                                oi = v_i32_sel_eq_i32_b(lane_id, slot, stream_mode ? (k_seg + g0 + r) : (g0 + r), oi);
-                                                ++out_k;
-                                                if ((out_k & 63) == 0) {
-                                                    int5 oc = {out_k - 64, p, t, 0, 0};
-                                                    v_f32_st_tnsr(oc, tmp_val, ov);
-                                                    v_i32_st_tnsr(oc, tmp_idx, oi);
-                                                    ov = (float64)(-1.0e30f);
-                                                    oi = (int64)(-1);
-                                                }
-                                            }
-                                            n_g = 0;
-                                        }
-                                        const int ng = j_end - g_base;
-                                        for (int r = 0; r < ng && out_k < topk; ++r) {
-                                            int5 scr = {g_base + r, t, 0, 0, 0};
-                                            const float sv = s_f32_ld_g((__global__ float*)gen_addr(scr, scores));
-                                            unsigned int k16 = g2m_s_f32_to_ord_u16(sv);
-                                            if (k16 < 256u) k16 = 256u;
-                                            if (k16 < eff_thr) continue;
-                                            if (k16 == eff_thr) {
-                                                if (ties_left <= 0) continue;
-                                                --ties_left;
-                                            }
-                                            const int slot = out_k & 63;
-                                            ov = v_f32_sel_eq_i32_b(lane_id, slot, sv, ov);
-                                            oi = v_i32_sel_eq_i32_b(lane_id, slot, stream_mode ? (k_seg + g_base + r) : (g_base + r), oi);
-                                            ++out_k;
-                                            if ((out_k & 63) == 0) {
-                                                int5 oc = {out_k - 64, p, t, 0, 0};
-                                                v_f32_st_tnsr(oc, tmp_val, ov);
-                                                v_i32_st_tnsr(oc, tmp_idx, oi);
-                                                ov = (float64)(-1.0e30f);
-                                                oi = (int64)(-1);
-                                            }
-                                        }
-                                    }
-                                }
+                                const int w = ((m - 1) << 5) + wb;
+                                active = p1_masks[w];
+                                w_base = (v0 << 6) + (w << 7);
                             }
-                        }
-                        if (n_g > 0 && out_k < topk) {
+                            if (!done_scan) {
+                                const int bit = s_u32_find_first(active, SW_FIND_ONE | SW_LSB);
+                                active &= (active - 1u);
+                                const int g_base = w_base + (bit << 2);
+                                if (g_base >= j_end) done_scan = 1;
+                                else cs_slm[n_g++] = g_base;
+                            }
+                            if (n_g == 0) continue;
+                            if (n_g < 2 && !done_scan && cs_slm[n_g - 1] + 4 <= j_end) continue;
+#pragma loop_unroll(1)
                             for (int gi = 0; gi < n_g && out_k < topk; ++gi) {
                                 const int g0 = cs_slm[gi];
-                                int5 sc0 = {g0 + 0, t, 0, 0, 0}, sc1 = {g0 + 1, t, 0, 0, 0};
-                                int5 sc2 = {g0 + 2, t, 0, 0, 0}, sc3 = {g0 + 3, t, 0, 0, 0};
+                                const int ng = ((g0 + 4) <= j_end) ? 4 : (j_end - g0);
+                                int5 a0 = {g0, t, 0, 0, 0};
                                 float svs[4];
-                                svs[0] = s_f32_ld_g((__global__ float*)gen_addr(sc0, scores));
-                                svs[1] = s_f32_ld_g((__global__ float*)gen_addr(sc1, scores));
-                                svs[2] = s_f32_ld_g((__global__ float*)gen_addr(sc2, scores));
-                                svs[3] = s_f32_ld_g((__global__ float*)gen_addr(sc3, scores));
-                                for (int r = 0; r < 4 && out_k < topk; ++r) {
+#pragma loop_unroll(1)
+                                for (int r = 0; r < ng; ++r) {
+                                    a0[0] = g0 + r;
+                                    svs[r] = s_f32_ld_g((__global__ float*)gen_addr(a0, scores));
+                                }
+#pragma loop_unroll(1)
+                                for (int r = 0; r < ng && out_k < topk; ++r) {
                                     const float sv = svs[r];
                                     unsigned int k16 = g2m_s_f32_to_ord_u16(sv);
                                     if (k16 < 256u) k16 = 256u;
@@ -2148,92 +2038,26 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                                     }
                                 }
                             }
-                        }
-                    }
-                } else if (use_gt64 && meta9 == 1u) {
-                    // Phase 9C-4B: 100% Vector-Load g64 bypass (<=63 keys in tmp_val[0..511]!)
-                    const int n_tnz_g64 = (nt16 + 31) >> 5;  // <= 4
-#pragma loop_unroll(1)
-                    for (int m = 0; m < n_tnz_g64; ++m) {
-                        int5 wc = {16 + m, p, t, 0, 0};
-                        unsigned int tm = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(wc, tmp_cnt));
-                        wnz_slm[m] = tm;
-                        while (tm != 0u) {
-                            const int tb = s_u32_find_first(tm, SW_FIND_ONE | SW_LSB);
-                            tm &= (tm - 1u);
-                            const int ti = (m << 5) + tb;
-                            const int w0 = ti << 2;
-                            int5 vc0 = {w0 + 0, p, t, 0, 0}, vc1 = {w0 + 1, p, t, 0, 0};
-                            int5 vc2 = {w0 + 2, p, t, 0, 0}, vc3 = {w0 + 3, p, t, 0, 0};
-                            p1_masks[w0 + 0] = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(vc0, tmp_val));
-                            p1_masks[w0 + 1] = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(vc1, tmp_val));
-                            p1_masks[w0 + 2] = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(vc2, tmp_val));
-                            p1_masks[w0 + 3] = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(vc3, tmp_val));
-                        }
-                    }
-#pragma loop_unroll(1)
-                    for (int m = 0; m < n_tnz_g64 && out_k < topk; ++m) {
-                        unsigned int tm = wnz_slm[m];
-                        while (tm != 0u && out_k < topk) {
-                            const int tb = s_u32_find_first(tm, SW_FIND_ONE | SW_LSB);
-                            tm &= (tm - 1u);
-                            const int ti = (m << 5) + tb;
-                            const int w0 = ti << 2;
-                            for (int v2 = 0; v2 < 2 && out_k < topk; ++v2) {
-                                const unsigned int wl = p1_masks[w0 + (v2 << 1)];
-                                const unsigned int wh = p1_masks[w0 + (v2 << 1) + 1];
-                                if ((wl | wh) == 0u) continue;
-                                const int j_base = (v0 + (ti << 1) + v2) << 6;
-                                int5 sc = {j_base, t, 0, 0, 0};
-                                const float64 sv_v = v_f32_ld_tnsr_b(sc, scores, SW_L0CS);
-                                for (int hf = 0; hf < 2 && out_k < topk; ++hf) {
-                                    unsigned int active = (hf == 0) ? wl : wh;
-                                    const int l_off = hf << 5;
-                                    while (active != 0u && out_k < topk) {
-                                        const int bit = s_u32_find_first(active, SW_FIND_ONE | SW_LSB);
-                                        active &= (active - 1u);
-                                        const int s = j_base + l_off + bit;
-                                        if (s >= j_end) break;
-                                        int orig_j = stream_mode ? (k_seg + s) : s;
-                                        if (pruned) {
-                                            const int bi = s >> 3;
-                                            if (bi != cached_bi) {
-                                                int5 bc = {bi, t, 0, 0, 0};
-                                                cached_blk = s_i32_ld_g((__global__ int*)gen_addr(bc, cand_blocks));
-                                                cached_bi = bi;
-                                            }
-                                            orig_j = (cached_blk << 3) + (s & 7);
-                                            if (fold_gt && orig_j >= gt_pos0) {
-                                                orig_j = gt_pos0 + g2m_gen_tree_nth_anc(gt_vis_p, orig_j - gt_pos0);
-                                            }
-                                        }
-                                        const int slot = out_k & 63;
-                                        ov = v_f32_sel_eq_i32_b(lane_id, slot, bcast_lane64_f32_nosw(sv_v, swap_g, l_off + bit), ov);
-                                        oi = v_i32_sel_eq_i32_b(lane_id, slot, orig_j, oi);
-                                        ++out_k;
-                                        if ((out_k & 63) == 0) {
-                                            int5 oc = {out_k - 64, p, t, 0, 0};
-                                            v_f32_st_tnsr(oc, tmp_val, ov);
-                                            v_i32_st_tnsr(oc, tmp_idx, oi);
-                                            ov = (float64)(-1.0e30f);
-                                            oi = (int64)(-1);
-                                        }
-                                    }
-                                }
-                            }
+                            n_g = 0;
                         }
                     }
                 } else {
-                    // Phase 9C-4B: Unified 100% Vector-Load sw_tnz collect (ALL non-boundary tiles use v_f32_ld_tnsr_b,
-                    // even when !exact_fit / repeated ties! At most 1 single boundary tile ti == ti_cut checks r_cut!)
-                    const int n_tnz_sw = (nt16 + 31) >> 5;  // <= 8
-                    int5 efc = {8, p, t, 0, 0};
-                    const int cut_pk = s_i32_ld_g((__global__ int*)gen_addr(efc, tmp_cnt));
-                    const int ti_cut = cut_pk & 255;
-                    int r_cut = cut_pk >> 8;
+                    // Phase 9C-4B: Unified 100% Vector-Load g64/sw_tnz collect (ALL non-boundary tiles use
+                    // v_f32_ld_tnsr_b; g64 sets ti_cut = -1, sw_tnz reads cut_pk so at most 1 boundary tile checks r_cut).
+                    const int is_g64 = (use_gt64 && meta9 == 1u);
+                    const int n_tnz = (nt16 + 31) >> 5;  // <= 4 (g64) or <= 8 (sw_tnz)
+                    const int wnz_off = is_g64 ? 16 : 48;
+                    int ti_cut = -1;
+                    int r_cut = 0;
+                    if (!is_g64) {
+                        int5 efc = {8, p, t, 0, 0};
+                        const int cut_pk = s_i32_ld_g((__global__ int*)gen_addr(efc, tmp_cnt));
+                        ti_cut = cut_pk & 255;
+                        r_cut = cut_pk >> 8;
+                    }
 #pragma loop_unroll(1)
-                    for (int m = 0; m < n_tnz_sw; ++m) {
-                        int5 wc = {48 + m, p, t, 0, 0};
+                    for (int m = 0; m < n_tnz; ++m) {
+                        int5 wc = {wnz_off + m, p, t, 0, 0};
                         unsigned int tm = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(wc, tmp_cnt));
                         wnz_slm[m] = tm;
                         while (tm != 0u) {
@@ -2241,7 +2065,7 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                             tm &= (tm - 1u);
                             const int ti = (m << 5) + tb;
                             const int w0 = ti << 2;
-                            if (ti < 128) {
+                            if (!is_g64 && ti < 128) {
                                 int5 tc0 = {w0 + 0, p, t, 0, 0}, tc1 = {w0 + 1, p, t, 0, 0};
                                 int5 tc2 = {w0 + 2, p, t, 0, 0}, tc3 = {w0 + 3, p, t, 0, 0};
                                 p1_masks[w0 + 0] = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(tc0, tmp_idx));
@@ -2249,7 +2073,7 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                                 p1_masks[w0 + 2] = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(tc2, tmp_idx));
                                 p1_masks[w0 + 3] = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(tc3, tmp_idx));
                             } else {
-                                const int vw0 = (ti - 128) << 2;
+                                const int vw0 = is_g64 ? w0 : ((ti - 128) << 2);
                                 int5 vc0 = {vw0 + 0, p, t, 0, 0}, vc1 = {vw0 + 1, p, t, 0, 0};
                                 int5 vc2 = {vw0 + 2, p, t, 0, 0}, vc3 = {vw0 + 3, p, t, 0, 0};
                                 p1_masks[w0 + 0] = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(vc0, tmp_val));
@@ -2260,7 +2084,7 @@ void main(tensor scores, tensor pos_buf, tensor cand_blocks, tensor cand_cnt, te
                         }
                     }
 #pragma loop_unroll(1)
-                    for (int m = 0; m < n_tnz_sw && out_k < topk; ++m) {
+                    for (int m = 0; m < n_tnz && out_k < topk; ++m) {
                         unsigned int tm = wnz_slm[m];
                         while (tm != 0u && out_k < topk) {
                             const int tb = s_u32_find_first(tm, SW_FIND_ONE | SW_LSB);

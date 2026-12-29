@@ -268,7 +268,7 @@ def audit_server_log(log_path: str, offset_bytes: int, max_code_pool_mb: float,
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="R4 Mixed Workload Regression Gate")
-    ap.add_argument("--url", default="http://127.0.0.1:8081")
+    ap.add_argument("--url", default="http://127.0.0.1:18081")
     ap.add_argument("--oracle", default="/dev/shm/g2m/oracle_ppl_bf16_v41.json")
     ap.add_argument("--lengths", default="2057,4105,8201,32777")
     ap.add_argument("--concurrencies", default="1,2,4")

@@ -26,10 +26,8 @@
 #include "g2m/mistral5_prefix_cache.hpp"
 #include "g2m/mistral_chat_codec.hpp"
 #include "g2m/prefix_radix_cache.hpp"
-#include "g2m/serving_dp_router.hpp"
 #include "g2m/serving_frontend.hpp"
 #include "g2m/shm_coord.hpp"
-#include "g2m/spec_sampling.hpp"
 #include "g2m/tokenizer.hpp"
 #include "g2m/unified_prefix_cache.hpp"
 #include "g2m/vision_encoder.hpp"
@@ -40,10 +38,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <errno.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <signal.h>
 #include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -715,14 +718,42 @@ void test_dsv41_control_laws_64k_boundary() {
 void test_mistral_chat_codec_fixes() {
     using namespace mistral_codec;
 
-    // 10a. Full non-streaming tool call args intact
+    // 10a. Full non-streaming tool call args intact (backward-compat [CALL_ID] + pyjson canonicalization)
     {
-        const std::string raw = R"([TOOL_CALLS]get_weather[CALL_ID]call_42[ARGS]{"city":"Paris","unit":"C"})";
+        const std::string raw = R"([TOOL_CALLS]get_weather[CALL_ID]call_42[ARGS]{"city":"Paris","unit":"C"} extra)";
         const auto pc = parse_mistral_completion(raw, /*enable_thinking=*/false, /*parse_tools=*/true, 1u);
         CHECK(pc.tool_calls.size() == 1u);
         CHECK(pc.tool_calls[0].name == "get_weather");
         CHECK(pc.tool_calls[0].id == "call_42");
-        CHECK(pc.tool_calls[0].arguments_json == R"({"city":"Paris","unit":"C"})");
+        CHECK(pc.tool_calls[0].arguments_json == R"({"city": "Paris", "unit": "C"})");
+    }
+
+    // 10a2. Omitted [ARGS] `{` fallback + incremental Delta::ToolArgs streaming before EOF
+    {
+        size_t start_n = 0, arg_chunks = 0;
+        std::string streamed_args;
+        MistralStreamParser sp(
+            false, true, 9u,
+            {
+                nullptr,
+                nullptr,
+                [&](size_t, const std::string&, const std::string& nm) {
+                    CHECK(nm == "lookup");
+                    ++start_n;
+                    return true;
+                },
+                [&](size_t, const std::string& d) {
+                    ++arg_chunks;
+                    streamed_args += d;
+                    return true;
+                },
+            });
+        sp.push("[TOOL_CALLS]lookup{\"k\":");
+        CHECK(start_n == 1u && arg_chunks >= 1u);
+        sp.push(" 123}");
+        CHECK(arg_chunks >= 2u);
+        sp.finish();
+        CHECK(streamed_args == "{\"k\": 123}" && sp.calls_closed());
     }
 
     // 10b. Truncated thinking (enable_thinking=true, no closing [/THINK]) goes into reasoning_content
@@ -895,8 +926,49 @@ void test_cli_validation_negative_cases() {
     CHECK(!run_cli({"g2m_server", "--engram-cache-gb", "inf"}, ec) && ec == 2);
     CHECK(!run_cli({"g2m_server", "--kv-paged", "2"}, ec) && ec == 2);
     CHECK(!run_cli({"g2m_server", "--guided-decoding", "yes"}, ec) && ec == 2);
+    CHECK(ServerArgs{}.comm_backend == "auto");
+    // Exhaustive pure-CPU Gate #1 routing truth table for the single resolve_comm_backend_is_native SSOT:
+    //   ws <= 1 -> always HCL; explicit native|native-arc|native-host -> native for ws > 1;
+    //   auto: Dsv41 native iff ws == 4 || ws == 8; Mistral5 native iff ws == 4 && tp == 4;
+    //   hcl / "" / "AUTO" / unknown -> fail-closed HCL.
+    const int ws_cases[] = {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 16};
+    const int tp_cases[] = {0, 1, 2, 4, 8};
+    const CommAutoModel model_cases[] = {CommAutoModel::Dsv41, CommAutoModel::Mistral5};
+    const char* cb_cases[] = {"auto", "native", "native-arc", "native-host", "hcl", "", "AUTO", "bogus"};
+    for (int ws : ws_cases) {
+        for (int tp : tp_cases) {
+            for (CommAutoModel model : model_cases) {
+                for (const char* cb : cb_cases) {
+                    bool exp = false;
+                    if (ws > 1) {
+                        if (std::strcmp(cb, "native") == 0 || std::strcmp(cb, "native-arc") == 0 ||
+                            std::strcmp(cb, "native-host") == 0) {
+                            exp = true;
+                        } else if (std::strcmp(cb, "auto") == 0) {
+                            exp = (model == CommAutoModel::Dsv41) ? (ws == 4 || ws == 8)
+                                                                  : (ws == 4 && tp == 4);
+                        }
+                    }
+                    CHECK(resolve_comm_backend_is_native(cb, ws, model, tp) == exp);
+                    if (model == CommAutoModel::Dsv41) {
+                        CHECK(resolve_dsv41_comm_backend_is_native(cb, ws) == exp);
+                    }
+                }
+            }
+        }
+    }
+    CHECK(run_cli({"g2m_server", "--arch", "dsv41", "--comm-backend", "auto"}, ec) && ec == 0);
+    CHECK(run_cli({"g2m_server", "--arch", "dsv41", "--comm-backend", "native"}, ec) && ec == 0);
+    CHECK(run_cli({"g2m_server", "--arch", "dsv41", "--comm-backend", "native-arc"}, ec) && ec == 0);
+    CHECK(run_cli({"g2m_server", "--arch", "dsv41", "--comm-backend", "native-host"}, ec) && ec == 0);
+    CHECK(run_cli({"g2m_server", "--arch", "dsv41", "--comm-backend", "hcl"}, ec) && ec == 0);
+    CHECK(!run_cli({"g2m_server", "--arch", "dsv41", "--comm-backend", "bogus"}, ec) && ec == 2);
     CHECK(run_cli({"g2m_server", "--arch", "mistral5", "--modules", "4,5,6,7", "--port", "8082",
                    "--max-seq-len", "131072", "--comm-backend", "native", "--drafter", "none"}, ec) && ec == 0);
+    CHECK(run_cli({"g2m_server", "--arch", "mistral5", "--modules", "4,5,6,7", "--port", "8082",
+                   "--max-seq-len", "131072", "--comm-backend", "native-arc", "--drafter", "none"}, ec) && ec == 0);
+    CHECK(run_cli({"g2m_server", "--arch", "mistral5", "--modules", "4,5,6,7", "--port", "8082",
+                   "--max-seq-len", "131072", "--comm-backend", "native-host", "--drafter", "none"}, ec) && ec == 0);
     std::printf("[PASS] 12. g2m_server_cli strict validation & fail-closed negative cases\n");
 }
 
@@ -987,99 +1059,193 @@ void test_shm_coord_signal_error_fault_injection() {
     std::printf("[PASS] 16. ShmCoord::signal_error() live multi-process fault-injection abort (%.1f ms, 0 hang)\n", ms);
 }
 
-void test_sampling_p0_defaults_min_p_and_env() {
-    // 17a. Default sampling config alignment (FrontendConfig & ModelsMetadata default to 1.0f; low-level SamplingParams stays greedy/no-op)
+void test_m1_p0_1_dead_shm_orphan_cleanup() {
+    // Obtain a guaranteed-dead PID via fork + immediate _exit + waitpid.
+    std::fflush(stdout);
+    const pid_t dead_pid = ::fork();
+    CHECK(dead_pid >= 0);
+    if (dead_pid == 0) ::_exit(0);
+    int wst = 0;
+    CHECK(::waitpid(dead_pid, &wst, 0) == dead_pid);
+    CHECK(::kill(dead_pid, 0) == -1 && errno == ESRCH);
+
+    const pid_t live_pid = ::getpid();
+    const std::string dead_s = std::to_string(dead_pid);
+    const std::string live_s = std::to_string(live_pid);
+
+    const std::string pfx_iso_dead = "/g2m_pfx_m1iso_" + dead_s;
+    const std::string pfx_iso_dead_lease = PrefixShmPool::lease_shm_name(pfx_iso_dead);
+    const std::string pfx_iso_live = "/g2m_pfx_m1iso_" + live_s;
+    const std::string srv_iso_dead = "/g2m_srv_m1iso_" + dead_s;
+    const std::string srv_iso_live = "/g2m_srv_m1iso_" + live_s;
+
+    const std::string pfx_dead = "/g2m_pfx_m1ut_" + dead_s;
+    const std::string pfx_dead_lease = PrefixShmPool::lease_shm_name(pfx_dead);
+    const std::string pfx_live = "/g2m_pfx_m1ut_" + live_s;
+    const std::string pfx_live_lease = PrefixShmPool::lease_shm_name(pfx_live);
+    const std::string srv_dead = "/g2m_srv_m1ut_" + dead_s;
+    const std::string srv_live = "/g2m_srv_m1ut_" + live_s;
+
+    auto mk_shm = [](const std::string& nm, size_t sz) {
+        ::shm_unlink(nm.c_str());
+        const int fd = ::shm_open(nm.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+        CHECK(fd >= 0);
+        CHECK(::ftruncate(fd, off_t(sz)) == 0);
+        std::vector<uint8_t> zeros(sz, 0x5Au);
+        const ssize_t wr = ::pwrite(fd, zeros.data(), zeros.size(), 0);
+        CHECK(wr == ssize_t(sz));
+        ::close(fd);
+    };
+    auto shm_exists = [](const std::string& nm) -> bool {
+        struct stat st{};
+        return ::stat(("/dev/shm" + nm).c_str(), &st) == 0;
+    };
+    auto cleanup_all = [&]() {
+        ::shm_unlink(pfx_iso_dead.c_str());
+        ::shm_unlink(pfx_iso_dead_lease.c_str());
+        ::shm_unlink(pfx_iso_live.c_str());
+        ::shm_unlink(srv_iso_dead.c_str());
+        ::shm_unlink(srv_iso_live.c_str());
+        ::shm_unlink(pfx_dead.c_str());
+        ::shm_unlink(pfx_dead_lease.c_str());
+        ::shm_unlink(pfx_live.c_str());
+        ::shm_unlink(pfx_live_lease.c_str());
+        ::shm_unlink(srv_dead.c_str());
+        ::shm_unlink(srv_live.c_str());
+    };
+
+    // 1) Isolated-prefix exact count & freed-bytes test (no interference with other segments).
+    mk_shm(pfx_iso_dead, 8192);
+    mk_shm(pfx_iso_dead_lease, 4096);
+    mk_shm(pfx_iso_live, 8192);
+    mk_shm(srv_iso_dead, 4096);
+    mk_shm(srv_iso_live, 4096);
+    const auto pfx_res = PrefixShmPool::cleanup_dead_shm_orphans("g2m_pfx_m1iso_", "");
+    const auto srv_res = ShmCoord::cleanup_dead_shm_orphans("g2m_srv_m1iso_", "");
+    const bool iso_ok = (pfx_res.unlinked_files == 2u && pfx_res.freed_bytes >= 12288ull &&
+                         !shm_exists(pfx_iso_dead) && !shm_exists(pfx_iso_dead_lease) && shm_exists(pfx_iso_live) &&
+                         srv_res.unlinked_files == 1u && srv_res.freed_bytes >= 4096ull &&
+                         !shm_exists(srv_iso_dead) && shm_exists(srv_iso_live));
+
+    // 2) Full production startup paths: PrefixShmPool::create_owner + ShmCoord(owner=true).
+    mk_shm(pfx_dead, 8192);
+    mk_shm(pfx_dead_lease, 4096);
+    mk_shm(pfx_live, 8192);
+    mk_shm(pfx_live_lease, 4096);
+    mk_shm(srv_dead, 4096);
+    mk_shm(srv_live, 4096);
+
     {
-        const FrontendConfig fc{};
-        CHECK(fc.default_temperature == 1.0f);
-        CHECK(fc.default_top_p == 1.0f);
-        const ModelsMetadata mm{};
-        CHECK(mm.default_temperature == 1.0f);
-        CHECK(mm.default_top_p == 1.0f);
-        const SamplingParams sp{};
-        CHECK(sp.temperature == 0.0f && sp.top_p == 1.0f && sp.min_p == 0.0f);
-        CHECK(!sp.need_cpu_logits());
-        const DpSubmitHdr dh{};
-        CHECK(dh.min_p == 0.0f);
+        const auto lay = PrefixKvLayout::make(true, true, true, true, false);
+        uint64_t eff = 0;
+        const std::string own_pfx = "/g2m_pfx_m1own_" + live_s;
+        auto cfg = PrefixShmPool::plan_pool(lay, 64ull << 20, /*shm_share=*/true, own_pfx, eff);
+        CHECK(eff > 0 && cfg.max_blocks > 0 && cfg.max_ckpts > 0);
+        PrefixShmPool pool;
+        pool.create_owner(cfg);
+        pool.detach();
+    }
+    {
+        const std::string own_srv = "/g2m_srv_m1own_" + live_s;
+        ShmCoord coord(own_srv, /*world_size=*/1, /*owner=*/true);
     }
 
-    // 17b. G2M_DEFAULT_TEMPERATURE / G2M_DEFAULT_TOP_P env override & invalid fallback via server_env_double
-    {
-        ::unsetenv("G2M_DEFAULT_TEMPERATURE");
-        ::unsetenv("G2M_DEFAULT_TOP_P");
-        CHECK(std::fabs(server_env_double("G2M_DEFAULT_TEMPERATURE", 1.0) - 1.0) < 1e-9);
-        CHECK(std::fabs(server_env_double("G2M_DEFAULT_TOP_P", 1.0) - 1.0) < 1e-9);
-        ::setenv("G2M_DEFAULT_TEMPERATURE", "0.6", 1);
-        CHECK(std::fabs(server_env_double("G2M_DEFAULT_TEMPERATURE", 1.0) - 0.6) < 1e-9);
-        ::setenv("G2M_DEFAULT_TEMPERATURE", "not_a_num", 1);
-        CHECK(std::fabs(server_env_double("G2M_DEFAULT_TEMPERATURE", 1.0) - 1.0) < 1e-9);
-        ::setenv("G2M_DEFAULT_TEMPERATURE", "nan", 1);
-        CHECK(std::fabs(server_env_double("G2M_DEFAULT_TEMPERATURE", 1.0) - 1.0) < 1e-9);
-        ::unsetenv("G2M_DEFAULT_TEMPERATURE");
+    const bool pfx_dead_gone = !shm_exists(pfx_dead);
+    const bool pfx_dead_lease_gone = !shm_exists(pfx_dead_lease);
+    const bool pfx_live_kept = shm_exists(pfx_live);
+    const bool pfx_live_lease_kept = shm_exists(pfx_live_lease);
+    const bool srv_dead_gone = !shm_exists(srv_dead);
+    const bool srv_live_kept = shm_exists(srv_live);
+    cleanup_all();
+
+    CHECK(iso_ok);
+    CHECK(pfx_dead_gone);
+    CHECK(pfx_dead_lease_gone);
+    CHECK(pfx_live_kept);
+    CHECK(pfx_live_lease_kept);
+    CHECK(srv_dead_gone);
+    CHECK(srv_live_kept);
+    std::printf("[PASS] 17. M1 P0-1 dead-PID same-UID /dev/shm orphan auto-cleanup (iso pfx=%u/%lluB srv=%u/%lluB, live preserved)\n",
+                pfx_res.unlinked_files, static_cast<unsigned long long>(pfx_res.freed_bytes),
+                srv_res.unlinked_files, static_cast<unsigned long long>(srv_res.freed_bytes));
+}
+
+void test_m1_p0_2_ckpt_physical_1to1_accounting() {
+    const auto lay = PrefixKvLayout::make(true, true, true, true, false);
+    const uint64_t actual_21l = lay.ckpt_bytes(8192, /*full_40l=*/false);
+    const uint64_t actual_40l = lay.ckpt_bytes(8192, /*full_40l=*/true);
+    CHECK(actual_21l > 0 && actual_21l * 2u <= actual_40l + (512ull << 10));
+
+    const std::string shm_name = "/g2m_pfx_m1_p02_" + std::to_string(::getpid());
+    const std::string shm_path = "/dev/shm" + shm_name;
+    uint64_t eff = 0;
+    auto cfg = PrefixShmPool::plan_pool(lay, 128ull << 20, /*shm_share=*/true, shm_name, eff);
+    CHECK(eff > 0 && cfg.ckpt_stride >= actual_40l);
+
+    PrefixShmPool pool;
+    pool.create_owner(cfg);
+    PrefixRadixDir dir;
+    dir.init(lay, eff, cfg.max_blocks, cfg.max_ckpts, &pool, nullptr);
+
+    auto stat_phys_bytes = [&]() -> uint64_t {
+        struct stat st{};
+        CHECK(::stat(shm_path.c_str(), &st) == 0);
+        return uint64_t(st.st_blocks) * 512ull;
+    };
+    auto align4k_u64 = [](uint64_t v) -> uint64_t { return (v + 4095ull) & ~4095ull; };
+
+    std::vector<int32_t> prompt(8192);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(1000 + i);
+
+    // 1) Save a full 40L checkpoint at P=8192 to pre-populate all 32 shared blocks.
+    auto plan40 = dir.prepare_save(prompt.data(), 8192, 8192, /*full_40l=*/true);
+    CHECK(plan40.should_save);
+    for (int k = 0; k < plan40.num_new_blocks; ++k) {
+        std::memset(pool.block_ptr(uint32_t(plan40.new_block_slots[size_t(k)])), 0x11, size_t(lay.block_bytes));
     }
+    std::memset(pool.ckpt_ptr(uint32_t(plan40.ckpt_slot)), 0x22, size_t(plan40.ckpt_bytes));
+    dir.commit_save(plan40, prompt.data());
 
-    // 17c. min_p math in finish_filtered_dist: 0.0 identity, 0.1 truncates tail preserving argmax, 1.0 forces argmax
-    {
-        const std::vector<std::pair<float, int32_t>> base = {
-            {1.0f, 10},   // p_max = 1.0
-            {0.5f, 20},   // 0.5 >= 0.1
-            {0.15f, 30},  // 0.15 >= 0.1
-            {0.05f, 40},  // 0.05 < 0.1
-            {0.01f, 50},  // 0.01 < 0.1
-        };
-        const double raw_sum = 1.0 + 0.5 + 0.15 + 0.05 + 0.01;
+    const uint64_t phys_before_21l = stat_phys_bytes();
+    const uint64_t live_ckpt_before = dir.stats().live_ckpt_bytes;
 
-        auto p0 = base;
-        double s0 = 0.0;
-        size_t k0 = 0;
-        finish_filtered_dist(p0, raw_sum, /*top_k=*/0, /*top_p=*/1.0f, s0, k0, /*min_p=*/0.0f);
-        CHECK(k0 == 5u && std::fabs(s0 - raw_sum) < 1e-5);
+    // 2) Attach a half-size 21L interior checkpoint at P=4096 (0 new blocks -> pure ckpt physical delta!).
+    const uint64_t ckpt_21l_bytes = lay.ckpt_bytes(4096, /*full_40l=*/false);
+    std::vector<uint8_t> blob_21l(size_t(ckpt_21l_bytes), 0x33u);
+    CHECK(dir.attach_interior_ckpt(prompt.data(), 4096, 4096, blob_21l.data(), blob_21l.size()));
 
-        auto p1 = base;
-        double s1 = 0.0;
-        size_t k1 = 0;
-        finish_filtered_dist(p1, raw_sum, /*top_k=*/0, /*top_p=*/1.0f, s1, k1, /*min_p=*/0.1f);
-        CHECK(k1 == 3u && p1[0].second == 10 && p1[1].second == 20 && p1[2].second == 30);
-        CHECK(std::fabs(s1 - (1.0 + 0.5 + 0.15)) < 1e-5);
+    const uint64_t phys_after_21l = stat_phys_bytes();
+    const uint64_t live_ckpt_after = dir.stats().live_ckpt_bytes;
+    const uint64_t backed_total = pool.total_ckpt_backed_bytes();
+    const uint64_t delta_phys = (phys_after_21l >= phys_before_21l) ? (phys_after_21l - phys_before_21l) : 0ull;
+    const uint64_t delta_ledger = live_ckpt_after - live_ckpt_before;
+    const uint64_t upper_bound = align4k_u64(ckpt_21l_bytes) + 65536ull;
 
-        auto p2 = base;
-        double s2 = 0.0;
-        size_t k2 = 0;
-        finish_filtered_dist(p2, raw_sum, /*top_k=*/0, /*top_p=*/1.0f, s2, k2, /*min_p=*/1.0f);
-        CHECK(k2 == 1u && p2[0].second == 10 && std::fabs(s2 - 1.0) < 1e-5);
-    }
+    // Also verify FALLOC_FL_PUNCH_HOLE still reclaims the full 21L slot cleanly when released.
+    const auto mr21 = dir.find_best(std::vector<int32_t>(prompt.begin(), prompt.begin() + 4352), 256);
+    CHECK(mr21.found && !mr21.full_40l && mr21.ckpt_slot >= 0);
+    const uint32_t slot21 = uint32_t(mr21.ckpt_slot);
+    const uint64_t slot21_backed_before = pool.ckpt_backed_bytes(slot21);
+    pool.release_ckpt_slot(slot21);
+    const uint64_t phys_after_punch = stat_phys_bytes();
+    const uint64_t slot21_backed_after = pool.ckpt_backed_bytes(slot21);
 
-    // 17d. build_filtered_dist_from_logits & build_filtered_dist_from_cert min_p parity (0.0 / 0.1 / 1.0)
-    {
-        // logits [2.0, 4.0, 0.0, -1.0] at T=1.0 -> weights [exp(-2)=0.1353, 1.0, exp(-4)=0.0183, exp(-5)=0.0067]
-        const float logits[4] = {2.0f, 4.0f, 0.0f, -1.0f};
-        std::vector<std::pair<float, int32_t>> probs;
-        double sum = 0.0;
-        size_t keep = 0;
-        build_filtered_dist_from_logits(logits, 4, /*temperature=*/1.0f, /*top_k=*/0, /*top_p=*/1.0f,
-                                        probs, sum, keep, /*min_p=*/0.1f);
-        CHECK(keep == 2u && probs[0].second == 1 && probs[1].second == 0);
+    // Detach before CHECK so /dev/shm is always cleaned up even on failure.
+    pool.detach();
 
-        build_filtered_dist_from_logits(logits, 4, /*temperature=*/1.0f, /*top_k=*/0, /*top_p=*/1.0f,
-                                        probs, sum, keep, /*min_p=*/1.0f);
-        CHECK(keep == 1u && probs[0].second == 1);
-
-        M5TopKCert cert{};
-        cert.n_cands = 4;
-        cert.max_bound = -100.0f;
-        cert.max_logit = 4.0f;
-        for (int i = 0; i < 4; ++i) {
-            cert.val[i] = logits[i];
-            cert.idx[i] = i;
-        }
-        double csum = 0.0;
-        size_t ckeep = 0;
-        CHECK(build_filtered_dist_from_cert(cert, 4, 1.0f, 0, 1.0f, probs, csum, ckeep, /*min_p=*/0.1f));
-        CHECK(ckeep == 2u && probs[0].second == 1 && probs[1].second == 0);
-        CHECK(build_filtered_dist_from_cert(cert, 4, 1.0f, 0, 1.0f, probs, csum, ckeep, /*min_p=*/1.0f));
-        CHECK(ckeep == 1u && probs[0].second == 1);
-    }
-    std::printf("[PASS] 17. Sampling P0 defaults (1.0), env override/fallback, and min_p math (finish_filtered_dist + logits/cert)\n");
+    CHECK(delta_ledger == ckpt_21l_bytes);
+    CHECK(delta_phys >= align4k_u64(ckpt_21l_bytes));
+    CHECK(delta_phys <= upper_bound);
+    CHECK(delta_phys < cfg.ckpt_stride);
+    CHECK(slot21_backed_before >= align4k_u64(ckpt_21l_bytes) && slot21_backed_before <= upper_bound);
+    CHECK(slot21_backed_after == 0ull);
+    CHECK(phys_after_punch <= phys_before_21l + 4096ull);
+    CHECK(backed_total >= align4k_u64(actual_40l) + align4k_u64(ckpt_21l_bytes));
+    CHECK(backed_total <= align4k_u64(actual_40l) + align4k_u64(ckpt_21l_bytes) + 65536ull);
+    std::printf("[PASS] 18. M1 P0-2 21L ckpt physical /dev/shm 1:1 accounting (phys=%.2f MiB vs ledger=%.2f MiB << stride=%.2f MiB, punch->0)\n",
+                double(delta_phys) / (1024.0 * 1024.0),
+                double(delta_ledger) / (1024.0 * 1024.0),
+                double(cfg.ckpt_stride) / (1024.0 * 1024.0));
 }
 
 }  // namespace
@@ -1101,7 +1267,8 @@ int main() {
     test_dsv41_chat_codec_malformed_json();
     test_idx_page_allocator_exact_freed_admission_pages();
     test_shm_coord_signal_error_fault_injection();
-    test_sampling_p0_defaults_min_p_and_env();
-    std::printf("=== ALL 17 V2-RC REGRESSION SUITES PASSED ===\n");
+    test_m1_p0_1_dead_shm_orphan_cleanup();
+    test_m1_p0_2_ckpt_physical_1to1_accounting();
+    std::printf("=== ALL 18 V2-RC REGRESSION SUITES PASSED ===\n");
     return 0;
 }

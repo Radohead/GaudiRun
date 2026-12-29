@@ -28,7 +28,7 @@ void main(tensor sh_y, tensor c_scale, tensor x_scale, tensor sh_act_f8, tensor 
 
     for (int t = start[0]; t < end[0]; ++t) {
         int5 sxc = {0, t, 0, 0, 0};
-        const float64 sx = (float64)s_f32_ld_g((__global__ float*)gen_addr(sxc, x_scale));
+        const float64 sx = v_f32_ld_tnsr_b(sxc, x_scale, SW_L0CS);
 
         float64 vmax0 = 0.0f, vmax1 = 0.0f;
 #pragma loop_unroll(1)

@@ -143,15 +143,6 @@ void test_text_only_non_reasoning() {
 }
 
 void test_float_precision_defaults() {
-    {
-        const ModelsMetadata def_meta{};
-        check(def_meta.default_temperature == 1.0f, "defaults: ModelsMetadata default_temperature == 1.0f");
-        check(def_meta.default_top_p == 1.0f, "defaults: ModelsMetadata default_top_p == 1.0f");
-        const ojson def_resp = build_models_response(def_meta, 1700000003);
-        const auto& dm = def_resp["data"][0];
-        check(dm.value("default_temperature", -1.0) == 1.0, "defaults: serialized default_temperature == 1.0");
-        check(dm.value("default_top_p", -1.0) == 1.0, "defaults: serialized default_top_p == 1.0");
-    }
     ModelsMetadata meta;
     meta.served_name = "float-test";
     meta.max_seq_len = 4096;

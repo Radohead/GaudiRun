@@ -14,7 +14,7 @@ namespace g2m {
 // Concrete zero-overhead ICD-V2-4 5-primitive ModelBackend adapter over Dsv41Engine.
 // Keeps Dsv41Engine's hot QMAN execution path completely devirtualized while exposing the
 // standard ModelBackend contract to serving/control-plane layers.
-class Dsv41ModelBackend final : public ModelBackend {
+class Dsv41ModelBackend : public ModelBackend {
 public:
     explicit Dsv41ModelBackend(Dsv41Engine& engine,
                                int rank = 0,
@@ -26,6 +26,7 @@ public:
 
     // Primitive 5: Lifecycle & budget.
     const ModelCapabilities& capabilities() const noexcept override { return caps_; }
+    const char* comm_backend_name() const noexcept override { return engine_.comm_backend_name(); }
     HbmBudgetSnapshot hbm_budget_snapshot() const override;
     size_t slot_position(int slot) const noexcept override;
     bool can_admit_slot_tokens(size_t est_tokens) const noexcept override;
@@ -38,6 +39,10 @@ public:
     // Primitive 2: Single-slot decode (default decode_batch loops decode_step).
     DecodeStepResult decode_step(const DecodeStepRequest& req) override;
     int spec_depth() const noexcept override;
+
+    // Primitive 2b (ICD-V2-4, W7-Hybrid): Fused heterogeneous decode + prefill step.
+    bool supports_hybrid_step() const noexcept override;
+    void hybrid_step(const HybridBatchDesc& desc, HybridBatchResult& out) override;
 
     // Primitive 3: Unified prefix cache hook.
     void prefix_capture_restore(const PrefixTransferRequest& req, PrefixTransferResult& out) override;

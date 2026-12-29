@@ -67,8 +67,31 @@ struct BenchConfig {
     int warmup = 5;
     bool run_tier1 = true;
     bool run_tier2 = true;
+    bool allow_all_modules = false;
     CommOptions comm_opts{};
 };
+
+void validate_bench_modules(const BenchConfig& cfg) {
+    if (cfg.modules.empty() || cfg.modules.size() > static_cast<size_t>(kMaxRanks)) {
+        throw std::invalid_argument("modules must contain 1..8 entries");
+    }
+    uint32_t seen_mask = 0u;
+    for (int m : cfg.modules) {
+        if (m < 0 || m >= kMaxRanks) {
+            throw std::invalid_argument("module ID " + std::to_string(m) + " out of range [0..7]");
+        }
+        const uint32_t bit = 1u << static_cast<uint32_t>(m);
+        if ((seen_mask & bit) != 0u) {
+            throw std::invalid_argument("duplicate module ID " + std::to_string(m));
+        }
+        seen_mask |= bit;
+        if (cfg.comm_opts.backend == CommBackendKind::Native && !cfg.allow_all_modules && m > 3) {
+            throw std::invalid_argument(
+                "REFUSED: --comm-backend native is restricted to modules {0,1,2,3} (got module " +
+                std::to_string(m) + "; pass --allow-all-modules only when explicitly approved)");
+        }
+    }
+}
 
 int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, const std::string& shm_name) {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -97,11 +120,18 @@ int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, 
         throw std::runtime_error("DirectRuntime chain or Tier-2 HCL bridge failed to initialize");
     }
 
-    // 3. Initialize EpCommunicator (HCCL over scale-up RoCE + Tier-2 LongSO hooks).
-    EpCommunicator comm(dev, coord, rank, world_size, /*requested_tier=*/2, /*group_id=*/-1, cfg.comm_opts);
+    // 3. Initialize EpCommunicator (HCCL or Native RDMA + Tier-2 LongSO hooks).
+    CommOptions eff_opts = make_comm_options(cfg.comm_opts.backend, cfg.modules,
+                                             cfg.comm_opts.native_transport);
+    if (cfg.comm_opts.backend == CommBackendKind::Native && !cfg.allow_all_modules) {
+        eff_opts.allow_all_modules = false;
+    }
+    EpCommunicator comm(dev, coord, rank, world_size, /*requested_tier=*/2, /*group_id=*/-1, eff_opts);
     coord.barrier();
-    std::printf("[rank %d | mod %d] DirectRuntime OK (SM3 out_long_so=%u) | EpComm OK (tier=%d, hw_chain=%d)\n",
-                rank, module_id, rt.hcl_out_long_so(), comm.tier(), comm.hw_chain_supported() ? 1 : 0);
+    std::printf("[rank %d | mod %d] DirectRuntime OK (SM3 out_long_so=%u) | EpComm OK (backend=%s, tier=%d, hw_chain=%d, lanes=%u)\n",
+                rank, module_id, rt.hcl_out_long_so(),
+                (comm.backend_kind() == CommBackendKind::Native) ? "native" : "hcl",
+                comm.tier(), comm.hw_chain_supported() ? 1 : 0, comm.max_concurrent_lanes());
     coord.barrier();
 
     if (world_size > 1 && !comm.hw_chain_supported()) {
@@ -129,6 +159,13 @@ int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, 
         DeviceBuffer d_rs(dev, kLocalElems * 2);
         DeviceBuffer d_out(dev, kLocalElems * 2);
         HostBuffer h_buf(dev, kGlobalElems * 2 + 4096);
+        const bool is_native = (comm.backend_kind() == CommBackendKind::Native);
+        if (is_native) {
+            comm.register_buffer(d_pre.address(), d_pre.size());
+            comm.register_buffer(d_ag.address(), d_ag.size());
+            comm.register_buffer(d_mid.address(), d_mid.size());
+            comm.register_buffer(d_rs.address(), d_rs.size());
+        }
 
         // Fill rank-specific exact representable BF16 integers: rank + 1 (1, 2, ..., W).
         const float init_val = float(rank + 1);
@@ -255,6 +292,7 @@ int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, 
             // Each layer: d_buf = d_buf + 1.0 -> AllGather(d_buf -> d_ag) -> d_buf = d_ag[rank] + 0.0 -> check value = init + 40!
             DeviceBuffer d_acc(dev, kLocalElems * 2);
             DeviceBuffer d_acc_tmp(dev, kLocalElems * 2);
+            if (is_native) comm.register_buffer(d_acc_tmp.address(), d_acc_tmp.size());
             for (uint32_t i = 0; i < kLocalElems; ++i) h_buf.as<uint16_t>()[i] = to_bf16(float(rank));
             syn_st.upload(h_buf, 0, d_acc, 0, kLocalElems * 2);
             syn_st.synchronize();
@@ -287,11 +325,65 @@ int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, 
             }
             rt.wait_host_credits(1);
             verify_buf(d_acc, kLocalElems, to_bf16(float(rank + cfg.layers)), "Tier2-40layer-chain");
+            if (is_native) comm.unregister_buffer(d_acc_tmp.address());
             coord.barrier();
             if (rank == 0) {
                 std::printf("[PASS] Test 2d: Tier-2 %d-layer zero-host-wait HW chain bit-exact (acc = rank + %d)\n",
                             cfg.layers, cfg.layers);
             }
+
+            // 2e. CommToken async API check (all_gather_async / reduce_scatter_async / poll_token / wait_token_host)
+            syn_st.zero(d_ag, 0, d_ag.size());
+            syn_st.zero(d_rs, 0, d_rs.size());
+            syn_st.zero(d_out, 0, d_out.size());
+            syn_st.synchronize();
+            coord.barrier();
+            {
+                CommStreamDesc desc{};
+                desc.lane = 0;
+                desc.dep_sm3_long_so_idx = 0;
+                desc.dep_target = 0;
+                desc.allow_rtr_elision = true;
+                desc.enable_slice_pipeline = true;
+
+                p_pre->run();
+                const CommToken tok_ag = comm.all_gather_async(
+                    d_pre.address(), d_ag.address(), kLocalElems, hcclBfloat16, desc);
+                if (tok_ag.valid()) {
+                    comm.wait_token_host(tok_ag);
+                    if (!comm.poll_token(tok_ag)) {
+                        throw std::runtime_error("Test 2e: poll_token(tok_ag) false after wait_token_host");
+                    }
+                } else {
+                    comm.synchronize();
+                }
+
+                p_mid->run();
+                const CommToken tok_rs = comm.reduce_scatter_async(
+                    d_mid.address(), d_rs.address(), kLocalElems, hcclBfloat16, hcclSum, desc);
+                if (tok_rs.valid()) {
+                    comm.wait_token_host(tok_rs);
+                    if (!comm.poll_token(tok_rs)) {
+                        throw std::runtime_error("Test 2e: poll_token(tok_rs) false after wait_token_host");
+                    }
+                } else {
+                    comm.synchronize();
+                }
+
+                p_post->run();
+                verify_buf(d_out, kLocalElems, expected_bf, "Test2e-CommToken-AG+RS");
+            }
+            coord.barrier();
+            if (rank == 0) {
+                std::printf("[PASS] Test 2e: CommToken all_gather_async + reduce_scatter_async + poll/wait bit-exact (max_lanes=%u)\n",
+                            comm.max_concurrent_lanes());
+            }
+        }
+        if (is_native) {
+            comm.unregister_buffer(d_pre.address());
+            comm.unregister_buffer(d_ag.address());
+            comm.unregister_buffer(d_mid.address());
+            comm.unregister_buffer(d_rs.address());
         }
     }
 
@@ -329,6 +421,12 @@ int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, 
         syn_st.zero(d_loc_a, 0, d_loc_a.size());
         syn_st.zero(d_glb_a, 0, d_glb_a.size());
         syn_st.synchronize();
+        const bool is_native_t3 = (comm.backend_kind() == CommBackendKind::Native);
+        if (is_native_t3) {
+            comm.register_buffer(d_loc_b.address(), d_loc_b.size());
+            comm.register_buffer(d_glb_a.address(), d_glb_a.size());
+            comm.register_buffer(d_glb_b.address(), d_glb_b.size());
+        }
 
         // Tiny Direct TPC op (24 rows x 128 cols = 6 KiB, ~4 us) representing pre/post-comm Direct compute.
         auto make_tiny_tpc = [&](const DeviceBuffer& src, const DeviceBuffer& dst) {
@@ -466,6 +564,11 @@ int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, 
                             max_t2 * 1000.0 / cfg.layers, max_t2);
             }
         }
+        if (is_native_t3) {
+            comm.unregister_buffer(d_loc_b.address());
+            comm.unregister_buffer(d_glb_a.address());
+            comm.unregister_buffer(d_glb_b.address());
+        }
     }
 
     // =========================================================================
@@ -496,6 +599,12 @@ int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, 
             DeviceBuffer d_out_f(dev, kMaxBytes);
             DeviceBuffer d_ag_f(dev, kMaxBytes * size_t(world_size));
             HostBuffer h_chk(dev, kMaxBytes + 4096u);
+            const bool is_native_t5 = (comm.backend_kind() == CommBackendKind::Native);
+            if (is_native_t5) {
+                comm.register_buffer(d_in_f.address(), d_in_f.size());
+                comm.register_buffer(d_out_f.address(), d_out_f.size());
+                comm.register_buffer(d_ag_f.address(), d_ag_f.size());
+            }
 
             if (rank == 0) {
                 std::printf("%-18s | %11s | %11s | %11s | %11s | %11s\n",
@@ -638,6 +747,11 @@ int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, 
                                 fc.name, m[0], m[1], m[2], m[3], m[4]);
                 }
             }
+            if (is_native_t5) {
+                comm.unregister_buffer(d_in_f.address());
+                comm.unregister_buffer(d_out_f.address());
+                comm.unregister_buffer(d_ag_f.address());
+            }
         }
     }
 
@@ -665,6 +779,11 @@ int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, 
             syn_st.zero(d_loc_a, 0, d_loc_a.size());
             syn_st.zero(d_glb_a, 0, d_glb_a.size());
             syn_st.synchronize();
+            const bool is_native_t4 = (comm.backend_kind() == CommBackendKind::Native);
+            if (is_native_t4) {
+                comm.register_buffer(d_loc_b.address(), d_loc_b.size());
+                comm.register_buffer(d_glb_a.address(), d_glb_a.size());
+            }
 
             // Pre & Post tiny TPC plans + Overlap MME plan (2 back-to-back MME GEMMs ≈ 180-250 us to match HCL window).
             auto p_pre = std::make_unique<DirectPlan>(rt);
@@ -794,6 +913,10 @@ int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, 
                 std::printf("  Hidden time: %7.2f ms (%.1f%% of min(MME, HCL) hidden via engine orthogonality!)\n",
                             saved / 1000.0, hide_pct);
             }
+            if (is_native_t4) {
+                comm.unregister_buffer(d_loc_b.address());
+                comm.unregister_buffer(d_glb_a.address());
+            }
         } else if (rank == 0) {
             std::printf("\n[SKIP] Test 4: MME descriptors not found at %s (run g2m_direct_tool capture first)\n",
                         mme_dir.c_str());
@@ -831,6 +954,12 @@ int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, 
         syn_st.zero(d_glb_f, 0, d_glb_f.size());
         syn_st.zero(d_out_f, 0, d_out_f.size());
         syn_st.synchronize();
+        const bool is_native_t6 = (comm.backend_kind() == CommBackendKind::Native);
+        if (is_native_t6) {
+            comm.register_buffer(d_loc_f.address(), d_loc_f.size());
+            comm.register_buffer(d_glb_f.address(), d_glb_f.size());
+            comm.register_buffer(d_out_f.address(), d_out_f.size());
+        }
 
         auto p_f_pre = std::make_unique<DirectPlan>(rt);
         auto p_f_post = std::make_unique<DirectPlan>(rt);
@@ -886,19 +1015,39 @@ int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, 
                 return percentile(samples, 0.50) / 1000.0;
             };
             const double bf16_ms = run_dt(hcclBfloat16);
-            const double fp32_ms = run_dt(hcclFloat32);
+            double fp32_ms = -1.0;
+            bool fp32_ok = true;
+            try {
+                fp32_ms = run_dt(hcclFloat32);
+            } catch (const std::exception& e) {
+                fp32_ok = false;
+                if (rank == 0) {
+                    std::fprintf(stderr, "[Test 6] %s FP32 unavailable: %s\n", fc.name, e.what());
+                }
+            }
+            const bool all_fp32_ok = coord.all_ranks_and(rank, fp32_ok);
             coord.board().rank_metrics[rank][0] = bf16_ms;
-            coord.board().rank_metrics[rank][1] = fp32_ms;
+            coord.board().rank_metrics[rank][1] = all_fp32_ok ? fp32_ms : -1.0;
             coord.barrier();
             if (rank == 0) {
                 double mb = 0.0, mf = 0.0;
                 for (int r = 0; r < world_size; ++r) {
                     mb = std::max(mb, coord.board().rank_metrics[r][0]);
-                    mf = std::max(mf, coord.board().rank_metrics[r][1]);
+                    if (all_fp32_ok) mf = std::max(mf, coord.board().rank_metrics[r][1]);
                 }
-                std::printf("%-16s | %8.3f ms | %8.3f ms | %+8.3f ms | %8.2fx\n",
-                            fc.name, mb, mf, mf - mb, (mb > 0.0) ? (mf / mb) : 0.0);
+                if (all_fp32_ok) {
+                    std::printf("%-16s | %8.3f ms | %8.3f ms | %+8.3f ms | %8.2fx\n",
+                                fc.name, mb, mf, mf - mb, (mb > 0.0) ? (mf / mb) : 0.0);
+                } else {
+                    std::printf("%-16s | %8.3f ms |         N/A |         N/A |       N/A\n",
+                                fc.name, mb);
+                }
             }
+        }
+        if (is_native_t6) {
+            comm.unregister_buffer(d_loc_f.address());
+            comm.unregister_buffer(d_glb_f.address());
+            comm.unregister_buffer(d_out_f.address());
         }
     }
 
@@ -924,21 +1073,31 @@ int main(int argc, char** argv) {
             cfg.run_tier2 = (t == "2" || t == "both");
         } else if (a == "--comm-backend") {
             if (i + 1 >= argc) {
-                std::fprintf(stderr, "FATAL: --comm-backend requires hcl or native\n");
+                std::fprintf(stderr, "FATAL: --comm-backend requires hcl|native|native-arc|native-host\n");
                 return 2;
             }
             std::string v = argv[++i];
             for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (v != "hcl" && v != "native") {
-                std::fprintf(stderr, "FATAL: invalid --comm-backend '%s' (expected hcl|native)\n", v.c_str());
+            if (v != "hcl" && v != "native" && v != "native-arc" && v != "native-host") {
+                std::fprintf(stderr, "FATAL: invalid --comm-backend '%s' (expected hcl|native|native-arc|native-host)\n", v.c_str());
                 return 2;
             }
-            cfg.comm_opts.backend = (v == "native") ? CommBackendKind::Native : CommBackendKind::Hcl;
+            cfg.comm_opts.backend = (v == "hcl") ? CommBackendKind::Hcl : CommBackendKind::Native;
+            cfg.comm_opts.native_transport = resolve_native_transport_kind(v);
+        } else if (a == "--allow-all-modules") {
+            cfg.allow_all_modules = true;
         } else if (a == "-h" || a == "--help") {
-            std::printf("Usage: %s [--modules 6,7,4,5] [--tier 1|2|both] [--mme-desc DIR] [--layers 40] [--iters 15] [--comm-backend hcl|native]\n",
+            std::printf("Usage: %s [--modules 0,1,2,3] [--tier 1|2|both] [--mme-desc DIR] [--layers 40] [--iters 15] [--comm-backend hcl|native] [--allow-all-modules]\n",
                         argv[0]);
             return 0;
         }
+    }
+
+    try {
+        validate_bench_modules(cfg);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "FATAL: %s\n", e.what());
+        return 2;
     }
 
     const std::string shm_name = "/g2m_bench_" + std::to_string(getpid());

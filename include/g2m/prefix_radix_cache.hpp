@@ -66,6 +66,76 @@ struct PrefixHash128 {
     static uint64_t checksum64(const void* data, size_t bytes) noexcept;
     static uint32_t crc32(const void* data, size_t bytes) noexcept;
     std::string hex() const;
+    // Lowercase 32-hex big-endian wire encoding for /v1/radix_digest (no underscore).
+    void to_be16(uint8_t out[16]) const noexcept;
+    std::string hex32() const;
+};
+
+// ============================================================================
+// /v1/radix_digest Wire Contract Primitives (schema_version = 1)
+// ============================================================================
+inline constexpr uint32_t kRadixDigestSchemaVersion = 1u;
+inline constexpr uint32_t kRadixDigestSchemaVersionV2 = 2u;
+inline constexpr uint32_t kCanonSpecVersionV2 = 2u;
+inline constexpr uint32_t kCanonBlockUnitsV2 = 1024u;
+inline constexpr std::string_view kHashSchemeTokenV1 = "token_splitmix64_b256_v1";
+inline constexpr std::string_view kHashSchemeUtf8CanonV2 = "utf8_canon_sha256_b256_v2";
+// Per-physical-slot canonical v2 reverse-map capacity (P1-12: raised 8 -> 16 to avoid
+// evicting warm system-prompt keys shared across >8 tool/effort profiles).
+// Trust-domain declaration: digest_slots_ and canon_slots_ operate in a trusted single-tenant
+// / internal-cluster control plane; X-G2M-Tenant provides routing domain separation, not
+// cryptographic isolation against untrusted multi-tenant adversarial probing.
+inline constexpr size_t kMaxCanonKeysPerSlot = 16u;
+inline constexpr size_t kRadixDigestMaxPrefixHashes = 4096u;
+inline constexpr size_t kRadixBloomMaxBits = 8u * 1024u * 1024u;
+inline constexpr uint32_t kRadixBloomMaxHashes = 16u;
+inline constexpr uint32_t kRadixBloomDefaultHashes = 4u;
+inline constexpr size_t kRadixBloomDefaultMinBits = 4096u;
+
+// FIPS 180-4 SHA-256 raw 32-byte digest (zero external deps, shared by Bloom & tenant separation).
+void radix_sha256(const void* data, size_t len, uint8_t out[32]) noexcept;
+
+// Standard RFC 4648 Base64 ('+', '/', '=') encoder/decoder for Bloom filter wire payloads.
+std::string encode_base64_standard(const uint8_t* data, size_t len);
+bool decode_base64_standard(std::string_view input, std::vector<uint8_t>& out);
+
+// W4.8 Fail-Closed tenant namespace validator & SHA-256 domain separator.
+// Accepts [A-Za-z0-9_.:-] of length 1..128; rejects empty, whitespace-only, or control/invalid bytes.
+struct CanonKeyEntry {
+    PrefixHash128 key{};
+    uint32_t covering_block_idx = 0u;
+};
+
+bool sanitize_radix_tenant_namespace(std::string_view raw, std::string& out);
+PrefixHash128 apply_radix_tenant_domain(PrefixHash128 key, std::string_view sanitized_tenant) noexcept;
+PrefixHash128 apply_radix_tenant_domain_v2(PrefixHash128 key, std::string_view sanitized_tenant) noexcept;
+
+// HTTP If-None-Match matcher for ETag: "<epoch>" (exact, weak W/"...", list, or "*").
+bool etag_matches_if_none_match(std::string_view if_none_match, uint64_t epoch) noexcept;
+
+struct RadixBloomFilter {
+    std::vector<uint8_t> bits;
+    size_t num_bits = 0;
+    uint32_t num_hashes = 0;
+
+    static bool init(RadixBloomFilter& out, size_t num_bits, uint32_t num_hashes);
+    static bool from_bytes(RadixBloomFilter& out, std::vector<uint8_t> bits, size_t num_bits, uint32_t num_hashes);
+    static void hash_pair(PrefixHash128 key, uint64_t& h1, uint64_t& h2) noexcept;
+    void insert(PrefixHash128 key) noexcept;
+    bool contains(PrefixHash128 key) const noexcept;
+    std::string bits_base64() const;
+};
+
+struct RadixDigestSnapshot {
+    uint32_t schema_version = kRadixDigestSchemaVersion;
+    std::string hash_scheme;
+    uint32_t canon_spec_version = 0u;
+    uint32_t block_tokens = 256u;
+    uint64_t epoch = 0;
+    uint64_t total_cached_blocks = 0;
+    std::vector<PrefixHash128> prefix_hashes;
+    bool has_bloom = false;
+    RadixBloomFilter bloom{};
 };
 
 struct PrefixKvLayout {
@@ -214,6 +284,53 @@ uint64_t read_proc_start_time(int32_t pid) noexcept;
 bool is_pid_alive_with_start_time(int32_t pid, uint64_t expected_start_time) noexcept;
 uint64_t peer_monotonic_ns() noexcept;
 
+// ============================================================================
+// Pure-Function PrefixShmPool Budget & Slot Planning Control Law (SSOT)
+// ============================================================================
+// Deterministic, zero-syscall, overflow-safe planner shared by PrefixShmPool::plan_pool and unit tests:
+//   - Hard caps: max_blocks <= 524,288 (Peer-RO wire ABI ceiling), max_ckpts <= 2,048 (<= 8,192 wire ABI).
+//   - Steady-state checkpoint share: 1/12 (~8.33%) of effective budget measured in exact ckpt_stride units
+//     for all pools with cap >= 96 * ckpt_stride (eliminates legacy nc=8192 / +29.66 GiB over-allocation).
+//   - Tight /dev/shm safety: when shm_share && shm_avail_bytes > 0, total_bytes <= shm_avail_bytes / 3
+//     is unconditionally enforced (SIGBUS-free). Small-pool checkpoints stay <= 25% of safe_cap for
+//     safe_cap >= 8 * ckpt_stride (<= 8 slots, vs legacy 50%), with an anti-livelock double-buffer floor
+//     (nc >= 2 when cap >= 3 * ckpt_stride, e.g. 34.8% on 64 MiB /dev/shm) and mandatory 1-slot floor.
+//   - Note on shm_avail_bytes == 0: matches PrefixShmPool::query_shm_avail_bytes() unknown/unconstrained
+//     fallback (caller passing real statvfs bytes > 0 activates strict safe_cap = shm_avail_bytes / 3).
+inline constexpr uint32_t kPrefixShmMaxBlocksCap = 524288u;
+inline constexpr uint32_t kPrefixShmMaxCkptsCap = 2048u;
+inline constexpr uint64_t kPrefixShmCkptBudgetDivisor = 12ull;      // 8.33% steady-state ckpt share
+inline constexpr uint32_t kPrefixShmSmallCkptFloorCap = 8u;         // small-pool interior/multi-turn floor
+inline constexpr uint64_t kPrefixShmSmallCkptShmDivisor = 4ull;     // <= 25% of /dev/shm cap for small floor
+inline constexpr uint64_t kPrefixShmSmallCkptLocalDivisor = 2ull;   // lazy local-heap floor (0 B unused)
+inline constexpr uint64_t kPrefixShmDoubleBufMinStrides = 3ull;     // nc>=2 when cap >= 3*ckpt_stride (anti-livelock)
+inline constexpr uint32_t kPrefixShmMinSinglePrefixBlocks = 64u;    // 16K single-prefix floor on tiny unconstrained pools
+
+struct PrefixShmPlanInput {
+    uint64_t block_bytes = 0;
+    uint64_t max_ckpt_payload_bytes = 0;
+    uint64_t requested_budget_bytes = 0;
+    bool shm_share = true;
+    uint64_t shm_avail_bytes = 0;  // 0 = unknown / unconstrained (matches query_shm_avail_bytes fallback)
+};
+
+struct PrefixShmPlanResult {
+    bool viable = false;
+    uint64_t block_stride = 0;
+    uint64_t ckpt_stride = 0;
+    uint32_t max_blocks = 0;
+    uint32_t max_ckpts = 0;
+    uint64_t block_meta_off = 0;
+    uint64_t ckpt_meta_off = 0;
+    uint64_t block_data_off = 0;
+    uint64_t ckpt_data_off = 0;
+    uint64_t total_bytes = 0;
+    uint64_t effective_budget_bytes = 0;
+    uint64_t safe_cap_bytes = 0;  // UINT64_MAX when unconstrained
+};
+
+PrefixShmPlanResult plan_prefix_shm_counts(const PrefixShmPlanInput& in) noexcept;
+
 // Shared POSIX /dev/shm pool (when shm_share=true) or per-rank local heap fallback (when shm_share=false).
 // Sparse ftruncate guarantees ZERO physical pre-fault on startup; fallocate(PUNCH_HOLE) returns evicted pages.
 // In Phase 6 W2.3 (Topic 5A), also exposes a lock-free Peer-RO directory + separate 4 KiB lease table.
@@ -244,8 +361,16 @@ public:
     PrefixShmPool(const PrefixShmPool&) = delete;
     PrefixShmPool& operator=(const PrefixShmPool&) = delete;
 
+    struct ShmOrphanCleanupResult {
+        uint32_t unlinked_files = 0;
+        uint64_t freed_bytes = 0;
+        uint64_t logical_bytes = 0;
+    };
+
     static uint64_t query_shm_avail_bytes();
     static std::string lease_shm_name(const std::string& shm_name) { return shm_name + "_lease"; }
+    static ShmOrphanCleanupResult cleanup_dead_shm_orphans(const std::string& prefix = "g2m_pfx_",
+                                                           const std::string& skip_shm_name = "") noexcept;
     static Config plan_pool(const PrefixKvLayout& layout, uint64_t requested_budget_bytes,
                             bool shm_share, const std::string& shm_name,
                             uint64_t& effective_budget_bytes,
@@ -269,17 +394,26 @@ public:
     // On-demand per-slot physical backing in /dev/shm (preserves sparse ftruncate at startup while
     // guaranteeing SIGBUS-free ENOSPC handling before any write to a newly allocated slot).
     bool ensure_block_backed(uint32_t slot) noexcept;
-    bool ensure_ckpt_backed(uint32_t slot) noexcept;
+    bool ensure_ckpt_backed(uint32_t slot, uint64_t need_bytes = 0) noexcept;
+    uint64_t ckpt_backed_bytes(uint32_t slot) const noexcept;
+    uint64_t total_ckpt_backed_bytes() const noexcept;
 
     void release_block_slot(uint32_t slot);
     void release_ckpt_slot(uint32_t slot);
 
     // Owner-only lock-free Peer-RO metadata publication & invalidation (odd=writing/invalid, even>=2=published).
     void publish_block_meta(uint32_t slot, PrefixHash128 key, uint32_t depth_blocks, uint64_t block_bytes);
+    void publish_block_meta_with_checksum(uint32_t slot, PrefixHash128 key, uint32_t depth_blocks,
+                                          uint64_t payload_checksum);
     void invalidate_block_meta(uint32_t slot);
+    uint64_t prepare_ckpt_peer_payload_checksum(uint32_t slot, uint32_t ckpt_bytes,
+                                                const std::vector<int32_t>& block_slots);
     void publish_ckpt_meta(uint32_t slot, PrefixHash128 full_key, PrefixHash128 anchor_key,
                            int32_t prefix_len, int32_t replay_min_pos, bool full_40l,
                            uint32_t ckpt_bytes, const std::vector<int32_t>& block_slots);
+    void publish_ckpt_meta_with_checksum(uint32_t slot, PrefixHash128 full_key, PrefixHash128 anchor_key,
+                                         int32_t prefix_len, int32_t replay_min_pos, bool full_40l,
+                                         uint32_t ckpt_bytes, uint32_t num_blocks, uint64_t payload_checksum);
     void invalidate_ckpt_meta(uint32_t slot);
 
     // Owner-side peer lease table inspection & dead-peer auto-reclamation (<=10 ms).
@@ -308,9 +442,9 @@ private:
     uint64_t dead_leases_reclaimed_ = 0;
     double last_reclaim_us_ = 0.0;
 
-    // Per-slot /dev/shm backing bitmaps (cleared on FALLOC_FL_PUNCH_HOLE in release_*_slot).
+    // Per-slot /dev/shm backing state (cleared on FALLOC_FL_PUNCH_HOLE in release_*_slot).
     std::vector<uint8_t> block_backed_;
-    std::vector<uint8_t> ckpt_backed_;
+    std::vector<uint64_t> ckpt_backed_bytes_;
 
     // Fallback heap or DevVA slab storage when shm_share == false
     std::vector<std::vector<uint8_t>> local_blocks_;
@@ -660,7 +794,17 @@ public:
     // Prepare incremental save of prefix [0..P): reuses all existing Radix blocks, allocates ONLY new blocks + ckpt.
     SavePlan prepare_save(const int32_t* prompt, int P, int rmin, bool full_40l,
                           const std::vector<VlPrefixSpan>* vl_spans = nullptr);
-    void commit_save(const SavePlan& plan, const int32_t* prompt);
+    [[nodiscard]] bool capture_save_chain(const SavePlan& plan, std::vector<int32_t>& out_slots,
+                            std::vector<PrefixHash128>& out_keys,
+                            std::vector<PrefixHash128>& out_salts) const;
+    void commit_save(const SavePlan& plan, const int32_t* prompt,
+                     const std::vector<CanonKeyEntry>* canon_bindings = nullptr);
+    void commit_save_precomputed(const SavePlan& plan, const int32_t* prompt,
+                                 const std::vector<uint64_t>* precomputed_block_checksums,
+                                 bool has_precomputed_ckpt_checksum, uint64_t precomputed_ckpt_checksum,
+                                 const std::vector<int32_t>* expected_chain_slots,
+                                 bool disk_already_handled, bool disk_persisted_sync,
+                                 const std::vector<CanonKeyEntry>* canon_bindings = nullptr);
     void abort_save(const SavePlan& plan);
 
     // Attach a pre-captured 21L interior checkpoint onto ALREADY-RESIDENT Radix blocks [0..P/256-1].
@@ -692,11 +836,25 @@ public:
                          bool is_running = true, int tail_slack_blocks = kTailSlackBlocks,
                          std::vector<EvictedSlot>* out_evicted = nullptr);
     bool set_pin_running(uint64_t owner_id, uint64_t pin_id, bool is_running);
-    bool release_pin(uint64_t owner_id, uint64_t pin_id, std::vector<EvictedSlot>* out_evicted = nullptr);
+    [[nodiscard]] bool release_pin(uint64_t owner_id, uint64_t pin_id, std::vector<EvictedSlot>* out_evicted = nullptr);
     size_t unpin_idle_for_waiting(size_t max_unpin = 0, std::vector<EvictedSlot>* out_evicted = nullptr);
     bool has_pin(uint64_t pin_id) const;
 
     PrefixRadixStats stats() const;
+
+    // Lock-free, zero-allocation hot-path-safe /v1/radix_digest export (reads atomic per-slot seqlock table).
+    uint64_t digest_epoch() const noexcept { return digest_epoch_.load(std::memory_order_acquire); }
+    uint64_t canon_digest_epoch() const noexcept { return canon_digest_epoch_.load(std::memory_order_acquire); }
+    void export_radix_digest(std::string_view sanitized_tenant, RadixDigestSnapshot& out,
+                             size_t max_hashes = kRadixDigestMaxPrefixHashes,
+                             bool include_bloom = true,
+                             size_t bloom_min_bits = kRadixBloomDefaultMinBits,
+                             uint32_t bloom_hashes = kRadixBloomDefaultHashes) const;
+    void export_radix_digest_canon(std::string_view sanitized_tenant, RadixDigestSnapshot& out,
+                                   size_t max_hashes = kRadixDigestMaxPrefixHashes,
+                                   bool include_bloom = true,
+                                   size_t bloom_min_bits = kRadixBloomDefaultMinBits,
+                                   uint32_t bloom_hashes = kRadixBloomDefaultHashes) const;
 
     // Greedy LCP clustering order for pending admissions (keeps shared prefixes consecutive to maximize warm hits).
     static std::vector<size_t> lcp_cluster_order(const std::vector<const std::vector<int32_t>*>& prompts,
@@ -762,7 +920,7 @@ private:
     void free_block_node_if_unused(uint32_t node_id, std::vector<EvictedSlot>* out_evicted);
     void release_ram_chain_if_unused(uint32_t node_id, std::vector<EvictedSlot>* out_evicted);
     void pin_ram_chain(uint32_t tip_node, int delta);
-    bool evict_one_lru(std::vector<EvictedSlot>* out_evicted, uint64_t protected_ckpt_id = 0);
+    [[nodiscard]] bool evict_one_lru(std::vector<EvictedSlot>* out_evicted, uint64_t protected_ckpt_id = 0);
     bool ensure_capacity(uint64_t need_bytes, uint32_t need_block_slots, uint32_t need_ckpt_slots,
                          std::vector<EvictedSlot>* out_evicted, uint64_t protected_ckpt_id = 0);
     bool materialize_ckpt_from_disk(CkptEntry& ckpt, const std::vector<int32_t>& prompt,
@@ -814,6 +972,32 @@ private:
 
     std::vector<int32_t> free_block_slots_;
     std::vector<int32_t> free_ckpt_slots_;
+
+    // Lock-free per-slot digest mirror allocated once in init() (zero locks, zero heap alloc on mutation).
+    // gen % 4: 0 = empty, 1 = publishing, 2 = live, 3 = clearing. All fields atomic for TSan compliance.
+    struct alignas(32) LiveBlockDigestSlot {
+        std::atomic<uint64_t> gen{0};
+        std::atomic<uint64_t> h1{0};
+        std::atomic<uint64_t> h2{0};
+        std::atomic<uint64_t> tick{0};
+    };
+    static_assert(sizeof(LiveBlockDigestSlot) == 32, "LiveBlockDigestSlot must be 32B");
+
+    void publish_digest_slot(uint32_t slot, PrefixHash128 key, uint64_t tick) noexcept;
+    void unpublish_digest_slot(uint32_t slot) noexcept;
+    void publish_canon_key_on_slot(uint32_t block_slot, PrefixHash128 key, uint64_t tick) noexcept;
+    void unpublish_canon_slots(uint32_t block_slot) noexcept;
+    void attach_canon_bindings_to_chain(uint32_t tip_node, int n_blocks,
+                                        const std::vector<CanonKeyEntry>& bindings) noexcept;
+
+    std::unique_ptr<LiveBlockDigestSlot[]> digest_slots_;
+    std::unique_ptr<LiveBlockDigestSlot[]> canon_slots_;  // flat [max_blocks * kMaxCanonKeysPerSlot] reverse-mapped mirror
+    uint32_t digest_slots_cap_ = 0;
+    std::atomic<uint32_t> digest_high_water_slot_{0};
+    std::atomic<uint32_t> canon_high_water_block_{0};
+    std::atomic<uint64_t> digest_epoch_{0};
+    std::atomic<uint64_t> canon_digest_epoch_{0};
+    bool digest_initialized_once_ = false;
 };
 
 }  // namespace g2m

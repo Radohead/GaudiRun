@@ -942,6 +942,26 @@ MmeGeometry select_geometry_impl(const GemmParams& p) {
   const uint32_t in_bytes_u32 = mme_dtype_bytes(p.dtype_in);
   const double in_bytes = static_cast<double>(in_bytes_u32);
   const bool fp8_in = is_fp8(p.dtype_in);
+
+  // Wave 1.5 R1-3 (silicon-calibrated on Gaudi2 HL-225 m0):
+  //   1) Narrow matrices (256 < N <= 512, M <= 128: gate N=384, wkv/comp N=512):
+  //      G_4w1h leaves MME1 100% idle (1 N-tile); G_2w2h wakes MME1 (2 N-tiles) -> +7..13% proven win.
+  //   2) Wide matrices (N > 512, e.g. MoE W13 N=4608, sh.w13 N=1536/1152, MoE W2 N=5120):
+  //      - M <= 128: G_4w1h keeps BOTH Master+Slave EUs active (width 512) and uses 4 B-SB ports/core;
+  //        G_2w2h leaves Slave EU (rows 128..255) idle AND halves B-SB ports/core -> silicon-proven
+  //        -10% slower on N=4608 for M=32/64/96/128 (25.7-26.3 us vs 23.0-24.1 us)!
+  //      - 129 <= M <= 256 (K >= 1024): G_2w2h activates Slave EU and halves B-weight HBM rereads
+  //        -> silicon-proven +36% (1.36x: 36.5 -> 27.0 us) on N=4608 M=256!
+  if (p.batch == 1u && !p.single_engine0 && p.K >= 512u) {
+    if (p.N > 256u && p.N <= 512u && p.M <= 128u) {
+      return MmeGeometry::G_2w2h;
+    }
+    if (p.N > 512u) {
+      if (p.M <= 128u) return MmeGeometry::G_4w1h;
+      if (p.M <= 256u && p.K >= 1024u) return MmeGeometry::G_2w2h;
+    }
+  }
+
   const double a_elems = static_cast<double>(p.M) * static_cast<double>(p.K);
   const double b_elems = static_cast<double>(p.K) * static_cast<double>(p.N);
   const double a_bytes = a_elems * in_bytes;
@@ -1037,7 +1057,11 @@ MmeGeometry select_geometry_impl(const GemmParams& p) {
       strips = m_tiles * a_rereads;
     }
 
-    const double compute_s = dual_slots * tile_flops / peak_flops;
+    // Account for slave-EU OOB zero-fill when M <= tile_m/2 on vertical-EU geometries (G_2w2h / G_1w4h).
+    const double active_eu_frac =
+        (g.kind == MmeGeometry::G_2w2h && p.M <= 128u) ? 0.5
+        : ((g.kind == MmeGeometry::G_1w4h && p.M <= 256u) ? 0.5 : 1.0);
+    const double compute_s = dual_slots * tile_flops / (peak_flops * active_eu_frac);
     const double base_s =
         std::max(compute_s, mem_s) + static_cast<double>(strips) * kStripOverheadS;
 
@@ -1528,11 +1552,18 @@ std::vector<Activation> build_activations(const GemmParams& p, const ResolvedLay
       // On-chip K-chunking with EU accumulator ring (double_accums=1 => 4 banks):
       // engages when K > SB capacity, batch == 1, reuse active, steps <= 4, and
       // every per-chunk operand offset stays 128B-aligned (Pitfall #12).
+      // Caller may also set force_k_chunk to match Synapse partial-K accumulation to 0-ULP.
       bool use_k_chunk = has_reuse && !fits_sb && (b_chunk == 1u) && (max_steps > 1u) &&
                          (max_steps <= kEuAccumBanks);
       uint32_t k_chunk = 0u;
-      if (use_k_chunk) {
+      if (p.force_k_chunk > 0u && p.force_k_chunk < p.K && (b_chunk == 1u) &&
+          (max_steps <= kEuAccumBanks) && ((p.force_k_chunk % k_chunk_align) == 0u)) {
+        use_k_chunk = true;
+        k_chunk = p.force_k_chunk;
+      } else if (use_k_chunk) {
         k_chunk = choose_k_chunk(geo, p, single_m0, p0.reuse, k_chunk_align);
+      }
+      if (use_k_chunk) {
         if (k_chunk < p.K) {
           const uint64_t a_step =
               static_cast<uint64_t>(k_chunk) * (p.trans_a ? eff_lda : 1u) * in_bytes;
@@ -1541,6 +1572,8 @@ std::vector<Activation> build_activations(const GemmParams& p, const ResolvedLay
           if (((a_step & 127ull) != 0ull) || ((b_step & 127ull) != 0ull)) {
             use_k_chunk = false;
           }
+        } else {
+          use_k_chunk = false;
         }
       }
 
@@ -2037,6 +2070,75 @@ MmeTemplate MmeTemplate::synthesize(const GemmParams& params) {
       append_desc(a.mme[1], act_idx, 1u);
     }
     ++act_idx;
+  }
+  return t;
+}
+
+MmeTemplate MmeTemplate::synthesize_split_k2(const GemmParams& params, uint32_t c_slot_rows) {
+  if (params.batch != 1u || params.single_engine0) {
+    throw std::invalid_argument("Gaudi2 MME synthesize_split_k2: requires batch==1 and dual-engine mode");
+  }
+  if (params.accumulate || params.relu) {
+    throw std::invalid_argument("Gaudi2 MME synthesize_split_k2: forbids AXI RMW accumulate and pre-reduction relu");
+  }
+  if (params.trans_a) {
+    throw std::invalid_argument("Gaudi2 MME synthesize_split_k2: requires trans_a==false");
+  }
+  if (params.dtype_out != DType::F32) {
+    throw std::invalid_argument("Gaudi2 MME synthesize_split_k2: requires F32 partial output slots");
+  }
+  if (params.M == 0u || params.M > 128u || params.N == 0u || params.N > 512u) {
+    throw std::invalid_argument("Gaudi2 MME synthesize_split_k2: requires 1<=M<=128 and 1<=N<=512");
+  }
+  const ResolvedLayout lay = resolve_layout(params);
+  const uint32_t k_align = is_fp8(params.dtype_in) ? 16u : 8u;
+  if ((params.K % (2u * k_align)) != 0u) {
+    throw std::invalid_argument("Gaudi2 MME synthesize_split_k2: K must be divisible by 2 * k_align");
+  }
+  const uint32_t k_half = params.K / 2u;
+  const uint64_t off_a1 = static_cast<uint64_t>(k_half) * lay.in_bytes;
+  const uint64_t off_b1 = params.trans_b
+                              ? (static_cast<uint64_t>(k_half) * lay.in_bytes)
+                              : (static_cast<uint64_t>(k_half) * lay.eff_ldb * lay.in_bytes);
+  if (((off_a1 | off_b1) & 127ull) != 0ull) {
+    throw std::invalid_argument("Gaudi2 MME synthesize_split_k2: half-K operand offset not 128B-aligned");
+  }
+  const uint32_t slot_rows = (c_slot_rows > 0u) ? c_slot_rows : params.M;
+  if (slot_rows < params.M) {
+    throw std::invalid_argument("Gaudi2 MME synthesize_split_k2: c_slot_rows < M");
+  }
+  const uint64_t off_c1 = static_cast<uint64_t>(slot_rows) * lay.eff_ldc * lay.out_bytes;
+  if ((off_c1 & 127ull) != 0ull) {
+    throw std::invalid_argument("Gaudi2 MME synthesize_split_k2: output slot1 offset not 128B-aligned");
+  }
+
+  GemmParams half_p = params;
+  half_p.K = k_half;
+  half_p.lda = lay.eff_lda;
+  half_p.ldb = lay.eff_ldb;
+  half_p.ldc = lay.eff_ldc;
+  half_p.geometry = MmeGeometry::G_4w1h;
+  half_p.single_engine0 = true;
+
+  const MmeTemplate h = MmeTemplate::synthesize(half_p);
+  MmeTemplate t;
+  t.name = params.name.empty() ? "split_k2" : params.name;
+  t.descs.reserve(h.descs.size() * 2u);
+  t.engine_mask = 0x3u;
+  t.signal_count = 0u;
+  for (const auto& d : h.descs) {
+    MmeDesc d0 = d;
+    d0.engine = 0u;
+    if (d0.signals()) ++t.signal_count;
+    t.descs.push_back(d0);
+
+    MmeDesc d1 = d;
+    d1.engine = 1u;
+    d1.off_a += off_a1;
+    d1.off_b += off_b1;
+    d1.off_c0 += off_c1;
+    if (d1.signals()) ++t.signal_count;
+    t.descs.push_back(d1);
   }
   return t;
 }

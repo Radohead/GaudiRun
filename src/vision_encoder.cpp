@@ -1032,7 +1032,7 @@ bool HpuVisionEncoder::encode_image_bytes(const uint8_t* data, size_t len, int m
                                            VisionEncodeOutput& out, std::string& err, int& out_http_status) {
     uint8_t sha[32]{};
     vision_sha256(data, len, sha);
-    const int eff_max = (max_n_token >= 2) ? max_n_token : 1024;
+    const int eff_max = clamp_vision_max_tokens(max_n_token, HpuVisionEncoder::kMaxLlmTokens);
     if (lookup_cache(sha, eff_max, out)) return true;
     VisionDecodedImage dec;
     if (!decode_image_bytes(data, len, dec, err, out_http_status)) return false;

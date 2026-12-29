@@ -68,13 +68,13 @@ void main(tensor x, tensor w, tensor bs, tensor y)
             }
             PIPE_MX8(w0, x0, k0 + 28, 1, 1); PIPE_MX8(w1, x1, k0 + 29, 1, 1);
             PIPE_MX8(w2, x2, k0 + 30, 1, 1); PIPE_MX8(w3, x3, k0 + 31, 1, 1);
-            float64_pair_t sc1, sc2;
-            G2M_E8M0_TO_F32_PAIR(bs_cur, sc1, sc2);
+            float64_pair_t p1a, p1b, p2a, p2b;
+            G2M_E8M0_TO_F32_PAIR_SPLIT(bs_cur, p1a, p1b, p2a, p2b);
             bc[1] = kb + 1; bs_cur = v_u8_ld_tnsr_b(bc, bs, SW_L0CS);
             PIPE_MX8(w0, x0, k0 + 32, 1, 1); PIPE_MX8(w1, x1, k0 + 33, 1, 1);
             PIPE_MX8(w2, x2, k0 + 34, 1, 1); PIPE_MX8(w3, x3, k0 + 35, 1, 1);
-            a0 = v_f32_mac_x2_b(ba, sc1.v1, sc1.v2, a0, 0);
-            b0 = v_f32_mac_x2_b(bb, sc2.v1, sc2.v2, b0, 0);
+            G2M_MAC_E8M0_SPLIT(a0, ba, p1a, p2a);
+            G2M_MAC_E8M0_SPLIT(b0, bb, p1b, p2b);
         }
         {
             const int k0 = (NB - 1) << 5;
@@ -93,12 +93,12 @@ void main(tensor x, tensor w, tensor bs, tensor y)
             }
             PIPE_MX8(w0, x0, k0 + 28, 1, 1); PIPE_MX8(w1, x1, k0 + 29, 1, 1);
             PIPE_MX8(w2, x2, k0 + 30, 1, 1); PIPE_MX8(w3, x3, k0 + 31, 1, 1);
-            float64_pair_t sc1, sc2;
-            G2M_E8M0_TO_F32_PAIR(bs_cur, sc1, sc2);
+            float64_pair_t p1a, p1b, p2a, p2b;
+            G2M_E8M0_TO_F32_PAIR_SPLIT(bs_cur, p1a, p1b, p2a, p2b);
             PIPE_MX8(w0, x0, 0, 0, 0); PIPE_MX8(w1, x1, 0, 0, 0);
             PIPE_MX8(w2, x2, 0, 0, 0); PIPE_MX8(w3, x3, 0, 0, 0);
-            a0 = v_f32_mac_x2_b(ba, sc1.v1, sc1.v2, a0, 0);
-            b0 = v_f32_mac_x2_b(bb, sc2.v1, sc2.v2, b0, 0);
+            G2M_MAC_E8M0_SPLIT(a0, ba, p1a, p2a);
+            G2M_MAC_E8M0_SPLIT(b0, bb, p1b, p2b);
         }
 #undef PIPE_MX8
 

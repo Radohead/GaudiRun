@@ -2,9 +2,11 @@
 #pragma once
 
 #include "g2m/compact_kv_codec.hpp"
+#include "g2m/expected.hpp"
 #include "g2m/kv_pages.hpp"
 #include "g2m/runtime.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -17,6 +19,8 @@ namespace g2m {
 
 class DirectRuntime;
 class DirectPlan;
+class StageLease;
+class SoloLease;
 
 // Phase 4A W2/W3: Three-region compressed-KV HBM residency modes.
 // In Wave 3 paged mode, Solo and PrefillStage are dynamically tail-borrowed from IdxPagePool (0 static HBM).
@@ -57,12 +61,14 @@ public:
     IdxPagePool();
     ~IdxPagePool();
 
-    void init(const Device& dev, const Stream& st, int n_phys_slots, int num_frames);
+    void init(const Device& dev, const Stream& st, int n_phys_slots, int num_frames,
+              bool reserve_dummy_sink = false);
     void reset(const Stream& st, DirectRuntime* rt = nullptr, uint64_t zero_u8_kern = 0ull);
 
     bool active() const noexcept { return pool_arena_ != nullptr && alloc_.initialized(); }
     int num_frames() const noexcept { return alloc_.num_frames(); }
     int total_frames() const noexcept { return num_frames(); }
+    bool has_sink_frame() const noexcept { return active() && alloc_.has_sink_frame(); }
     int n_phys_slots() const noexcept { return alloc_.n_phys_slots(); }
     uint64_t base_addr() const noexcept { return pool_arena_ ? pool_arena_->address() : 0ull; }
     uint64_t pool_base_addr() const noexcept { return base_addr(); }
@@ -75,9 +81,9 @@ public:
     uint64_t pt_bytes() const noexcept { return pt_arena_ ? pt_arena_->size() : 0ull; }
     uint64_t total_device_bytes() const noexcept { return pool_bytes() + pt_bytes(); }
 
-    int32_t page_of(int s, int slot, int pg) const noexcept { return alloc_.page_of(s, slot, pg); }
-    int32_t phys_frame(int s, int slot, int pg) const noexcept { return page_of(s, slot, pg); }
-    bool reserve(int slot, int total_tokens) noexcept { return alloc_.reserve_slot(slot, total_tokens); }
+    [[nodiscard]] int32_t page_of(int s, int slot, int pg) const noexcept { return alloc_.page_of(s, slot, pg); }
+    [[nodiscard]] int32_t phys_frame(int s, int slot, int pg) const noexcept { return page_of(s, slot, pg); }
+    [[nodiscard]] bool reserve(int slot, int total_tokens) noexcept { return alloc_.reserve_slot(slot, total_tokens); }
     int admission_free_pages() const noexcept { return alloc_.admission_free_pages(); }
     uint64_t frame_data_off(int phys_pg) const noexcept { return alloc_.frame_data_off(phys_pg); }
     uint64_t frame_sc_off(int phys_pg) const noexcept { return alloc_.frame_sc_off(phys_pg); }
@@ -88,9 +94,10 @@ public:
     IdxPageAllocator& allocator_mut() noexcept { return alloc_; }
     PagePoolStats stats() const noexcept { return alloc_.stats(); }
 
-    bool try_ensure_mapped_for_tokens(DirectRuntime& rt, const Stream& st, int slot, int tokens);
-    bool ensure_mapped_for_tokens(DirectRuntime& rt, const Stream& st, int slot, int tokens);
-    bool try_ensure_mapped_src(DirectRuntime& rt, const Stream& st, int src, int slot, int rows_hi);
+    [[nodiscard]] bool try_ensure_mapped_for_tokens(DirectRuntime& rt, const Stream& st, int slot, int tokens);
+    [[nodiscard]] bool ensure_mapped_for_tokens(DirectRuntime& rt, const Stream& st, int slot, int tokens);
+    bool map_slot_to_sink_for_tokens(DirectRuntime& rt, int slot, int tokens);
+    [[nodiscard]] bool try_ensure_mapped_src(DirectRuntime& rt, const Stream& st, int src, int slot, int rows_hi);
     void ensure_mapped_src(DirectRuntime& rt, const Stream& st, int src, int slot, int rows_hi);
 
     void release_slot(DirectRuntime* rt, const Stream& st, int slot);
@@ -108,11 +115,11 @@ public:
     void flush_dirty_pt(DirectRuntime& rt, const std::vector<std::pair<int, int>>& dirty) {
         sync_dirty_pt(rt, dirty);
     }
-    bool cow_ensure_writable_tokens(DirectRuntime& rt, const Stream& st, int slot, int tok_lo, int tok_hi);
+    [[nodiscard]] bool cow_ensure_writable_tokens(DirectRuntime& rt, const Stream& st, int slot, int tok_lo, int tok_hi);
 
-    bool borrow_solo(DirectRuntime& rt, const Stream& st, int solo_frames, int active_slots, uint64_t& out_base_addr);
+    [[nodiscard]] bool borrow_solo(DirectRuntime& rt, const Stream& st, int solo_frames, int active_slots, uint64_t& out_base_addr);
     void release_solo();
-    bool borrow_stage(DirectRuntime& rt, const Stream& st, int stage_frames, uint64_t& out_base_addr,
+    [[nodiscard]] bool borrow_stage(DirectRuntime& rt, const Stream& st, int stage_frames, uint64_t& out_base_addr,
                       int reserve_headroom_frames = 0);
     void release_stage();
 
@@ -235,6 +242,9 @@ struct CompressedKvCache {
     int pf_cmp_cap(int s) const {
         return has_prefill_stage() ? ((s < 3) ? stage_cmp_r2 : stage_cmp_r1) : cmp_hbm_cap(s);
     }
+    int max_cmp_kv_rows_all() const {
+        return std::max({pf_cmp_cap(0), pf_cmp_cap(3), cmp_hbm_cap(0), cmp_hbm_cap(3), solo_cmp_cap(0)});
+    }
     uint64_t cmp_row_bytes() const { return compact_cmp ? 256ull : uint64_t(kHeadDim) * 2ull; }
     uint64_t cmp_sc_row_bytes() const { return compact_cmp ? 32ull : 0ull; }
     uint64_t win_row_bytes() const { return compact_win ? 512ull : uint64_t(kHeadDim) * 2ull; }
@@ -333,12 +343,18 @@ struct CompressedKvCache {
               int host_offload_hbm_rows = 0, bool compact_idx_en = false, bool index_mirror_en = false,
               bool compact_win_en = false, bool stream_idx_mirror_en = false, bool paged_idx_en = false);
     // Phase 4A Wave 3: Allocate IdxPagePool AFTER EP weights upload so D2 free >= 1.50 GiB is exact.
-    void init_paged_pool(const Device& dev, const Stream& st, int num_frames);
+    void init_paged_pool(const Device& dev, const Stream& st, int num_frames, bool reserve_dummy_sink = false);
 
-    bool borrow_prefill_stage(DirectRuntime& rt, const Stream& st, int total_tokens, int slot = -1);
+    [[nodiscard]] bool borrow_prefill_stage(DirectRuntime& rt, const Stream& st, int total_tokens, int slot = -1);
     void release_prefill_stage();
-    bool borrow_solo_region(DirectRuntime& rt, const Stream& st, int active_slots = 1);
+    [[nodiscard]] bool borrow_solo_region(DirectRuntime& rt, const Stream& st, int active_slots = 1);
     void release_solo_region();
+
+    // Move-only zero-overhead RAII leases (do not mix with manual release_* calls on the same borrow).
+    [[nodiscard]] Expected<StageLease, Error> try_borrow_prefill_stage_lease(
+        DirectRuntime& rt, const Stream& st, int total_tokens, int slot = -1);
+    [[nodiscard]] Expected<SoloLease, Error> try_borrow_solo_region_lease(
+        DirectRuntime& rt, const Stream& st, int active_slots = 1);
 
     void reset(const Device& dev, const Stream& st, DirectRuntime* rt = nullptr);
     void reset_slot(const Device& dev, const Stream& st, int slot, DirectRuntime* rt = nullptr);
@@ -363,5 +379,94 @@ struct CompressedKvCache {
     }
 };
 using Dsv41KvCache = CompressedKvCache;
+
+// Zero-overhead move-only RAII lease for CompressedKvCache::PrefillStage (8 B, zero heap alloc, zero virtual).
+class [[nodiscard]] StageLease {
+public:
+    StageLease() noexcept = default;
+    StageLease(const StageLease&) = delete;
+    StageLease& operator=(const StageLease&) = delete;
+    StageLease(StageLease&& o) noexcept : cache_(std::exchange(o.cache_, nullptr)) {}
+    StageLease& operator=(StageLease&& o) noexcept {
+        if (this != &o) {
+            reset();
+            cache_ = std::exchange(o.cache_, nullptr);
+        }
+        return *this;
+    }
+    ~StageLease() noexcept { reset(); }
+
+    void reset() noexcept {
+        if (cache_) {
+            CompressedKvCache* c = std::exchange(cache_, nullptr);
+            c->release_prefill_stage();
+        }
+    }
+    void release() noexcept { reset(); }
+    [[nodiscard]] bool active() const noexcept { return cache_ != nullptr; }
+    explicit operator bool() const noexcept { return cache_ != nullptr; }
+
+private:
+    friend class CompressedKvCache;
+    explicit StageLease(CompressedKvCache* cache) noexcept : cache_(cache) {}
+    CompressedKvCache* cache_ = nullptr;
+};
+
+// Zero-overhead move-only RAII lease for CompressedKvCache::SoloRegion (8 B, zero heap alloc, zero virtual).
+class [[nodiscard]] SoloLease {
+public:
+    SoloLease() noexcept = default;
+    SoloLease(const SoloLease&) = delete;
+    SoloLease& operator=(const SoloLease&) = delete;
+    SoloLease(SoloLease&& o) noexcept : cache_(std::exchange(o.cache_, nullptr)) {}
+    SoloLease& operator=(SoloLease&& o) noexcept {
+        if (this != &o) {
+            reset();
+            cache_ = std::exchange(o.cache_, nullptr);
+        }
+        return *this;
+    }
+    ~SoloLease() noexcept { reset(); }
+
+    void reset() noexcept {
+        if (cache_) {
+            CompressedKvCache* c = std::exchange(cache_, nullptr);
+            c->release_solo_region();
+        }
+    }
+    void release() noexcept { reset(); }
+    [[nodiscard]] bool active() const noexcept { return cache_ != nullptr; }
+    explicit operator bool() const noexcept { return cache_ != nullptr; }
+
+private:
+    friend class CompressedKvCache;
+    explicit SoloLease(CompressedKvCache* cache) noexcept : cache_(cache) {}
+    CompressedKvCache* cache_ = nullptr;
+};
+
+inline Expected<StageLease, Error> CompressedKvCache::try_borrow_prefill_stage_lease(
+    DirectRuntime& rt, const Stream& st, int total_tokens, int slot) {
+    if (!has_prefill_stage()) {
+        return Unexpected(make_error(ErrCode::InvalidState, "CompressedKvCache: PrefillStage unavailable"));
+    }
+    if (total_tokens <= 0 || total_tokens > stage_max_seq) {
+        return Unexpected(make_error(ErrCode::InvalidArg, "CompressedKvCache: total_tokens out of stage bounds"));
+    }
+    if (!borrow_prefill_stage(rt, st, total_tokens, slot)) {
+        return Unexpected(make_error(ErrCode::KvExhausted, "CompressedKvCache: PrefillStage borrow denied"));
+    }
+    return StageLease(this);
+}
+
+inline Expected<SoloLease, Error> CompressedKvCache::try_borrow_solo_region_lease(
+    DirectRuntime& rt, const Stream& st, int active_slots) {
+    if (!has_solo_region()) {
+        return Unexpected(make_error(ErrCode::InvalidState, "CompressedKvCache: SoloRegion unavailable"));
+    }
+    if (!borrow_solo_region(rt, st, active_slots)) {
+        return Unexpected(make_error(ErrCode::KvExhausted, "CompressedKvCache: SoloRegion borrow denied"));
+    }
+    return SoloLease(this);
+}
 
 }  // namespace g2m

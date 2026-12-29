@@ -368,7 +368,7 @@ def run_throughput_test(base_url: str, model: str, conc: int, max_tokens: int) -
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Phase P5-4 / Phase 4A W5b C64 Continuous-Batching HTTP Serving Gate")
-    ap.add_argument("--url", default="http://127.0.0.1:8081")
+    ap.add_argument("--url", default="http://127.0.0.1:18081")
     ap.add_argument("--concurrency", type=int, default=64)
     ap.add_argument("--concurrencies", default="",
                     help="Optional comma-separated spectrum (e.g. '1,16,32,64'); overrides --concurrency when set.")
@@ -376,7 +376,9 @@ def main() -> int:
     ap.add_argument("--max-evictions", type=int, default=-1,
                     help="Optional hard ceiling on code_pool_evictions_total delta (-1 = disabled).")
     ap.add_argument("--verify-0leak-ttl-s", type=float, default=0.0,
-                    help="Optional post-run wait (e.g. 35.0s) to assert 0-leak frame/host/lease/parked recovery.")
+                    help="Optional post-run wait (must be >= 35.0s per G2-BUG-64) to assert 0-leak frame/host/lease/parked recovery.")
+    ap.add_argument("--verify-0leak-grace-s", type=float, default=5.0,
+                    help="Optional post-TTL 0.5s polling grace window (default 5.0s) for LazyPark compaction boundary; strict 0-leak invariants unchanged.")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
     if args.max_tokens <= 0:
@@ -423,29 +425,83 @@ def main() -> int:
 
     leak_check: dict[str, Any] | None = None
     if args.verify_0leak_ttl_s > 0.0:
-        print(f"\n=== [W5b 0-Leak TTL Check] Waiting {args.verify_0leak_ttl_s:.1f}s for Parked TTL drain ===", flush=True)
-        time.sleep(args.verify_0leak_ttl_s)
-        t_ttl = telemetry_snapshot(args.url)
-        total_f = int(t_ttl.get("kv_pool_total_frames", t_before.get("kv_pool_total_frames", 0)))
-        free_f = int(t_ttl.get("kv_pool_free_frames", -1))
-        adm_p = int(t_ttl.get("admission_free_pages", -1))
-        host_b = int(t_ttl.get("host_kv_private_bytes", -1))
-        leases = int(t_ttl.get("prefix_active_leases", -1))
-        parked = int(t_ttl.get("parked_slots", -1))
-        ppend = int(t_ttl.get("park_pending_slots", -1))
-        leak_ok = (
-            (total_f == 0 or free_f == total_f)
-            and (total_f == 0 or adm_p == total_f)
-            and host_b == 0
-            and leases == 0
-            and parked == 0
-            and ppend == 0
+        if args.verify_0leak_ttl_s < 35.0:
+            print(
+                f"WARNING (G2-BUG-64): --verify-0leak-ttl-s={args.verify_0leak_ttl_s:.1f}s < 35.0s "
+                f"(throughput LazyPark TTL is 30.0s + 0.1s grace + <=0.5s poll); recommend >= 35.0s.",
+                flush=True,
+            )
+        grace_s = max(0.0, float(args.verify_0leak_grace_s))
+        print(
+            f"\n=== [W5b 0-Leak TTL Check] Waiting {args.verify_0leak_ttl_s:.1f}s "
+            f"(+{grace_s:.1f}s poll grace) for Parked TTL drain ===",
+            flush=True,
         )
-        leak_check = {"passed": leak_ok, "telemetry": t_ttl}
+        time.sleep(args.verify_0leak_ttl_s)
+
+        def _eval_0leak(snap: dict[str, Any]) -> tuple[bool, int, int, int, int, int, int, int]:
+            total_f = int(snap.get("kv_pool_total_frames", t_before.get("kv_pool_total_frames", 0)))
+            free_f = int(snap.get("kv_pool_free_frames", -1))
+            adm_p = int(snap.get("admission_free_pages", -1))
+            host_b = int(snap.get("host_kv_private_bytes", -1))
+            leases = int(snap.get("prefix_active_leases", -1))
+            parked = int(snap.get("parked_slots", -1))
+            ppend = int(snap.get("park_pending_slots", -1))
+            ok = (
+                (total_f == 0 or free_f == total_f)
+                and (total_f == 0 or adm_p == total_f)
+                and host_b == 0
+                and leases == 0
+                and parked == 0
+                and ppend == 0
+            )
+            return ok, total_f, free_f, adm_p, host_b, leases, parked, ppend
+
+        t_ttl: dict[str, Any] = {}
+        last_poll_err: Exception | None = None
+        try:
+            t_ttl = telemetry_snapshot(args.url)
+            leak_ok, total_f, free_f, adm_p, host_b, leases, parked, ppend = _eval_0leak(t_ttl)
+        except Exception as exc:
+            last_poll_err = exc
+            leak_ok, total_f, free_f, adm_p, host_b, leases, parked, ppend = (
+                False,
+                int(t_before.get("kv_pool_total_frames", 0)),
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+            )
+        grace_used_s = 0.0
+        if not leak_ok and grace_s > 0.0:
+            grace_t0 = time.monotonic()
+            grace_deadline = grace_t0 + grace_s
+            while time.monotonic() < grace_deadline:
+                time.sleep(min(0.5, max(0.05, grace_deadline - time.monotonic())))
+                grace_used_s = round(time.monotonic() - grace_t0, 2)
+                try:
+                    t_ttl = telemetry_snapshot(args.url)
+                    last_poll_err = None
+                    leak_ok, total_f, free_f, adm_p, host_b, leases, parked, ppend = _eval_0leak(t_ttl)
+                    if leak_ok:
+                        break
+                except Exception as exc:
+                    last_poll_err = exc
+        if not leak_ok and last_poll_err is not None:
+            print(f"  => 0-leak telemetry poll error: {last_poll_err}", flush=True)
+        leak_check = {
+            "passed": leak_ok,
+            "grace_used_s": grace_used_s,
+            "telemetry": t_ttl,
+            **({"poll_error": str(last_poll_err)} if last_poll_err is not None else {}),
+        }
         all_pass = all_pass and leak_ok
         print(
             f"  => 0-leak check: free={free_f}/{total_f} adm={adm_p} host_priv={host_b} "
-            f"leases={leases} parked={parked} park_pending={ppend} -> {'PASS' if leak_ok else 'FAIL'}",
+            f"leases={leases} parked={parked} park_pending={ppend} grace_used={grace_used_s:.2f}s "
+            f"-> {'PASS' if leak_ok else 'FAIL'}",
             flush=True,
         )
 

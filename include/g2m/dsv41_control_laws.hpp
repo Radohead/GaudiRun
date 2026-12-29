@@ -6,6 +6,7 @@
 #include "g2m/kv_pages.hpp"
 #include "g2m/scal_ring.hpp"
 #include "g2m/serving_control_laws.hpp"
+#include "g2m/sync_audit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +18,7 @@
 #include <deque>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace g2m {
@@ -102,24 +104,7 @@ inline constexpr int select_dp_host_offload_cb(int B_local, int raw_cb, bool all
     return 3;
 }
 
-// Cross-rank CL-5 -> F2 lockstep consensus helper (OR-reduction across all ranks after coord.barrier()).
-inline bool cl5_f2_any_rank_degraded(const uint8_t* rank_votes, int world_size) noexcept {
-    if (!rank_votes || world_size <= 0) return false;
-    for (int r = 0; r < world_size; ++r) {
-        if (rank_votes[r] != 0u) return true;
-    }
-    return false;
-}
-
-inline int k_fold_for_batch(int B_local) {
-    if (B_local <= 0) {
-        throw std::invalid_argument("dsv41: invalid B_local=" + std::to_string(B_local) + " for k_fold_for_batch");
-    }
-    if (B_local <= 16) return 6;
-    if (B_local <= 32) return 3;
-    if (B_local <= 64) return 2;
-    throw std::invalid_argument("dsv41: unsupported B_local=" + std::to_string(B_local) + " for k_fold_for_batch");
-}
+// cl5_f2_any_rank_degraded() and k_fold_for_batch() hoisted to Layer-2 g2m/serving_control_laws.hpp
 
 // Post-9 Stage P10-B2: Fail-closed physical Constant-T verify bucket selector for dynamic K_phys in {1,2,3,4,6}.
 // Reuses existing compiled dspark_dp_ buckets (B_plan in {2,4,8,16} -> T_plan in {12,24,48,96}; +0 B extra HBM &
@@ -143,7 +128,12 @@ inline int select_verify_plan_batch(int B_local, int k_ver) {
         }
         return 64;
     }
-    if (B_local != 2 && B_local != 4 && B_local != 8 && B_local != 16 && B_local != 32) {
+    if (B_local == 24 && k_ver == 4) {
+        throw std::invalid_argument("dsv41: (B_local=24, k_ver=4) is blocked (NO-GO: LM_rows=96>80, +4.06 ms regression)");
+    }
+    if (B_local != 2 && B_local != 4 && B_local != 6 && B_local != 8 &&
+        B_local != 12 && B_local != 16 && B_local != 20 && B_local != 24 &&
+        B_local != 32 && B_local != 48) {
         throw std::invalid_argument("dsv41: unsupported B_local=" + std::to_string(B_local) +
                                     " for select_verify_plan_batch");
     }
@@ -156,113 +146,14 @@ inline int select_verify_plan_batch(int B_local, int k_ver) {
                                 ") exceeds T_plan=96 cap");
 }
 
-// Map verify k_ver in {6,3,2,1,4} -> idx_mme_dp_seg_[k_idx] slot in [0..4] (-1 if unsupported).
-inline constexpr int dp_mme_idx_k_index(int k_ver) noexcept {
-    switch (k_ver) {
-        case 6: return 0;
-        case 3: return 1;
-        case 2: return 2;
-        case 1: return 3;
-        case 4: return 4;
-        default: return -1;
-    }
-}
+// dp_mme_idx_k_index() hoisted to Layer-2 g2m/serving_control_laws.hpp
 
 inline constexpr uint32_t pack_slot_fold(int k_ver, int slot_base = 0, int t0 = 0) noexcept {
     return (uint32_t(k_ver) & 0xffu) | ((uint32_t(slot_base) & 0xffu) << 8) | ((uint32_t(t0) & 0xffffu) << 16);
 }
 
 
-// CL-3 & CL-4 constants (zero new tuning switches).
-struct BorrowAndParkPolicy {
-    static constexpr int    kMaxConcurrentTimeoutRemap = 1;
-    static constexpr double kSoloExpandIdleMs          = 500.0;
-    static constexpr double kParkGraceMs               = 100.0;
-    static constexpr double kMinParkProtectSec         = 2.0;
-    static constexpr double kStageQueueTimeoutSec      = 10.0;
-    static constexpr int    kShortResumeDeltaCap       = 2048;
-    static constexpr int    kCompactRemapMinTotal      = 16384;
-    static constexpr int    kWrappedResumeStageMinDelta = 128;
-    static constexpr int    kMultiDpParkRadixSlack      = 64;
-
-    // Dual-mode continuation prefill predicate (ICD-1 §3 / RFC P1-1):
-    //   - Short continuation (start_pos > 0 && delta_len < 2048 && total > 16384) -> compact remap (0 big page borrow)
-    //   - Cold prefill > 16384 or long continuation (delta_len >= 2048) -> full-resident PrefillStage
-    static constexpr bool should_borrow_prefill_stage(int start_pos, int delta_len) {
-        const int total = start_pos + delta_len;
-        if (total <= kCompactRemapMinTotal) return false;  // fits inside normal compact/solo path or small chunk
-        if (start_pos > 0 && delta_len < kShortResumeDeltaCap) return false;
-        return true;
-    }
-
-    // Issue #5 P0-1 (Option A): zero-Synapse pure helpers for bounded multi-DP resume slices and for
-    // preferring Radix restore over multi-DP ResumeParked when park_delta would need many small slices.
-    static constexpr int dp_resume_slice_cap(int decode_linear_cap) {
-        const int raw = (decode_linear_cap / 512) & ~1;
-        return (raw < 2) ? 2 : ((raw > 16) ? 16 : raw);
-    }
-
-    static constexpr bool should_prefer_radix_over_multi_dp_park(
-        bool single_dp, bool host_kv_offload_enabled, bool park_found,
-        int prompt_len, int park_resume_pos, int radix_hit_len,
-        int decode_linear_cap, int min_radix_block = 256) {
-        if (single_dp || !host_kv_offload_enabled || !park_found) return false;
-        const int park_delta = prompt_len - park_resume_pos;
-        if (park_delta <= dp_resume_slice_cap(decode_linear_cap)) return false;
-        const int slack_min = park_resume_pos - kMultiDpParkRadixSlack;
-        const int min_hit = (slack_min > min_radix_block) ? slack_min : min_radix_block;
-        return radix_hit_len >= min_hit;
-    }
-
-    // Issue #5 P1-2: Promote multi-DP ResumeParked slot to replicated dummy_slot + PrefillStage
-    // when delta exceeds dp_resume_slice_cap (even with --prefix-cache-mb 0 or evicted Radix).
-    static constexpr bool should_promote_multi_dp_park_to_dummy(
-        bool single_dp, bool host_kv_offload_enabled, bool resumed_from_park,
-        int prompt_len, int park_resume_pos, int decode_linear_cap,
-        int min_radix_block = 256) {
-        if (single_dp || !host_kv_offload_enabled || !resumed_from_park) return false;
-        if (park_resume_pos < min_radix_block || (park_resume_pos & 1) != 0) return false;
-        return (prompt_len - park_resume_pos) > dp_resume_slice_cap(decode_linear_cap);
-    }
-
-    // Phase 4A W2 three-region prefill staging predicate (Issue #5 P0 fast-fix Option A):
-    //   - Cold/resume fitting inside Decode HBM cap (total <= decode_hbm_cap): stays in Decode (0 borrow, 0 remap)
-    //   - Exceeds PrefillStage capacity (total > stage_max_seq): stays in Decode remap (cannot fit stage)
-    //   - Cold prefill > decode_hbm_cap (start_pos == 0): borrows PrefillStage
-    //   - Any continuation crossing or starting at/beyond R_dec (total > decode_hbm_cap && delta_len >= 128):
-    //     borrows PrefillStage upfront (handles start_pos == R_dec and 64K-straddling deltas cleanly)
-    //   - Short tail continuation (delta_len < 128): stays in Decode remap (avoids stage upload)
-    static constexpr bool should_borrow_prefill_stage_w2(int start_pos, int delta_len,
-                                                         int decode_hbm_cap, int stage_max_seq) {
-        if (stage_max_seq <= 0 || delta_len <= 0) return false;
-        const int total = start_pos + delta_len;
-        if (total <= decode_hbm_cap || total > stage_max_seq) return false;
-        if (start_pos == 0) return true;
-        if ((start_pos >= decode_hbm_cap || total > decode_hbm_cap) &&
-            delta_len >= kWrappedResumeStageMinDelta) return true;
-        return delta_len >= kShortResumeDeltaCap;
-    }
-
-    // Phase 4A W2: When host_offload is active in Decode (not PrefillStage) and PrefillStage cannot be
-    // borrowed/upgraded (no stage or total > stage_max_seq), force bounded dyn_cap chunks once the next
-    // chunk would leave linear Decode residency (prevents pf128/pf256/SP4 single-batch R_dec overflow).
-    static constexpr bool should_force_dyn_no_stage_w2(bool host_offload_enabled, bool in_stage,
-                                                       bool has_stage, int total, int stage_max_seq,
-                                                       int cur_off, int min_chunk_tokens,
-                                                       int hbm_r1, int hbm_r2, bool all_identity_resident,
-                                                       int idx_topk = 512) {
-        if (!host_offload_enabled || in_stage) return false;
-        if (has_stage && total <= stage_max_seq) return false;
-        const int min_hbm = (hbm_r1 < hbm_r2) ? hbm_r1 : hbm_r2;
-        if (min_hbm >= min_chunk_tokens * idx_topk) return false;
-        // While strictly linear within Decode HBM cap (no wrap yet), fast prefill plans cannot overflow.
-        if (all_identity_resident && cur_off + min_chunk_tokens <= hbm_r1 &&
-            ((cur_off + min_chunk_tokens) >> 1) <= hbm_r2) {
-            return false;
-        }
-        return true;
-    }
-};
+// BorrowAndParkPolicy hoisted to Layer-2 g2m/serving_control_laws.hpp
 
 
 // ============================================================================
@@ -329,8 +220,12 @@ inline constexpr Dsv41MaxPrefillNorm normalize_dsv41_max_prefill_tokens(int requ
 }
 
 // ============================================================================
-// Phase 5 Wave 1.2: AdaptiveHbmBudgetSolver (pure, deterministic, 0 new env vars)
+// Phase 5 Wave 1.2 + Wave 4A: AdaptiveHbmBudgetSolver (pure, deterministic, 0 new env vars)
 // ============================================================================
+inline constexpr int kRDecLadder[7] = {4096, 16384, 32768, 65536, 131072, 262144, 524288};
+inline constexpr int kRDecLadderBaseCount = 4;
+inline constexpr double kRDecSurplusFloorGib = 3.0;
+
 struct AdaptiveHbmBudgetInput {
     uint64_t total_bytes = 0;
     uint64_t free_bytes_pre_kv = 0;
@@ -374,6 +269,13 @@ struct AdaptiveHbmBudgetInput {
     uint64_t hbm_free_floor  = kDefaultHbmFreeFloor;
     uint64_t pool_free_floor = kDefaultPoolFreeFloor;
     uint64_t sys_reserve     = kDefaultSysReserve;
+
+    // Wave 4A 120K-512K HBM surplus cure: when post-Step-2b free HBM >= rdec_surplus_floor_gib (3.0 GiB),
+    // promote R_dec along kRDecLadder up to r_dec_surplus_cap (524288) and unbind stream_idx_mirror while
+    // preserving host_offload=1, kv_paged=1 (Route 1C active!), and the 3.0 GiB free HBM guard.
+    bool enable_rdec_surplus = true;
+    double rdec_surplus_floor_gib = kRDecSurplusFloorGib;
+    int r_dec_surplus_cap = 524288;
 };
 
 struct AdaptiveHbmBudgetDecision {
@@ -388,6 +290,8 @@ struct AdaptiveHbmBudgetDecision {
     uint64_t est_scratch_bytes = 0;
     uint64_t est_free_bytes = 0;
     uint64_t driver_used_bytes = 0;
+    bool rdec_surplus_applied = false;
+    bool stream_mir_unbound = false;
     std::string reason;
 };
 
@@ -474,10 +378,16 @@ inline AdaptiveHbmBudgetDecision solve_adaptive_hbm_budget(const AdaptiveHbmBudg
         uint64_t free_post = 0;
     };
 
-    auto eval_cfg = [&](bool offload, bool paged, int r_dec, int h) -> EvalResult {
+    const uint64_t surplus_floor_bytes =
+        (in.rdec_surplus_floor_gib > 0.0)
+            ? static_cast<uint64_t>(in.rdec_surplus_floor_gib * double(1ull << 30))
+            : 0ull;
+
+    auto eval_cfg = [&](bool offload, bool paged, int r_dec, int h,
+                        bool force_no_stream_mir = false) -> EvalResult {
         EvalResult r{};
         const bool eff_paged = paged && offload && in.compact_idx;
-        r.stream_mir = stream_mir_for(eff_paged);
+        r.stream_mir = force_no_stream_mir ? false : stream_mir_for(eff_paged);
         r.scr_b = eff_paged ? in.scratch_bytes_paged : in.scratch_bytes_unpaged;
         r.kv_fix_b = compact_kv::estimate_kv_arena_bytes_v2(
             in.max_seq_len, in.max_slots, in.compact_cmp, offload ? r_dec : 0,
@@ -517,7 +427,9 @@ inline AdaptiveHbmBudgetDecision solve_adaptive_hbm_budget(const AdaptiveHbmBudg
     };
 
     auto make_decision = [&](bool offload, bool paged, int r_dec, int h, const EvalResult& ev,
-                             const std::string& reason) -> AdaptiveHbmBudgetDecision {
+                             const std::string& reason,
+                             bool rdec_surplus_applied = false,
+                             bool stream_mir_unbound = false) -> AdaptiveHbmBudgetDecision {
         AdaptiveHbmBudgetDecision d{};
         d.host_offload = offload;
         d.kv_paged = paged && offload && in.compact_idx;
@@ -530,6 +442,8 @@ inline AdaptiveHbmBudgetDecision solve_adaptive_hbm_budget(const AdaptiveHbmBudg
         d.est_scratch_bytes = ev.scr_b;
         d.est_free_bytes = ev.free_post;
         d.driver_used_bytes = driver_used;
+        d.rdec_surplus_applied = rdec_surplus_applied;
+        d.stream_mir_unbound = stream_mir_unbound;
         d.reason = reason;
         return d;
     };
@@ -586,7 +500,16 @@ inline AdaptiveHbmBudgetDecision solve_adaptive_hbm_budget(const AdaptiveHbmBudg
                     }
                 }
             }
-            return make_decision(false, false, 0, h_best, best_ev, "auto_offload0_hbm_resident");
+            bool mir_unbound = false;
+            if (in.enable_rdec_surplus && best_ev.stream_mir && best_ev.free_post >= surplus_floor_bytes) {
+                const EvalResult ev_nm = eval_cfg(false, false, 0, h_best, /*force_no_stream_mir=*/true);
+                if (ev_nm.fits_floor && ev_nm.free_post >= surplus_floor_bytes) {
+                    best_ev = ev_nm;
+                    mir_unbound = true;
+                }
+            }
+            return make_decision(false, false, 0, h_best, best_ev, "auto_offload0_hbm_resident",
+                                 false, mir_unbound);
         }
     }
 
@@ -596,8 +519,8 @@ inline AdaptiveHbmBudgetDecision solve_adaptive_hbm_budget(const AdaptiveHbmBudg
     if (in.explicit_host_kv_hbm_rows > 0) {
         r_cands.push_back(validate_host_kv_hbm_rows(in.explicit_host_kv_hbm_rows));
     } else {
-        static constexpr int kRDecLadder[4] = {4096, 16384, 32768, 65536};
-        for (int r : kRDecLadder) {
+        for (int idx = 0; idx < kRDecLadderBaseCount; ++idx) {
+            const int r = kRDecLadder[idx];
             if (r == 4096 || (r <= in.r_dec_cap && r <= max_cmp_r1)) {
                 r_cands.push_back(r);
             }
@@ -609,16 +532,20 @@ inline AdaptiveHbmBudgetDecision solve_adaptive_hbm_budget(const AdaptiveHbmBudg
     const int st_seq = (in.max_seq_len > 16384) ? std::min(in.max_seq_len, 1048576) : 0;
     const int stage_plus_idx = ((st_seq > 0) ? KvGeometry::stage_frames_for(st_seq) : 0) +
                                KvGeometry::pages_for_tokens(in.max_seq_len) + 64;
+    // Wave 3A P0-7: Every active slot requires >= 1 paged idx_k frame in each of the 4 CSA2/YOCO banks
+    // (L2/L8/L14/L20) plus 64-frame post-solver drift margin (matching stage_plus_idx +64), preventing
+    // hbmL=4 promotion from starving 32-slot DP4xEP4 (measured est=159 -> actual=116 < 132)!
+    const int min_frames_slots = 4 * S + 64;
     const int min_viable_frames = std::min(
         KvGeometry::kMaxSingleBankFrames,
-        std::max(min_frames_hard, stage_plus_idx));
+        std::max({min_frames_hard, stage_plus_idx, min_frames_slots}));
     const int healthy_pool_floor_eff = (in.explicit_host_offload < 0)
                                            ? std::min(AdaptiveHbmBudgetInput::kHealthyPoolFramesFloor,
                                                       S * KvGeometry::pages_for_tokens(in.max_seq_len) + stage_plus_idx)
                                            : AdaptiveHbmBudgetInput::kHealthyPoolFramesFloor;
     const int healthy_pool_frames = std::min(
         KvGeometry::kMaxSingleBankFrames,
-        std::max({healthy_pool_floor_eff, stage_plus_idx + 2 * S, min_viable_frames}));
+        std::max({healthy_pool_floor_eff, stage_plus_idx + 4 * S, min_viable_frames}));
 
     auto viable_base = [&](const EvalResult& ev, bool strict_stage) -> bool {
         if (use_paged) {
@@ -684,9 +611,9 @@ inline AdaptiveHbmBudgetDecision solve_adaptive_hbm_budget(const AdaptiveHbmBudg
     }
 
     // Step 2b: Refill surplus HBM into hbmL (> h_cur) while preserving healthy pool frames.
+    const int step2b_frame_floor =
+        (best_ev.frames >= healthy_pool_frames) ? healthy_pool_frames : best_ev.frames;
     if (h_pinned < 0) {
-        const int step2b_frame_floor =
-            (best_ev.frames >= healthy_pool_frames) ? healthy_pool_frames : best_ev.frames;
         for (int h_try = h_cur + 1; h_try <= 40; ++h_try) {
             const EvalResult ev_try = eval_cfg(true, use_paged, r_best, h_try);
             const bool ok = use_paged
@@ -702,11 +629,745 @@ inline AdaptiveHbmBudgetDecision solve_adaptive_hbm_budget(const AdaptiveHbmBudg
         }
     }
 
+    // Step 2c (Wave 4A Surplus Cure): when post-Step-2b free HBM >= 3.0 GiB (never starving HBM MoE
+    // or tight 4c 1M pools), promote R_dec up kRDecLadder[4..6] ({131072, 262144, 524288}) and unbind
+    // stream_idx_mirror while preserving host_offload=1, kv_paged=1 (Route 1C active!), healthy pool
+    // frames, and the >= 3.0 GiB free HBM floor.
+    // On C1 single-slot (S <= 2, incl. g2m_server dummy slot), Step 2b has already maxed hbmL so any
+    // remaining free_post >= 3.0 GiB is stranded (< 1 full HBM FP8 layer); promoting R_dec costs only
+    // ~47 MiB/slot and unlocks 4c 128K C1 without affecting multi-slot (S >= 9) HBM budgets.
+    bool rdec_surplus_applied = false;
+    bool stream_mir_unbound = false;
+    if (in.enable_rdec_surplus && best_ev.fits_hard && best_ev.free_post >= surplus_floor_bytes) {
+        const int surplus_frame_floor = std::max(step2b_frame_floor, use_paged ? min_viable_frames : 0);
+        if (in.explicit_host_kv_hbm_rows == 0 && (h_pinned >= 0 || h_cur == 40 || S <= 2)) {
+            const int r_cap_eff = std::min(in.r_dec_surplus_cap, max_cmp_r1);
+            for (int idx = int(std::size(kRDecLadder)) - 1; idx >= kRDecLadderBaseCount; --idx) {
+                const int r_try = kRDecLadder[idx];
+                if (r_try <= r_best || r_try > r_cap_eff) continue;
+                const EvalResult ev_try = eval_cfg(true, use_paged, r_try, h_cur);
+                const bool ok = use_paged
+                                    ? (ev_try.fits_hard && ev_try.frames >= surplus_frame_floor &&
+                                       ev_try.free_post >= surplus_floor_bytes)
+                                    : (ev_try.fits_floor && ev_try.free_post >= surplus_floor_bytes);
+                if (ok) {
+                    r_best = r_try;
+                    best_ev = ev_try;
+                    rdec_surplus_applied = true;
+                    break;
+                }
+            }
+        }
+        if (best_ev.stream_mir && best_ev.free_post >= surplus_floor_bytes) {
+            const EvalResult ev_nm = eval_cfg(true, use_paged, r_best, h_cur, /*force_no_stream_mir=*/true);
+            const bool ok = use_paged
+                                ? (ev_nm.fits_hard && ev_nm.frames >= surplus_frame_floor &&
+                                   ev_nm.free_post >= surplus_floor_bytes)
+                                : (ev_nm.fits_floor && ev_nm.free_post >= surplus_floor_bytes);
+            if (ok) {
+                best_ev = ev_nm;
+                stream_mir_unbound = true;
+            }
+        }
+    }
+
     std::string reason = offload_auto ? "auto_offload1_" : "explicit_offload1_";
     reason += use_paged ? "paged_" : "unpaged_";
     reason += (in.explicit_host_kv_hbm_rows > 0) ? "pinned_rdec" : "rdec_priority";
     if (stepped_down_to_hard) reason += "_h_floor_hard";
-    return make_decision(true, use_paged, r_best, h_cur, best_ev, reason);
+    if (rdec_surplus_applied) reason += "_rdec_surplus";
+    if (stream_mir_unbound) reason += "_nomir";
+    return make_decision(true, use_paged, r_best, h_cur, best_ev, reason,
+                         rdec_surplus_applied, stream_mir_unbound);
+}
+
+// ============================================================================
+// Wave 4A Blade 3d: 3L Draft TP-MME MTP MoE pure policy & layout calculator
+// ============================================================================
+struct DraftTpMoePolicyInput {
+    bool requested = false;       // --draft-tp-moe 0|1
+    bool dspark_enabled = false;
+    bool dfly2_enabled = false;
+    bool has_mtp_moe_weights = false;
+    bool use_moe_fp8_143 = false;
+    bool use_hbm_bf16_dense = false;
+    bool has_ep8_shards = false;
+    int world_size = 1;           // 4 (TP4) or 8 (DP2xTP4 / TP8)
+    bool is_dp2_tp4 = false;
+    int tp_size = 1;
+    int max_slots = 1;            // C1-only (max_slots == 1); multi-slot batch Draft uses EP!
+    int mtp_experts = 128;
+    int inter_dim = 2304;
+};
+
+struct DraftTpMoeLayout {
+    bool active = false;
+    int tp_world = 1;             // 4 or 8
+    int e_total = 128;
+    int f_loc = 2304;             // inter_dim / tp_world (576 on 4c, 288 on 8c)
+    bool use_w13_tb = false;      // true on 8c (f_loc=288 -> 2*f_loc=576 not 256-aligned)
+    bool pad_w13_256 = false;     // true on 8c for MXFP4 staging alignment (matches set_tp_moe_slice)
+    uint32_t zb_eloc = 16u;       // active QMAN slots (16 >= T=5*topK=3=15 hits!)
+    uint32_t e_half = 8u;
+    uint64_t w13_bytes_per_layer = 0; // FP8 HBM bytes: e_total * (2*f_loc) * 5120
+    uint64_t w2_bytes_per_layer = 0;  // FP8 HBM bytes: e_total * 5120 * f_loc
+    uint64_t ep_baseline_bytes_per_layer = 0;
+    int64_t extra_hbm_bytes_3l = 0;   // 0 B extra HBM on both 4c and 8c!
+    const char* reason = "disabled";
+};
+
+inline DraftTpMoeLayout resolve_draft_tp_moe_policy(const DraftTpMoePolicyInput& in) noexcept {
+    DraftTpMoeLayout out{};
+    out.e_total = in.mtp_experts;
+    out.f_loc = in.inter_dim;
+    if (!in.requested) { out.reason = "disabled"; return out; }
+    if (!in.dspark_enabled) { out.reason = "no_dspark"; return out; }
+    if (in.dfly2_enabled) { out.reason = "dfly2_unsupported"; return out; }
+    if (!in.has_mtp_moe_weights) { out.reason = "no_mtp_weights"; return out; }
+    if (!in.use_moe_fp8_143) { out.reason = "requires_moe_fp8_143"; return out; }
+    if (!in.use_hbm_bf16_dense) { out.reason = "requires_hbm_bf16_dense"; return out; }
+    if (!in.has_ep8_shards) { out.reason = "no_ep8_shards"; return out; }
+    if (in.max_slots > 1) { out.reason = "disabled_multi_slot_batch_uses_ep"; return out; }
+    if (in.world_size != 4 && in.world_size != 8) { out.reason = "unsupported_world_size"; return out; }
+    if (in.mtp_experts != 128 || in.inter_dim <= 0 || (in.inter_dim % in.world_size) != 0) {
+        out.reason = "unsupported_dims";
+        return out;
+    }
+    const int f_loc = in.inter_dim / in.world_size;
+    if ((f_loc % 32) != 0) {
+        out.reason = "unaligned_f_loc";
+        return out;
+    }
+    constexpr uint64_t kModelDim = 5120ull;
+    const uint64_t w13_b = uint64_t(in.mtp_experts) * uint64_t(2 * f_loc) * kModelDim;
+    const uint64_t w2_b  = uint64_t(in.mtp_experts) * kModelDim * uint64_t(f_loc);
+    const uint64_t ep_eloc = uint64_t(in.mtp_experts / in.world_size);
+    const uint64_t ep_base = ep_eloc * (uint64_t(2 * in.inter_dim) * kModelDim + kModelDim * uint64_t(in.inter_dim));
+    out.active = true;
+    out.tp_world = in.world_size;
+    out.e_total = in.mtp_experts;
+    out.f_loc = f_loc;
+    out.use_w13_tb = (in.world_size == 8);
+    out.pad_w13_256 = (in.world_size == 8);
+    out.zb_eloc = 16u;
+    out.e_half = 8u;
+    out.w13_bytes_per_layer = w13_b;
+    out.w2_bytes_per_layer = w2_b;
+    out.ep_baseline_bytes_per_layer = ep_base;
+    out.extra_hbm_bytes_3l = 3ll * (int64_t(w13_b + w2_b) - int64_t(ep_base));
+    out.reason = (in.world_size == 8) ? (in.is_dp2_tp4 ? "active_dp2_tp4_mtp_tp8" : "active_tp8")
+                                      : "active_tp4";
+    return out;
+}
+
+// Pure control-plane guard: allow upgrading 4c TP4-MoE flat-MoE scratch row cap
+// ONLY when the upgrade fits strictly inside stranded non-paged HBM headroom without
+// changing hbm_fp8_layers, forcing host offload/paging, costing paged KV pool frames,
+// or breaching the non-paged free-HBM floor (accounting for any extra DynMME code HBM).
+inline constexpr bool can_upgrade_tp4_flat_rows(const AdaptiveHbmBudgetDecision& base,
+                                                const AdaptiveHbmBudgetDecision& cand,
+                                                const AdaptiveHbmBudgetInput& in,
+                                                uint64_t extra_hbm_bytes = 0ull) noexcept {
+    if (base.kv_paged || cand.kv_paged) return false;
+    if (cand.host_offload != base.host_offload) return false;
+    if (cand.stream_idx_mirror != base.stream_idx_mirror) return false;
+    if (cand.hbm_fp8_layers != base.hbm_fp8_layers) return false;
+    if (cand.est_pool_frames < base.est_pool_frames) return false;
+    if (cand.host_kv_hbm_rows < base.host_kv_hbm_rows) return false;
+    const uint64_t driver_used = (in.total_bytes > in.free_bytes_pre_kv + in.allocated_fixed_bytes)
+                                     ? (in.total_bytes - in.free_bytes_pre_kv - in.allocated_fixed_bytes)
+                                     : 0ull;
+    const uint64_t sys_guard = (in.sys_reserve > driver_used) ? (in.sys_reserve - driver_used) : 0ull;
+    const uint64_t eff_floor = in.hbm_free_floor + sys_guard;
+    return cand.est_free_bytes >= eff_floor + extra_hbm_bytes;
+}
+
+// ============================================================================
+// C1 zero-bounce / --hcl-fp32 precision policy (single pure-function SSOT)
+// ============================================================================
+// Decouples C1 zero-bounce structural eligibility from the `--hcl-fp32=1` precision switch:
+//   - `zb_struct_eligible` depends ONLY on structural/plan terms (never on `use_hcl_fp32`).
+//   - Precision never silently degrades: if `--hcl-fp32=1` is requested while the ZB collective
+//     path cannot carry FP32 (`!zb_supports_f32_collectives`, true today because ZB plans are
+//     BF16-only), zero-bounce is disabled (`f32_preempted_zb=true`) instead of running BF16 ZB.
+//   - When a future ZB path supports FP32 collectives (`zb_supports_f32_collectives=true`), both
+//     `use_zero_bounce` and `c1_ver_f32` may stay enabled simultaneously.
+struct C1ZbF32Input {
+    bool cfg_zero_bounce = false;
+    bool use_sram_moe = false;
+    bool use_moe_fp8_143 = false;
+    bool zb_ep8_ok = false;
+    bool use_p4_fused_path = false;
+    bool use_tp4_dense = false;
+    bool use_hcl_fp32 = false;
+    int world_size = 1;
+    bool zb_supports_f32_collectives = false;
+};
+
+struct C1ZbF32Decision {
+    bool zb_struct_eligible = false;
+    bool use_zero_bounce = false;
+    bool keep_sram_moe = false;
+    bool c1_ver_f32 = false;
+    bool f32_preempted_zb = false;
+};
+
+inline constexpr C1ZbF32Decision resolve_c1_zb_and_f32_collectives(C1ZbF32Input in) noexcept {
+    C1ZbF32Decision d{};
+    d.zb_struct_eligible = in.cfg_zero_bounce && ((in.use_sram_moe && in.use_moe_fp8_143) || in.zb_ep8_ok) &&
+                          in.use_p4_fused_path;
+    d.use_zero_bounce = d.zb_struct_eligible && (!in.use_hcl_fp32 || in.zb_supports_f32_collectives);
+    d.f32_preempted_zb = d.zb_struct_eligible && in.use_hcl_fp32 && !in.zb_supports_f32_collectives;
+    d.keep_sram_moe = in.use_sram_moe && (!in.use_tp4_dense || d.use_zero_bounce);
+    d.c1_ver_f32 = in.use_hcl_fp32 && (!in.use_tp4_dense || d.keep_sram_moe) &&
+                   (!d.use_zero_bounce || in.zb_supports_f32_collectives) && (in.world_size > 1);
+    return d;
+}
+
+// Wave 3A: Orthogonal --comm-rs-fp32 0|1 policy SSOT (decouples FP32 MoE RS/AR from disabling 1Cat!).
+// - requested_comm_rs_fp32: -1 = unset (inherits legacy --hcl-fp32), 0 = explicit off, 1 = explicit on.
+// - Explicit contradiction (--comm-rs-fp32 0 with --hcl-fp32) fails closed!
+// - keep_pf_1cat_moe NEVER depends on comm_rs_fp32 (1Cat + FP32 is orthogonal via natural-F32 1Cat store/load).
+struct CommRsFp32Input {
+    int requested_comm_rs_fp32 = -1;
+    bool legacy_hcl_fp32 = false;
+    bool use_tp4_dense = false;
+    int world_size = 1;
+    bool use_pf_1cat_moe = true;
+};
+
+struct CommRsFp32Decision {
+    bool valid = true;
+    bool comm_rs_fp32 = false;
+    bool keep_pf_1cat_moe = false;
+    bool conflict = false;
+    const char* reason = "ok";
+};
+
+inline constexpr CommRsFp32Decision resolve_comm_rs_fp32_policy(CommRsFp32Input in) noexcept {
+    if (in.requested_comm_rs_fp32 < -1 || in.requested_comm_rs_fp32 > 1) {
+        return {false, false, false, false, "invalid_comm_rs_fp32_value"};
+    }
+    if (in.requested_comm_rs_fp32 == 0 && in.legacy_hcl_fp32) {
+        return {false, false, false, true, "conflicting_comm_rs_fp32_0_and_hcl_fp32"};
+    }
+    const bool req_on = (in.requested_comm_rs_fp32 >= 0) ? (in.requested_comm_rs_fp32 != 0) : in.legacy_hcl_fp32;
+    const bool eff_fp32 = req_on && !in.use_tp4_dense && (in.world_size > 1);
+    const bool keep_1cat = !in.use_tp4_dense && in.use_pf_1cat_moe;
+    return {true, eff_fp32, keep_1cat, false, "ok"};
+}
+
+// Single pure SSOT for whether C1 Zero-Bounce carries native FP32 MoE collectives (DP4xEP4 / DP8xEP8).
+inline constexpr bool resolve_c1_zb_supports_f32_collectives(bool use_tp4_dense, bool use_tp4_moe) noexcept {
+    return !use_tp4_dense && !use_tp4_moe;
+}
+
+// Strict CLI parser for --comm-rs-fp32: accepts ONLY exact "0" or "1"; rejects null, empty,
+// non-numeric ("foo"), trailing garbage ("1abc"), or out-of-range values before forking workers.
+inline int parse_comm_rs_fp32_cli(const char* arg) {
+    if (!arg || *arg == '\0') {
+        throw std::invalid_argument("dsv41: --comm-rs-fp32 requires 0 or 1");
+    }
+    if (std::strcmp(arg, "0") == 0) return 0;
+    if (std::strcmp(arg, "1") == 0) return 1;
+    throw std::invalid_argument(
+        std::string("dsv41: invalid --comm-rs-fp32 '") + arg + "' (expected 0 or 1)");
+}
+
+// ==============================================================================
+// Wave 3B-P2: 8-Card Fence 59 Dual-Lane 2x1024 Prefill TBO Control Laws (SSOT)
+// ==============================================================================
+struct PfTboPolicyInput {
+    int world_size = 1;
+    bool use_tp4_dense = false;
+    int requested_pf_tbo = 0;   // 0 (default off) or 1 (opt-in on 8c)
+    uint32_t comm_lanes = 1u;   // EpCommunicator::max_concurrent_lanes()
+    uint32_t bridge_lanes = 1u; // DirectRuntime::hcl_bridge_lanes()
+};
+
+struct PfTboPolicyDecision {
+    bool valid = true;
+    bool enabled = false;
+    const char* reason = "ok";
+};
+
+inline constexpr PfTboPolicyDecision resolve_pf_tbo_policy(PfTboPolicyInput in) noexcept {
+    if (in.requested_pf_tbo != 0 && in.requested_pf_tbo != 1) {
+        return {false, false, "invalid --pf-tbo value (expected 0 or 1)"};
+    }
+    if (in.requested_pf_tbo == 0) {
+        return {true, false, "ok"};
+    }
+    if (in.use_tp4_dense) {
+        return {false, false, "--pf-tbo 1 unsupported on TP4 dense / 4-card topology (Fail-Closed)"};
+    }
+    if (in.world_size != 8) {
+        return {false, false, "--pf-tbo 1 requires world_size == 8 (Fail-Closed)"};
+    }
+    if (in.comm_lanes < 2u) {
+        return {false, false, "--pf-tbo 1 requires dual-lane ScaleUpArc comm (comm_lanes >= 2, Fail-Closed)"};
+    }
+    if (in.bridge_lanes < 2u) {
+        return {false, false, "--pf-tbo 1 requires dual-lane Fence 59 DirectRuntime bridge (bridge_lanes >= 2, Fail-Closed)"};
+    }
+    return {true, true, "ok"};
+}
+
+inline int parse_pf_tbo_cli(const char* arg) {
+    if (!arg || *arg == '\0') {
+        throw std::invalid_argument("dsv41: --pf-tbo requires 0 or 1");
+    }
+    if (std::strcmp(arg, "0") == 0) return 0;
+    if (std::strcmp(arg, "1") == 0) return 1;
+    throw std::invalid_argument(
+        std::string("dsv41: invalid --pf-tbo '") + arg + "' (expected 0 or 1)");
+}
+
+// Lane B18: Fail-closed validator for --tbo-debug-stop-layer (-1 = off, 0..19 = symmetric L0..L19 PostMoE tap).
+inline constexpr bool dsv41_tbo_debug_stop_layer_valid(int layer) noexcept {
+    return layer >= -1 && layer <= 19;
+}
+
+// Single pure SSOT for whether prefill_slot_range dispatches a 2x1024 (16,384-tok) TBO macro pair
+// vs falling through cleanly to single-lane 1x1024 on <16K tails.
+struct PfTboPairDispatchInput {
+    bool pf_tbo_enabled = false;
+    bool sp4_1024_ok = false;
+    bool force_dyn_no_stage = false;
+    int off = 0;
+    int end_off = 0;
+    int tail_start = 0;
+    int sp4_macro_1024 = 8192;
+    int win_cap = 256;
+    bool hk_no_wrap_pair = false;
+    bool allow_overshoot_pair = false;
+};
+
+inline constexpr bool should_dispatch_pf_tbo_pair(PfTboPairDispatchInput in) noexcept {
+    if (!in.pf_tbo_enabled || !in.sp4_1024_ok || in.force_dyn_no_stage) return false;
+    if (in.sp4_macro_1024 <= 0 || in.win_cap <= 0) return false;
+    if (in.off < 0 || (in.off % in.win_cap) != 0) return false;
+    if (!in.hk_no_wrap_pair) return false;
+    const int64_t pair_end = int64_t(in.off) + 2ll * int64_t(in.sp4_macro_1024);
+    if (pair_end > int64_t(in.end_off)) return false;
+    return (pair_end <= int64_t(in.tail_start)) || in.allow_overshoot_pair;
+}
+
+// B14 persistent 64 MiB pack_kv cache-hit rule (mode=2 contiguous row pre-unpack).
+// Because mode=2 unpacks row r in [0..clen) independently and kv_src >= 0 layers always invalidate
+// unpacked_owner = -1 before MB0 runs, unpacked_clen >= clen_att guarantees bit-exact prefix reuse
+// across MB0 and MB1 on all non-source layers (L3..7, L9..13, L15..19).
+inline constexpr bool pf_tbo_pack_kv_cache_hit(bool can_persist, int unpacked_owner, int kv_owner,
+                                               int unpacked_slot, int kv_slot,
+                                               uint64_t unpacked_buf, uint64_t preunpack_buf,
+                                               int unpacked_reg, int cur_reg,
+                                               int unpacked_clen, int clen_att) noexcept {
+    return can_persist && clen_att > 0 && unpacked_owner == kv_owner && unpacked_slot == kv_slot &&
+           unpacked_buf == preunpack_buf && unpacked_reg == cur_reg && unpacked_clen >= clen_att;
+}
+
+// High patch_addr tags (>= 20) reserved exclusively for Wave 3B-P2 TBO boundary buffer rebinding
+// (zero collision with existing Prefill128Plans tags 0..18).
+struct TboPatchTag {
+    static constexpr int kH          = 20;
+    static constexpr int kXNorm      = 21;
+    static constexpr int kHcPost     = 22;
+    static constexpr int kHcComb     = 23;
+    static constexpr int kXFfnF8     = 24;
+    static constexpr int kShXScale   = 25;
+    static constexpr int kAgSendF8   = 26;
+    static constexpr int kShY        = 27;
+    static constexpr int kShAct      = 28;
+    static constexpr int kShActF8    = 29;
+    static constexpr int kShActScale = 30;
+    static constexpr int kSOut       = 31;
+    static constexpr int kYMoeSum    = 32;
+    static constexpr int kXGlob      = 33;
+    static constexpr int kYMoeGlob   = 34;
+    static constexpr int kEngramEmb  = 35;
+    static constexpr int kPreMixA    = 36;
+    static constexpr int kCIdxs      = 37;
+};
+
+struct TboBufSpan {
+    const char* name = "";
+    uint64_t addr = 0;
+    uint64_t bytes = 0;
+};
+
+inline constexpr bool tbo_ranges_overlap(uint64_t a0, uint64_t n0, uint64_t a1, uint64_t n1) noexcept {
+    if (n0 == 0 || n1 == 0) return false;
+    const uint64_t e0 = a0 + n0;
+    const uint64_t e1 = a1 + n1;
+    return (a0 < e1) && (a1 < e0);
+}
+
+struct TboBoundaryAuditResult {
+    bool ok = true;
+    const char* reason = "ok";
+};
+
+struct TboBoundaryLayout {
+    uint64_t union_base = 0;
+    uint64_t union_len = 0;
+    TboBufSpan ag_send_f8[2]{};
+    TboBufSpan mb0_h{}, mb1_h{};
+    TboBufSpan mb0_pre_mix_a{}, mb1_pre_mix_a{};
+    TboBufSpan mb0_x_norm{}, mb1_x_norm{};
+    TboBufSpan mb0_hc_post{}, mb1_hc_post{};
+    TboBufSpan mb0_hc_comb{}, mb1_hc_comb{};
+    TboBufSpan mb0_x_ffn_f8{}, mb1_x_ffn_f8{};
+    TboBufSpan mb0_sh_x_scale{}, mb1_sh_x_scale{};
+    TboBufSpan mb0_x_glob{}, mb1_x_glob{};
+    TboBufSpan mb0_y_moe_glob{}, mb1_y_moe_glob{};
+    TboBufSpan mb0_y_moe_sum{}, mb1_y_moe_sum{};
+    TboBufSpan mb0_sh_y{}, mb1_sh_y{};
+    TboBufSpan mb0_sh_act{}, mb1_sh_act{};
+    TboBufSpan mb0_sh_act_f8{}, mb1_sh_act_f8{};
+    TboBufSpan mb0_sh_act_scale{}, mb1_sh_act_scale{};
+    TboBufSpan mb0_s_out{}, mb1_s_out{};
+    TboBufSpan mb0_c_idxs{}, mb1_c_idxs{};
+};
+
+inline TboBoundaryAuditResult validate_tbo_boundary_layout(const TboBoundaryLayout& lay) noexcept {
+    const std::array<TboBufSpan, 16> mb0_all = {
+        lay.mb0_h, lay.mb0_pre_mix_a, lay.mb0_x_norm, lay.mb0_hc_post, lay.mb0_hc_comb,
+        lay.mb0_x_ffn_f8, lay.mb0_sh_x_scale, lay.mb0_x_glob, lay.mb0_y_moe_glob,
+        lay.mb0_y_moe_sum, lay.mb0_sh_y, lay.mb0_sh_act, lay.mb0_sh_act_f8,
+        lay.mb0_sh_act_scale, lay.mb0_s_out, lay.mb0_c_idxs,
+    };
+    const std::array<TboBufSpan, 16> mb1_all = {
+        lay.mb1_h, lay.mb1_pre_mix_a, lay.mb1_x_norm, lay.mb1_hc_post, lay.mb1_hc_comb,
+        lay.mb1_x_ffn_f8, lay.mb1_sh_x_scale, lay.mb1_x_glob, lay.mb1_y_moe_glob,
+        lay.mb1_y_moe_sum, lay.mb1_sh_y, lay.mb1_sh_act, lay.mb1_sh_act_f8,
+        lay.mb1_sh_act_scale, lay.mb1_s_out, lay.mb1_c_idxs,
+    };
+    for (int i = 0; i < 2; ++i) {
+        if (lay.ag_send_f8[i].addr == 0 || lay.ag_send_f8[i].bytes == 0) {
+            return {false, "ag_send_f8 buffer unallocated"};
+        }
+        if (lay.union_len > 0 &&
+            tbo_ranges_overlap(lay.ag_send_f8[i].addr, lay.ag_send_f8[i].bytes, lay.union_base, lay.union_len)) {
+            return {false, "ag_send_f8 overlaps ephemeral scratch union (u_a2/sc_.act_f8 hazard)"};
+        }
+    }
+    if (tbo_ranges_overlap(lay.ag_send_f8[0].addr, lay.ag_send_f8[0].bytes,
+                           lay.ag_send_f8[1].addr, lay.ag_send_f8[1].bytes)) {
+        return {false, "ag_send_f8[0] overlaps ag_send_f8[1]"};
+    }
+    const std::array<TboBufSpan, 14> mb0_cross_phase = {
+        lay.mb0_h, lay.mb0_pre_mix_a, lay.mb0_x_norm, lay.mb0_hc_post, lay.mb0_hc_comb,
+        lay.mb0_x_ffn_f8, lay.mb0_sh_x_scale, lay.mb0_x_glob, lay.mb0_y_moe_glob,
+        lay.mb0_y_moe_sum, lay.mb0_sh_act, lay.mb0_sh_act_f8, lay.mb0_sh_act_scale,
+        lay.mb0_c_idxs,
+    };
+    for (size_t i = 0; i < mb0_cross_phase.size(); ++i) {
+        if (lay.union_len > 0 &&
+            tbo_ranges_overlap(mb0_cross_phase[i].addr, mb0_cross_phase[i].bytes, lay.union_base, lay.union_len)) {
+            return {false, "mb0 cross-phase persistent boundary buffer overlaps ephemeral scratch union"};
+        }
+    }
+    for (size_t i = 0; i < mb0_all.size(); ++i) {
+        if (mb0_all[i].addr == 0 || mb0_all[i].bytes == 0) return {false, "mb0 boundary buffer unallocated"};
+        if (mb1_all[i].addr == 0 || mb1_all[i].bytes == 0) return {false, "mb1 boundary buffer unallocated"};
+        if (lay.union_len > 0 &&
+            tbo_ranges_overlap(mb1_all[i].addr, mb1_all[i].bytes, lay.union_base, lay.union_len)) {
+            return {false, "mb1 boundary buffer overlaps ephemeral scratch union (u_base hazard)"};
+        }
+        if (tbo_ranges_overlap(mb0_all[i].addr, mb0_all[i].bytes, mb1_all[i].addr, mb1_all[i].bytes)) {
+            return {false, "mb0 and mb1 boundary buffers alias"};
+        }
+        for (int k = 0; k < 2; ++k) {
+            if (tbo_ranges_overlap(mb0_all[i].addr, mb0_all[i].bytes,
+                                   lay.ag_send_f8[k].addr, lay.ag_send_f8[k].bytes) ||
+                tbo_ranges_overlap(mb1_all[i].addr, mb1_all[i].bytes,
+                                   lay.ag_send_f8[k].addr, lay.ag_send_f8[k].bytes)) {
+                return {false, "ag_send_f8 aliases an mb0/mb1 boundary buffer"};
+            }
+        }
+        for (size_t j = i + 1; j < mb1_all.size(); ++j) {
+            if (tbo_ranges_overlap(mb1_all[i].addr, mb1_all[i].bytes, mb1_all[j].addr, mb1_all[j].bytes)) {
+                return {false, "two distinct mb1 boundary buffers overlap"};
+            }
+        }
+    }
+    return {true, "ok"};
+}
+
+// Pure-host deterministic 21-layer L0..L20 MB0/MB1 half-layer interleaved TBO trajectory simulator.
+// Generates the exact DualLaneBridgeOp stream audited by audit_dual_lane_bridge_trace() and checks
+// MB0 KV_commit + pack_kv -> fence63 -> MB1 Indexer/Attn causality, zero ag_send_f8[0/1] aliasing,
+// and <16K tail fallback to single-lane 1x1024.
+struct TboCausalAuditSummary {
+    bool causal_ok = true;
+    std::string error;
+    int tbo_pairs_dispatched = 0;
+    int tail_1x1024_fallbacks = 0;
+    uint32_t fence62_waits = 0;
+    uint32_t fence59_waits = 0;
+    uint32_t fence63_barriers = 0;
+    uint32_t mb0_kv_before_mb1_attn_edges = 0;
+    uint32_t pack_kv_misses = 0;
+    uint32_t pack_kv_hits = 0;
+    uint32_t ag_send_disjoint_checks = 0;
+    uint32_t c_idxs_reuse_isolated_checks = 0;
+};
+
+struct TboScheduleSimResult {
+    std::vector<DualLaneBridgeOp> bridge_ops;
+    TboCausalAuditSummary summary;
+};
+
+inline TboScheduleSimResult simulate_dsv41_tbo_21l_schedule(int start_off, int end_off, int tail_start,
+                                                            int num_layers = 21,
+                                                            bool stop_after_l20_comp = true,
+                                                            int inject_causal_bug = 0) {
+    TboScheduleSimResult res;
+    auto& ops = res.bridge_ops;
+    auto& sum = res.summary;
+    constexpr int kSp8Macro1024 = 8192;
+    constexpr int kWinCap = 256;
+
+    uint64_t comp_seq[2] = {0, 0};
+    uint64_t comm_seq[2] = {0, 0};
+    auto emit_sig = [&](uint32_t lane, bool fence63) -> uint64_t {
+        ++comp_seq[lane];
+        ops.push_back({DualLaneBridgeOpKind::SignalHcl, lane, kChainFenceId, comp_seq[lane]});
+        if (fence63) ++sum.fence63_barriers;
+        return comp_seq[lane];
+    };
+    auto emit_comm = [&](uint32_t lane, uint64_t dep_comp) -> uint64_t {
+        ++comm_seq[lane];
+        ops.push_back({DualLaneBridgeOpKind::CommLaunch, lane, 0u, dep_comp});
+        return comm_seq[lane];
+    };
+    auto emit_wait = [&](uint32_t lane, uint64_t tgt) -> size_t {
+        const uint32_t fid = hcl_wait_fence_id_for_lane(lane);
+        ops.push_back({DualLaneBridgeOpKind::ArmWaitHcl, lane, fid, tgt});
+        ops.push_back({DualLaneBridgeOpKind::FenceWaitHcl, lane, fid, tgt});
+        if (lane == 0u) ++sum.fence62_waits;
+        else ++sum.fence59_waits;
+        return ops.size() - 1u;
+    };
+
+    auto kv_src_slot = [](int l) -> int {
+        if (l == 2) return 0;
+        if (l == 8) return 1;
+        if (l == 14) return 2;
+        if (l == 20) return 3;
+        return -1;
+    };
+    auto kv_owner_slot = [](int l) -> int {
+        if (l < 2) return -1;
+        if (l < 8) return 0;
+        if (l < 14) return 1;
+        if (l < 20) return 2;
+        return 3;
+    };
+
+    int off = start_off;
+    while (off < end_off) {
+        const bool can_pair = should_dispatch_pf_tbo_pair({
+            /*pf_tbo_enabled=*/true, /*sp4_1024_ok=*/true, /*force_dyn_no_stage=*/false,
+            off, end_off, tail_start, kSp8Macro1024, kWinCap,
+            /*hk_no_wrap_pair=*/true, /*allow_overshoot_pair=*/false});
+        if (!can_pair) {
+            if (off + kSp8Macro1024 <= end_off && off + kSp8Macro1024 <= tail_start) {
+                ++sum.tail_1x1024_fallbacks;
+                off += kSp8Macro1024;
+            } else {
+                break;
+            }
+            continue;
+        }
+        ++sum.tbo_pairs_dispatched;
+        const int clen_mb0_r2 = (off + kSp8Macro1024 + 1) >> 1;
+        const int clen_mb1_r2 = (off + 2 * kSp8Macro1024 + 1) >> 1;
+
+        uint64_t pending_rs[2] = {0, 0};
+        bool ag_buf_in_flight[2] = {false, false};
+        int unpacked_owner = -1;
+        int unpacked_clen = 0;
+        int c_idxs_owner_mb[2] = {-1, -1};  // which MB's top-512 indices reside in each MB's c_idxs buffer
+
+        for (int l = 0; l < num_layers; ++l) {
+            const int ksrc = kv_src_slot(l);
+            const int kown = kv_owner_slot(l);
+            const bool is_l20_stop = (stop_after_l20_comp && l == 20 && num_layers == 21);
+            const bool is_idx_src_l = (l == 2 || l == 8 || l == 14);
+            const bool reuses_c_idxs = (l >= 3 && l <= 19) && !is_idx_src_l;
+            if (ksrc >= 0) {
+                unpacked_owner = -1;
+                unpacked_clen = 0;
+            }
+
+            // Phase 1: MB0 Half-A (Lane 0, Fence 62)
+            if (pending_rs[0] != 0) {
+                (void)emit_wait(0u, pending_rs[0]);
+                pending_rs[0] = 0;
+            }
+            const uint64_t s_kv0 = emit_sig(0u, true);
+            const uint64_t c_kv0 = emit_comm(0u, s_kv0);
+            size_t mb0_kv_wait_op = (inject_causal_bug == 1 && l == 2) ? SIZE_MAX : emit_wait(0u, c_kv0);
+            size_t mb0_pack_f63_op = mb0_kv_wait_op;
+
+            if (!is_l20_stop) {
+                if (is_idx_src_l) {
+                    c_idxs_owner_mb[0] = 0;
+                    if (inject_causal_bug == 3) c_idxs_owner_mb[1] = 0;  // single-buffer alias hazard
+                } else if (reuses_c_idxs) {
+                    if (c_idxs_owner_mb[0] != 0) {
+                        sum.causal_ok = false;
+                        sum.error = "MB0 read clobbered c_idxs owned by MB1 across L2->L3..7/L8->L9..13/L14->L15..19";
+                        return res;
+                    }
+                    ++sum.c_idxs_reuse_isolated_checks;
+                }
+                if (kown >= 0) {
+                    const bool hit = pf_tbo_pack_kv_cache_hit(
+                        true, unpacked_owner, kown, 0, 0, 1u, 1u, 0, 0, unpacked_clen, clen_mb0_r2);
+                    if (hit) {
+                        ++sum.pack_kv_hits;
+                    } else {
+                        ++sum.pack_kv_misses;
+                        unpacked_owner = kown;
+                        unpacked_clen = clen_mb0_r2;
+                        // B14 64 MiB pack_kv executes after MB0 KV wait and completes before Fence 63!
+                        mb0_pack_f63_op = (inject_causal_bug == 2 && l == 2) ? SIZE_MAX : ops.size();
+                    }
+                }
+                if (ag_buf_in_flight[0]) {
+                    sum.causal_ok = false;
+                    sum.error = "ag_send_f8[0] overwritten while Lane 0 AG still in flight";
+                    return res;
+                }
+                ++sum.ag_send_disjoint_checks;
+                const uint64_t s_ag0 = emit_sig(0u, /*fence63=*/(inject_causal_bug != 2 || l != 2));
+                const uint64_t c_ag0 = emit_comm(0u, s_ag0);
+                ag_buf_in_flight[0] = true;
+
+                // Phase 2: MB1 Half-A (Lane 1, Fence 59) || MoE_AG_l(MB0) on Lane 0
+                const size_t mb1_start_op = ops.size();
+                if (mb0_kv_wait_op == SIZE_MAX || mb0_kv_wait_op >= mb1_start_op) {
+                    sum.causal_ok = false;
+                    sum.error = "MB1 started before MB0 KV commit wait in trace";
+                    return res;
+                }
+                if (kown >= 0 && (mb0_pack_f63_op == SIZE_MAX || mb0_pack_f63_op >= mb1_start_op)) {
+                    sum.causal_ok = false;
+                    sum.error = "MB1 Indexer/Attn started before MB0 pack_kv Fence 63 witness";
+                    return res;
+                }
+                ++sum.mb0_kv_before_mb1_attn_edges;
+                if (pending_rs[1] != 0) {
+                    (void)emit_wait(1u, pending_rs[1]);
+                    pending_rs[1] = 0;
+                }
+                const uint64_t s_kv1 = emit_sig(1u, true);
+                const uint64_t c_kv1 = emit_comm(1u, s_kv1);
+                (void)emit_wait(1u, c_kv1);
+                if (is_idx_src_l) {
+                    c_idxs_owner_mb[1] = 1;
+                    if (inject_causal_bug == 3) c_idxs_owner_mb[0] = 1;  // MB1 clobbers shared sc_.c_idxs!
+                } else if (reuses_c_idxs) {
+                    if (c_idxs_owner_mb[1] != 1) {
+                        sum.causal_ok = false;
+                        sum.error = "MB1 read clobbered c_idxs owned by MB0 across L2->L3..7/L8->L9..13/L14->L15..19";
+                        return res;
+                    }
+                    ++sum.c_idxs_reuse_isolated_checks;
+                }
+                if (kown >= 0) {
+                    const bool hit = pf_tbo_pack_kv_cache_hit(
+                        true, unpacked_owner, kown, 0, 0, 1u, 1u, 0, 0, unpacked_clen, clen_mb1_r2);
+                    if (hit) {
+                        ++sum.pack_kv_hits;
+                    } else {
+                        ++sum.pack_kv_misses;
+                        unpacked_owner = kown;
+                        unpacked_clen = clen_mb1_r2;
+                    }
+                }
+                if (ag_buf_in_flight[1]) {
+                    sum.causal_ok = false;
+                    sum.error = "ag_send_f8[1] overwritten while Lane 1 AG still in flight";
+                    return res;
+                }
+                ++sum.ag_send_disjoint_checks;
+                const uint64_t s_ag1 = emit_sig(1u, true);
+                const uint64_t c_ag1 = emit_comm(1u, s_ag1);
+                ag_buf_in_flight[1] = true;
+
+                // Phase 3: MB0 Half-B (Lane 0, Fence 62) || MoE_AG_l(MB1) on Lane 1
+                (void)emit_wait(0u, c_ag0);
+                ag_buf_in_flight[0] = false;
+                const uint64_t s_rs0 = emit_sig(0u, true);
+                pending_rs[0] = emit_comm(0u, s_rs0);
+
+                // Phase 4: MB1 Half-B (Lane 1, Fence 59) || MoE_RS_l(MB0) on Lane 0
+                (void)emit_wait(1u, c_ag1);
+                ag_buf_in_flight[1] = false;
+                const uint64_t s_rs1 = emit_sig(1u, true);
+                pending_rs[1] = emit_comm(1u, s_rs1);
+            } else {
+                // L20 stop_after_l20_comp: MB1 drains RS_19 then commits L20 KV on Lane 1
+                const size_t mb1_start_op = ops.size();
+                if (mb0_kv_wait_op == SIZE_MAX || mb0_kv_wait_op >= mb1_start_op) {
+                    sum.causal_ok = false;
+                    sum.error = "L20 MB1 started before MB0 KV commit wait";
+                    return res;
+                }
+                ++sum.mb0_kv_before_mb1_attn_edges;
+                if (pending_rs[1] != 0) {
+                    (void)emit_wait(1u, pending_rs[1]);
+                    pending_rs[1] = 0;
+                }
+                const uint64_t s_kv1 = emit_sig(1u, true);
+                const uint64_t c_kv1 = emit_comm(1u, s_kv1);
+                (void)emit_wait(1u, c_kv1);
+            }
+        }
+        // Drain any remaining RS if stop_after_l20_comp == false
+        for (uint32_t lane = 0u; lane < 2u; ++lane) {
+            if (pending_rs[lane] != 0) {
+                (void)emit_wait(lane, pending_rs[lane]);
+                pending_rs[lane] = 0;
+            }
+        }
+        off += 2 * kSp8Macro1024;
+    }
+    return res;
+}
+
+// Fail-closed bounds guard for DSpark draft batching (single pure SSOT; prevents silent zero-fill
+// when B_local > 16 exceeds max_slots <= 16, or OOB slot_base / B_local <= 0).
+inline void validate_dspark_draft_batch_bounds(int B_local, int slot_base, int max_slots, bool use_tp4_dense) {
+    if (B_local <= 0 || B_local > 64) {
+        throw std::invalid_argument("dsv41: dspark_draft_batch invalid B_local=" + std::to_string(B_local) +
+                                    " (expected 1..64)");
+    }
+    if (max_slots <= 0) {
+        throw std::invalid_argument("dsv41: dspark_draft_batch invalid max_slots=" + std::to_string(max_slots));
+    }
+    if (slot_base < 0 || slot_base >= max_slots || (slot_base > 0 && B_local != 32)) {
+        throw std::invalid_argument("dsv41: dspark_draft_batch invalid slot_base=" + std::to_string(slot_base) +
+                                    " (B_local=" + std::to_string(B_local) +
+                                    ", max_slots=" + std::to_string(max_slots) + ")");
+    }
+    if (B_local > 32 && !use_tp4_dense) {
+        throw std::runtime_error(
+            "dsv41: FB128 (B>32) draft requires TP4-Dense profile (DP4/DP8 supports B<=32 via chunked 2x16 draft)");
+    }
+    if (B_local > 16 && max_slots <= 16) {
+        throw std::invalid_argument("dsv41: dspark_draft_batch B_local=" + std::to_string(B_local) +
+                                    " exceeds max_slots=" + std::to_string(max_slots) +
+                                    " (requires max_slots > 16 for chunked B>16 draft)");
+    }
+    if (B_local > 32 && max_slots <= 32) {
+        throw std::invalid_argument("dsv41: dspark_draft_batch B_local=" + std::to_string(B_local) +
+                                    " exceeds max_slots=" + std::to_string(max_slots) +
+                                    " (requires max_slots > 32 for FB128 B>32 draft)");
+    }
 }
 
 // ============================================================================
@@ -737,1333 +1398,663 @@ inline constexpr KvExportBoundsResult validate_kv_export_bounds(
     return {true, "ok"};
 }
 
-// Strictly-before-turn-end prompt snapshot position (Gaudi2-dsv41 010d8c6):
-// Even position strictly < plen so exact retry & Turn-2 thinking mode always leave >=1 live tail token
-// and never snapshot across an uncommitted turn boundary. Returns 0 if plen < min_pos + 1.
-inline constexpr int strict_prompt_save_pos(int plen, int min_pos = 256) noexcept {
-    if (plen <= min_pos) return 0;
-    const int p = (plen - 1) & ~1;
-    return (p >= min_pos) ? p : 0;
-}
+// ============================================================================
+// G2-BUG-57: Pure SSOT CLI & control-plane policy guards (no silent overrides)
+// ============================================================================
+struct MoeFp8143PolicyResult {
+    bool valid = true;
+    bool use_moe_fp8_143 = false;
+    const char* reason = "ok";
+};
 
-// Should mid-decode trigger an automatic SWA-wraparound deferred-prompt flush?
-// Triggers once when `kv_seq_len - target_pos` enters [swa_flush_margin .. max_headroom]:
-//   - Default `max_headroom = 122` matches compact-SWA exact safe margin `256 - kSwaActRows(134) = 122`
-//     (so all 134 exported SWA rows [target_pos - 134 .. target_pos) remain strictly un-overwritten!).
-//   - Default `swa_flush_margin = 104` leaves 18-token runway before 122 so even a T=12 lookup step (+12 tok)
-//     from 103 lands at 115 <= 122 without skipping the flush window or corrupting SWA rows.
-inline constexpr bool should_flush_prefix_before_swa_wrap(
-    int kv_seq_len, int target_pos, int last_saved_pos,
-    int swa_flush_margin = 104, int max_headroom = 122, int min_pos = 256) noexcept {
-    if (target_pos < min_pos || target_pos <= last_saved_pos) return false;
-    if (kv_seq_len < target_pos) return false;
-    const int diff = kv_seq_len - target_pos;
-    return diff >= swa_flush_margin && diff <= max_headroom;
+// Validates explicit `--moe-fp8-143` overrides across topologies:
+//   - TP4-Dense (4c TP4xEP4 or 8c DP2xTP4xEP8) requires FP8_143_PC MoE weights; explicit 0 fails closed!
+//   - Non-TP4-Dense (8c Track B DP8xEP8 / 4c DP4xEP4) honors explicit 0/1 and defaults auto(-1) to use_sram_fp8_moe.
+inline constexpr MoeFp8143PolicyResult resolve_moe_fp8_143_policy(
+    bool use_tp4_dense, int world_size, bool use_sram_fp8_moe, int requested_moe_fp8_143) noexcept {
+    if (requested_moe_fp8_143 < -1 || requested_moe_fp8_143 > 1) {
+        return {false, false, "invalid_moe_fp8_143_value"};
+    }
+    if (use_tp4_dense) {
+        if (requested_moe_fp8_143 == 0) {
+            return {false, true,
+                    (world_size == 8) ? "dp2_tp4_ep8_requires_moe_fp8_143"
+                                      : "tp4_dense_requires_moe_fp8_143"};
+        }
+        return {true, true, "ok"};
+    }
+    const bool eff = (requested_moe_fp8_143 >= 0) ? (requested_moe_fp8_143 != 0) : use_sram_fp8_moe;
+    return {true, eff, "ok"};
 }
 
 // ============================================================================
-// Phase 7 W2.3: Elastic Decode Page & Host-KV Reservation Policy (max_tokens=262144)
+// Lane B18 (#1A): 8-card DP8xEP8 Default Track Option A Promotion (Single SSOT)
 // ============================================================================
-// Decouples logical `max_tokens` cap (e.g. DeepSeek-V4.1-Flash-1214 official 262,144) from
-// eager admission-time page/host reservations:
-//   - For max_tokens <= kInitialDecodeHeadroom (8192): identical to full prompt+max_tokens reservation.
-//   - For large max_tokens (e.g. 262,144): reserves `prompt + 8192` (1 full ratio-1 page of decode
-//     headroom) at admission and grows elastically in 8192-token chunks before `pos + kGrowTriggerMargin`
-//     crosses the reserved ceiling, with proactive Parked-slot LRU reclaim and fail-closed graceful
-//     `finish_reason="length"` termination if live frames truly exhaust.
-struct DecodeReservePolicy {
-    static constexpr int kInitialDecodeHeadroom = 8192;  // 1 full ratio-1 page (kPageRows)
-    static constexpr int kGrowStepTokens        = 8192;  // amortizes CMD_KV_RESERVE to 1/8192 tok
-    static constexpr int kGrowTriggerMargin     = 576;   // > KvGeometry::kLookaheadRows(512) + kVerifyMax(12) + 4
+// Promotes 8c DP8xEP8 (world_size == 8 && !use_tp4_dense && !dfly2_enabled) default track to:
+//   Option A: moe_fp8_143=1 + pf_hilo_mask=63 + moe_w2_wht64=1 (scope=hbm, k=14 keep -> 26/40L WHT-64)
+//             + comm_rs_fp32=1 + pf_tbo=0 (strictly off by default until 8c 0-ULP silicon proof!).
+// Preserves ALL explicit escape hatches (--moe-fp8-143 0, --moe-w2-wht64 0, --comm-rs-fp32 0,
+// --pf-hilo-mask N, --moe-w2-wht64-hilo-keep ..., --moe-w2-wht64-scope ...) and leaves 1c,
+// 4c TP4xEP4, 4c DP4xEP4, and 8c DP2xTP4xEP8 100% untouched!
+inline constexpr const char* kDp8OptionAWht64HiloKeep = "0,1,3,7,8,9,10,11,13,14,16,17,19,20";
+inline constexpr int kDp8OptionAPfHiloMask = 63;
 
-    static constexpr int target_total_tokens(int prompt_len, int max_tokens, int gen_seq_cap) noexcept {
-        if (gen_seq_cap <= 0) return 0;
-        const int64_t sum = int64_t(std::max(0, prompt_len)) + int64_t(std::max(1, max_tokens));
-        return (sum > int64_t(gen_seq_cap)) ? gen_seq_cap : int(sum);
-    }
-
-    static constexpr int min_required_tokens(int prompt_len, int gen_seq_cap) noexcept {
-        if (gen_seq_cap <= 0) return 0;
-        const int64_t sum = int64_t(std::max(0, prompt_len)) + 1;
-        return (sum > int64_t(gen_seq_cap)) ? gen_seq_cap : int(sum);
-    }
-
-    // Returns initial token reservation for admission, or 0 if even `prompt_len + 1` exceeds `total_frames`
-    // (fail-closed unservable). Clamps headroom cleanly if `prompt + 8192` would exceed a tight pool while
-    // `prompt + 1` still fits.
-    static constexpr int initial_reserve_tokens(int prompt_len, int max_tokens, int gen_seq_cap,
-                                                int total_frames = 0) noexcept {
-        const int target = target_total_tokens(prompt_len, max_tokens, gen_seq_cap);
-        const int min_req = min_required_tokens(prompt_len, gen_seq_cap);
-        if (target <= 0 || min_req <= 0) return 0;
-        if (total_frames > 0 && KvGeometry::pages_for_tokens(min_req) > total_frames) {
-            return 0;  // fail-closed: prompt + 1 token physically exceeds entire page pool
-        }
-        const int64_t want64 = int64_t(std::max(0, prompt_len)) + int64_t(kInitialDecodeHeadroom);
-        int desired = (want64 < int64_t(target)) ? int(want64) : target;
-        if (desired < min_req) desired = min_req;
-        if (total_frames > 0 && KvGeometry::pages_for_tokens(desired) > total_frames) {
-            // Binary-search largest reservation in [min_req .. desired] that fits within `total_frames`.
-            int lo = min_req;
-            int hi = desired;
-            while (lo < hi) {
-                const int mid = lo + (hi - lo + 1) / 2;
-                if (KvGeometry::pages_for_tokens(mid) <= total_frames) lo = mid;
-                else hi = mid - 1;
-            }
-            desired = lo;
-        }
-        return desired;
-    }
-
-    static constexpr bool needs_growth(int cur_pos, int reserved_tokens, int target_total) noexcept {
-        if (reserved_tokens <= 0 || reserved_tokens >= target_total) return false;
-        return (cur_pos + kGrowTriggerMargin) >= reserved_tokens;
-    }
-
-    static constexpr int next_reserve_tokens(int cur_pos, int reserved_tokens, int target_total) noexcept {
-        const int base = std::max(reserved_tokens, cur_pos + kGrowTriggerMargin);
-        const int64_t next64 = int64_t(base) + int64_t(kGrowStepTokens);
-        return (next64 > int64_t(target_total)) ? target_total : int(next64);
-    }
-
-    static constexpr int minimal_step_reserve_tokens(int cur_pos, int seq_guard, int target_total) noexcept {
-        const int step = std::max(16, seq_guard) + 16;
-        const int64_t next64 = int64_t(std::max(0, cur_pos)) + int64_t(step);
-        return (next64 > int64_t(target_total)) ? target_total : int(next64);
-    }
-
-    // Safe single-step decode guard covering both standard DSpark (k_ver=6..8) and C1 T=12 PromptLookup (k_ver=12).
-    static constexpr int safe_step_guard(int seq_guard) noexcept {
-        return (seq_guard > 12) ? seq_guard : 12;
-    }
-
-    // Largest token count in [0 .. target_total] whose KvGeometry::pages_for_tokens(tok) <= max_pages.
-    // Allows zero-RPC advance to the already-reserved page ceiling and exact partial-page clamping
-    // when a full +8192 step needs more frames than currently available.
-    static constexpr int max_tokens_for_pages(int max_pages, int target_total) noexcept {
-        if (target_total <= 0 || max_pages <= 0) return 0;
-        if (KvGeometry::pages_for_tokens(target_total) <= max_pages) return target_total;
-        int lo = 0;
-        int hi = target_total;
-        while (lo < hi) {
-            const int mid = lo + (hi - lo + 1) / 2;
-            if (KvGeometry::pages_for_tokens(mid) <= max_pages) lo = mid;
-            else hi = mid - 1;
-        }
-        return lo;
-    }
-
-    // Clamp `desired_toks` to the largest token reservation in [old_toks .. desired_toks]
-    // that fits `avail_total_pages` (when paged) and `avail_host_add_toks` (when host-budgeted).
-    // Returns `old_toks` if no forward reservation progress can be made right now.
-    static constexpr int clamped_growth_tokens(int old_toks, int desired_toks,
-                                               bool paged_enabled, int avail_total_pages,
-                                               bool host_budgeted, int avail_host_add_toks) noexcept {
-        if (desired_toks <= old_toks) return old_toks;
-        int lim = desired_toks;
-        if (paged_enabled) {
-            const int pg_lim = max_tokens_for_pages(avail_total_pages, desired_toks);
-            if (pg_lim < lim) lim = pg_lim;
-        }
-        if (host_budgeted) {
-            const int64_t h_lim64 = int64_t(old_toks) + int64_t(std::max(0, avail_host_add_toks));
-            const int h_lim = (h_lim64 > int64_t(desired_toks)) ? desired_toks : int(h_lim64);
-            if (h_lim < lim) lim = h_lim;
-        }
-        return (lim > old_toks) ? lim : old_toks;
-    }
+struct Dp8DefaultTrackInput {
+    int world_size = 1;
+    bool use_tp4_dense = false;
+    bool dfly2_enabled = false;
+    int requested_moe_fp8_143 = -1;     // -1=auto, 0=explicit off, 1=explicit on
+    int requested_moe_w2_wht64 = -1;    // -1=unset, 0=explicit off, 1=explicit on
+    bool requested_moe_w2_wht32 = false;
+    int requested_pf_hilo_mask = -1;    // -1=unset, 0..63=explicit
+    int requested_comm_rs_fp32 = -1;    // -1=unset, 0=explicit off, 1=explicit on
+    int requested_pf_tbo = 0;           // NEVER promoted to 1 by default
+    bool moe_w2_wht64_hilo_keep_set = false;
+    std::string_view requested_hilo_keep;
+    bool moe_w2_wht64_scope_set = false;
+    std::string_view requested_scope = "hbm";
 };
 
-// Phase 8 W1.3: Deterministic per-stream unbiased truncated-geometric EWMA + per-depth γ/γ³ survival
-// throughput-ratio (E[N]/C(N)) dual-hysteresis adaptive tree-budget controller (ZERO new G2M_* env vars!).
-//
-// Mathematical unbiasedness:
-//   Let a_t = committed_t - 1 in [0, d_t] be accepted draft tokens with available tree depth d_t >= 1,
-//   and c_t = 1[a_t >= d_t] be the right-censoring indicator.
-//   Updating S <- gamma * S + a_t and M <- gamma * M + (a_t + (1 - c_t)) satisfies:
-//     E[a_t] / E[a_t + (1 - c_t)] == p   identically for every geometric acceptance rate p in (0, 1)
-//     and every truncation depth d_t >= 1!
-//
-// Per-depth survival with accelerated untested-tail decay (Apache-2.0 vllm-sm80 pattern) & E[N]/C(N):
-//   - Tested depths k < min(a_t + 1, d_t) decay by kSurvGamma (0.95); untested tail depths decay by
-//     kSurvGamma^3 (0.857375) so stale deep-position history never locks out regime transitions.
-//   - Evaluates throughput ratio R_8_6 = (E_hat(8) / E_hat(6)) / (C_hat(8) / C_hat(6)) against silicon-
-//     calibrated + online EMA step costs C(N) across (is_4c, ctx_pos >= 32768, temperature), expanding
-//     6 -> 8 only when R_8_6 >= 1.015 for >= kMinDwell steps and shrinking 8 -> 6 when R_8_6 <= 0.985.
-//   - Hard 4-card cap: max_n_cap is strictly clamped to <= 8 when `is_4c == true` (NEVER enables N=12 on 4c!).
-struct SpecTreeAdaptiveController {
-    static constexpr double kGamma       = 0.85;
-    static constexpr double kPriorM0     = 4.0;
-    static constexpr double kPriorP0     = 0.50;
-    static constexpr double kSurvGamma   = 0.95;
-    static constexpr double kSurvGamma3  = kSurvGamma * kSurvGamma * kSurvGamma;  // 0.857375
-    static constexpr double kSurvPriorW  = 1.5;
-    static constexpr double kCostEmaA    = 0.15;
-    static constexpr double kThrUpRatio  = 1.015;
-    static constexpr double kThrDnRatio  = 0.985;
-    static constexpr double kExpand12Lo  = 0.55;
-    static constexpr double kShrink12Lo  = 0.45;
-    static constexpr double kExpand12Hi  = 0.82;
-    static constexpr double kShrink12Hi  = 0.88;
-    static constexpr int    kLongCtxPos  = 32768;
-    static constexpr int    kMinDwell    = 3;
-
-    double ewma_s = kPriorP0 * kPriorM0;
-    double ewma_m = kPriorM0;
-    double surv_num[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
-    double surv_den[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
-    double c_ema_6 = 0.0;
-    double c_ema_8 = 0.0;
-    int c_cnt_6 = 0;
-    int c_cnt_8 = 0;
-    int c_pos_6 = 0;
-    int c_pos_8 = 0;
-    int c_ema_bucket = -1;
-    bool is_4c_cfg = false;
-    int current_n = 6;
-    int last_dispatched_n = 0;
-    int max_n_cap = 6;
-    bool allow_n8 = false;
-    bool allow_n12 = false;
-    int dwell_up = 0;
-    int dwell_dn = 0;
-    uint64_t steps_n6 = 0;
-    uint64_t steps_n8 = 0;
-    uint64_t steps_n12 = 0;
-
-    static constexpr int cost_bucket_for_pos(int ctx_pos) noexcept {
-        return (ctx_pos < 16384) ? 0 : ((ctx_pos < 65536) ? 1 : 2);
-    }
-
-    void configure(bool is_4c, bool enable_n8, bool enable_n12) noexcept {
-        is_4c_cfg = is_4c;
-        allow_n8 = enable_n8;
-        allow_n12 = (!is_4c) && enable_n8 && enable_n12;
-        max_n_cap = allow_n12 ? 12 : (allow_n8 ? 8 : 6);
-        if (is_4c && max_n_cap > 8) max_n_cap = 8;
-        reset();
-    }
-
-    void reset() noexcept {
-        ewma_s = kPriorP0 * kPriorM0;
-        ewma_m = kPriorM0;
-        for (int k = 0; k < 5; ++k) {
-            surv_num[k] = 0.0;
-            surv_den[k] = 0.0;
-        }
-        c_ema_6 = 0.0;
-        c_ema_8 = 0.0;
-        c_cnt_6 = 0;
-        c_cnt_8 = 0;
-        c_pos_6 = 0;
-        c_pos_8 = 0;
-        c_ema_bucket = -1;
-        current_n = 6;
-        last_dispatched_n = 0;
-        dwell_up = 0;
-        dwell_dn = 0;
-        steps_n6 = 0;
-        steps_n8 = 0;
-        steps_n12 = 0;
-    }
-
-    double p_hat() const noexcept {
-        if (ewma_m <= 1e-12) return kPriorP0;
-        const double p = ewma_s / ewma_m;
-        return (p < 0.0) ? 0.0 : ((p > 1.0) ? 1.0 : p);
-    }
-
-    double depth_survival(int k) const noexcept {
-        if (k < 0 || k >= 5) return p_hat();
-        const double p = p_hat();
-        const double s = (surv_num[k] + kSurvPriorW * p) / (surv_den[k] + kSurvPriorW);
-        return (s < 0.0) ? 0.0 : ((s > 1.0) ? 1.0 : s);
-    }
-
-    int target_n() const noexcept { return current_n; }
-
-    void record_dispatch(int n_used) noexcept {
-        last_dispatched_n = (n_used >= 12) ? 12 : ((n_used >= 8) ? 8 : 6);
-        if (n_used >= 12) ++steps_n12;
-        else if (n_used >= 8) ++steps_n8;
-        else ++steps_n6;
-    }
-
-    // Silicon-calibrated step-time cost priors C(6) & C(8) (ms) from Wave 1 8c/4c 4K/120K profiling.
-    double prior_step_ms(int n, bool is_long) const noexcept {
-        if (is_4c_cfg) {
-            if (n >= 8) return is_long ? 26.9 : 23.1;
-            return is_long ? 24.8 : 21.2;
-        }
-        if (n >= 8) return is_long ? 22.7 : 18.6;
-        return is_long ? 21.0 : 17.4;
-    }
-
-    // Throughput ratio R_8_6 = (E_hat(8) / E_hat(6)) / (C_hat(8) / C_hat(6)).
-    // Note: N=8 fits a full depth-5 trunk PLUS 2 branch slots (whereas N=6 must trade depth-5 for any branch),
-    // so high-accept code/math (p = 0.70..0.88) retains full branch_opp=1.0 and only shrinks on true ceiling
-    // saturation (p > 0.93) or low acceptance (p < 0.25).
-    double eval_n8_throughput_ratio(float eff_temp, bool is_long, int cur_ctx_pos = 0) const noexcept {
-        const double p = p_hat();
-        double p_chain5 = 1.0;
-        for (int k = 0; k < 5; ++k) p_chain5 *= depth_survival(k);
-        const double p_cap = (p > 0.88) ? 0.88 : p;
-        const double raw_opp = (1.0 - p_chain5) * (p_cap / 0.45);
-        const double branch_opp = (raw_opp > 1.0) ? 1.0 : ((raw_opp < 0.0) ? 0.0 : raw_opp);
-
-        double g0 = 0.120;
-        if (is_4c_cfg) {
-            if (is_long) g0 = (eff_temp > 1e-4f) ? 0.030 : 0.050;
-            else if (eff_temp > 1e-4f) g0 = 0.035;
-            else g0 = 0.120;
-        } else {
-            if (is_long) g0 = (eff_temp > 0.85f) ? 0.030 : 0.072;
-            else if (eff_temp > 0.85f) g0 = 0.045;
-            else if (eff_temp > 1e-4f) g0 = 0.115;
-            else g0 = 0.120;
-        }
-        const double gain_ratio = 1.0 + g0 * branch_opp;
-
-        const double c6_p = prior_step_ms(6, is_long);
-        const double c8_p = prior_step_ms(8, is_long);
-        double cost_ratio = c8_p / c6_p;
-        const int cur_bkt = cost_bucket_for_pos(cur_ctx_pos);
-        const int pos_gap = (c_pos_8 >= c_pos_6) ? (c_pos_8 - c_pos_6) : (c_pos_6 - c_pos_8);
-        if (c_ema_bucket == cur_bkt && c_cnt_6 >= 3 && c_cnt_8 >= 3 && c_ema_6 > 1.0 && pos_gap <= 8192) {
-            const double meas = c_ema_8 / c_ema_6;
-            cost_ratio = (meas < 1.03) ? 1.03 : ((meas > 1.20) ? 1.20 : meas);
-        }
-        return gain_ratio / cost_ratio;
-    }
-
-    // Update unbiased truncated-geometric EWMA, γ/γ³ per-depth survival, and online C(N) EMA
-    // after a step commits `n_emit` tokens (1..d_avail+1) on a tree of max depth `max_avail_depth` (1..5).
-    int observe(int n_emit, int max_avail_depth, bool is_stochastic = false,
-                float temperature = 0.0f, int ctx_pos = 0, double step_ms = 0.0) noexcept {
-        const int d_t = (max_avail_depth < 1) ? 1 : ((max_avail_depth > 5) ? 5 : max_avail_depth);
-        const int a_raw = (n_emit > 1) ? (n_emit - 1) : 0;
-        const int a_t = (a_raw > d_t) ? d_t : a_raw;
-        const int c_t = (a_t >= d_t) ? 1 : 0;
-
-        ewma_s = kGamma * ewma_s + double(a_t);
-        ewma_m = kGamma * ewma_m + double(a_t + (1 - c_t));
-
-        const int tested = (a_t + 1 < d_t) ? (a_t + 1) : d_t;
-        for (int k = 0; k < 5; ++k) {
-            if (k < tested) {
-                const double hit = (k < a_t) ? 1.0 : 0.0;
-                surv_num[k] = kSurvGamma * surv_num[k] + hit;
-                surv_den[k] = kSurvGamma * surv_den[k] + 1.0;
-            } else {
-                // Untested tail positions decay by γ^3 so stale history never locks out recovery!
-                surv_num[k] *= kSurvGamma3;
-                surv_den[k] *= kSurvGamma3;
-            }
-        }
-
-        const bool is_long = (ctx_pos >= kLongCtxPos);
-        const int cur_bkt = cost_bucket_for_pos(ctx_pos);
-        const int obs_n = (last_dispatched_n > 0) ? last_dispatched_n : current_n;
-        last_dispatched_n = 0;
-        if (step_ms > 0.5) {
-            if (c_ema_bucket != cur_bkt) {
-                c_ema_6 = 0.0;
-                c_ema_8 = 0.0;
-                c_cnt_6 = 0;
-                c_cnt_8 = 0;
-                c_pos_6 = 0;
-                c_pos_8 = 0;
-                c_ema_bucket = cur_bkt;
-            }
-            const double p_ms = prior_step_ms(obs_n, is_long);
-            // Ignore cold-compile / GC outlier spikes (>2.2x prior) so first wide compile never poisons C_ema!
-            if (step_ms >= 0.5 * p_ms && step_ms <= 2.2 * p_ms) {
-                if (obs_n == 6) {
-                    c_ema_6 = (c_cnt_6 == 0) ? step_ms : ((1.0 - kCostEmaA) * c_ema_6 + kCostEmaA * step_ms);
-                    ++c_cnt_6;
-                    c_pos_6 = ctx_pos;
-                } else if (obs_n == 8) {
-                    c_ema_8 = (c_cnt_8 == 0) ? step_ms : ((1.0 - kCostEmaA) * c_ema_8 + kCostEmaA * step_ms);
-                    ++c_cnt_8;
-                    c_pos_8 = ctx_pos;
-                }
-            }
-        }
-
-        if (!allow_n8 || max_n_cap <= 6) {
-            current_n = 6;
-            dwell_up = 0;
-            dwell_dn = 0;
-            return current_n;
-        }
-
-        const float eff_temp = is_stochastic ? ((temperature > 1e-4f) ? temperature : 0.7f) : 0.0f;
-        const double p = p_hat();
-        const double r86 = eval_n8_throughput_ratio(eff_temp, is_long, ctx_pos);
-
-        if (current_n == 6) {
-            if (r86 >= kThrUpRatio) {
-                ++dwell_up;
-                dwell_dn = 0;
-                if (dwell_up >= kMinDwell) {
-                    current_n = 8;
-                    dwell_up = 0;
-                }
-            } else {
-                dwell_up = 0;
-            }
-        } else if (current_n == 8) {
-            if (r86 <= kThrDnRatio) {
-                ++dwell_dn;
-                dwell_up = 0;
-                if (dwell_dn >= kMinDwell) {
-                    current_n = 6;
-                    dwell_dn = 0;
-                }
-            } else if (allow_n12 && max_n_cap >= 12 && !is_long && eff_temp <= 1e-4f &&
-                       p >= kExpand12Lo && p <= kExpand12Hi) {
-                ++dwell_up;
-                dwell_dn = 0;
-                if (dwell_up >= kMinDwell) {
-                    current_n = 12;
-                    dwell_up = 0;
-                }
-            } else {
-                dwell_up = 0;
-                dwell_dn = 0;
-            }
-        } else {  // current_n == 12
-            if (!allow_n12 || max_n_cap < 12 || is_long || eff_temp > 1e-4f ||
-                p < kShrink12Lo || p > kShrink12Hi) {
-                ++dwell_dn;
-                dwell_up = 0;
-                if (dwell_dn >= kMinDwell) {
-                    current_n = 8;
-                    dwell_dn = 0;
-                }
-            } else {
-                dwell_dn = 0;
-            }
-        }
-
-        if (current_n > max_n_cap) current_n = max_n_cap;
-        return current_n;
-    }
-};
-
-// =================================================================================================
-// Post-Phase 9 Stage P10-B2: Smart Dynamic N Selection with True Physical Bucket Shrinking
-// =================================================================================================
-// Uses Step-1b 135-point 50 MHz silicon-calibrated T_step(topo, B, K, ctx) tables + online
-// outlier-filtered EMA refinement + unbiased right-censored truncated-geometric acceptance EWMA
-// fused with auto-calibrated mtp2.conf draft confidence to maximize Jensen-exact batch throughput
-//   TPS(K) = (sum_{s in active} E[acc_s(K)]) / T_step(topo, B, K, ctx)
-// with ITL tie-break preference, hysteresis dwell, fail-closed code_pool headroom guard, and
-// zero-lockout K=1 recovery probing.
-//
-// Pareto pruning proved on 135-point silicon sweep (Step 1b):
-//   - K=4 is 100% strictly dominated across all 27 (topo, B, ctx) configs (pruned from Auto).
-//   - K=2 is 0.00% loss to prune on all B=16 and 7/9 B=8 configs (pruned from Auto to save
-//     3.01 MiB/K on 8c Track B and 688 KiB/K on 8c Track A / 4c Track C).
-//   - B <= 2 maps all K to B_plan=2 (no verify shrinking -> pruned; keeps default K=6).
-//   - Auto explores Pareto-optimal {K=1, K=3, K=6} (+ N=6 dynamic tree on 8c Track B B in {4,8}).
-
-enum class DynKTopology : uint8_t {
-    TrackB_8c = 0,  // 8-card DP8xEP8 (pure HBM, batch_tree supported for B in {4, 8})
-    TrackA_8c = 1,  // 8-card DP2xTP4 (BF16 dense, paged KV)
-    TrackC_4c = 2,  // 4-card TP4-Dense (1M C64 AUTO, hard code_pool <= 75 MiB)
-};
-
-enum class DynKMode : uint8_t {
-    Auto   = 0,
-    Off    = 1,
-    Fixed1 = 2,
-    Fixed2 = 3,
-    Fixed3 = 4,
-    Fixed4 = 5,
-    Fixed6 = 6,
-};
-
-inline bool parse_dyn_k_mode(const std::string& s, DynKMode& out) noexcept {
-    if (s == "auto")   { out = DynKMode::Auto;   return true; }
-    if (s == "off")    { out = DynKMode::Off;    return true; }
-    if (s == "fixed1") { out = DynKMode::Fixed1; return true; }
-    if (s == "fixed2") { out = DynKMode::Fixed2; return true; }
-    if (s == "fixed3") { out = DynKMode::Fixed3; return true; }
-    if (s == "fixed4") { out = DynKMode::Fixed4; return true; }
-    if (s == "fixed6") { out = DynKMode::Fixed6; return true; }
-    return false;
+// Single SSOT builder shared by Dsv41Engine, g2m_server_dsv41, and g2m_dsv41_test so
+// CLI *_set flags and programmatic config overrides never drift across call sites.
+inline Dp8DefaultTrackInput make_dp8_default_track_input(
+    int world_size,
+    bool use_tp4_dense,
+    bool dfly2_enabled,
+    int moe_fp8_143,
+    bool moe_w2_wht64,
+    bool moe_w2_wht64_set,
+    bool moe_w2_wht32,
+    int pf_hilo_mask,
+    bool pf_hilo_mask_set,
+    int comm_rs_fp32,
+    int pf_tbo,
+    bool moe_w2_wht64_hilo_keep_set,
+    std::string_view moe_w2_wht64_hilo_keep,
+    bool moe_w2_wht64_scope_set,
+    std::string_view moe_w2_wht64_scope) noexcept {
+    Dp8DefaultTrackInput in{};
+    in.world_size = world_size;
+    in.use_tp4_dense = use_tp4_dense;
+    in.dfly2_enabled = dfly2_enabled;
+    in.requested_moe_fp8_143 = moe_fp8_143;
+    in.requested_moe_w2_wht64 = moe_w2_wht64_set ? (moe_w2_wht64 ? 1 : 0) : (moe_w2_wht64 ? 1 : -1);
+    in.requested_moe_w2_wht32 = moe_w2_wht32;
+    in.requested_pf_hilo_mask = pf_hilo_mask_set ? pf_hilo_mask : ((pf_hilo_mask != 15) ? pf_hilo_mask : -1);
+    in.requested_comm_rs_fp32 = comm_rs_fp32;
+    in.requested_pf_tbo = pf_tbo;
+    in.moe_w2_wht64_hilo_keep_set = moe_w2_wht64_hilo_keep_set || !moe_w2_wht64_hilo_keep.empty();
+    in.requested_hilo_keep = moe_w2_wht64_hilo_keep;
+    in.moe_w2_wht64_scope_set = moe_w2_wht64_scope_set || (moe_w2_wht64_scope != "hbm");
+    in.requested_scope = moe_w2_wht64_scope;
+    return in;
 }
 
-inline const char* dyn_k_mode_name(DynKMode m) noexcept {
-    switch (m) {
-        case DynKMode::Auto:   return "auto";
-        case DynKMode::Off:    return "off";
-        case DynKMode::Fixed1: return "fixed1";
-        case DynKMode::Fixed2: return "fixed2";
-        case DynKMode::Fixed3: return "fixed3";
-        case DynKMode::Fixed4: return "fixed4";
-        case DynKMode::Fixed6: return "fixed6";
+struct Dp8DefaultTrackResolved {
+    bool is_dp8_ep8 = false;
+    bool option_a_default_applied = false;
+    bool option_a_defaults_untouched = false;
+    int moe_fp8_143 = -1;
+    bool moe_w2_wht64 = false;
+    int pf_hilo_mask = 15;
+    int comm_rs_fp32 = -1;
+    int pf_tbo = 0;
+    std::string moe_w2_wht64_hilo_keep;
+    std::string moe_w2_wht64_scope = "hbm";
+};
+
+inline Dp8DefaultTrackResolved resolve_dp8_default_track(const Dp8DefaultTrackInput& in) {
+    Dp8DefaultTrackResolved out{};
+    out.is_dp8_ep8 = (in.world_size == 8) && !in.use_tp4_dense && !in.dfly2_enabled;
+    out.pf_tbo = in.requested_pf_tbo;  // Always preserve caller; default stays 0!
+    if (!out.is_dp8_ep8) {
+        out.moe_fp8_143 = in.requested_moe_fp8_143;
+        out.moe_w2_wht64 = (in.requested_moe_w2_wht64 == 1);
+        out.pf_hilo_mask = (in.requested_pf_hilo_mask >= 0) ? in.requested_pf_hilo_mask : 15;
+        out.comm_rs_fp32 = in.requested_comm_rs_fp32;
+        out.moe_w2_wht64_hilo_keep = std::string(in.requested_hilo_keep);
+        out.moe_w2_wht64_scope = in.requested_scope.empty() ? std::string("hbm") : std::string(in.requested_scope);
+        return out;
     }
-    return "unknown";
+
+    const int eff_fp8 = (in.requested_moe_fp8_143 >= 0) ? in.requested_moe_fp8_143 : 1;
+    const bool eff_wht64 = (in.requested_moe_w2_wht64 >= 0)
+                               ? (in.requested_moe_w2_wht64 != 0)
+                               : (eff_fp8 == 1 && !in.requested_moe_w2_wht32);
+    const int eff_pf_hm = (in.requested_pf_hilo_mask >= 0) ? in.requested_pf_hilo_mask : kDp8OptionAPfHiloMask;
+    const int eff_rs_f32 = (in.requested_comm_rs_fp32 >= 0) ? in.requested_comm_rs_fp32 : 1;
+    const std::string eff_scope = in.moe_w2_wht64_scope_set
+                                      ? std::string(in.requested_scope)
+                                      : std::string("hbm");
+    const std::string eff_keep = in.moe_w2_wht64_hilo_keep_set
+                                     ? std::string(in.requested_hilo_keep)
+                                     : (eff_wht64 ? std::string(kDp8OptionAWht64HiloKeep) : std::string{});
+
+    out.moe_fp8_143 = eff_fp8;
+    out.moe_w2_wht64 = eff_wht64;
+    out.pf_hilo_mask = eff_pf_hm;
+    out.comm_rs_fp32 = eff_rs_f32;
+    out.moe_w2_wht64_scope = eff_scope;
+    out.moe_w2_wht64_hilo_keep = eff_keep;
+    out.option_a_default_applied =
+        (eff_fp8 == 1) && eff_wht64 && (eff_pf_hm == kDp8OptionAPfHiloMask) && (eff_rs_f32 == 1) &&
+        (eff_scope == "hbm") && (eff_keep == kDp8OptionAWht64HiloKeep) && (out.pf_tbo == 0);
+    out.option_a_defaults_untouched =
+        out.option_a_default_applied && (in.requested_moe_fp8_143 < 0) && (in.requested_moe_w2_wht64 < 0) &&
+        !in.requested_moe_w2_wht32 && (in.requested_pf_hilo_mask < 0) && (in.requested_comm_rs_fp32 < 0) &&
+        !in.moe_w2_wht64_hilo_keep_set && !in.moe_w2_wht64_scope_set;
+    return out;
 }
 
-// Per-request unbiased right-censored acceptance + mtp2.conf fusion tracker (+0 B HBM).
-struct DynKSlotTracker {
-    static constexpr double kGamma     = 0.80;   // Fast adaptation (~5-step half-life) for entropy shifts
-    static constexpr double kSurvGamma = 0.85;
-    static constexpr double kSurvG3    = kSurvGamma * kSurvGamma * kSurvGamma;
-    static constexpr double kPriorS    = 1.10;   // Weak neutral prior p_0 = 0.55 (allows rapid low/high move)
-    static constexpr double kPriorM    = 2.00;
-    static constexpr double kConfAlpha = 0.35;
-    static constexpr double kBiasAlpha = 0.15;
+// Lane B18 (Task 3 / B12-PROBE): Single pure SSOT for whether 8c DP2xTP4 decode verify uses
+// BF16 packed AllGather (fast default) vs full FP32 AllReduce (explicit --comm-rs-fp32 1 opt-in).
+// Default (-1 / 0) keeps packed BF16 AllGather 100% unchanged; explicit 1 opts into FP32 AllReduce.
+inline constexpr bool dsv41_dp2_use_packed_ag(
+    bool is_dp2_tp4, bool use_small_t_ag, int T_loc, int tp4_ag_max_t,
+    int requested_comm_rs_fp32) noexcept {
+    return is_dp2_tp4 && use_small_t_ag && (T_loc <= tp4_ag_max_t) && (requested_comm_rs_fp32 != 1);
+}
 
-    double ewma_s = kPriorS;
-    double ewma_m = kPriorM;
-    double surv_num[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
-    double surv_den[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+// Single pure SSOT for whether the fast MME dp_mme_idx_seg path can execute on multi-slot verify.
+// Prevents G2-BUG-57 silent 16.8x fallback to TPC dsv41_indexer_score_gaudi2 when --no-kv-quant is passed.
+inline constexpr bool resolve_dp_mme_idx_enabled(
+    bool use_hbm_bf16_dense, uint64_t sram_usable_bytes, bool compact_idx, bool has_t1_8192) noexcept {
+    return use_hbm_bf16_dense && (sram_usable_bytes >= (45ull << 20)) && compact_idx && has_t1_8192;
+}
 
-    double ewma_conf_p = 0.55;
-    double conf_bias_ema = 0.0;  // Online calibration offset: E[p_emp - p_conf]
-    uint32_t emp_obs = 0;
-    uint32_t conf_obs = 0;
-    bool has_last_conf = false;
-    double last_conf_p = 0.55;
-
-    void reset() noexcept {
-        ewma_s = kPriorS;
-        ewma_m = kPriorM;
-        for (int i = 0; i < 5; ++i) {
-            surv_num[i] = 0.0;
-            surv_den[i] = 0.0;
-        }
-        ewma_conf_p = 0.55;
-        conf_bias_ema = 0.0;
-        emp_obs = 0;
-        conf_obs = 0;
-        has_last_conf = false;
-        last_conf_p = 0.55;
+// Single pure SSOT for EP8 dynamic hot-replica eligibility (8c Track B DP8xEP8 only).
+// FP8_152 (!use_moe_fp8_143) preserves auto (-1) and explicit (>0) behavior;
+// FP8_143_PC (use_moe_fp8_143) is opt-in (requested > 0) until 8c Window 2 validates P2P scale transfers.
+inline constexpr bool ep8_dyn_replicas_eligible(
+    int world_size, bool use_tp4_dense, bool use_tp_moe, bool use_hbm_fp8_moe,
+    bool use_moe_fp8_143, int hbm_fp8_layers, bool ep4_eplb_active, bool has_comm_coord,
+    int requested_ep8_dyn_replicas) noexcept {
+    if (world_size != 8 || use_tp4_dense || use_tp_moe || !use_hbm_fp8_moe ||
+        hbm_fp8_layers != 40 || ep4_eplb_active || !has_comm_coord ||
+        requested_ep8_dyn_replicas == 0) {
+        return false;
     }
+    return !use_moe_fp8_143 || (requested_ep8_dyn_replicas > 0);
+}
 
-    // Unbiased MLE geometric acceptance rate p_emp in [0.02, 0.98].
-    double p_hat_emp() const noexcept {
-        const double p = (ewma_m > 1e-9) ? (ewma_s / ewma_m) : 0.55;
-        return std::clamp(p, 0.02, 0.98);
-    }
+// Exact extra HBM bytes per replica slot across all 40 layers (weights + FP8_143 per-channel code/scale tables).
+inline constexpr uint64_t ep8_dyn_rep_bytes_per_slot_40l(
+    uint64_t k_dim, uint64_t k_inter_dim, bool use_moe_fp8_143) noexcept {
+    const uint64_t w_bytes = 40ull * (2ull * k_inter_dim * k_dim + k_dim * k_inter_dim);
+    const uint64_t pc_bytes = use_moe_fp8_143 ? (40ull * (2ull * k_inter_dim * 3ull + k_dim * 3ull)) : 0ull;
+    return w_bytes + pc_bytes;
+}
 
-    // Fused acceptance rate combining unbiased empirical EWMA + auto-calibrated mtp2.conf.
-    double p_hat_fused() const noexcept {
-        const double pe = p_hat_emp();
-        if (conf_obs == 0) return pe;
-        const double pc = std::clamp(ewma_conf_p + conf_bias_ema, 0.02, 0.98);
-        // Cold-start (emp_obs <= 2): lean strongly on mtp2.conf for immediate high/low entropy detection;
-        // Steady-state (emp_obs >= 4): anchor primarily on true empirical acceptance (75% emp / 25% conf).
-        const double w_conf = (emp_obs == 0) ? 0.65
-                            : (emp_obs == 1) ? 0.50
-                            : (emp_obs == 2) ? 0.40
-                            : (emp_obs == 3) ? 0.30
-                                             : 0.25;
-        return std::clamp((1.0 - w_conf) * pe + w_conf * pc, 0.02, 0.98);
-    }
-
-    // Bayesian forgetting during unobserved K=1 bypass steps:
-    // Preserves posterior mean p_hat = ewma_s / ewma_m while decaying stale precision weight
-    // (ewma_m -> floor 1.0, surv_den -> 0) so a single K=3 recovery probe cleanly detects a
-    // genuine low-entropy regime shift without being drowned out by 16..32-step-old history.
-    void observe_k1_bypass() noexcept {
-        constexpr double kBypassDecay = 0.88;
-        constexpr double kMinWeight   = 1.0;
-        if (ewma_m > kMinWeight) {
-            const double new_m = std::max(kMinWeight, ewma_m * kBypassDecay);
-            const double scale = new_m / ewma_m;
-            ewma_s *= scale;
-            ewma_m = new_m;
+// W5.5 Pillar 2: Auto replica-slot ladder 8 -> 6 -> 4 under strict 1.80 GiB safety reserve.
+inline constexpr int ep8_dyn_replicas_target(
+    uint64_t est_free_bytes, uint64_t one_rep_40l, int requested_ep8_dyn_replicas,
+    uint64_t safety_reserve_bytes = 1932735283ull) noexcept {
+    if (one_rep_40l == 0ull || requested_ep8_dyn_replicas == 0) return 0;
+    if (requested_ep8_dyn_replicas > 0) {
+        const int req_r = (requested_ep8_dyn_replicas > 16) ? 16 : requested_ep8_dyn_replicas;
+        if (est_free_bytes >= uint64_t(req_r) * one_rep_40l + safety_reserve_bytes) return req_r;
+        if (est_free_bytes > safety_reserve_bytes) {
+            return int((est_free_bytes - safety_reserve_bytes) / one_rep_40l);
         }
-        for (int k = 0; k < 5; ++k) {
-            surv_num[k] *= kBypassDecay;
-            surv_den[k] *= kBypassDecay;
-        }
+        return 0;
     }
+    if (est_free_bytes >= 8ull * one_rep_40l + safety_reserve_bytes) return 8;
+    if (est_free_bytes >= 6ull * one_rep_40l + safety_reserve_bytes) return 6;
+    if (est_free_bytes >= 4ull * one_rep_40l + safety_reserve_bytes) return 4;
+    return 0;
+}
 
-    // Record one speculative verify step with `d_avail` draft tokens (1..5) and `n_emit` emitted tokens (1..d_avail+1).
-    // When K=1 (d_avail == 0), applies mean-preserving Bayesian forgetting (no draft evidence was gathered).
-    void observe_spec_step(int n_emit, int d_avail, bool conf_valid = false,
-                           float conf_p1 = 0.0f, float conf_p_eff = 0.0f) noexcept {
-        if (d_avail <= 0) {
-            observe_k1_bypass();
-            return;
+// W5.5 Pillar 1: Expand !use_tp4_dense_ dp_ep8_p9c_opt / hcmix cliff from T<=48 to T<=96 (4c TP4 unchanged!).
+inline constexpr bool w55_ep8_hcmix_t_allowed(bool use_tp4_dense, int T) noexcept {
+    return !use_tp4_dense && T <= 96;
+}
+inline constexpr bool w55_mme_hcmix_sh13_t_allowed(int T_loc) noexcept {
+    return T_loc == 24 || T_loc == 48 || T_loc == 96;
+}
+
+// P0-7 Single Pure SSOT: resolves effective use_tp4_dense identically across frontend & worker.
+inline constexpr bool resolve_server_use_tp4_dense(
+    int world_size, std::string_view main_profile, int requested_tp_size, bool dfly2_enabled) noexcept {
+    if (dfly2_enabled) return false;
+    const bool throughput_profile = (main_profile == "throughput");
+    const bool allow_dp2_tp4 = (world_size == 8) && !throughput_profile;
+    const int auto_tp_size = (world_size == 4) ? 4 : (allow_dp2_tp4 ? 4 : 1);
+    const int req_tp_size = (requested_tp_size > 0) ? requested_tp_size : auto_tp_size;
+    return (req_tp_size == 4 && (world_size == 4 || world_size == 8)) ||
+           (req_tp_size == 0 && world_size == 4);
+}
+
+// P0-7 / Wave 3A Single Pure SSOT for --max-slots > 16 (FB96/FB128) across frontend & worker:
+// - TP4-Dense DSpark allows up to 64 slots/rank (FB96/FB128).
+// - Non-TP4-Dense DSpark (4c DP4xEP4 / 8c DP8xEP8) allows up to 32 slots/rank via 2x16 chunked draft
+//   (unlocks true C128 on 4c and true C256 on 8c) and fails closed above 32!
+inline constexpr bool allow_big_slots_for_engine(
+    bool use_dspark, bool use_tp4_dense, bool dfly2_enabled, int max_slots) noexcept {
+    if (max_slots <= 16) return true;
+    if (!use_dspark || dfly2_enabled) return false;
+    if (use_tp4_dense) return max_slots <= 64;
+    return max_slots <= 32;
+}
+
+inline constexpr bool allow_big_slots_for_server(
+    int world_size, std::string_view main_profile, int max_slots,
+    int requested_tp_size = 0, bool use_dspark = true, bool dfly2_enabled = false) noexcept {
+    if (max_slots <= 16) return true;
+    const bool tp4_dense = resolve_server_use_tp4_dense(
+        world_size, main_profile, requested_tp_size, dfly2_enabled);
+    return allow_big_slots_for_engine(use_dspark, tp4_dense, dfly2_enabled, max_slots);
+}
+
+// P0-5 Fail-Fast validation for `--profile-tick-pos` before slow multi-card cold boot.
+// Non-`_real` modes seed long context via seed_long_ctx_kv_for_bench(), requiring positive multiples of 256.
+inline void validate_profile_tick_pos(std::string_view mode, int target_pos, int max_seq_len) {
+    if (target_pos <= 0 || target_pos + 64 > max_seq_len) {
+        throw std::invalid_argument(
+            "g2m_dsv41_test: --profile-tick-pos " + std::to_string(target_pos) +
+            " out of bounds for --max-seq-len " + std::to_string(max_seq_len) +
+            " (requires 0 < pos and pos + 64 <= max_seq_len)");
+    }
+    const bool is_real_ctx = (mode.size() >= 6 && mode.substr(mode.size() - 5) == "_real");
+    if (is_real_ctx) return;
+    const bool is_batch = (mode.size() >= 2 && mode[0] == 'b');
+    if (is_batch && target_pos == 256) return;
+    if (target_pos <= 256 || (target_pos % 256) != 0) {
+        throw std::invalid_argument(
+            "g2m_dsv41_test: --profile-tick-pos " + std::to_string(target_pos) +
+            " for mode '" + std::string(mode) +
+            "' must be a multiple of 256 > 256 (mod 256 = " + std::to_string(target_pos % 256) + ")");
+    }
+}
+
+// P0-4 / Structural Lock #1: Pure startup HBM layout invariant checker for moe_f8_scale_arena_
+// and promoted FP8 expert weights. Throws std::runtime_error on any stride mismatch, inter-layer
+// overlap, or arena tail overflow (catches e_loc=48 vs 56 early-allocation bugs before Step 0!).
+struct HbmMoeLayoutCheckInput {
+    int num_layers = 40;
+    uint32_t e_loc = 0;
+    uint64_t f_loc = 0;
+    uint64_t k_dim = 0;
+    bool check_scale_arena = false;
+    uint64_t scale_arena_base = 0;
+    uint64_t scale_arena_size = 0;
+    uint64_t w13_c_code_base = 0;
+    uint64_t w13_c_scale_base = 0;
+    uint64_t w2_c_code_base = 0;
+    uint64_t w2_c_scale_base = 0;
+    const uint64_t* w13_c_code_addr = nullptr;
+    const uint64_t* w13_c_scale_addr = nullptr;
+    const uint64_t* w2_c_code_addr = nullptr;
+    const uint64_t* w2_c_scale_addr = nullptr;
+    int hbm_fp8_layers = 0;
+    uint64_t fp8_arena_base = 0;
+    uint64_t fp8_arena_size = 0;
+    const uint64_t* fp8_w13_addr = nullptr;
+    const uint64_t* fp8_w2_addr = nullptr;
+};
+
+inline void verify_hbm_moe_layout_invariants(const HbmMoeLayoutCheckInput& in) {
+    if (in.num_layers <= 0 || in.e_loc == 0u || in.f_loc == 0ull || in.k_dim == 0ull) {
+        throw std::runtime_error("verify_hbm_layout_invariants: invalid layer/expert geometry");
+    }
+    if (in.check_scale_arena) {
+        if (in.scale_arena_base == 0ull || in.scale_arena_size == 0ull ||
+            !in.w13_c_code_addr || !in.w13_c_scale_addr ||
+            !in.w2_c_code_addr || !in.w2_c_scale_addr) {
+            throw std::runtime_error("verify_hbm_layout_invariants: null moe_f8_scale_arena_ or layer tables");
         }
-        const int d_t = std::clamp(d_avail, 1, 5);
-        const int a_t = std::clamp(n_emit - 1, 0, d_t);
-        const int c_t = (a_t >= d_t) ? 1 : 0;
-
-        ewma_s = kGamma * ewma_s + double(a_t);
-        ewma_m = kGamma * ewma_m + double(a_t + (1 - c_t));
-        ++emp_obs;
-
-        const int tested = (a_t + 1 < d_t) ? (a_t + 1) : d_t;
-        for (int k = 0; k < 5; ++k) {
-            if (k < tested) {
-                const double hit = (k < a_t) ? 1.0 : 0.0;
-                surv_num[k] = kSurvGamma * surv_num[k] + hit;
-                surv_den[k] = kSurvGamma * surv_den[k] + 1.0;
-            } else {
-                surv_num[k] *= kSurvG3;
-                surv_den[k] *= kSurvG3;
+        const uint64_t arena_end = in.scale_arena_base + in.scale_arena_size;
+        const uint64_t s13_c = uint64_t(in.e_loc) * (2ull * in.f_loc);
+        const uint64_t s13_s = uint64_t(in.e_loc) * (2ull * in.f_loc) * 2ull;
+        const uint64_t s2_c  = uint64_t(in.e_loc) * in.k_dim;
+        const uint64_t s2_s  = uint64_t(in.e_loc) * in.k_dim * 2ull;
+        if (in.w13_c_code_base < in.scale_arena_base || in.w13_c_scale_base < in.w13_c_code_base ||
+            in.w2_c_code_base < in.w13_c_scale_base || in.w2_c_scale_base < in.w2_c_code_base) {
+            throw std::runtime_error("verify_hbm_layout_invariants: moe_f8_scale_arena_ sub-bases out of order");
+        }
+        for (int l = 0; l < in.num_layers; ++l) {
+            const uint64_t exp_13c = in.w13_c_code_base  + uint64_t(l) * s13_c;
+            const uint64_t exp_13s = in.w13_c_scale_base + uint64_t(l) * s13_s;
+            const uint64_t exp_2c  = in.w2_c_code_base   + uint64_t(l) * s2_c;
+            const uint64_t exp_2s  = in.w2_c_scale_base  + uint64_t(l) * s2_s;
+            if (in.w13_c_code_addr[l] != exp_13c || in.w13_c_scale_addr[l] != exp_13s ||
+                in.w2_c_code_addr[l]  != exp_2c  || in.w2_c_scale_addr[l]  != exp_2s) {
+                throw std::runtime_error(
+                    "verify_hbm_layout_invariants: moe_f8_scale layer stride mismatch at l=" +
+                    std::to_string(l) + " (e_loc=" + std::to_string(in.e_loc) + ")");
             }
         }
+        const int last = in.num_layers - 1;
+        if (in.w13_c_code_addr[last]  + s13_c > in.w13_c_scale_base ||
+            in.w13_c_scale_addr[last] + s13_s > in.w2_c_code_base ||
+            in.w2_c_code_addr[last]   + s2_c  > in.w2_c_scale_base ||
+            in.w2_c_scale_addr[last]  + s2_s  > arena_end) {
+            throw std::runtime_error(
+                "verify_hbm_layout_invariants: moe_f8_scale_arena_ overlap or tail overflow (e_loc=" +
+                std::to_string(in.e_loc) + ", arena_size=" + std::to_string(in.scale_arena_size) + ")");
+        }
+    }
+    if (in.hbm_fp8_layers > 0) {
+        if (in.fp8_arena_base == 0ull || in.fp8_arena_size == 0ull ||
+            !in.fp8_w13_addr || !in.fp8_w2_addr) {
+            throw std::runtime_error("verify_hbm_layout_invariants: null expert_fp8_arena_ or layer tables");
+        }
+        const uint64_t fp8_end = in.fp8_arena_base + in.fp8_arena_size;
+        const uint64_t w13_b = uint64_t(in.e_loc) * (2ull * in.f_loc) * in.k_dim;
+        const uint64_t w2_b  = uint64_t(in.e_loc) * in.k_dim * in.f_loc;
+        for (int l = 0; l < in.hbm_fp8_layers; ++l) {
+            if (in.fp8_w13_addr[l] < in.fp8_arena_base ||
+                in.fp8_w13_addr[l] + w13_b > in.fp8_w2_addr[l] ||
+                in.fp8_w2_addr[l] + w2_b > fp8_end) {
+                throw std::runtime_error(
+                    "verify_hbm_layout_invariants: expert_fp8_arena_ OOB/overlap at l=" + std::to_string(l));
+            }
+            if (l + 1 < in.hbm_fp8_layers && in.fp8_w2_addr[l] + w2_b > in.fp8_w13_addr[l + 1]) {
+                throw std::runtime_error(
+                    "verify_hbm_layout_invariants: expert_fp8_arena_ inter-layer overlap at l=" + std::to_string(l));
+            }
+        }
+    }
+}
 
-        if (conf_valid && std::isfinite(conf_p_eff) && conf_p_eff >= 0.0f && conf_p_eff <= 1.0f) {
-            const double p_inst = std::clamp(
-                (std::isfinite(conf_p1) && conf_p1 >= 0.0f && conf_p1 <= 1.0f)
-                    ? (0.5 * double(conf_p1) + 0.5 * double(conf_p_eff))
-                    : double(conf_p_eff),
-                0.02, 0.98);
-            ewma_conf_p = (conf_obs == 0) ? p_inst : ((1.0 - kConfAlpha) * ewma_conf_p + kConfAlpha * p_inst);
-            last_conf_p = p_inst;
-            has_last_conf = true;
-            ++conf_obs;
-            // Online auto-calibration of mtp2.conf against observed step acceptance (handles T=0.7 & OOD drift)
-            const double obs_p = double(a_t) / double(std::max(1, a_t + (1 - c_t)));
-            const double err = obs_p - p_inst;
-            conf_bias_ema = std::clamp((1.0 - kBiasAlpha) * conf_bias_ema + kBiasAlpha * err, -0.35, 0.35);
+// P0-8: Pure Route 1C sidecar page-cache invalidation & LazyPark partial-prefix reuse tracker.
+// Shared math between Dsv41Engine and CPU L0 unit tests so every write/truncate path invalidates
+// exact overlapping physical frames [row0 >> 13 .. (row1 - 1) >> 13].
+struct R1cPageCacheTracker {
+    std::vector<int32_t> valid_rows;
+    std::vector<uint32_t> cached_gen;
+
+    void init(int num_frames) {
+        valid_rows.assign(size_t(std::max(0, num_frames)), 0);
+        cached_gen.assign(size_t(std::max(0, num_frames)), 0u);
+    }
+
+    int num_frames() const noexcept { return int(valid_rows.size()); }
+
+    void invalidate_range(const IdxPageAllocator& alloc, int kv_owner, int slot, int row0, int row1) noexcept {
+        if (valid_rows.empty() || row1 <= row0) return;
+        const int pg0 = std::max(0, row0 >> KvGeometry::kPageShift);
+        const int pg1 = std::min(KvGeometry::kMaxPages - 1, (row1 - 1) >> KvGeometry::kPageShift);
+        const int n_frames = int(valid_rows.size());
+        for (int pg = pg0; pg <= pg1; ++pg) {
+            const int phys = alloc.page_of(kv_owner, slot, pg);
+            if (phys >= 0 && phys < n_frames) {
+                valid_rows[size_t(phys)] = 0;
+            }
         }
     }
 
-    // Expected emitted tokens E[acc(K)] for K in {1, 2, 3, 4, 6}, blending fresh per-depth survival
-    // with unbiased fused geometric continuation (so untested tail depths recover cleanly from K=3 -> K=6!).
-    double expected_accept(int K, bool is_tree6 = false, bool is_stoch = false) const noexcept {
-        if (K <= 1) return 1.0;
-        const int d_max = std::clamp(K - 1, 1, 5);
-        const double p_base = p_hat_fused();
-        double e_tot = 1.0;
-        double cum = 1.0;
-        for (int k = 0; k < d_max; ++k) {
-            // Only blend per-depth survival when fresh observations exist; untested depths smoothly fall back to p_base.
-            const double w_s = surv_den[k] / (surv_den[k] + 2.5);
-            const double s_k = (surv_den[k] > 1e-6) ? std::clamp(surv_num[k] / surv_den[k], 0.02, 0.98) : p_base;
-            const double p_k = (1.0 - w_s) * p_base + w_s * s_k;
-            cum *= p_k;
-            e_tot += cum;
+    void invalidate_from_token_truncate(const IdxPageAllocator& alloc, int slot, int start_off_tok,
+                                        int old_len_tok) noexcept {
+        if (valid_rows.empty()) return;
+        const int clamped = std::max(0, start_off_tok);
+        const int max_rows = KvGeometry::kMaxPages * KvGeometry::kPageRows;
+        for (int s = 0; s < 4; ++s) {
+            const int ratio = (s < 3) ? 2 : 1;
+            const int r0 = clamped / ratio;
+            const int r1 = std::max((std::max(old_len_tok, clamped) + ratio - 1) / ratio, max_rows);
+            invalidate_range(alloc, s, slot, r0, r1);
         }
-        if (is_tree6 && K >= 6) {
-            // Calibrated Phase 9C 0Tr-FGCB-Tree (N=6) branch gain on 8c Track B:
-            // Tree allocates branch slots at uncertain depth 1..2; peaks at moderate p (0.35..0.75)
-            // and vanishes at ceiling saturation (p -> 1) or ultra-flat high entropy (p -> 0).
-            const double p_cap = std::min(p_base, 0.85);
-            const double opp = std::clamp((1.0 - p_base * p_base * p_base) * (p_cap / 0.45), 0.0, 1.0);
-            const double g0 = is_stoch ? 0.060 : 0.085;
-            e_tot *= (1.0 + g0 * opp);
+    }
+
+    // Returns true iff phys frame is currently valid (full 8192 rows unpacked) and matches live frame_gen.
+    bool is_full_hit(const IdxPageAllocator& alloc, int phys) noexcept {
+        if (phys < 0 || phys >= int(valid_rows.size())) return false;
+        const uint32_t cur_gen = alloc.frame_gen(phys);
+        if (cached_gen[size_t(phys)] != cur_gen) {
+            cached_gen[size_t(phys)] = cur_gen;
+            valid_rows[size_t(phys)] = 0;
+            return false;
         }
-        return e_tot;
+        return valid_rows[size_t(phys)] == KvGeometry::kPageRows;
+    }
+
+    void mark_full_valid(const IdxPageAllocator& alloc, int phys) noexcept {
+        if (phys < 0 || phys >= int(valid_rows.size())) return;
+        cached_gen[size_t(phys)] = alloc.frame_gen(phys);
+        valid_rows[size_t(phys)] = KvGeometry::kPageRows;
+    }
+
+    void mark_invalid(int phys) noexcept {
+        if (phys >= 0 && phys < int(valid_rows.size())) valid_rows[size_t(phys)] = 0;
     }
 };
 
-struct DynKDecision {
-    int k_ver = 6;              // Selected physical K in {1, 2, 3, 4, 6}
-    bool use_batch_tree = false; // True when 8c Track B B in {4,8} selects N=6 dynamic tree
-    bool is_probe = false;      // True when running a periodic/new-request K=3 recovery probe from K=1
-    bool switched = false;      // True when k_ver or tree mode changed vs previous decode step
-    double est_tps_sel = 0.0;   // Predicted batch tokens/s for selected K
-    double est_tps_k6  = 0.0;   // Predicted batch tokens/s for baseline K=6 / tree6
+// W7.5 Route 1C (132 B/row = 128 B FP8_143 + 4 B F32 k_scale = 1,056 KiB/page):
+// Computes the symmetric 1:1 paged pool frame count preserving >= free_floor HBM headroom.
+inline constexpr uint64_t kR1cDataB = 8192ull * 128ull;  // 1 MiB
+inline constexpr uint64_t kR1cScaleB = 8192ull * 4ull;   // 32 KiB
+inline constexpr uint64_t kR1cFrameB = kR1cDataB + kR1cScaleB;  // 1,056 KiB (132 B/row)
+inline constexpr uint64_t kR1cPoolFreeFloorB = 1696ull << 20;   // 1.65625 GiB (leaves >= 1.50 GiB after lazy plans)
+
+inline constexpr int calc_r1c_paged_pool_frames(
+    uint64_t free_bytes_pre_pool, uint64_t pt_est_bytes, bool use_route1c,
+    bool reserve_dummy_sink, uint64_t base_free_floor = (1568ull << 20)) noexcept {
+    const uint64_t floor_b = use_route1c ? kR1cPoolFreeFloorB : base_free_floor;
+    const uint64_t extra_dummy = use_route1c ? kR1cFrameB : 0ull;  // +1 zeroed dummy page for unmapped pg_b < 0
+    if (free_bytes_pre_pool <= floor_b + pt_est_bytes + extra_dummy) return 0;
+    const uint64_t avail = free_bytes_pre_pool - floor_b - pt_est_bytes - extra_dummy;
+    const uint64_t per_frame = uint64_t(KvGeometry::kFrameB) + (use_route1c ? kR1cFrameB : 0ull);
+    uint64_t frames = avail / per_frame;
+    if (frames > uint64_t(KvGeometry::kMaxSingleBankFrames)) frames = uint64_t(KvGeometry::kMaxSingleBankFrames);
+    if (reserve_dummy_sink && frames > 1ull) --frames;
+    return int(frames);
+}
+
+// Unified ep_size >= 8 comm_rs_fp32 default SSOT across ALL 8-card
+// topologies (DP8xEP8, DP2xTP4xEP8, TP8xEP8, 8c DFly2).
+// - Preserves legacy resolve_dp8_default_track(), resolve_comm_rs_fp32_policy(), and
+//   dsv41_dp2_use_packed_ag() contracts intact.
+// - Whenever ep_size >= 8 (world_size == 8) and the caller did NOT pass --comm-rs-fp32 0,
+//   resolves comm_rs_fp32 = 1 (FP32 MoE collectives / FP32 AR on DP2xTP4 decode verify).
+// - Preserves explicit --comm-rs-fp32 0 escape hatch (and fails closed if combined with
+//   legacy --hcl-fp32) and leaves <=4-card EP4 / 1-card defaults strictly false.
+// - On 8c DP2xTP4 (use_tp4_dense=true, world_size=8), keeps use_hcl_fp32=false so C1 ZB,
+//   c1_use_ep8_ag(), tp4_sh_direct(), and c1_wide stay active, while resolved_comm_rs_fp32=1
+//   disables BF16 packed AG (dsv41_dp2_use_packed_ag -> false -> FP32 AR) and sets
+//   effective_comm_rs_fp32=true for effective_manifest self-reporting.
+[[nodiscard]] inline constexpr int dsv41_default_ep_size(int world_size) noexcept {
+    return (world_size > 0) ? world_size : 0;
+}
+
+struct Dsv41CommRsFp32DefaultInput {
+    int world_size = 1;
+    int ep_size = 1;
+    bool use_tp4_dense = false;
+    int requested_comm_rs_fp32 = -1;  // -1 = unset, 0 = explicit off, 1 = explicit on
+    bool legacy_hcl_fp32 = false;     // --hcl-fp32 legacy alias for --comm-rs-fp32 1
+    bool use_pf_1cat_moe = false;
 };
 
-struct DynKSlotView {
-    const DynKSlotTracker* tracker = nullptr;
-    uint64_t req_uid = 0;
-    int ctx_pos = 0;
-    bool is_stoch = false;
-    bool has_pre_draft = false;
+struct Dsv41CommRsFp32DefaultDecision {
+    bool valid = false;
+    bool conflict = false;
+    bool default_promoted = false;
+    int ep_size = 0;
+    int resolved_comm_rs_fp32 = 0;    // 0 or 1 (written back into cfg_.comm_rs_fp32)
+    bool use_hcl_fp32 = false;        // engine use_hcl_fp32_ (false on TP4-Dense to preserve C1 ZB)
+    bool effective_comm_rs_fp32 = false;  // effective_manifest.comm_rs_fp32
+    bool keep_pf_1cat_moe = false;    // 100% orthogonal to comm_rs_fp32
+    const char* reason = "uninitialized";
 };
 
-struct DynKRankVote {
-    int32_t best_k = 6;
-    float tps_k1 = 0.0f;
-    float tps_k3 = 0.0f;
-    float tps_k6 = 0.0f;
-    int32_t active_slots = 0;
+[[nodiscard]] inline constexpr Dsv41CommRsFp32DefaultDecision resolve_dsv41_comm_rs_fp32_default(
+    Dsv41CommRsFp32DefaultInput in) noexcept {
+    Dsv41CommRsFp32DefaultDecision out{};
+    if (in.world_size <= 0 || in.ep_size <= 0 || in.ep_size > in.world_size) {
+        out.reason = "invalid_ep_or_world_size";
+        return out;
+    }
+    const CommRsFp32Decision raw_pol = resolve_comm_rs_fp32_policy({
+        in.requested_comm_rs_fp32,
+        in.legacy_hcl_fp32,
+        in.use_tp4_dense,
+        in.world_size,
+        in.use_pf_1cat_moe});
+    if (!raw_pol.valid) {
+        out.conflict = raw_pol.conflict;
+        out.reason = raw_pol.reason;
+        return out;
+    }
+    const bool promoted = (in.requested_comm_rs_fp32 < 0) && !in.legacy_hcl_fp32 && (in.ep_size >= 8);
+    const int resolved = (in.requested_comm_rs_fp32 >= 0)
+                             ? in.requested_comm_rs_fp32
+                             : ((in.legacy_hcl_fp32 || promoted) ? 1 : 0);
+    const CommRsFp32Decision eff_pol = resolve_comm_rs_fp32_policy({
+        resolved,
+        /*legacy_hcl_fp32=*/false,
+        in.use_tp4_dense,
+        in.world_size,
+        in.use_pf_1cat_moe});
+    const bool is_dp2_tp4 = in.use_tp4_dense && (in.world_size == 8);
+    out.valid = eff_pol.valid;
+    out.conflict = false;
+    out.default_promoted = promoted;
+    out.ep_size = in.ep_size;
+    out.resolved_comm_rs_fp32 = resolved;
+    out.use_hcl_fp32 = eff_pol.comm_rs_fp32;
+    out.effective_comm_rs_fp32 = eff_pol.comm_rs_fp32 || (is_dp2_tp4 && (resolved == 1));
+    out.keep_pf_1cat_moe = eff_pol.keep_pf_1cat_moe;
+    out.reason = promoted
+                     ? "ep8_default_fp32_promoted"
+                     : (out.effective_comm_rs_fp32
+                            ? "explicit_fp32_enabled"
+                            : ((in.requested_comm_rs_fp32 == 0) ? "explicit_bf16_escape_hatch" : "default_bf16"));
+    return out;
+}
+
+// Adaptive dedicated pre-unpacked FP8 cmp_kv scratch budget SSOT.
+// - Trigger condition is strictly unchanged: (pf_attn_fp8 >= 1) && use_compact_kv &&
+//   (world_size == 8 || max_slots <= 4). This guarantees 4-card 1M production serving
+//   (world_size == 4, max_slots == 16/17) allocates 0 B dedicated scratch (3,855 KV frames untouched).
+// - Step boundary at max_seq_len == 262144 (256K):
+//   * max_seq_len <= 262144 -> 64 MiB (116,508 rows @ head_dim=576; zero extra HBM waste)
+//   * max_seq_len >  262144 -> 256 MiB (466,033 rows @ head_dim=576; eliminates >256K 6x
+//     pack_kv_f8 mode=2 cliff and 8c >820K mode=1 cliff up to 1M context).
+// - Explicit compile-time macro override DSV41_EXP_PF_KV_F8_DED_MB passes compile_override_mb >= 0
+//   and is validated fail-closed in [16, 512] MiB (compile_override_mb < 0 means unset/adaptive).
+inline constexpr int kPfKvF8DedAdaptiveSeqThreshold = 262144;
+inline constexpr uint64_t kPfKvF8DedDefaultMb = 64ull;
+inline constexpr uint64_t kPfKvF8DedLongSeqMb = 256ull;
+inline constexpr int kPfKvF8DedOverrideMinMb = 16;
+inline constexpr int kPfKvF8DedOverrideMaxMb = 512;
+inline constexpr uint64_t kPfKvF8DedHeadDim = 576ull;
+
+struct PfKvF8DedInput {
+    int pf_attn_fp8 = 0;
+    bool use_compact_kv = false;
+    int world_size = 1;
+    int max_slots = 1;
+    int max_seq_len = 0;
+    int compile_override_mb = -1;  // -1 = unset (adaptive 64/256 MiB); >=0 = explicit override in [16, 512]
+    uint64_t head_dim = kPfKvF8DedHeadDim;
 };
 
-// Live cross-rank Dsv41Engine DP plan residency bitmask (+0 B HBM, published via ServerRpcBoard):
-//   bits  0..5 : dspark_dp_[bi].built          (bi = 0..5 -> B in {1,2,4,8,16,64})
-//   bits  8..13: dspark_dp_[bi].ctx_built[3]   (bi = 0..5)
-//   bits 16..20: idx_mme_dp_seg_[ki][0] != nullptr (ki = 0..4 -> K in {6,3,2,1,4})
-//   bit  31    : valid sentinel (1u; 0u = legacy caller without residency telemetry)
-inline constexpr uint32_t kDynKResidencyValidBit = (1u << 31);
-
-class SmartDynKController {
-public:
-    static constexpr int kNumB = 3;    // B_local in {4, 8, 16}
-    static constexpr int kNumK = 6;    // slots: 0->K1, 1->K2, 2->K3, 3->K4, 4->K6, 5->tree6
-    static constexpr int kNumCtx = 4;  // ctx buckets: 0 (<=512 cb=0), 1 (513..8K), 2 (8K..48K), 3 (>48K)
-
-    static constexpr double kDeadband     = 0.025;  // +2.5% net TPS required to change K
-    static constexpr double kFastSwitch   = 0.080;  // >= +8.0% gain allows faster 2-step dwell
-    static constexpr double kItlTieMargin = 0.010;  // Prefer lower K if within 1% of max TPS
-    static constexpr int    kMinDwell     = 3;
-    static constexpr double kCostEmaAlpha = 0.25;
-    static constexpr int    kInitK1Probe  = 16;
-    static constexpr int    kMaxK1Probe   = 32;
-
-    static constexpr uint64_t kCodePoolLimit4cC = 73ull << 20;  // 75 MiB hard cap minus 2 MiB margin
-    static constexpr uint64_t kCodePoolLimit8c  = 83ull << 20;  // 85 MiB hard cap minus 2 MiB margin
-
-    void configure(DynKTopology topo, DynKMode mode) noexcept {
-        topo_ = topo;
-        mode_ = mode;
-        reset();
-    }
-
-    void reset() noexcept {
-        cur_k_ = 6;
-        cur_tree_ = (topo_ == DynKTopology::TrackB_8c);
-        last_b_ = 0;
-        cand_k_ = 6;
-        cand_tree_ = cur_tree_;
-        dwell_cnt_ = 0;
-        k1_steps_since_probe_ = 0;
-        k1_probe_interval_ = kInitK1Probe;
-        in_k1_probe_ = false;
-        last_active_hash_ = 0;
-        last_active_cnt_ = 0;
-        k_built_mask_ = (1u << 4);  // K=6 base segment always assumed allocatable/first
-        b_plan_built_mask_ = 0u;
-        for (int b = 0; b < kNumB; ++b) {
-            for (int c = 0; c < kNumCtx; ++c) {
-                scale_ema_[b][c] = 1.0;
-                scale_cnt_[b][c] = 0;
-            }
-            for (int k = 0; k < kNumK; ++k) {
-                for (int c = 0; c < kNumCtx; ++c) {
-                    t_ema_[b][k][c] = 0.0;
-                    t_cnt_[b][k][c] = 0;
-                }
-            }
-        }
-    }
-
-    DynKTopology topology() const noexcept { return topo_; }
-    DynKMode mode() const noexcept { return mode_; }
-    int current_k() const noexcept { return cur_k_; }
-    bool current_tree() const noexcept { return cur_tree_; }
-
-    static constexpr int b_slot_index(int B_local) noexcept {
-        return (B_local == 4) ? 0 : ((B_local == 8) ? 1 : ((B_local == 16) ? 2 : -1));
-    }
-
-    static constexpr int dp_plan_bucket_idx(int B_plan) noexcept {
-        return (B_plan == 1) ? 0 : ((B_plan == 2) ? 1 : ((B_plan == 4) ? 2 :
-               ((B_plan == 8) ? 3 : ((B_plan == 16) ? 4 : ((B_plan == 64) ? 5 : -1)))));
-    }
-
-    static constexpr int k_slot_index(int K, bool is_tree6 = false) noexcept {
-        if (is_tree6 && K == 6) return 5;
-        switch (K) {
-            case 1: return 0;
-            case 2: return 1;
-            case 3: return 2;
-            case 4: return 3;
-            case 6: return 4;
-            default: return -1;
-        }
-    }
-
-    static constexpr int ctx_bucket_index(int ctx_pos) noexcept {
-        if (ctx_pos <= 512) return 0;
-        if (ctx_pos <= 8192) return 1;
-        if (ctx_pos <= 49152) return 2;
-        return 3;
-    }
-
-    static uint64_t code_pool_soft_limit(DynKTopology topo) noexcept {
-        return (topo == DynKTopology::TrackC_4c) ? kCodePoolLimit4cC : kCodePoolLimit8c;
-    }
-
-    static uint64_t extra_seg_bytes_est(DynKTopology topo, int K = 3) noexcept {
-        // Compact 2-plan (flex=8, full=8) idx_mme_dp_seg_ for K!=6 on ALL tracks (~660 KiB -> 768 KiB est);
-        // wide 3-plan (flex=16, full=32 x2) kept only for K=6 on 8c Track B (~3.03 MiB -> 3.25 MiB est).
-        return (topo == DynKTopology::TrackB_8c && K == 6) ? (3328ull << 10) : (768ull << 10);
-    }
-
-    static uint64_t est_bucket_base_bytes(int B_plan) noexcept {
-        if (B_plan <= 1) return 6ull << 20;
-        if (B_plan == 2) return 2560ull << 10;
-        if (B_plan == 4) return 3072ull << 10;
-        if (B_plan == 64) return 5376ull << 10;
-        return 3584ull << 10;  // B=8 / B=16
-    }
-
-    static uint64_t est_bucket_ctx3_bytes(DynKTopology topo, int B_plan) noexcept {
-        if (topo == DynKTopology::TrackB_8c) {
-            if (B_plan <= 2) return 5632ull << 10;
-            if (B_plan == 4) return 6400ull << 10;
-            if (B_plan == 8) return 6656ull << 10;
-            return 7168ull << 10;
-        }
-        if (B_plan <= 2) return 5632ull << 10;
-        if (B_plan == 4) return 5376ull << 10;
-        if (B_plan == 8) return 5632ull << 10;
-        return 6656ull << 10;
-    }
-
-    // Exact Step-1b 50 MHz silicon-calibrated T_step(topo, B_local, K, ctx_pos) in ms,
-    // piecewise-linear interpolated across measured anchors {4096, 16384, 122880}.
-    static double prior_step_ms(DynKTopology topo, int B_local, int K, int ctx_pos, bool is_tree6 = false) noexcept {
-        const int bi = b_slot_index(B_local);
-        const int ki = k_slot_index(K, is_tree6);
-        if (bi < 0 || ki < 0) return 80.0;
-
-        // [topo][b_idx: 4,8,16][k_idx: K1,K2,K3,K4,K6,tree6][ctx_anchor: 4K, 16K, 120K]
-        static constexpr double kTable[3][3][6][3] = {
-            // TrackB_8c (8c DP8xEP8, pure HBM)
-            {
-                // B=4
-                {
-                    {30.28, 32.20, 34.51},  // K1
-                    {31.28, 33.37, 36.55},  // K2
-                    {33.63, 35.21, 39.03},  // K3
-                    {39.55, 41.26, 45.19},  // K4
-                    {41.80, 44.53, 48.35},  // K6
-                    {42.90, 45.70, 49.70},  // tree6
-                },
-                // B=8
-                {
-                    {27.03, 30.01, 36.77},  // K1
-                    {38.04, 41.59, 48.14},  // K2
-                    {39.89, 45.29, 52.76},  // K3
-                    {52.84, 58.92, 67.07},  // K4
-                    {54.59, 62.50, 70.75},  // K6
-                    {55.69, 63.80, 73.15},  // tree6 (Step 1a measured 55.69 @ 4K, 73.15 @ 120K)
-                },
-                // B=16
-                {
-                    {34.55, 37.84, 50.32},  // K1
-                    {52.26, 58.92, 73.70},  // K2
-                    {55.62, 62.89, 79.44},  // K3
-                    {86.00, 96.67, 115.94}, // K4
-                    {82.77, 100.60, 123.22},// K6
-                    {82.77, 100.60, 123.22},// tree6 (unsupported at B=16)
-                },
-            },
-            // TrackA_8c (8c DP2xTP4, paged=1)
-            {
-                // B=4
-                {
-                    {25.42, 25.85, 29.92},
-                    {27.23, 28.42, 33.24},
-                    {28.21, 29.44, 34.35},
-                    {34.47, 36.13, 42.36},
-                    {36.00, 38.51, 44.69},
-                    {36.00, 38.51, 44.69},
-                },
-                // B=8
-                {
-                    {26.33, 27.78, 36.77},
-                    {35.20, 38.39, 46.50},
-                    {36.57, 40.59, 49.42},
-                    {47.73, 52.80, 64.04},
-                    {49.74, 57.18, 71.23},
-                    {49.74, 57.18, 71.23},
-                },
-                // B=16
-                {
-                    {32.61, 36.37, 51.23},
-                    {48.02, 54.61, 70.58},
-                    {50.37, 58.05, 75.30},
-                    {71.58, 80.81, 101.73},
-                    {76.17, 93.69, 119.57},
-                    {76.17, 93.69, 119.57},
-                },
-            },
-            // TrackC_4c (4c 1M C64 AUTO, paged=1)
-            {
-                // B=4
-                {
-                    {24.74, 25.85, 28.86},
-                    {29.16, 30.28, 33.64},
-                    {31.32, 32.52, 36.50},
-                    {35.54, 37.24, 41.28},
-                    {39.09, 41.78, 45.94},
-                    {39.09, 41.78, 45.94},
-                },
-                // B=8
-                {
-                    {27.73, 28.48, 34.88},
-                    {38.44, 39.56, 46.81},
-                    {41.90, 43.20, 50.26},
-                    {49.95, 54.83, 62.52},
-                    {54.81, 58.45, 71.19},
-                    {54.81, 58.45, 71.19},
-                },
-                // B=16
-                {
-                    {33.02, 36.61, 49.09},
-                    {49.66, 54.84, 68.51},
-                    {55.58, 61.02, 74.70},
-                    {69.65, 76.95, 94.67},
-                    {76.66, 87.66, 107.52},
-                    {76.66, 87.66, 107.52},
-                },
-            },
-        };
-
-        const double* a = kTable[int(topo)][bi][ki];
-        if (ctx_pos <= 4096) return a[0];
-        if (ctx_pos <= 16384) {
-            const double t = double(ctx_pos - 4096) / double(16384 - 4096);
-            return a[0] + t * (a[1] - a[0]);
-        }
-        if (ctx_pos <= 122880) {
-            const double t = double(ctx_pos - 16384) / double(122880 - 16384);
-            return a[1] + t * (a[2] - a[1]);
-        }
-        return a[2];
-    }
-
-    double estimated_step_ms(int B_local, int K, int ctx_pos, bool is_tree6 = false) const noexcept {
-        const double p_ms = prior_step_ms(topo_, B_local, K, ctx_pos, is_tree6);
-        const int bi = b_slot_index(B_local);
-        const int ki = k_slot_index(K, is_tree6);
-        const int ci = ctx_bucket_index(ctx_pos);
-        if (bi < 0 || ki < 0) return p_ms;
-        if (t_cnt_[bi][ki][ci] >= 3 && t_ema_[bi][ki][ci] > 1.0) {
-            // Blend 60% direct online EMA + 40% silicon prior (clamped within [0.55x, 1.45x] prior)
-            const double blended = 0.60 * t_ema_[bi][ki][ci] + 0.40 * p_ms;
-            return std::clamp(blended, 0.55 * p_ms, 1.45 * p_ms);
-        }
-        if (scale_cnt_[bi][ci] >= 3 && scale_ema_[bi][ci] > 0.1) {
-            // Common-mode regime calibration for unvisited K: preserves exact silicon relative K ratios
-            // (e.g. cb=0 short-context speedup vs 4K prior) without asymmetrically penalizing unvisited lower K.
-            const double sc = std::clamp(0.60 * scale_ema_[bi][ci] + 0.40 * 1.0, 0.55, 1.45);
-            return p_ms * sc;
-        }
-        return p_ms;
-    }
-
-    // Estimate exact unbuilt code_pool allocation bytes needed to execute (B_local, K) across all ranks.
-    // Accounts for BOTH unbuilt target verify bucket dspark_dp_[B_plan] (base + cb=3) AND idx_mme_dp_seg_[K],
-    // automatically reflecting any CL-5 eviction when live `residency_mask` (kDynKResidencyValidBit) is provided.
-    uint64_t est_alloc_bytes_for(int B_local, int K, uint32_t residency_mask = 0u) const noexcept {
-        if (K != 1 && K != 2 && K != 3 && K != 4 && K != 6) return ~0ull;
-        if (B_local != 2 && B_local != 4 && B_local != 8 && B_local != 16) return ~0ull;
-        const int t_act = B_local * K;
-        const int B_plan = (t_act <= 12) ? 2 : ((t_act <= 24) ? 4 : ((t_act <= 48) ? 8 : 16));
-        const int bi = dp_plan_bucket_idx(B_plan);
-        const int seg_ki = dp_mme_idx_k_index(K);
-        if (bi < 0 || seg_ki < 0) return ~0ull;
-
-        uint64_t need = 0u;
-        if ((residency_mask & kDynKResidencyValidBit) != 0u) {
-            if (((residency_mask >> bi) & 1u) == 0u) {
-                need += est_bucket_base_bytes(B_plan);
-            }
-            if (((residency_mask >> (8 + bi)) & 1u) == 0u) {
-                need += est_bucket_ctx3_bytes(topo_, B_plan);
-            }
-            if (((residency_mask >> (16 + seg_ki)) & 1u) == 0u) {
-                need += extra_seg_bytes_est(topo_, K);
-            }
-            return need;
-        }
-        // Fallback when live engine residency mask is absent (offline / unit-test callers):
-        const int ks = k_slot_index(K, false);
-        if (ks < 0) return ~0ull;
-        if (B_plan != B_local && ((b_plan_built_mask_ & (1u << bi)) == 0u)) {
-            need += est_bucket_base_bytes(B_plan) + est_bucket_ctx3_bytes(topo_, B_plan);
-        }
-        if ((k_built_mask_ & (1u << ks)) == 0u) {
-            need += extra_seg_bytes_est(topo_, K);
-        }
-        return need;
-    }
-
-    bool can_allocate_k(int B_local, int K, uint64_t code_pool_used_bytes,
-                        uint32_t residency_mask = 0u) const noexcept {
-        if (K == 6) return true;
-        if (k_slot_index(K, false) < 0) return false;
-        const uint64_t need = est_alloc_bytes_for(B_local, K, residency_mask);
-        if (need == ~0ull) return false;
-        if (need == 0u || code_pool_used_bytes == 0u) return true;
-        return (code_pool_used_bytes + need) <= code_pool_soft_limit(topo_);
-    }
-
-    // Legacy 2-argument convenience overload (checks B_local=16 without live engine residency mask).
-    bool can_allocate_k(int K, uint64_t code_pool_used_bytes) const noexcept {
-        return can_allocate_k(16, K, code_pool_used_bytes, 0u);
-    }
-
-    void observe_step_timing(int B_local, int K, bool is_tree6, int ctx_pos, double step_ms,
-                             uint64_t code_pool_used_bytes = 0u, bool skip_timing_ema = false) noexcept {
-        const int bi = b_slot_index(B_local);
-        const int ki = k_slot_index(K, is_tree6);
-        if (bi >= 0 && ki >= 0) {
-            const int km = k_slot_index(K, false);
-            if (km >= 0) k_built_mask_ |= (1u << km);
-            const int t_act = B_local * K;
-            const int B_plan = (t_act <= 12) ? 2 : ((t_act <= 24) ? 4 : ((t_act <= 48) ? 8 : 16));
-            const int bpi = dp_plan_bucket_idx(B_plan);
-            if (bpi >= 0) b_plan_built_mask_ |= (1u << bpi);
-            if (!skip_timing_ema && step_ms > 0.5) {
-                const double p_ms = prior_step_ms(topo_, B_local, K, ctx_pos, is_tree6);
-                // Outlier filter: ignore cold-compile / OS jitter spikes outside [0.45x, 2.0x] prior
-                if (step_ms >= 0.45 * p_ms && step_ms <= 2.0 * p_ms) {
-                    const int ci = ctx_bucket_index(ctx_pos);
-                    t_ema_[bi][ki][ci] = (t_cnt_[bi][ki][ci] == 0)
-                        ? step_ms
-                        : ((1.0 - kCostEmaAlpha) * t_ema_[bi][ki][ci] + kCostEmaAlpha * step_ms);
-                    ++t_cnt_[bi][ki][ci];
-                    const double ratio = std::clamp(step_ms / p_ms, 0.55, 1.45);
-                    scale_ema_[bi][ci] = (scale_cnt_[bi][ci] == 0)
-                        ? ratio
-                        : ((1.0 - kCostEmaAlpha) * scale_ema_[bi][ci] + kCostEmaAlpha * ratio);
-                    ++scale_cnt_[bi][ci];
-                }
-            }
-        }
-        (void)code_pool_used_bytes;
-    }
-
-    // Select physical K and tree mode for the upcoming DP decode step.
-    DynKDecision select(int B_local,
-                        const DynKSlotView* slots,
-                        int n_slots,
-                        bool any_prefill,
-                        bool all_pre_draft,
-                        bool batch_tree_avail,
-                        uint64_t code_pool_used_bytes = 0u,
-                        uint32_t residency_mask = 0u) noexcept {
-        DynKDecision dec{};
-        const int k_def = k_fold_for_batch(B_local);
-        const bool tree_def = batch_tree_avail && (topo_ == DynKTopology::TrackB_8c) && (B_local == 4 || B_local == 8);
-
-        // Prefill batches, 100% L3 Prompt Lookup batches, B<=1 (non-foldable T=6 verify plan),
-        // or B>16 (FB96/FB128) always keep default K=k_def / tree_def (fail-closed against B_local=1 throw!).
-        if (any_prefill || all_pre_draft || B_local <= 1 || B_local > 16) {
-            dec.k_ver = k_def;
-            dec.use_batch_tree = tree_def;
-            return dec;
-        }
-        if (mode_ == DynKMode::Off || mode_ == DynKMode::Fixed6) {
-            dec.k_ver = k_def;
-            dec.use_batch_tree = tree_def;
-            return dec;
-        }
-        if (mode_ != DynKMode::Auto) {
-            int fk = k_def;
-            if (mode_ == DynKMode::Fixed1) fk = 1;
-            else if (mode_ == DynKMode::Fixed2) fk = 2;
-            else if (mode_ == DynKMode::Fixed3) fk = 3;
-            else if (mode_ == DynKMode::Fixed4) fk = 4;
-            dec.k_ver = std::min(k_def, fk);
-            dec.use_batch_tree = (dec.k_ver >= 6) && tree_def;
-            return dec;
-        }
-
-        // B <= 2 maps all K to B_plan=2 -> pruned negative-gain regime (keep default K=6).
-        if (b_slot_index(B_local) < 0 || n_slots <= 0 || !slots) {
-            dec.k_ver = k_def;
-            dec.use_batch_tree = tree_def;
-            return dec;
-        }
-
-        // Compute effective batch context length (max ctx across active slots; Indexer/Paged cost is max-bound)
-        // and detect new request arrivals (for immediate K=1 wake-up).
-        int max_ctx = 0;
-        uint64_t act_hash = 14695981039346656037ull;
-        bool has_fresh_req = false;
-        int n_pl_hits = 0;
-        for (int i = 0; i < n_slots; ++i) {
-            if (slots[i].ctx_pos > max_ctx) max_ctx = slots[i].ctx_pos;
-            act_hash ^= slots[i].req_uid * 1099511628211ull;
-            act_hash *= 1099511628211ull;
-            if (slots[i].tracker && slots[i].tracker->emp_obs == 0) has_fresh_req = true;
-            if (slots[i].has_pre_draft) ++n_pl_hits;
-        }
-
-        // Reset hysteresis cleanly on batch-size bucket changes.
-        if (last_b_ != B_local) {
-            last_b_ = B_local;
-            if (cur_k_ > k_def) cur_k_ = k_def;
-            cur_tree_ = (cur_k_ == 6) && tree_def;
-            dwell_cnt_ = 0;
-            cand_k_ = cur_k_;
-            cand_tree_ = cur_tree_;
-            k1_steps_since_probe_ = 0;
-            in_k1_probe_ = false;
-        }
-
-        // Candidate list strictly pruned by Step-1b 135-point silicon Pareto analysis:
-        //   B=16: {1, 3, 6}
-        //   B=8:  {1, 3, 6(or tree6)}
-        //   B=4:  {3, 6(or tree6)} on 8cB (K=1 pruned since B_plan=2 floor); {1, 3, 6} on 8cA/4cC
-        struct Cand { int k; bool tree; double tps; };
-        Cand cands[4];
-        int nc = 0;
-        const bool allow_k1 = (B_local >= 8) || (topo_ != DynKTopology::TrackB_8c);
-        const bool k1_legal = allow_k1 && can_allocate_k(B_local, 1, code_pool_used_bytes, residency_mask);
-        const bool k3_legal = can_allocate_k(B_local, 3, code_pool_used_bytes, residency_mask);
-        if (k1_legal) {
-            cands[nc++] = {1, false, 0.0};
-        }
-        if (k3_legal) {
-            cands[nc++] = {3, false, 0.0};
-        }
-        cands[nc++] = {6, tree_def, 0.0};
-
-        // Evaluate Jensen-exact batch TPS(K) = (sum_s E_s(K)) / T_hat(topo, B, K, max_ctx).
-        auto eval_tps = [&](int K, bool is_tree) -> double {
-            double sum_e = 0.0;
-            for (int i = 0; i < n_slots; ++i) {
-                if (slots[i].has_pre_draft) {
-                    // Prompt Lookup hit has high expected acceptance (~3.5..4.5) and 0 draft cost.
-                    sum_e += std::min<double>(double(K), is_tree ? 4.2 : 3.6);
-                } else if (slots[i].tracker) {
-                    sum_e += slots[i].tracker->expected_accept(K, is_tree, slots[i].is_stoch);
-                } else {
-                    sum_e += std::min<double>(double(K), 2.2);
-                }
-            }
-            const double t_ms = estimated_step_ms(B_local, K, max_ctx, is_tree);
-            return (t_ms > 0.1) ? (sum_e / (t_ms * 1e-3)) : 0.0;
-        };
-
-        double tps_k6 = 0.0;
-        double tps_cur = 0.0;
-        bool cur_in_cands = false;
-        double best_tps = -1.0;
-        int best_idx = nc - 1;
-        for (int i = 0; i < nc; ++i) {
-            cands[i].tps = eval_tps(cands[i].k, cands[i].tree);
-            if (cands[i].k == 6) tps_k6 = cands[i].tps;
-            if (cands[i].k == cur_k_ && cands[i].tree == cur_tree_) {
-                tps_cur = cands[i].tps;
-                cur_in_cands = true;
-            }
-            if (cands[i].tps > best_tps) {
-                best_tps = cands[i].tps;
-                best_idx = i;
-            }
-        }
-        if (tps_cur <= 0.0) tps_cur = eval_tps(cur_k_, cur_tree_);
-
-        // ITL tie-break: if a strictly lower K is within 1.0% of best_tps, prefer lower K for massive ITL win.
-        for (int i = 0; i < nc; ++i) {
-            if (cands[i].k < cands[best_idx].k && cands[i].tps >= best_tps * (1.0 - kItlTieMargin)) {
-                best_idx = i;
-                break;  // cands are ordered ascending in K -> picks lowest K within 1% of Pareto peak
-            }
-        }
-
-        const int best_k = cands[best_idx].k;
-        const bool best_tree = cands[best_idx].tree;
-        const double best_sel_tps = cands[best_idx].tps;
-        const int prev_k = cur_k_;
-        const bool prev_tree = cur_tree_;
-
-        // Enforce candidate-set legality immediately (prevents sticky pruned K=1 on 8cB B=4 or
-        // unallocatable cur_k_ after CL-5 code_pool eviction!).
-        if (!cur_in_cands) {
-            cur_k_ = best_k;
-            cur_tree_ = best_tree;
-            dwell_cnt_ = 0;
-            cand_k_ = cur_k_;
-            cand_tree_ = cur_tree_;
-            in_k1_probe_ = false;
-            k1_steps_since_probe_ = 0;
-            dec.k_ver = cur_k_;
-            dec.use_batch_tree = cur_tree_;
-            dec.switched = (cur_k_ != prev_k || cur_tree_ != prev_tree);
-            dec.est_tps_sel = best_sel_tps;
-            dec.est_tps_k6 = tps_k6;
-            last_active_hash_ = act_hash;
-            last_active_cnt_ = n_slots;
-            return dec;
-        }
-
-        // If a majority of active decode slots have L3 Prompt Lookup hits, bias strongly toward K=6/tree6
-        // (Zero-conflict L3 synergy).
-        if (n_pl_hits * 2 >= n_slots && n_pl_hits > 0 && best_k < 6 &&
-            tps_k6 >= best_sel_tps * 0.95) {
-            cur_k_ = 6;
-            cur_tree_ = tree_def;
-            dwell_cnt_ = 0;
-            in_k1_probe_ = false;
-            k1_steps_since_probe_ = 0;
-            dec.k_ver = 6;
-            dec.use_batch_tree = tree_def;
-            dec.switched = (cur_k_ != prev_k || cur_tree_ != prev_tree);
-            dec.est_tps_sel = tps_k6;
-            dec.est_tps_k6 = tps_k6;
-            last_active_hash_ = act_hash;
-            last_active_cnt_ = n_slots;
-            return dec;
-        }
-
-        // Handle post-K1-probe immediate decision (no 3-step drag penalty if probe shows entropy still high!).
-        if (in_k1_probe_) {
-            in_k1_probe_ = false;
-            if (!k1_legal || (best_k >= 3 && best_sel_tps >= eval_tps(1, false) * (1.0 + 0.015))) {
-                // Recovery confirmed (or K=1 no longer legal) -> promote immediately out of K=1!
-                cur_k_ = best_k;
-                cur_tree_ = best_tree;
-                k1_probe_interval_ = kInitK1Probe;
-                k1_steps_since_probe_ = 0;
-                dwell_cnt_ = 0;
-            } else {
-                // Still high entropy -> return straight to K=1 and back off probe interval gently (16->24->32).
-                cur_k_ = 1;
-                cur_tree_ = false;
-                k1_probe_interval_ = std::min(kMaxK1Probe, k1_probe_interval_ + 8);
-                k1_steps_since_probe_ = 0;
-                dwell_cnt_ = 0;
-            }
-            dec.k_ver = cur_k_;
-            dec.use_batch_tree = cur_tree_;
-            dec.switched = (cur_k_ != prev_k || cur_tree_ != prev_tree);
-            dec.est_tps_sel = (cur_k_ == best_k) ? best_sel_tps : eval_tps(cur_k_, cur_tree_);
-            dec.est_tps_k6 = tps_k6;
-            last_active_hash_ = act_hash;
-            last_active_cnt_ = n_slots;
-            return dec;
-        }
-
-        // Zero-lockout K=1 recovery probe:
-        // Trigger a single K=3 probe when (a) a fresh unseen request enters the batch, or
-        // (b) k1_probe_interval_ steps elapsed at K=1.
-        if (cur_k_ == 1 && k3_legal) {
-            const bool active_changed_new = has_fresh_req && (act_hash != last_active_hash_);
-            ++k1_steps_since_probe_;
-            if (active_changed_new || k1_steps_since_probe_ >= k1_probe_interval_) {
-                in_k1_probe_ = true;
-                k1_steps_since_probe_ = 0;
-                dec.k_ver = 3;
-                dec.use_batch_tree = false;
-                dec.is_probe = true;
-                dec.switched = true;
-                dec.est_tps_sel = eval_tps(3, false);
-                dec.est_tps_k6 = tps_k6;
-                last_active_hash_ = act_hash;
-                last_active_cnt_ = n_slots;
-                return dec;
-            }
-        }
-
-        // Hysteresis dwell filter: require >= +2.5% gain for kMinDwell consecutive steps (2 steps if >= +8%).
-        if (best_k != cur_k_ || best_tree != cur_tree_) {
-            const double gain = (tps_cur > 1e-6) ? ((best_sel_tps / tps_cur) - 1.0) : 1.0;
-            if (gain >= kDeadband) {
-                if (best_k == cand_k_ && best_tree == cand_tree_) {
-                    ++dwell_cnt_;
-                } else {
-                    cand_k_ = best_k;
-                    cand_tree_ = best_tree;
-                    dwell_cnt_ = 1;
-                }
-                const int req_dwell = (gain >= kFastSwitch) ? 2 : kMinDwell;
-                if (dwell_cnt_ >= req_dwell) {
-                    cur_k_ = best_k;
-                    cur_tree_ = best_tree;
-                    dwell_cnt_ = 0;
-                    if (cur_k_ == 1) {
-                        k1_steps_since_probe_ = 0;
-                    } else {
-                        k1_probe_interval_ = kInitK1Probe;
-                    }
-                }
-            } else {
-                dwell_cnt_ = 0;
-            }
-        } else {
-            dwell_cnt_ = 0;
-        }
-
-        dec.k_ver = cur_k_;
-        dec.use_batch_tree = cur_tree_;
-        dec.switched = (cur_k_ != prev_k || cur_tree_ != prev_tree);
-        dec.est_tps_sel = (cur_k_ == best_k && cur_tree_ == best_tree) ? best_sel_tps : tps_cur;
-        dec.est_tps_k6 = tps_k6;
-        last_active_hash_ = act_hash;
-        last_active_cnt_ = n_slots;
-        return dec;
-    }
-
-    // Pure deterministic multi-rank vote reduction (sums predicted batch TPS across all ranks for K in {1,3,6},
-    // ensuring every rank picks the exact same physical K in lockstep!).
-    static int reduce_rank_votes(int world_size, const DynKRankVote* votes, bool allow_k1 = true) noexcept {
-        if (world_size <= 0 || !votes) return 6;
-        double sum_k1 = 0.0, sum_k3 = 0.0, sum_k6 = 0.0;
-        int tot_act = 0;
-        for (int r = 0; r < world_size; ++r) {
-            if (votes[r].active_slots <= 0) continue;
-            sum_k1 += double(votes[r].tps_k1);
-            sum_k3 += double(votes[r].tps_k3);
-            sum_k6 += double(votes[r].tps_k6);
-            tot_act += votes[r].active_slots;
-        }
-        if (tot_act <= 0) return 6;
-        double best = sum_k6;
-        int best_k = 6;
-        if (sum_k3 > best) { best = sum_k3; best_k = 3; }
-        if (allow_k1 && sum_k1 > best) { best = sum_k1; best_k = 1; }
-        // ITL tie-break within 1%
-        if (allow_k1 && sum_k1 >= best * (1.0 - kItlTieMargin)) return 1;
-        if (sum_k3 >= best * (1.0 - kItlTieMargin) && best_k > 3) return 3;
-        return best_k;
-    }
-
-    // ShmCoord lockstep consensus template (works with real g2m::ShmCoord or mock coord in L0 tests).
-    template <typename CoordT>
-    static int sync_via_shm(CoordT& coord, int rank, const DynKRankVote& local_vote, bool allow_k1 = true) {
-        const int W = coord.world_size();
-        if (W <= 1) return reduce_rank_votes(1, &local_vote, allow_k1);
-        if (W > 8 || rank < 0 || rank >= W) {
-            throw std::invalid_argument("SmartDynKController::sync_via_shm requires 1<=W<=8 and 0<=rank<W");
-        }
-        auto& brd = coord.board();
-        // Pack 4 int32 words per rank into bcast_i32[rank*4 .. rank*4+3] (fits W<=8 inside bcast_i32[32]).
-        const auto pack_f = [](float x) -> int32_t {
-            if (!std::isfinite(x)) return 0;
-            return int32_t(std::lround(std::clamp(double(x), 0.0, 1e6) * 100.0));
-        };
-        brd.bcast_i32[rank * 4 + 0] = pack_f(local_vote.tps_k1);
-        brd.bcast_i32[rank * 4 + 1] = pack_f(local_vote.tps_k3);
-        brd.bcast_i32[rank * 4 + 2] = pack_f(local_vote.tps_k6);
-        brd.bcast_i32[rank * 4 + 3] = local_vote.active_slots;
-        coord.barrier();
-        DynKRankVote all[8]{};
-        for (int r = 0; r < W; ++r) {
-            all[r].tps_k1 = float(brd.bcast_i32[r * 4 + 0]) * 0.01f;
-            all[r].tps_k3 = float(brd.bcast_i32[r * 4 + 1]) * 0.01f;
-            all[r].tps_k6 = float(brd.bcast_i32[r * 4 + 2]) * 0.01f;
-            all[r].active_slots = brd.bcast_i32[r * 4 + 3];
-        }
-        coord.barrier();
-        return reduce_rank_votes(W, all, allow_k1);
-    }
-
-private:
-    DynKTopology topo_ = DynKTopology::TrackB_8c;
-    DynKMode mode_ = DynKMode::Auto;
-    int cur_k_ = 6;
-    bool cur_tree_ = true;
-    int last_b_ = 0;
-    int cand_k_ = 6;
-    bool cand_tree_ = true;
-    int dwell_cnt_ = 0;
-    int k1_steps_since_probe_ = 0;
-    int k1_probe_interval_ = kInitK1Probe;
-    bool in_k1_probe_ = false;
-    uint64_t last_active_hash_ = 0;
-    int last_active_cnt_ = 0;
-    uint32_t k_built_mask_ = (1u << 4);
-    uint32_t b_plan_built_mask_ = 0u;
-    double t_ema_[kNumB][kNumK][kNumCtx]{};
-    int    t_cnt_[kNumB][kNumK][kNumCtx]{};
-    double scale_ema_[kNumB][kNumCtx]{};
-    int    scale_cnt_[kNumB][kNumCtx]{};
+struct PfKvF8DedDecision {
+    bool valid = false;
+    bool alloc_dedicated = false;
+    bool adaptive_256m = false;
+    bool override_applied = false;
+    uint64_t bytes = 0ull;
+    uint64_t persist_rows = 0ull;
+    const char* reason = "uninitialized";
 };
 
+[[nodiscard]] inline constexpr PfKvF8DedDecision resolve_pf_kv_f8_ded_bytes(
+    PfKvF8DedInput in) noexcept {
+    PfKvF8DedDecision out{};
+    if (in.head_dim == 0ull) {
+        out.reason = "invalid_head_dim";
+        return out;
+    }
+    if (in.compile_override_mb >= 0 &&
+        (in.compile_override_mb < kPfKvF8DedOverrideMinMb ||
+         in.compile_override_mb > kPfKvF8DedOverrideMaxMb)) {
+        out.reason = "compile_override_mb_out_of_range";
+        return out;
+    }
+    out.valid = true;
+    out.alloc_dedicated = (in.pf_attn_fp8 >= 1) && in.use_compact_kv &&
+                          ((in.world_size == 8) || (in.max_slots <= 4));
+    if (!out.alloc_dedicated) {
+        out.bytes = 0ull;
+        out.persist_rows = 0ull;
+        out.reason = "disabled_by_topology_or_slots";
+        return out;
+    }
+    uint64_t mb = kPfKvF8DedDefaultMb;
+    if (in.compile_override_mb >= 0) {
+        mb = static_cast<uint64_t>(in.compile_override_mb);
+        out.override_applied = true;
+        out.reason = "compile_override_mb";
+    } else if (in.max_seq_len > kPfKvF8DedAdaptiveSeqThreshold) {
+        mb = kPfKvF8DedLongSeqMb;
+        out.adaptive_256m = true;
+        out.reason = "adaptive_256m_gt_256k";
+    } else {
+        mb = kPfKvF8DedDefaultMb;
+        out.reason = "default_64m_le_256k";
+    }
+    out.bytes = mb << 20;
+    out.persist_rows = out.bytes / in.head_dim;
+    return out;
+}
 
+// Pure-function prefill indexer code_pool slimming SSOT (0-ULP identical):
+// 1) share_idx_halves & n8k_slots: only enable 2-half sharing (4 x 8K slots) on idx_sub_T==1024
+//    when pf2048_ is actually eligible (pf_macro_T >= 2048 || chunk_T == 2048). On 8c default
+//    pf_macro_T == 1024 (no pf2048_), pf1024_ uses standard 2-slot ping-pong (reclaiming 2 full
+//    32-wave split_2x idx_mme_8192 plans = ~2.5 MiB code_pool, bit-exact in both normal & TBO).
+// 2) need_tpc_idx: skip unreachable TPC idx_score_r2/r1 on pf256_/pf128_ ONLY when tiled MME
+//    indexer mathematically covers 100% of clen (use_tiled_mme_idx && !use_pf_cand_l24 &&
+//    have_idx_4k && have_idx_8k && 4K-aligned max_cmp_r2/r1 & isc_stride >= 4096 &&
+//    (use_pf_stream_idx || isc_stride >= max_cmp_r1)).
+struct PfIdxPoolPolicyInput {
+    int chunk_T = 128;
+    int pf_macro_T = 256;
+    bool sp4_only = false;
+    bool use_tiled_mme_idx = true;
+    bool use_pf_cand_l24 = false;
+    bool have_idx_4k = false;
+    bool have_idx_8k = false;
+    bool use_pf_stream_idx = true;
+    int max_cmp_r2 = 0;
+    int max_cmp_r1 = 0;
+    uint32_t isc_stride = 0u;
+};
+
+struct PfIdxPoolPolicyDecision {
+    bool tiled_mme_total_cover = false;
+    bool need_tpc_idx = true;
+    bool trim_idx_pool = false;
+    bool share_idx_halves = false;
+    int n8k_slots = 2;
+};
+
+[[nodiscard]] inline constexpr PfIdxPoolPolicyDecision resolve_pf_idx_pool_policy(
+    PfIdxPoolPolicyInput in) noexcept {
+    PfIdxPoolPolicyDecision out{};
+    const bool is2048 = (in.chunk_T == 2048);
+    const bool is_big = (in.chunk_T == 512) || (in.chunk_T == 1024) || is2048;
+    const uint32_t idx_sub_T = is2048 ? 1024u : ((in.chunk_T > 0) ? uint32_t(in.chunk_T) : 0u);
+
+    out.tiled_mme_total_cover =
+        in.use_tiled_mme_idx && !in.use_pf_cand_l24 && in.have_idx_4k && in.have_idx_8k &&
+        (in.max_cmp_r2 >= 4096) && ((in.max_cmp_r2 % 4096) == 0) &&
+        (in.max_cmp_r1 >= 4096) && ((in.max_cmp_r1 % 4096) == 0) &&
+        (in.isc_stride >= 4096u) && ((in.isc_stride % 4096u) == 0u) &&
+        (in.use_pf_stream_idx || (in.isc_stride >= uint32_t(in.max_cmp_r1)));
+
+    out.need_tpc_idx = in.sp4_only
+                           ? ((in.chunk_T <= 1024) && !in.use_tiled_mme_idx)
+                           : !out.tiled_mme_total_cover;
+    out.trim_idx_pool = in.sp4_only && is_big && in.have_idx_8k;
+    out.share_idx_halves = (idx_sub_T == 1024u) && in.have_idx_8k && ((in.pf_macro_T >= 2048) || is2048);
+    out.n8k_slots = out.share_idx_halves ? 4 : (is2048 ? 4 : 2);
+    return out;
+}
+
+// strict_prompt_save_pos, should_flush_prefix_before_swa_wrap, DecodeReservePolicy,
+// SpecTreeAdaptiveController, SP4/SP8 alignment helpers, DynKSlotTracker, SmartDynKController
+// hoisted to Layer-2 g2m/serving_control_laws.hpp.
 
 }  // namespace g2m

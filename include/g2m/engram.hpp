@@ -50,6 +50,7 @@ struct EngramConfig {
     int io_world_size = 1;                                   // co-running rank count for auto-QD scaling
     bool fill_empty_slots = true;                            // admit 1-shot rows with meta=0 while cache has free slots
     bool whole_table_promote = true;                         // promote whole shard into host mmap when budget allows (P0-3)
+    bool residency_locked[2] = {false, false};               // parent HostTableResidency locked shard in RAM (zero-syscall mmap)
     bool async_admit = true;                                 // defer TinyLFU admission off the critical path (P0-2)
     TinyLfuRowCache* shared_caches[2] = {nullptr, nullptr};  // optional non-owning parent-owned caches (pre-fork)
 };
@@ -163,6 +164,9 @@ public:
     // Persistent zero-spawn async L1+L14 gather for C1 decode (eliminates per-step pthread_create!).
     void start_async_pair(const int64_t* h_l1, uint16_t* dst_l1,
                           const int64_t* h_l14, uint16_t* dst_l14, int seqlen) const;
+    // Non-blocking TSan-safe probe: returns true iff L1 gather has completed without exception
+    // (establishes happens-before from async_worker_ writes to dst_l1).
+    bool is_async_l1_ready() const noexcept;
     void wait_async_l1() const;
     void wait_async_l14() const;
 
@@ -275,6 +279,7 @@ private:
     mutable uint64_t async_gen_ = 0;
     mutable uint64_t async_l1_done_gen_ = 0;
     mutable uint64_t async_l14_done_gen_ = 0;
+    mutable uint64_t async_l1_err_gen_ = 0;
     mutable std::exception_ptr async_l1_ex_;
     mutable std::exception_ptr async_l14_ex_;
     bool async_stop_ = false;
@@ -286,6 +291,96 @@ private:
     void gather_tinylfu_uring(int layer_idx, const int64_t* hashes, int seqlen, uint16_t* dst_bf16) const;
     void record_gather_us(double us) const noexcept;
     void run_parallel(int n_tasks, const std::function<void(int, int)>& fn) const;
+};
+
+// Wave 4A Blade 3c: Member-owned state machine for C1 Draft->Verify Engram L1 pre-launch.
+// Owns hash buffers (never stack pointers) so async_worker_ never dereferences dangling memory,
+// and deterministically validates exact (g1, start_pos, K, is_tree, toks, par, dep) identity.
+struct C1EngramPrelaunchKey {
+    bool g1 = false;
+    int start_pos = -1;
+    int K = 0;
+    bool is_tree = false;
+    int n_nodes = 0;
+    std::array<int32_t, 3> hist_prev3{-1, -1, -1};
+    std::array<int32_t, 12> toks{};
+    std::array<int8_t, 12> par{};
+    std::array<int8_t, 12> dep{};
+
+    bool operator==(const C1EngramPrelaunchKey& o) const noexcept {
+        if (g1 != o.g1 || start_pos != o.start_pos || K != o.K ||
+            is_tree != o.is_tree || n_nodes != o.n_nodes ||
+            hist_prev3 != o.hist_prev3) {
+            return false;
+        }
+        const int n = (K > 0 && K <= 12) ? K : 0;
+        for (int i = 0; i < n; ++i) {
+            if (toks[size_t(i)] != o.toks[size_t(i)]) return false;
+            if (is_tree && (par[size_t(i)] != o.par[size_t(i)] || dep[size_t(i)] != o.dep[size_t(i)])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    bool operator!=(const C1EngramPrelaunchKey& o) const noexcept { return !(*this == o); }
+};
+
+class C1EngramPrelaunchController {
+public:
+    static constexpr size_t kMaxHashElems = 12 * 24;
+
+    bool active() const noexcept { return active_; }
+    const C1EngramPrelaunchKey& key() const noexcept { return key_; }
+    int64_t* h_l1_buf() noexcept { return h_l1_.data(); }
+    int64_t* h_l14_buf() noexcept { return h_l14_.data(); }
+    const int64_t* h_l1_buf() const noexcept { return h_l1_.data(); }
+    const int64_t* h_l14_buf() const noexcept { return h_l14_.data(); }
+
+    void mark_launched(const C1EngramPrelaunchKey& key) noexcept {
+        key_ = key;
+        active_ = true;
+    }
+
+    bool try_consume_match(const C1EngramPrelaunchKey& req) noexcept {
+        if (!active_) return false;
+        if (key_ == req) {
+            active_ = false;
+            ++hits_;
+            return true;
+        }
+        ++misses_;
+        return false;
+    }
+
+    void mark_drained() noexcept { active_ = false; }
+
+    template <typename DrainFn>
+    void reset_and_drain(DrainFn&& drain_fn) {
+        if (active_) {
+            try {
+                drain_fn();
+            } catch (...) {
+                active_ = false;
+                ++cancels_;
+                throw;
+            }
+            active_ = false;
+            ++cancels_;
+        }
+    }
+
+    uint64_t hits() const noexcept { return hits_; }
+    uint64_t misses() const noexcept { return misses_; }
+    uint64_t cancels() const noexcept { return cancels_; }
+
+private:
+    bool active_ = false;
+    C1EngramPrelaunchKey key_{};
+    std::array<int64_t, kMaxHashElems> h_l1_{};
+    std::array<int64_t, kMaxHashElems> h_l14_{};
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+    uint64_t cancels_ = 0;
 };
 
 }  // namespace g2m

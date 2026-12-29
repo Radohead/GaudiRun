@@ -145,6 +145,82 @@ inline uint32_t idx_tnz_stride(uint32_t S_cap) noexcept {
     return tw < 64u ? 64u : ((tw + 63u) & ~63u);
 }
 
+// M5-P1.3: 4 MiB on-chip SRAM ping-pong double buffer for idx_sc -> idx_score.
+// Each half is 2 MiB (exact fit for PF32 csz=4096 [4096*4*32*4B], T=4 csz<=32768, T=1 csz<=65536).
+// Strictly lifetime-disjoint from GDP WY SRAM (GDP blocks only) and Rolling-SRAM MoE (MoE blocks only).
+struct M5IdxSramPingPong {
+    bool enabled = false;
+    uint32_t max_pf32_chunk = 16384u;
+    std::array<uint64_t, 2> buf{};
+};
+
+inline M5IdxSramPingPong compute_m5_idx_sram_pingpong(uint64_t sram_base, uint64_t sram_usable,
+                                                      uint64_t fallback_hbm,
+                                                      uint32_t pref_max_chunk = 4096u) noexcept {
+    const uint64_t s0 = (sram_base + 4095ull) & ~4095ull;
+    if (pref_max_chunk >= 16384u) {
+        constexpr uint64_t kHalf16 = 8ull << 20;  // 8 MiB/half -> 16 MiB total (PF32 csz=16384)
+        const uint64_t s1 = s0 + kHalf16;
+        if (sram_base != 0ull && sram_usable >= (s1 - sram_base) + kHalf16) {
+            return M5IdxSramPingPong{true, 16384u, {s0, s1}};
+        }
+    }
+    if (pref_max_chunk >= 8192u) {
+        constexpr uint64_t kHalf8 = 4ull << 20;  // 4 MiB/half -> 8 MiB total (PF32 csz=8192)
+        const uint64_t s1 = s0 + kHalf8;
+        if (sram_base != 0ull && sram_usable >= (s1 - sram_base) + kHalf8) {
+            return M5IdxSramPingPong{true, 8192u, {s0, s1}};
+        }
+    }
+    constexpr uint64_t kHalf4 = 2ull << 20;  // 2 MiB/half -> 4 MiB total (PF32 csz=4096)
+    const uint64_t s1 = s0 + kHalf4;
+    if (sram_base != 0ull && sram_usable >= (s1 - sram_base) + kHalf4) {
+        return M5IdxSramPingPong{true, 4096u, {s0, s1}};
+    }
+    return M5IdxSramPingPong{false, 16384u, {fallback_hbm, fallback_hbm}};
+}
+
+// G6-B: On-chip SRAM layout for hoisted MQA indexer Q-norm + Dual-MME OUTER_LOOP idx_wq.
+// Placed strictly above M5-P1.3's [0..16 MiB) ping-pong region:
+//   iq_all    : [16..20 MiB) = 4 MiB (BF16 [512, T] for T <= 4096)
+//   qin_pp[0] : [20..23 MiB) = 3 MiB (512-tok strip BF16 [3072, 512])
+//   qin_pp[1] : [23..26 MiB) = 3 MiB (512-tok strip BF16 [3072, 512] ping-pong)
+// Peak = 26 MiB << 44 MiB usable SRAM; strictly lifetime-disjoint from GDP WY & Rolling-SRAM MoE.
+struct M5IdxIqSramLayout {
+    bool enabled = false;
+    uint64_t iq_all = 0;
+    std::array<uint64_t, 2> qin_pp{};
+};
+
+inline M5IdxIqSramLayout compute_m5_idx_iq_sram(uint64_t sram_base, uint64_t sram_usable) noexcept {
+    const uint64_t s0 = (sram_base + 4095ull) & ~4095ull;
+    constexpr uint64_t kPpReserved = 16ull << 20;
+    constexpr uint64_t kIqBytes    =  4ull << 20;
+    constexpr uint64_t kQinStrip   =  3ull << 20;
+    const uint64_t iq = s0 + kPpReserved;
+    const uint64_t q0 = iq + kIqBytes;
+    const uint64_t q1 = q0 + kQinStrip;
+    if (sram_base != 0ull && sram_usable >= (q1 - sram_base) + kQinStrip) {
+        return M5IdxIqSramLayout{true, iq, {q0, q1}};
+    }
+    return M5IdxIqSramLayout{false, 0ull, {0ull, 0ull}};
+}
+
+inline std::vector<uint32_t> m5_idx_chunks_capped(uint32_t avail, uint32_t max_chunk) {
+    std::vector<uint32_t> cs;
+    uint32_t rem = avail;
+    while (rem > max_chunk) {
+        cs.push_back(max_chunk);
+        rem -= max_chunk;
+    }
+    if (rem <= 4096u || max_chunk <= 4096u) cs.push_back(4096u);
+    else if (rem <= 8192u || max_chunk <= 8192u) cs.push_back(8192u);
+    else if (rem <= 16384u || max_chunk <= 16384u) cs.push_back(16384u);
+    else if (rem <= 32768u || max_chunk <= 32768u) cs.push_back(32768u);
+    else cs.push_back(65536u);
+    return cs;
+}
+
 inline std::string m5_mme_lmhead(int tp_world, uint32_t T) {
     if (tp_world <= 2) return "m5_t" + std::to_string(T) + "_lmhead_h";
     return "m5_tp4_t" + std::to_string(T) + "_lmhead";

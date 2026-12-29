@@ -1,6 +1,9 @@
 #pragma once
 
+#include "g2m/serving_control_plane.hpp"
 #include "g2m/serving_frontend.hpp"
+#include "g2m/step_frame.hpp"
+#include "g2m/unified_scheduler_policy.hpp"
 #include "g2m/dsv41_backend.hpp"
 #include "g2m/dsv41_chat_codec.hpp"
 #include "g2m/dsv41_control_laws.hpp"
@@ -75,183 +78,35 @@ struct SlotHistory {
     void add_gen(int32_t tok) { ++gen_counts[tok]; }
 };
 
-enum RpcCmd : uint32_t {
-    CMD_NONE = 0,
-    CMD_PREFILL_SINGLE = 1,
-    CMD_PREFILL_DP = 2,
-    CMD_DECODE_C1 = 3,
-    CMD_DECODE_DP = 4,
-    CMD_QUIT = 5,
-    CMD_DSPARK_C1 = 6,
-    CMD_DSPARK_DP = 7,
-    CMD_PREFILL_SLICE = 8,
-    CMD_PREFIX_LOAD = 9,
-    CMD_PREFIX_SAVE = 10,
-    CMD_PREFIX_EVICT = 11,
-    CMD_COPY_SLOT = 12,
-    CMD_SLOT_RELEASE = 13,
-    CMD_MOVE_SLOT = 14,
-    CMD_KV_RESERVE = 15,
-    CMD_SLOT_PREPARE = 16,
-    CMD_PROMOTE_PARKED = 17,
-};
+// Out-of-band bulk buffers & one-time startup handshake shared across forked ranks.
+// Reuses the Layer-2 StepFrameDataArena layout directly so ServingEngine and RPC workers share one ABI.
+using RpcDataArena = g2m::StepFrameDataArena;
 
-struct alignas(64) ServerRpcBoard {
-    std::atomic<uint64_t> seq{0};
-    uint32_t cmd = CMD_NONE;
-
-    // CMD_PREFILL_SINGLE & CMD_PREFILL_SLICE
-    int32_t pf_target_rank = 0;
-    int32_t pf_target_slot = 0;
-    int32_t pf_n_tokens = 0;
-    int32_t pf_start_off = 0;
-    int32_t pf_end_off = 0;
-    int32_t pf_replay_min_pos = 0;
-    uint8_t pf_replicate_slot0 = 0;
-    uint8_t pf_want_prompt_logprobs = 0;
-    uint8_t pf_reset_slot = 0;
-    uint8_t pf_use_dummy = 0;
-    uint8_t pf_is_final_slice = 0;
-    uint64_t pf_stage_upload_us = 0;
-    uint8_t pf_stage_used = 0;
-    int32_t pf_interior_cnt = 0;
-    int32_t pf_interior_pos[4]{};
-    int32_t pf_prompt_lp_count = 0;
-    SamplingParams pf_sp{};
-    int32_t pf_vl_span_cnt = 0;
-    RpcVlSpan pf_vl_spans[kMaxRpcVlSpans]{};
-    int32_t pf_tokens[kMaxRpcTokens]{};
-    PromptTokenLogprob pf_prompt_lps[kMaxPromptLpTokens]{};
-
-    // CMD_PREFIX_* & CMD_COPY_SLOT (Phase 2 Radix + Legacy rollback)
-    uint64_t pfx_cache_id = 0;
-    int32_t pfx_len = 0;
-    int32_t pfx_replay_min_pos = 0;
-    int32_t pfx_slot = kDefaultSlotsPerRank;
-    int32_t pfx_owner_rank = 0;
-    uint8_t pfx_full_40l = 0;
-    uint8_t pfx_use_radix = 0;
-    uint8_t pfx_shm_share = 0;
-    uint8_t pfx_has_tokens = 0;
-    int32_t pfx_first_block = 0;
-    int32_t pfx_num_blocks = 0;
-    int32_t pfx_ckpt_slot = -1;
-    uint64_t pfx_ckpt_bytes = 0;
-    int32_t pfx_block_slots[kMaxRadixBlocks]{};
-    int32_t pfx_evict_cnt = 0;
-    int32_t pfx_evict_slots[512]{};
-    uint8_t pfx_evict_is_ckpt[512]{};
-    uint8_t pfx_load_rank_ok[kMaxRanks]{};
-    int32_t pfx_load_ok = 0;
-    uint64_t host_kv_private_budget_bytes = 0;
-
-    // Prefix SHM pool startup handshake (Rank 0 -> Workers 1..W-1)
-    uint8_t pfx_pool_enabled = 0;
-    uint8_t pfx_pool_shm_share = 0;
-    uint64_t pfx_pool_block_stride = 0;
-    uint64_t pfx_pool_ckpt_stride = 0;
-    uint32_t pfx_pool_max_blocks = 0;
-    uint32_t pfx_pool_max_ckpts = 0;
-    uint64_t pfx_pool_block_data_off = 0;
-    uint64_t pfx_pool_ckpt_data_off = 0;
-    uint64_t pfx_pool_total_bytes = 0;
-
-    int32_t copy_src_slot = kDefaultSlotsPerRank;
-    int32_t copy_dst_slot = 0;
-    int32_t copy_target_rank = -1;  // -1 = copy across ALL ranks (c1_replicated)
-    int32_t copy_seq_len = 0;
-
-    // Issue #5 P1-2: Multi-DP ResumeParked -> dummy_slot promotion via ephemeral /dev/shm handoff
-    int32_t promote_owner_dp = 0;
-    int32_t promote_src_slot = 0;
-    int32_t promote_dst_slot = kDefaultSlotsPerRank;
-    int32_t promote_prefix_len = 0;
-    int32_t promote_replay_min_pos = 0;
-    int32_t promote_reserve_tokens = 0;
-    uint8_t promote_full_40l = 1;
-    uint8_t promote_ok = 0;
-    uint8_t promote_rank_ok[kMaxRanks]{};
-    uint64_t promote_shm_bytes = 0;
-    char promote_shm_name[64]{};
-
-    // Phase 4A W3: CMD_SLOT_RELEASE, CMD_MOVE_SLOT, CMD_KV_RESERVE
-    int32_t rel_target_rank = -1;
-    int32_t rel_slot = 0;
-    int32_t move_target_rank = -1;
-    int32_t move_slot_a = 0;
-    int32_t move_slot_b = 0;
-    uint8_t move_swap_hist = 1;
-    uint8_t move_release_a = 0;
-    int32_t move_dst_reserve_tokens = 0;
-    int32_t res_target_rank = -1;
-    int32_t res_slot = 0;
-    int32_t res_tokens = 0;
-    uint8_t res_ok[kMaxRanks]{};
-    // Phase 6 W1.3: Per-rank live paged_idx & host_private telemetry published before coord.barrier() for DP8 1M admission!
+// Persistent cross-rank telemetry board: NEVER cleared by per-step StepFrameResult::reset()!
+// HTTP /health (collect_per_rank_hbm) reads this concurrently with the scheduler thread.
+struct RpcTelemetryBoard {
+    uint8_t out_guided_constrained[kMaxRanks][kMaxSlotsPerRank]{};
     int32_t rank_admit_free[kMaxRanks]{};
     uint64_t rank_host_priv[kMaxRanks]{};
+    uint64_t rank_code_pool_used[kMaxRanks]{};
+    uint64_t rank_code_pool_cap[kMaxRanks]{};
+    uint32_t rank_dp_residency_mask[kMaxRanks]{};
+    uint64_t rank_synapse_total_bytes[kMaxRanks]{};
+    uint64_t rank_synapse_free_bytes[kMaxRanks]{};
+    uint64_t rank_code_pool_evictions[kMaxRanks]{};
+    uint64_t rank_kv_pool_used_frames[kMaxRanks]{};
+    uint64_t rank_kv_pool_total_frames[kMaxRanks]{};
+    uint64_t rank_cov_verify_b6[kMaxRanks]{};
+    uint64_t rank_cov_verify_b12[kMaxRanks]{};
+    uint64_t rank_cov_verify_t6[kMaxRanks]{};
+    uint64_t rank_cov_verify_t12[kMaxRanks]{};
+    uint64_t rank_cov_verify_t24p[kMaxRanks]{};
+    uint64_t rank_cov_pf_attn_fp8_sp[kMaxRanks]{};
+    uint64_t rank_cov_two_stage_lmhead[kMaxRanks]{};
+    uint64_t rank_cov_bf16_full_lmhead[kMaxRanks]{};
+    uint8_t rank_telemetry_valid[kMaxRanks]{};
 
-    // CMD_PREFILL_DP (up to W equal-length prompts prefilled in parallel across all W ranks, incl. VL spans!)
-    int32_t dp_pf_len = 0;
-    int32_t dp_pf_slot[kMaxRanks]{};
-    SamplingParams dp_pf_sp[kMaxRanks]{};
-    int32_t dp_pf_vl_cnt[kMaxRanks]{};
-    RpcVlSpan dp_pf_vl_spans[kMaxRanks][kMaxRpcVlSpans]{};
-    int32_t dp_pf_tokens[kMaxRanks][kMaxDpPfTokens]{};
-
-    // CMD_DECODE_C1 / CMD_DSPARK_C1 (single active stream at rank 0 slot 0)
-    int32_t c1_tok = 0;
-    int32_t c1_pos = 0;
-    int32_t c1_engram_prev[3]{-1, -1, -1};
-    SamplingParams c1_sp{};
-    uint8_t c1_has_pre_draft = 0;
-    uint8_t c1_pre_draft_k = 0;  // 5 (T=6) or 11 (T=12 PromptLookup)
-    uint8_t c1_pre_tree_valid = 0;  // Post-9 L3-A: 1 when c1_tree was pre-populated by Prompt Lookup
-    uint8_t c1_guided_active = 0;   // Post-9 L3-B: 1 when slot 0 has an active guided decoder
-    int32_t c1_guided_fix_slot = -1;  // Post-9 L3-B: verify slot needing symmetric TP4 logit gather on greedy violation
-    uint8_t c1_leviathan = 0;
-    uint8_t c1_is_tree = 0;      // Phase 3C/8: 1 when speculative tree is active
-    uint8_t c1_is_gen_tree = 0;  // Phase 8 W1.1: 1 when 0Tr-FGCB-Tree unified path is active
-    uint8_t c1_tree_branch = 0;  // Phase 3C/8: 1 when a non-prefix branch won
-    int32_t c1_target_n = 6;     // Phase 8 W1.3: adaptive target tree size N in {6, 8, 12}
-    int32_t c1_pre_draft[11]{};
-    g2m::SpecTreeTopology c1_tree{};
-    int32_t c1_tree_path[g2m::SpecTreeTopology::kMaxNodes]{};
-
-    // CMD_DECODE_DP / CMD_DSPARK_DP (multi-stream DP decode + unified batched short-prompt prefill!)
-    int32_t b_local = 1;
-    int32_t dp_target_k = 6;      // Post-9 P10-B2: physical dynamic verify K in {1,2,3,4,6} (Rank-0 lockstep broadcast)
-    uint8_t dp_use_batch_tree = 1;// Post-9 P10-B2: 1 when 8c Track B B in {4,8} uses N=6 dynamic tree
-    uint8_t dp_all_prefill = 0;
-    uint8_t dp_all_pre_draft = 0;
-    uint8_t mtp_varlen_enable = 0;
-    uint8_t dp_f2_split = 0;  // Phase 4A W5b CL-5: 1 when B=64 runs F2 (2x FB96 at K=3, slot_base=0/32)
-    uint8_t rank_fb128_f2[kMaxRanks]{};  // Per-rank CL-5 F2 lockstep consensus vote (OR-reduced under coord.barrier())
-    uint8_t active_mask[kMaxRanks][kMaxSlotsPerRank]{};
-    uint8_t dp_is_prefill[kMaxRanks][kMaxSlotsPerRank]{};
-    uint8_t dp_has_pre_draft[kMaxRanks][kMaxSlotsPerRank]{};
-    uint8_t dp_has_pre_tree[kMaxRanks][kMaxSlotsPerRank]{};  // Post-9 L3-A: per-slot Prompt Lookup SpecTreeTopology
-    uint8_t dp_guided_active[kMaxRanks][kMaxSlotsPerRank]{};  // Post-9 L3-B: per-slot guided active flag
-    uint8_t dp_guided_need_tok0[kMaxRanks][kMaxSlotsPerRank]{};  // Plan 2A: per-slot Token-0 guided check flag
-    uint8_t dp_guided_need_gather[kMaxRanks]{};               // Post-9 L3-B: TP4 symmetric gather trigger on greedy violation
-    uint8_t dp_pf_reset[kMaxRanks][kMaxSlotsPerRank]{};
-    uint8_t dp_pf_final[kMaxRanks][kMaxSlotsPerRank]{};
-    int32_t dp_pf_take[kMaxRanks][kMaxSlotsPerRank]{};
-    int32_t dp_pf_tok6[kMaxRanks][kMaxSlotsPerRank][6]{};
-    int32_t dp_pre_draft[kMaxRanks][kMaxSlotsPerRank][5]{};
-    g2m::SpecTreeTopology dp_pre_tree[kMaxRanks][kMaxSlotsPerRank]{};
-    int32_t in_tok[kMaxRanks][kMaxSlotsPerRank]{};
-    int32_t in_pos[kMaxRanks][kMaxSlotsPerRank]{};
-    SamplingParams sp[kMaxRanks][kMaxSlotsPerRank]{};
-
-    // Post-9 L3-B: Guided JSON / Schema / Tool-Call wire spec & cross-rank atomic telemetry (+0 B HBM)
-    uint32_t pf_guided_len = 0;
-    uint8_t pf_guided_bind = 0;        // 1 = bind/clear slot_guided on this prefill cmd
-    uint8_t pf_guided_need_tok0 = 0;   // 1 = copy_logits needed on prefill for Token-0 guided validation
-    char pf_guided_spec[kMaxGuidedSpecBytes]{};
-    uint32_t dp_pf_guided_len[kMaxRanks]{};
-    uint8_t dp_pf_guided_need_tok0[kMaxRanks]{};
-    char dp_pf_guided_spec[kMaxRanks][kMaxGuidedSpecBytes]{};
+    // Post-9 L3-B: cross-rank guided decoding atomic telemetry (+0 B HBM)
     std::atomic<uint64_t> guided_requests_total{0};
     std::atomic<uint64_t> guided_steps_total{0};
     std::atomic<uint64_t> guided_fast_accepts_total{0};
@@ -260,31 +115,7 @@ struct alignas(64) ServerRpcBoard {
     std::atomic<uint64_t> guided_mask_cache_misses{0};
     std::atomic<uint64_t> guided_mask_total_ns{0};
 
-    // Outputs written by each owning rank before coord.barrier()
-    int32_t out_tokens[kMaxRanks][kMaxSlotsPerRank]{};
-    int32_t out_rmin[kMaxRanks][kMaxSlotsPerRank]{};
-    int32_t out_count[kMaxRanks][kMaxSlotsPerRank]{};
-    int32_t out_verify_len[kMaxRanks][kMaxSlotsPerRank]{};
-    int32_t out_multi[kMaxRanks][kMaxSlotsPerRank][12]{};
-    float out_logprobs[kMaxRanks][kMaxSlotsPerRank]{};
-    float out_multi_logprobs[kMaxRanks][kMaxSlotsPerRank][12]{};
-    // Post-9 P10-B2: Per-slot mtp2.conf summary, exact leaf-censored draft depth & cross-rank code_pool/residency
-    uint8_t out_used_batch_tree = 0;
-    uint8_t out_draft_avail[kMaxRanks][kMaxSlotsPerRank]{};
-    uint8_t out_conf_valid[kMaxRanks][kMaxSlotsPerRank]{};
-    float out_conf_p1[kMaxRanks][kMaxSlotsPerRank]{};
-    float out_conf_p_eff[kMaxRanks][kMaxSlotsPerRank]{};
-    uint64_t rank_code_pool_used[kMaxRanks]{};
-    uint64_t rank_code_pool_cap[kMaxRanks]{};
-    uint32_t rank_dp_residency_mask[kMaxRanks]{};
-    // Post-9 L6: Per-rank HBM/code_pool/KV telemetry & orderly graceful shutdown handshakes (+0 B HBM)
-    uint64_t rank_synapse_total_bytes[kMaxRanks]{};
-    uint64_t rank_synapse_free_bytes[kMaxRanks]{};
-    uint64_t rank_code_pool_evictions[kMaxRanks]{};
-    uint64_t rank_kv_pool_used_frames[kMaxRanks]{};
-    uint64_t rank_kv_pool_total_frames[kMaxRanks]{};
-    uint8_t rank_telemetry_valid[kMaxRanks]{};
-    // Engram host-table residency & tiered cache telemetry (written by parent before fork & periodically during reap; read by Rank 0 /health & /metrics)
+    // Host-table residency & tiered cache telemetry (written by parent; read by Rank 0 /health & /metrics)
     std::atomic<uint64_t> engram_total_bytes{0};
     std::atomic<uint64_t> engram_locked_bytes{0};
     std::atomic<uint64_t> engram_reused_locked_bytes{0};
@@ -315,12 +146,22 @@ struct alignas(64) ServerRpcBoard {
     std::atomic<uint32_t> engram_using_uring{0};
     std::atomic<uint32_t> engram_direct_io_active{0};
     std::atomic<uint32_t> engram_using_avx512{0};
-    // Issue #5 P1-5: host RAM claimed by sibling subsystems (prefix cache + host KV) & headroom verdict
     std::atomic<uint64_t> engram_other_claim_bytes{0};
     std::atomic<uint8_t> engram_headroom_insufficient{0};
     std::atomic<uint32_t> shutdown_requested{0};
     std::atomic<uint32_t> quit_acked_mask{0};
 };
+
+struct alignas(64) ServerRpcBoard {
+    std::atomic<uint64_t> seq{0};
+    g2m::StepFrameControl ctrl{};
+    g2m::StepFrameResult res{};
+    RpcDataArena arena{};
+    RpcTelemetryBoard telemetry{};
+};
+static_assert(std::is_trivially_copyable_v<g2m::StepFrameControl>);
+static_assert(sizeof(g2m::StepFrameControl) <= g2m::kStepFrameControlMaxBytes);
+static_assert(std::is_trivially_copyable_v<g2m::StepFrameResult>);
 
 // ServerArgs & server_env_* live in g2m/serving_frontend.hpp (L2 model-agnostic ABI)
 using g2m::ServerArgs;
@@ -451,54 +292,6 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
 
 // ---- L6 Decomposed Server Helpers (g2m_server_cli.cpp) ----
 using ojson = nlohmann::ordered_json;
-
-struct RequestState : public g2m::FrontendRequest {
-    // DSV4.1 scheduler-only tracking (mutated only by scheduler thread)
-    int pos = 0;
-    int gen_count = 0;
-    int32_t last_tok = 0;
-    int replay_min_pos = 0;
-    int last_saved_pfx_len = 0;
-    bool think_end_saved = false;
-    bool swa_wrap_saved = false;
-    uint64_t own_prefix_hash_h1 = 0;
-    uint64_t own_prefix_hash_h2 = 0;
-    int64_t kv_tokens_accounted = 0;
-    int kv_reserved_pages = 0;
-    int kv_reserved_tokens = 0;
-    int kv_target_total_tokens = 0;
-    int kv_grow_defer_pos = 0;
-    uint64_t kv_est_private_bytes = 0;
-    uint64_t prefix_lease_id = 0;
-    uint64_t prefix_pin_id = 0;
-    uint64_t prefix_pin_owner_id = 0;
-    std::vector<int32_t> gen_committed;
-    g2m::PromptLookupDrafter lookup;
-    g2m::PromptLookupAdaptiveGate pl_gate{};
-    g2m::SpecTreeAdaptiveController tree_ctl{};
-    g2m::DynKSlotTracker dyn_k_slot{};
-    bool c1_replicated = false;
-    bool prefilling = false;
-    int pf_off = 0;
-    bool pf_need_reset = false;
-    double ema_acc = 4.0;
-    uint64_t spec_rounds = 0;
-    bool spec_paused = false;
-    int pause_steps_left = 0;
-    int low_acc_streak = 0;
-    RequestCircuitGuard cb;
-    std::vector<int32_t> cb_tokens;
-    bool cb_tripped = false;
-};
-
-struct PendingDelivery {
-    std::shared_ptr<RequestState> req;
-    int32_t toks[12]{};
-    float lps[12]{};
-    int n = 0;
-    bool done = false;
-    const char* reason = nullptr;
-};
 
 using g2m::parse_modules;
 using g2m::parse_server_args;

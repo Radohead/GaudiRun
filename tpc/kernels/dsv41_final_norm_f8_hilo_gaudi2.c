@@ -67,8 +67,8 @@ void main(tensor h, tensor pre_mix, tensor norm_w, tensor h_norm, tensor h_norm_
             v_bf16_st_tnsr(xc, h_norm, yb);
             fn_buf[tile] = yb;
             const float64_pair_t yf = v_convert_bf16_to_f32_all_b(yb);
-            vmax0 = v_f32_max_b(vmax0, v_f32_abs_b(yf.v1));
-            vmax1 = v_f32_max_b(vmax1, v_f32_abs_b(yf.v2));
+            vmax0 = g2m_finite_max_f32(vmax0, yf.v1);
+            vmax1 = g2m_finite_max_f32(vmax1, yf.v2);
         }
 
         const float64 amax = g2m_max64(v_f32_max_b(vmax0, vmax1));
@@ -89,11 +89,11 @@ void main(tensor h, tensor pre_mix, tensor norm_w, tensor h_norm, tensor h_norm_
                 const g2m_u8_pair_t hl = g2m_f32_quad_to_f8_143_hilo(f0.v1 * inv, f0.v2 * inv, f1.v1 * inv, f1.v2 * inv);
                 oc_hi[0] = k0;
                 oc_lo[0] = k0;
-                v_u8_st_tnsr(oc_hi, h_norm_f8, hl.hi);
-                v_u8_st_tnsr(oc_lo, h_norm_f8, hl.lo);
+                v_u8_st_tnsr(oc_hi, h_norm_f8, g2m_f8_143_sanitize_e15(hl.hi));
+                v_u8_st_tnsr(oc_lo, h_norm_f8, g2m_f8_143_sanitize_e15(hl.lo));
             }
         } else {
-            const g2m_pot_scale_t ps = g2m_exact_scale_from_amax(amax);
+            const g2m_f32_scale_t ps = g2m_exact_scale_f32_from_amax(amax);
             int5 sc = {0, t, 0, 0, 0};
             v_f32_st_tnsr(sc, x_scale, ps.scale);
 
@@ -101,9 +101,10 @@ void main(tensor h, tensor pre_mix, tensor norm_w, tensor h_norm, tensor h_norm_
 #pragma loop_unroll(1)
             for (int kb = 0; kb < NK; ++kb) {
                 oc[0] = kb << 8;
-                const bfloat128 x0 = fn_buf[(kb << 1) + 0] * ps.inv_bf16;
-                const bfloat128 x1 = fn_buf[(kb << 1) + 1] * ps.inv_bf16;
-                v_u8_st_tnsr(oc, h_norm_f8, g2m_bf16_pair_to_f8_143_fast_sub(x0, x1));
+                const float64_pair_t f0 = v_convert_bf16_to_f32_all_b(fn_buf[(kb << 1) + 0]);
+                const float64_pair_t f1 = v_convert_bf16_to_f32_all_b(fn_buf[(kb << 1) + 1]);
+                v_u8_st_tnsr(oc, h_norm_f8, g2m_f32_quad_to_f8_143_sub_safe(
+                    f0.v1 * ps.inv, f0.v2 * ps.inv, f1.v1 * ps.inv, f1.v2 * ps.inv));
             }
         }
     }

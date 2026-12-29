@@ -1,7 +1,11 @@
 // g2m binary weight packs (.g2w, magic G2MW0001 / G2EW0001): 256-byte aligned tensor arena uploaded via double-buffered DMA.
 #pragma once
 
+#ifdef G2M_CPU_ONLY
+#include "g2m/dtype.hpp"
+#else
 #include "g2m/runtime.hpp"
+#endif
 
 #include <array>
 #include <cstdint>
@@ -9,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace g2m {
@@ -62,6 +67,7 @@ public:
     const WeightEntry& at(const std::string& name) const;
     void check(const std::string& name, DType dtype, const std::vector<uint64_t>& shape) const;
 
+#ifndef G2M_CPU_ONLY
     // Stream entire data region into one HBM arena with overlapped multi-threaded pread + double-buffered H2D DMA.
     UploadStats upload(const Device& device, const Stream& stream, uint64_t chunk_bytes = 256ull << 20);
     // Stream only tensors passing keep_fn(name) tightly into one HBM arena; excluded tensors remain readable via read_into().
@@ -76,11 +82,15 @@ public:
     const DeviceBuffer& arena() const;
     uint64_t arena_bytes() const noexcept { return arena_ ? arena_->size() : 0ull; }
     uint64_t addr(const std::string& name) const;
+#endif
 
     // Host-side read of one tensor (e.g. for embed/unit tests without HBM download).
     std::vector<uint8_t> read(const std::string& name) const;
     // Fast multi-threaded read of one tensor directly into a pre-allocated host buffer (for streaming H2D conversion).
     void read_into(const std::string& name, void* dst) const;
+    // Fast multi-threaded read of contiguous axis-0 rows [row_start, row_start + row_count) from the original
+    // unsliced tensor in path_ (safe even after set_tensor_row_slice was applied to the same tensor).
+    void read_raw_rows(const std::string& name, uint64_t row_start, uint64_t row_count, void* dst) const;
 
     // Static EP4/EP8 expert permutation / DeepInfer EPLB (+R redundant experts) across all 8 EP8 shards:
     // local expert `le` (0..e_loc-1) on `rank` (0..world_size-1) loads original expert
@@ -104,6 +114,17 @@ public:
     bool has_tp_moe_slice() const { return tp_moe_sliced_; }
     int tp_moe_world() const { return tp_moe_world_; }
     bool tp_moe_pad_w13_256() const { return tp_moe_pad_w13_256_; }
+
+    // Wave 4A Blade 3d: 3L Draft TP-MME MTP MoE read-only slice across all 8 EP8 shards (0 B extra HBM!).
+    // Slices mtp0..2.moe.{w13,w2}.{w,s} along intermediate_dim across tp_world (4 or 8) without disturbing
+    // l0..l39 EP permutation or TP-MoE state.
+    void set_mtp_tp_moe_slice(int tp_rank,
+                              int tp_world,
+                              std::vector<std::string> ep8_paths,
+                              bool pad_w13_256 = false);
+    bool has_mtp_tp_moe_slice() const { return mtp_tp_moe_sliced_; }
+    int mtp_tp_moe_world() const { return mtp_tp_moe_world_; }
+    bool mtp_tp_moe_pad_w13_256() const { return mtp_tp_moe_pad_w13_256_; }
 
     // Row-slice a tensor entry before upload_filtered/read (axis 0 contiguous slice).
     void set_tensor_row_slice(const std::string& name, uint64_t row_start, uint64_t row_count);
@@ -130,14 +151,31 @@ private:
     int tp_moe_world_ = 1;
     bool tp_moe_pad_w13_256_ = false;
     std::vector<ShardMeta> ep8_shards_;
+    bool mtp_tp_moe_sliced_ = false;
+    int mtp_tp_moe_rank_ = 0;
+    int mtp_tp_moe_world_ = 1;
+    bool mtp_tp_moe_pad_w13_256_ = false;
+    uint64_t mtp_ep_num_shards_ = 0;
+    uint64_t mtp_ep_experts_per_shard_ = 0;
+    uint64_t mtp_ep_total_experts_ = 0;
+    std::vector<ShardMeta> mtp_ep8_shards_;
+    std::unordered_set<std::string> mtp_sliced_names_;
     std::vector<std::vector<int>> ep4_perm_;
     std::map<std::string, TensorSliceSpec> tensor_slices_;
     std::map<std::string, std::vector<uint64_t>> orig_shapes_;
+    struct OrigRowMeta {
+        uint64_t file_offset_a = 0;
+        uint64_t total_rows = 0;
+        uint64_t row_bytes = 0;
+    };
+    std::map<std::string, OrigRowMeta> orig_row_meta_;
     uint64_t data_start_ = 0;
     uint64_t data_start_b_ = 0;
     uint64_t data_bytes_ = 0;
     std::map<std::string, WeightEntry> entries_;
+#ifndef G2M_CPU_ONLY
     std::unique_ptr<DeviceBuffer> arena_;
+#endif
 };
 
 }  // namespace g2m

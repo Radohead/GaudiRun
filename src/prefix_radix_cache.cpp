@@ -12,12 +12,15 @@
 #include <filesystem>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -318,6 +321,330 @@ std::string PrefixHash128::hex() const {
     return std::string(buf);
 }
 
+void PrefixHash128::to_be16(uint8_t out[16]) const noexcept {
+    for (int i = 0; i < 8; ++i) {
+        out[i] = static_cast<uint8_t>((h1 >> (56 - i * 8)) & 0xFFu);
+        out[8 + i] = static_cast<uint8_t>((h2 >> (56 - i * 8)) & 0xFFu);
+    }
+}
+
+std::string PrefixHash128::hex32() const {
+    char buf[33];
+    std::snprintf(buf, sizeof(buf), "%016llx%016llx",
+                  static_cast<unsigned long long>(h1),
+                  static_cast<unsigned long long>(h2));
+    return std::string(buf);
+}
+
+namespace {
+
+constexpr uint32_t kRadixSha256K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+};
+
+inline uint32_t radix_rotr32(uint32_t x, uint32_t n) noexcept {
+    return (x >> n) | (x << (32u - n));
+}
+
+inline uint64_t radix_load_be64(const uint8_t* p) noexcept {
+    return (uint64_t(p[0]) << 56) | (uint64_t(p[1]) << 48) |
+           (uint64_t(p[2]) << 40) | (uint64_t(p[3]) << 32) |
+           (uint64_t(p[4]) << 24) | (uint64_t(p[5]) << 16) |
+           (uint64_t(p[6]) << 8) | uint64_t(p[7]);
+}
+
+void radix_sha256_transform(uint32_t state[8], const uint8_t block[64]) noexcept {
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+        w[i] = (uint32_t(block[i * 4 + 0]) << 24) |
+               (uint32_t(block[i * 4 + 1]) << 16) |
+               (uint32_t(block[i * 4 + 2]) << 8) |
+               uint32_t(block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; ++i) {
+        const uint32_t s0 = radix_rotr32(w[i - 15], 7) ^ radix_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        const uint32_t s1 = radix_rotr32(w[i - 2], 17) ^ radix_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+    for (int i = 0; i < 64; ++i) {
+        const uint32_t S1 = radix_rotr32(e, 6) ^ radix_rotr32(e, 11) ^ radix_rotr32(e, 25);
+        const uint32_t ch = (e & f) ^ ((~e) & g);
+        const uint32_t t1 = h + S1 + ch + kRadixSha256K[i] + w[i];
+        const uint32_t S0 = radix_rotr32(a, 2) ^ radix_rotr32(a, 13) ^ radix_rotr32(a, 22);
+        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        const uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+inline size_t next_pow2_clamped_radix(size_t v, size_t lo, size_t hi) noexcept {
+    size_t p = lo;
+    while (p < v && p < hi) {
+        if (p > (hi >> 1)) return hi;
+        p <<= 1;
+    }
+    return std::clamp(p, lo, hi);
+}
+
+}  // namespace
+
+void radix_sha256(const void* data, size_t len, uint8_t out[32]) noexcept {
+    uint32_t state[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    };
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    size_t off = 0;
+    while (off + 64u <= len) {
+        radix_sha256_transform(state, p + off);
+        off += 64u;
+    }
+    uint8_t tail[128]{};
+    const size_t rem = len - off;
+    if (rem > 0u && p != nullptr) std::memcpy(tail, p + off, rem);
+    tail[rem] = 0x80u;
+    const size_t pad_blocks = (rem < 56u) ? 1u : 2u;
+    const uint64_t bit_len = uint64_t(len) * 8ull;
+    const size_t len_off = pad_blocks * 64u - 8u;
+    for (int i = 0; i < 8; ++i) {
+        tail[len_off + size_t(i)] = static_cast<uint8_t>((bit_len >> (56 - i * 8)) & 0xFFu);
+    }
+    radix_sha256_transform(state, tail);
+    if (pad_blocks == 2u) radix_sha256_transform(state, tail + 64);
+    for (int i = 0; i < 8; ++i) {
+        out[i * 4 + 0] = static_cast<uint8_t>((state[i] >> 24) & 0xFFu);
+        out[i * 4 + 1] = static_cast<uint8_t>((state[i] >> 16) & 0xFFu);
+        out[i * 4 + 2] = static_cast<uint8_t>((state[i] >> 8) & 0xFFu);
+        out[i * 4 + 3] = static_cast<uint8_t>(state[i] & 0xFFu);
+    }
+}
+
+std::string encode_base64_standard(const uint8_t* data, size_t len) {
+    static constexpr char kTbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    if (len == 0u) return out;
+    out.reserve(((len + 2u) / 3u) * 4u);
+    size_t i = 0;
+    while (i + 3u <= len) {
+        const uint32_t v = (uint32_t(data[i]) << 16) |
+                           (uint32_t(data[i + 1u]) << 8) |
+                           uint32_t(data[i + 2u]);
+        out.push_back(kTbl[(v >> 18) & 0x3Fu]);
+        out.push_back(kTbl[(v >> 12) & 0x3Fu]);
+        out.push_back(kTbl[(v >> 6) & 0x3Fu]);
+        out.push_back(kTbl[v & 0x3Fu]);
+        i += 3u;
+    }
+    const size_t rem = len - i;
+    if (rem == 1u) {
+        const uint32_t v = uint32_t(data[i]) << 16;
+        out.push_back(kTbl[(v >> 18) & 0x3Fu]);
+        out.push_back(kTbl[(v >> 12) & 0x3Fu]);
+        out.push_back('=');
+        out.push_back('=');
+    } else if (rem == 2u) {
+        const uint32_t v = (uint32_t(data[i]) << 16) | (uint32_t(data[i + 1u]) << 8);
+        out.push_back(kTbl[(v >> 18) & 0x3Fu]);
+        out.push_back(kTbl[(v >> 12) & 0x3Fu]);
+        out.push_back(kTbl[(v >> 6) & 0x3Fu]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+bool decode_base64_standard(std::string_view input, std::vector<uint8_t>& out) {
+    constexpr size_t kMaxB64Len = 2u * 1024u * 1024u;
+    out.clear();
+    if (input.size() > kMaxB64Len) return false;
+    std::vector<uint8_t> cleaned;
+    cleaned.reserve(input.size());
+    for (char ch : input) {
+        const unsigned char b = static_cast<unsigned char>(ch);
+        if (b == ' ' || b == '\t' || b == '\r' || b == '\n') continue;
+        cleaned.push_back(b);
+    }
+    if ((cleaned.size() % 4u) != 0u) return false;
+    auto val = [](uint8_t b) noexcept -> int {
+        if (b >= 'A' && b <= 'Z') return int(b - 'A');
+        if (b >= 'a' && b <= 'z') return int(b - 'a' + 26);
+        if (b >= '0' && b <= '9') return int(b - '0' + 52);
+        if (b == '+') return 62;
+        if (b == '/') return 63;
+        return -1;
+    };
+    out.reserve((cleaned.size() / 4u) * 3u);
+    for (size_t i = 0; i < cleaned.size(); i += 4u) {
+        const int a = val(cleaned[i]);
+        const int b = val(cleaned[i + 1u]);
+        if (a < 0 || b < 0) return false;
+        out.push_back(static_cast<uint8_t>((a << 2) | (b >> 4)));
+        if (cleaned[i + 2u] != '=') {
+            const int c = val(cleaned[i + 2u]);
+            if (c < 0) return false;
+            out.push_back(static_cast<uint8_t>(((b & 0x0F) << 4) | (c >> 2)));
+            if (cleaned[i + 3u] != '=') {
+                const int d = val(cleaned[i + 3u]);
+                if (d < 0) return false;
+                out.push_back(static_cast<uint8_t>(((c & 0x03) << 6) | d));
+            }
+        } else if (cleaned[i + 3u] != '=') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool sanitize_radix_tenant_namespace(std::string_view raw, std::string& out) {
+    out.clear();
+    if (raw.empty() || raw.size() > 128u) return false;
+    out.reserve(raw.size());
+    for (char ch : raw) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        const bool ok = (c >= 'A' && c <= 'Z') ||
+                        (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '.' || c == '_' || c == ':' || c == '-';
+        if (!ok) {
+            out.clear();
+            return false;
+        }
+        out.push_back(ch);
+    }
+    return !out.empty();
+}
+
+namespace {
+
+PrefixHash128 apply_radix_tenant_domain_tagged(PrefixHash128 key,
+                                               std::string_view sanitized_tenant,
+                                               const char* tag,
+                                               size_t tag_len) noexcept {
+    if (sanitized_tenant.empty()) return key;
+    const size_t cap = tag_len + 1u + 128u + 1u + 16u;
+    uint8_t buf[cap];
+    const size_t tlen = std::min<size_t>(sanitized_tenant.size(), 128u);
+    size_t pos = 0u;
+    std::memcpy(buf + pos, tag, tag_len);
+    pos += tag_len;
+    buf[pos++] = 0u;
+    std::memcpy(buf + pos, sanitized_tenant.data(), tlen);
+    pos += tlen;
+    buf[pos++] = 0u;
+    key.to_be16(buf + pos);
+    pos += 16u;
+    uint8_t digest[32]{};
+    radix_sha256(buf, pos, digest);
+    return {radix_load_be64(digest), radix_load_be64(digest + 8)};
+}
+
+}  // namespace
+
+PrefixHash128 apply_radix_tenant_domain(PrefixHash128 key, std::string_view sanitized_tenant) noexcept {
+    static constexpr char kTag[] = "g2m_radix_tenant_v1";
+    return apply_radix_tenant_domain_tagged(key, sanitized_tenant, kTag, sizeof(kTag) - 1u);
+}
+
+PrefixHash128 apply_radix_tenant_domain_v2(PrefixHash128 key, std::string_view sanitized_tenant) noexcept {
+    static constexpr char kTag[] = "g2m_radix_tenant_v2";
+    return apply_radix_tenant_domain_tagged(key, sanitized_tenant, kTag, sizeof(kTag) - 1u);
+}
+
+bool etag_matches_if_none_match(std::string_view if_none_match, uint64_t epoch) noexcept {
+    if (if_none_match.empty()) return false;
+    char quoted[32];
+    const int n = std::snprintf(quoted, sizeof(quoted), "\"%llu\"", static_cast<unsigned long long>(epoch));
+    if (n <= 0 || size_t(n) >= sizeof(quoted)) return false;
+    const std::string_view target(quoted, size_t(n));
+    size_t pos = 0;
+    while (pos < if_none_match.size()) {
+        while (pos < if_none_match.size() &&
+               (if_none_match[pos] == ' ' || if_none_match[pos] == '\t' || if_none_match[pos] == ',')) {
+            ++pos;
+        }
+        if (pos >= if_none_match.size()) break;
+        const size_t end = if_none_match.find(',', pos);
+        const size_t seg_end = (end == std::string_view::npos) ? if_none_match.size() : end;
+        std::string_view tok = if_none_match.substr(pos, seg_end - pos);
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+        if (tok == "*") return true;
+        if (tok.size() >= 2u && tok[0] == 'W' && tok[1] == '/') tok.remove_prefix(2u);
+        if (tok == target) return true;
+        if (end == std::string_view::npos) break;
+        pos = end + 1u;
+    }
+    return false;
+}
+
+bool RadixBloomFilter::init(RadixBloomFilter& out, size_t num_bits, uint32_t num_hashes) {
+    if (num_bits == 0u || num_bits > kRadixBloomMaxBits || num_hashes == 0u || num_hashes > kRadixBloomMaxHashes) {
+        return false;
+    }
+    out.num_bits = num_bits;
+    out.num_hashes = num_hashes;
+    out.bits.assign((num_bits + 7u) / 8u, 0u);
+    return true;
+}
+
+bool RadixBloomFilter::from_bytes(RadixBloomFilter& out, std::vector<uint8_t> bits, size_t num_bits, uint32_t num_hashes) {
+    if (num_bits == 0u || num_bits > kRadixBloomMaxBits || num_hashes == 0u || num_hashes > kRadixBloomMaxHashes) {
+        return false;
+    }
+    if (bits.size() > (kRadixBloomMaxBits / 8u) || bits.size() * 8u < num_bits) return false;
+    out.bits = std::move(bits);
+    out.num_bits = num_bits;
+    out.num_hashes = num_hashes;
+    return true;
+}
+
+void RadixBloomFilter::hash_pair(PrefixHash128 key, uint64_t& h1, uint64_t& h2) noexcept {
+    uint8_t kbe[16]{};
+    key.to_be16(kbe);
+    uint8_t digest[32]{};
+    radix_sha256(kbe, sizeof(kbe), digest);
+    h1 = radix_load_be64(digest);
+    h2 = radix_load_be64(digest + 8) | 1ull;
+}
+
+void RadixBloomFilter::insert(PrefixHash128 key) noexcept {
+    if (num_bits == 0u || bits.empty()) return;
+    uint64_t h1 = 0, h2 = 0;
+    hash_pair(key, h1, h2);
+    const uint64_t m = uint64_t(num_bits);
+    for (uint64_t i = 0; i < uint64_t(num_hashes); ++i) {
+        const size_t bit = size_t((h1 + i * h2) % m);
+        bits[bit / 8u] |= static_cast<uint8_t>(1u << (bit % 8u));
+    }
+}
+
+bool RadixBloomFilter::contains(PrefixHash128 key) const noexcept {
+    if (num_bits == 0u || bits.empty()) return false;
+    uint64_t h1 = 0, h2 = 0;
+    hash_pair(key, h1, h2);
+    const uint64_t m = uint64_t(num_bits);
+    for (uint64_t i = 0; i < uint64_t(num_hashes); ++i) {
+        const size_t bit = size_t((h1 + i * h2) % m);
+        if ((bits[bit / 8u] & static_cast<uint8_t>(1u << (bit % 8u))) == 0u) return false;
+    }
+    return true;
+}
+
+std::string RadixBloomFilter::bits_base64() const {
+    return encode_base64_standard(bits.data(), bits.size());
+}
+
 // ============================================================================
 // PrefixKvLayout
 // ============================================================================
@@ -448,6 +775,45 @@ bool parse_proc_stat(int32_t pid, char& out_state, uint64_t& out_start_time) noe
 
 inline uint32_t align4_u32(uint32_t x) noexcept { return (x + 3u) & ~3u; }
 
+bool parse_trailing_pid_token(const char* name, size_t len, int32_t& out_pid) noexcept {
+    out_pid = 0;
+    if (!name || len == 0u) return false;
+    size_t sep = len;
+    for (size_t i = len; i > 0u; --i) {
+        if (name[i - 1u] == '_') {
+            sep = i - 1u;
+            break;
+        }
+    }
+    if (sep >= len || sep + 1u >= len) return false;
+    uint64_t val = 0ull;
+    for (size_t i = sep + 1u; i < len; ++i) {
+        const char ch = name[i];
+        if (ch < '0' || ch > '9') return false;
+        val = val * 10ull + uint64_t(ch - '0');
+        if (val > uint64_t(std::numeric_limits<int32_t>::max())) return false;
+    }
+    if (val <= 1ull) return false;
+    out_pid = int32_t(val);
+    return true;
+}
+
+bool is_pid_provably_dead_for_shm(int32_t pid, uint64_t expected_start_time) noexcept {
+    if (pid <= 1 || pid == int32_t(::getpid())) return false;
+    if (expected_start_time != 0ull) {
+        return !is_pid_alive_with_start_time(pid, expected_start_time);
+    }
+    if (::kill(pid_t(pid), 0) == 0) return false;
+    if (errno != ESRCH) return false;
+    return !is_pid_alive_with_start_time(pid, 0ull);
+}
+
+std::string normalize_shm_lead_slash(const std::string& nm) {
+    if (nm.empty()) return nm;
+    if (nm[0] == '/') return nm;
+    return "/" + nm;
+}
+
 }  // namespace
 
 uint64_t read_proc_start_time(int32_t pid) noexcept {
@@ -464,6 +830,229 @@ bool is_pid_alive_with_start_time(int32_t pid, uint64_t expected_start_time) noe
     if (state == 'Z' || state == 'X' || state == 'x') return false;  // dead / zombie (even before waitpid)
     if (expected_start_time != 0 && cur_st != expected_start_time) return false;
     return true;
+}
+
+// ============================================================================
+// Pure-Function PrefixShmPool Budget & Slot Planning Control Law (SSOT)
+// ============================================================================
+
+namespace {
+
+inline bool align4k_checked(uint64_t v, uint64_t& out) noexcept {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    if (v > kMax - 4095ull) return false;
+    out = (v + 4095ull) & ~4095ull;
+    return true;
+}
+
+inline bool add_u64_checked(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    if (a > kMax - b) return false;
+    out = a + b;
+    return true;
+}
+
+inline bool mul_u64_checked(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    if (a != 0ull && b > kMax / a) return false;
+    out = a * b;
+    return true;
+}
+
+bool compute_prefix_shm_layout(uint32_t nb, uint32_t nc, bool shm_share,
+                               uint64_t block_stride, uint64_t ckpt_stride,
+                               PrefixShmPlanResult& out) noexcept {
+    constexpr uint64_t kMaxOffT = uint64_t(std::numeric_limits<int64_t>::max());
+    uint64_t blk_data_bytes = 0ull;
+    uint64_t ckpt_data_bytes = 0ull;
+    if (!mul_u64_checked(uint64_t(nb), block_stride, blk_data_bytes)) return false;
+    if (!mul_u64_checked(uint64_t(nc), ckpt_stride, ckpt_data_bytes)) return false;
+
+    uint64_t bm_off = 0ull;
+    uint64_t cm_off = 0ull;
+    uint64_t bd_off = 0ull;
+    uint64_t cd_off = 0ull;
+    uint64_t tot = 0ull;
+    if (shm_share) {
+        uint64_t bm_bytes = 0ull;
+        uint64_t cm_bytes = 0ull;
+        uint64_t bm_end = 0ull;
+        uint64_t cm_end = 0ull;
+        if (!mul_u64_checked(uint64_t(nb), sizeof(PeerBlockMeta), bm_bytes)) return false;
+        if (!mul_u64_checked(uint64_t(nc), sizeof(PeerCkptMeta), cm_bytes)) return false;
+        bm_off = 4096ull;
+        if (!add_u64_checked(bm_off, bm_bytes, bm_end) || !align4k_checked(bm_end, cm_off)) return false;
+        if (!add_u64_checked(cm_off, cm_bytes, cm_end) || !align4k_checked(cm_end, bd_off)) return false;
+        if (!add_u64_checked(bd_off, blk_data_bytes, cd_off)) return false;
+        if (!add_u64_checked(cd_off, ckpt_data_bytes, tot)) return false;
+    } else {
+        cd_off = blk_data_bytes;
+        if (!add_u64_checked(cd_off, ckpt_data_bytes, tot)) return false;
+    }
+    if (tot > kMaxOffT) return false;
+
+    out.max_blocks = nb;
+    out.max_ckpts = nc;
+    out.block_meta_off = bm_off;
+    out.ckpt_meta_off = cm_off;
+    out.block_data_off = bd_off;
+    out.ckpt_data_off = cd_off;
+    out.total_bytes = tot;
+    return true;
+}
+
+}  // namespace
+
+PrefixShmPlanResult plan_prefix_shm_counts(const PrefixShmPlanInput& in) noexcept {
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+    PrefixShmPlanResult res{};
+    const bool has_safe_cap = in.shm_share && (in.shm_avail_bytes > 0ull);
+    const uint64_t safe_cap = has_safe_cap ? (in.shm_avail_bytes / 3ull) : kMaxU64;
+    res.safe_cap_bytes = safe_cap;
+
+    if (in.requested_budget_bytes == 0ull || in.block_bytes == 0ull) return res;
+
+    const uint64_t peer_slots_tail = uint64_t(kPrefixPeerMaxBlockSlots) * sizeof(uint32_t);
+    uint64_t ckpt_raw = 0ull;
+    if (!add_u64_checked(in.max_ckpt_payload_bytes, peer_slots_tail, ckpt_raw)) return res;
+    if (!align4k_checked(in.block_bytes, res.block_stride)) return res;
+    if (!align4k_checked(ckpt_raw, res.ckpt_stride)) return res;
+
+    const uint64_t eff_cap = std::min<uint64_t>(in.requested_budget_bytes, safe_cap);
+
+    // Minimum viable budget: must fit both raw 1-block + 1-ckpt payload lower bound AND the aligned 1+1 pool layout.
+    uint64_t min_payload_bytes = 0ull;
+    if (!add_u64_checked(in.block_bytes, in.max_ckpt_payload_bytes, min_payload_bytes)) return res;
+    if (eff_cap < min_payload_bytes) return res;
+
+    PrefixShmPlanResult min_layout{};
+    if (!compute_prefix_shm_layout(1u, 1u, in.shm_share, res.block_stride, res.ckpt_stride, min_layout)) {
+        return res;
+    }
+    if (min_layout.total_bytes > eff_cap) return res;
+
+    // 1) Checkpoint slot count: bounded proportional budget share (1/12 = 8.33% in true ckpt_stride units)
+    //    with a small-pool multi-checkpoint working floor (<= 8 slots) and a double-buffering floor (nc >= 2
+    //    whenever eff_cap >= 3 * ckpt_stride) so a single active Peer-RO read lease or in-flight async snapshot
+    //    never livelocks eviction/save progress.
+    const uint64_t nc_prop = (eff_cap / kPrefixShmCkptBudgetDivisor) / res.ckpt_stride;
+    const uint64_t small_div = in.shm_share ? kPrefixShmSmallCkptShmDivisor : kPrefixShmSmallCkptLocalDivisor;
+    const uint64_t nc_small = std::min<uint64_t>(
+        uint64_t(kPrefixShmSmallCkptFloorCap), (eff_cap / small_div) / res.ckpt_stride);
+    const uint64_t nc_dbl = (eff_cap / res.ckpt_stride >= kPrefixShmDoubleBufMinStrides) ? 2ull : 1ull;
+    uint64_t nc_cand = std::max<uint64_t>(nc_dbl, std::max<uint64_t>(nc_prop, nc_small));
+    nc_cand = std::min<uint64_t>(nc_cand, uint64_t(kPrefixShmMaxCkptsCap));
+
+    // Never allow checkpoint slots to starve the mandatory 1 block slot inside eff_cap.
+    uint64_t fixed_one_blk = res.block_stride;
+    if (in.shm_share) {
+        uint64_t hdr_plus_bm = 0ull;
+        if (!add_u64_checked(4096ull + align4k(sizeof(PeerBlockMeta)), res.block_stride, hdr_plus_bm)) {
+            return res;
+        }
+        fixed_one_blk = hdr_plus_bm;
+    }
+    uint64_t per_ckpt_tot = res.ckpt_stride;
+    if (in.shm_share && !add_u64_checked(res.ckpt_stride, sizeof(PeerCkptMeta), per_ckpt_tot)) {
+        return res;
+    }
+    const uint64_t max_nc_fit = (eff_cap > fixed_one_blk)
+        ? std::max<uint64_t>(1ull, (eff_cap - fixed_one_blk) / std::max<uint64_t>(1ull, per_ckpt_tot))
+        : 1ull;
+    uint32_t nc = uint32_t(std::min<uint64_t>(nc_cand, max_nc_fit));
+    PrefixShmPlanResult tmp{};
+    while (nc > 1u &&
+           (!compute_prefix_shm_layout(1u, nc, in.shm_share, res.block_stride, res.ckpt_stride, tmp) ||
+            tmp.total_bytes > eff_cap)) {
+        --nc;
+    }
+
+    // 2) Block slot count: fill the remaining budget strictly inside eff_cap (exact to 1 block).
+    uint64_t ckpt_data_b = 0ull;
+    (void)mul_u64_checked(uint64_t(nc), res.ckpt_stride, ckpt_data_b);
+    uint64_t fixed_meta_b = 0ull;
+    if (in.shm_share) {
+        uint64_t cm_aligned = 0ull;
+        (void)align4k_checked(uint64_t(nc) * sizeof(PeerCkptMeta), cm_aligned);
+        fixed_meta_b = 4096ull + cm_aligned;
+    }
+    uint64_t reserved_b = 0ull;
+    (void)add_u64_checked(ckpt_data_b, fixed_meta_b, reserved_b);
+    uint64_t per_blk_tot = res.block_stride;
+    if (in.shm_share && !add_u64_checked(res.block_stride, sizeof(PeerBlockMeta), per_blk_tot)) {
+        return res;
+    }
+    const uint64_t rem_for_blks = (eff_cap > reserved_b) ? (eff_cap - reserved_b) : 0ull;
+    uint32_t nb = uint32_t(std::clamp<uint64_t>(
+        rem_for_blks / std::max<uint64_t>(1ull, per_blk_tot),
+        1ull, uint64_t(kPrefixShmMaxBlocksCap)));
+    while (nb > 1u &&
+           (!compute_prefix_shm_layout(nb, nc, in.shm_share, res.block_stride, res.ckpt_stride, tmp) ||
+            tmp.total_bytes > eff_cap)) {
+        --nb;
+    }
+    while (nb < kPrefixShmMaxBlocksCap &&
+           compute_prefix_shm_layout(nb + 1u, nc, in.shm_share, res.block_stride, res.ckpt_stride, tmp) &&
+           tmp.total_bytes <= eff_cap) {
+        ++nb;
+    }
+
+    // 3) Tiny-pool single-prefix usability floor (only when nb < 64 and strictly within safe_cap):
+    //    Both local heap vectors and sparse /dev/shm pools back slots lazily while PrefixRadixDir enforces
+    //    live_block_bytes + live_ckpt_bytes <= effective_budget_bytes; on tiny ~12..20 MiB pools where
+    //    double-buffering (nc=2) reduces nb below 64 (16K prefix), allow up to min(nb_single_pfx, 64)
+    //    as long as total_bytes stays <= safe_cap (never weakening tight /dev/shm SIGBUS protection).
+    if (nb < kPrefixShmMinSinglePrefixBlocks && eff_cap > res.ckpt_stride) {
+        const uint64_t single_pfx_avail = eff_cap - res.ckpt_stride;
+        const uint64_t nb_single_pfx = single_pfx_avail / std::max<uint64_t>(1ull, per_blk_tot);
+        const uint32_t floor_nb = uint32_t(std::min<uint64_t>(
+            nb_single_pfx, uint64_t(kPrefixShmMinSinglePrefixBlocks)));
+        if (floor_nb > nb &&
+            compute_prefix_shm_layout(floor_nb, nc, in.shm_share, res.block_stride, res.ckpt_stride, tmp) &&
+            (!has_safe_cap || tmp.total_bytes <= safe_cap)) {
+            nb = floor_nb;
+        }
+    }
+
+    if (!compute_prefix_shm_layout(nb, nc, in.shm_share, res.block_stride, res.ckpt_stride, res)) {
+        PrefixShmPlanResult fail{};
+        fail.safe_cap_bytes = safe_cap;
+        return fail;
+    }
+    if (has_safe_cap && res.total_bytes > safe_cap) {
+        PrefixShmPlanResult fail{};
+        fail.safe_cap_bytes = safe_cap;
+        return fail;
+    }
+
+    // 4) Truthful effective_budget_bytes:
+    //    - When /dev/shm safe_cap shrinks the request, clamp to min(eff_cap, slot_cap_b) <= safe_cap.
+    //    - Otherwise preserve requested_budget_bytes (up to the hard ABI payload ceiling) so ample-shm
+    //      servers do not emit spurious auto-cap warnings due to 0.7% 4K alignment padding.
+    uint64_t slot_cap_b = kMaxU64;
+    {
+        uint64_t blk_pay = 0ull, ckpt_pay = 0ull, sum_pay = 0ull;
+        if (mul_u64_checked(uint64_t(nb), in.block_bytes, blk_pay) &&
+            mul_u64_checked(uint64_t(nc), in.max_ckpt_payload_bytes, ckpt_pay) &&
+            add_u64_checked(blk_pay, ckpt_pay, sum_pay)) {
+            slot_cap_b = sum_pay;
+        }
+    }
+    uint64_t max_abi_payload = kMaxU64;
+    {
+        uint64_t max_blk_pay = 0ull, max_ckpt_pay = 0ull, sum_pay = 0ull;
+        if (mul_u64_checked(uint64_t(kPrefixShmMaxBlocksCap), in.block_bytes, max_blk_pay) &&
+            mul_u64_checked(uint64_t(kPrefixShmMaxCkptsCap), in.max_ckpt_payload_bytes, max_ckpt_pay) &&
+            add_u64_checked(max_blk_pay, max_ckpt_pay, sum_pay)) {
+            max_abi_payload = sum_pay;
+        }
+    }
+    const bool safe_cap_binding = has_safe_cap && (safe_cap < in.requested_budget_bytes);
+    res.effective_budget_bytes = safe_cap_binding
+        ? std::min<uint64_t>(eff_cap, slot_cap_b)
+        : std::min<uint64_t>(eff_cap, max_abi_payload);
+    res.viable = (res.max_blocks > 0u && res.max_ckpts > 0u && res.effective_budget_bytes > 0ull);
+    return res;
 }
 
 // ============================================================================
@@ -494,88 +1083,153 @@ PrefixShmPool::Config PrefixShmPool::plan_pool(const PrefixKvLayout& layout,
     cfg.layout_hash = layout.layout_hash;
     cfg.block_bytes = layout.block_bytes;
     cfg.max_ckpt_payload_bytes = layout.max_ckpt_bytes;
-    effective_budget_bytes = requested_budget_bytes;
-    if (requested_budget_bytes == 0) return cfg;
+    effective_budget_bytes = 0ull;
+    if (requested_budget_bytes == 0ull) return cfg;
 
-    uint64_t safe_cap = std::numeric_limits<uint64_t>::max();
-    if (shm_share) {
-        const uint64_t avail = (shm_avail_override > 0) ? shm_avail_override : query_shm_avail_bytes();
-        if (avail > 0) {
-            safe_cap = avail / 3ull;
-            if (effective_budget_bytes > safe_cap) {
-                effective_budget_bytes = safe_cap;
+    const uint64_t shm_avail = shm_share
+        ? ((shm_avail_override > 0ull) ? shm_avail_override : query_shm_avail_bytes())
+        : 0ull;
+    const PrefixShmPlanInput in{
+        layout.block_bytes,
+        layout.max_ckpt_bytes,
+        requested_budget_bytes,
+        shm_share,
+        shm_avail,
+    };
+    const PrefixShmPlanResult plan = plan_prefix_shm_counts(in);
+    if (!plan.viable) return cfg;
+
+    cfg.block_stride = plan.block_stride;
+    cfg.ckpt_stride = plan.ckpt_stride;
+    cfg.max_blocks = plan.max_blocks;
+    cfg.max_ckpts = plan.max_ckpts;
+    cfg.block_meta_off = plan.block_meta_off;
+    cfg.ckpt_meta_off = plan.ckpt_meta_off;
+    cfg.block_data_off = plan.block_data_off;
+    cfg.ckpt_data_off = plan.ckpt_data_off;
+    cfg.total_bytes = plan.total_bytes;
+    effective_budget_bytes = plan.effective_budget_bytes;
+    return cfg;
+}
+
+PrefixShmPool::ShmOrphanCleanupResult PrefixShmPool::cleanup_dead_shm_orphans(
+    const std::string& prefix, const std::string& skip_shm_name) noexcept {
+    ShmOrphanCleanupResult res{};
+    if (prefix.empty()) return res;
+
+    const uid_t my_uid = ::getuid();
+    const int32_t my_pid = int32_t(::getpid());
+    const std::string skip_norm = normalize_shm_lead_slash(skip_shm_name);
+    const std::string skip_lease = skip_norm.empty() ? std::string() : lease_shm_name(skip_norm);
+
+    std::vector<std::string> base_names;
+    std::vector<std::string> lease_names;
+    DIR* dir = ::opendir("/dev/shm");
+    if (!dir) return res;
+    while (struct dirent* ent = ::readdir(dir)) {
+        const char* fn = ent->d_name;
+        const size_t flen = std::strlen(fn);
+        if (flen <= prefix.size() || std::strncmp(fn, prefix.c_str(), prefix.size()) != 0) continue;
+        if (flen >= 6u && std::strcmp(fn + flen - 6u, "_lease") == 0) {
+            lease_names.emplace_back(fn, flen);
+        } else {
+            base_names.emplace_back(fn, flen);
+        }
+    }
+    ::closedir(dir);
+
+    auto try_unlink_regular = [&](const std::string& fn, const struct stat& st) noexcept {
+        const std::string shm_nm = "/" + fn;
+        if (::shm_unlink(shm_nm.c_str()) == 0) {
+            ++res.unlinked_files;
+            res.freed_bytes += (st.st_blocks > 0) ? (uint64_t(st.st_blocks) * 512ull) : 0ull;
+            res.logical_bytes += (st.st_size > 0) ? uint64_t(st.st_size) : 0ull;
+        }
+    };
+
+    // Phase 1: sweep base segments; whenever a dead-owner base segment is unlinked, also unlink its _lease companion.
+    for (const auto& fn : base_names) {
+        const std::string shm_nm = "/" + fn;
+        if (!skip_norm.empty() && shm_nm == skip_norm) continue;
+        const std::string full_path = "/dev/shm/" + fn;
+        struct stat st{};
+        if (::lstat(full_path.c_str(), &st) != 0) continue;
+        if (!S_ISREG(st.st_mode) || st.st_uid != my_uid) continue;
+
+        int32_t fn_pid = 0;
+        const bool has_fn_pid = parse_trailing_pid_token(fn.c_str(), fn.size(), fn_pid);
+        if (has_fn_pid && fn_pid == my_pid) continue;
+
+        bool has_valid_hdr = false;
+        int32_t hdr_pid = 0;
+        uint32_t hdr_uid = 0;
+        uint64_t hdr_start = 0;
+        if (st.st_size >= off_t(sizeof(PrefixPeerHeader))) {
+            const int fd = ::open(full_path.c_str(), O_RDONLY | O_NOFOLLOW);
+            if (fd >= 0) {
+                struct stat fst{};
+                PrefixPeerHeader hdr{};
+                if (::fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_uid == my_uid &&
+                    ::pread(fd, &hdr, sizeof(hdr), 0) == ssize_t(sizeof(hdr)) &&
+                    hdr.magic == kPrefixPeerShmMagic && hdr.version == kPrefixPeerShmVersion &&
+                    hdr.owner_pid > 0) {
+                    has_valid_hdr = true;
+                    hdr_pid = hdr.owner_pid;
+                    hdr_uid = hdr.owner_uid;
+                    hdr_start = hdr.owner_start_time;
+                }
+                ::close(fd);
+            }
+        }
+
+        bool dead_owner = false;
+        if (has_valid_hdr) {
+            if (hdr_uid == uint32_t(my_uid) && is_pid_provably_dead_for_shm(hdr_pid, hdr_start)) {
+                // If filename also carries parent PID, require it to be dead too so we never race a live parent.
+                dead_owner = !has_fn_pid || is_pid_provably_dead_for_shm(fn_pid, 0ull);
+            }
+        } else if (has_fn_pid) {
+            dead_owner = is_pid_provably_dead_for_shm(fn_pid, 0ull);
+        }
+        if (!dead_owner) continue;
+
+        try_unlink_regular(fn, st);
+        const std::string lfn = fn + "_lease";
+        const std::string lnm = "/" + lfn;
+        if (skip_lease.empty() || lnm != skip_lease) {
+            struct stat lst{};
+            if (::lstat(("/dev/shm/" + lfn).c_str(), &lst) == 0 && S_ISREG(lst.st_mode) && lst.st_uid == my_uid) {
+                try_unlink_regular(lfn, lst);
             }
         }
     }
-    // Minimum viable budget: at least 1 checkpoint + 1 block
-    const uint64_t min_viable = layout.max_ckpt_bytes + layout.block_bytes;
-    if (effective_budget_bytes < min_viable) {
-        effective_budget_bytes = 0;
-        return cfg;
+
+    // Phase 2: sweep dangling *_lease files whose base segment no longer exists and whose trailing PID is dead.
+    for (const auto& lfn : lease_names) {
+        const std::string lnm = "/" + lfn;
+        if (!skip_lease.empty() && lnm == skip_lease) continue;
+        if (lfn.size() <= 6u) continue;
+        const std::string bfn = lfn.substr(0, lfn.size() - 6u);
+        struct stat bst{};
+        if (::lstat(("/dev/shm/" + bfn).c_str(), &bst) == 0 || errno != ENOENT) continue;
+        struct stat lst{};
+        if (::lstat(("/dev/shm/" + lfn).c_str(), &lst) != 0) continue;
+        if (!S_ISREG(lst.st_mode) || lst.st_uid != my_uid) continue;
+        int32_t fn_pid = 0;
+        if (!parse_trailing_pid_token(bfn.c_str(), bfn.size(), fn_pid)) continue;
+        if (!is_pid_provably_dead_for_shm(fn_pid, 0ull)) continue;
+        try_unlink_regular(lfn, lst);
     }
 
-    cfg.block_stride = align4k(std::max<uint64_t>(1ull, layout.block_bytes));
-    cfg.ckpt_stride = align4k(layout.max_ckpt_bytes + uint64_t(kPrefixPeerMaxBlockSlots) * sizeof(uint32_t));
-    auto compute_offsets = [&](uint32_t nb, uint32_t nc, Config& out) -> uint64_t {
-        out.max_blocks = nb;
-        out.max_ckpts = nc;
-        if (shm_share) {
-            out.block_meta_off = 4096ull;
-            out.ckpt_meta_off = align4k(out.block_meta_off + uint64_t(nb) * sizeof(PeerBlockMeta));
-            out.block_data_off = align4k(out.ckpt_meta_off + uint64_t(nc) * sizeof(PeerCkptMeta));
-            out.ckpt_data_off = out.block_data_off + uint64_t(nb) * out.block_stride;
-            out.total_bytes = out.ckpt_data_off + uint64_t(nc) * out.ckpt_stride;
-        } else {
-            out.block_meta_off = 0;
-            out.ckpt_meta_off = 0;
-            out.block_data_off = 0;
-            out.ckpt_data_off = uint64_t(nb) * out.block_stride;
-            out.total_bytes = out.ckpt_data_off + uint64_t(nc) * out.ckpt_stride;
-        }
-        return out.total_bytes;
-    };
-
-    const uint64_t raw_blocks = effective_budget_bytes / std::max<uint64_t>(1ull, layout.block_bytes);
-    uint32_t nb = uint32_t(std::clamp<uint64_t>(raw_blocks + 32ull, 64ull, 524288ull));
-    const uint64_t raw_ckpts = effective_budget_bytes / (1024ull << 10);
-    uint32_t nc = uint32_t(std::clamp<uint64_t>(raw_ckpts, 32ull, 8192ull));
-
-    // Strictly enforce cfg.total_bytes <= safe_cap on /dev/shm so tight containers (e.g. 64 MiB /dev/shm)
-    // never over-allocate sparse tmpfs and trigger SIGBUS on write.
-    if (shm_share && safe_cap < std::numeric_limits<uint64_t>::max() &&
-        compute_offsets(nb, nc, cfg) > safe_cap) {
-        if (compute_offsets(1u, 1u, cfg) > safe_cap) {
-            effective_budget_bytes = 0;
-            cfg.max_blocks = 0;
-            cfg.max_ckpts = 0;
-            cfg.total_bytes = 0;
-            return cfg;
-        }
-        // Reserve at most half of safe_cap for checkpoint slots (at least 1), rest for blocks (at least 1).
-        const uint64_t max_nc_by_cap = std::max<uint64_t>(1ull, (safe_cap / 2ull) / cfg.ckpt_stride);
-        nc = uint32_t(std::min<uint64_t>(nc, max_nc_by_cap));
-        if (compute_offsets(1u, nc, cfg) > safe_cap) nc = 1u;
-        const uint64_t ckpt_bytes = uint64_t(nc) * cfg.ckpt_stride;
-        const uint64_t meta_est = 4096ull + align4k(uint64_t(nc) * sizeof(PeerCkptMeta));
-        const uint64_t rem_for_blks = (safe_cap > ckpt_bytes + meta_est) ? (safe_cap - ckpt_bytes - meta_est) : 0ull;
-        const uint64_t per_blk_tot = cfg.block_stride + sizeof(PeerBlockMeta);
-        nb = uint32_t(std::clamp<uint64_t>(rem_for_blks / std::max<uint64_t>(1ull, per_blk_tot), 1ull, 524288ull));
-        while (nb > 1u && compute_offsets(nb, nc, cfg) > safe_cap) --nb;
-        while (nc > 1u && compute_offsets(nb, nc, cfg) > safe_cap) --nc;
-        if (compute_offsets(nb, nc, cfg) > safe_cap) {
-            effective_budget_bytes = 0;
-            cfg.max_blocks = 0;
-            cfg.max_ckpts = 0;
-            cfg.total_bytes = 0;
-            return cfg;
-        }
-        const uint64_t slot_cap_b = uint64_t(nb) * layout.block_bytes + uint64_t(nc) * layout.max_ckpt_bytes;
-        effective_budget_bytes = std::min(effective_budget_bytes, std::min(safe_cap, slot_cap_b));
-        return cfg;
+    if (res.unlinked_files > 0u) {
+        std::fprintf(stderr,
+                     "[PrefixShmPool] startup orphan sweep: unlinked %u dead-PID /dev/shm file(s), "
+                     "freed %.2f MiB physical (%.2f MiB logical)\n",
+                     res.unlinked_files,
+                     double(res.freed_bytes) / (1024.0 * 1024.0),
+                     double(res.logical_bytes) / (1024.0 * 1024.0));
     }
-
-    (void)compute_offsets(nb, nc, cfg);
-    return cfg;
+    return res;
 }
 
 void PrefixShmPool::create_owner(const Config& cfg) {
@@ -608,16 +1262,63 @@ void PrefixShmPool::create_owner(const Config& cfg) {
         return;
     }
 
+    static_assert(alignof(PrefixPeerHeader) <= 4096, "PrefixPeerHeader alignment must not exceed page size");
+    static_assert(std::is_trivially_destructible_v<PrefixPeerHeader>,
+                  "PrefixPeerHeader must be trivially destructible for mmap");
+    static_assert(alignof(PeerLeaseSlot) <= 4096, "PeerLeaseSlot alignment must not exceed page size");
+    static_assert(std::is_trivially_destructible_v<PeerLeaseSlot>,
+                  "PeerLeaseSlot must be trivially destructible for mmap");
+    static_assert(std::is_trivially_destructible_v<PeerBlockMeta> &&
+                  std::is_trivially_destructible_v<PeerCkptMeta>,
+                  "Peer meta descriptors must be trivially destructible for mmap");
+
+    (void)cleanup_dead_shm_orphans("g2m_pfx_", cfg_.shm_name);
     ::shm_unlink(cfg_.shm_name.c_str());
+    const std::string lname = lease_shm_name(cfg_.shm_name);
+
+    struct OwnerShmRollback {
+        PrefixShmPool* self;
+        const std::string* lease_name;
+        bool armed = true;
+        bool created_main = false;
+        bool created_lease = false;
+        ~OwnerShmRollback() noexcept {
+            if (!armed) return;
+            if (self->lease_base_) {
+                ::munmap(self->lease_base_, 4096);
+                self->lease_base_ = nullptr;
+            }
+            if (self->lease_fd_ >= 0) {
+                ::close(self->lease_fd_);
+                self->lease_fd_ = -1;
+            }
+            if (created_lease) {
+                ::shm_unlink(lease_name->c_str());
+            }
+            if (self->base_) {
+                ::munmap(self->base_, size_t(self->cfg_.total_bytes));
+                self->base_ = nullptr;
+            }
+            if (self->fd_ >= 0) {
+                ::close(self->fd_);
+                self->fd_ = -1;
+            }
+            if (created_main) {
+                (void)cleanup_dead_shm_orphans("g2m_pfx_", self->cfg_.shm_name);
+                ::shm_unlink(self->cfg_.shm_name.c_str());
+            }
+            self->block_backed_.clear();
+            self->ckpt_backed_bytes_.clear();
+        }
+    } rollback{this, &lname, true, false, false};
+
     fd_ = ::shm_open(cfg_.shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd_ < 0) {
         throw std::runtime_error("PrefixShmPool: shm_open(" + cfg_.shm_name + ") failed: " + std::strerror(errno));
     }
+    rollback.created_main = true;
     if (::ftruncate(fd_, off_t(cfg_.total_bytes)) != 0) {
         const int err = errno;
-        ::close(fd_);
-        fd_ = -1;
-        ::shm_unlink(cfg_.shm_name.c_str());
         throw std::runtime_error("PrefixShmPool: ftruncate(" + std::to_string(cfg_.total_bytes) +
                                  ") failed: " + std::strerror(err));
     }
@@ -633,30 +1334,24 @@ void PrefixShmPool::create_owner(const Config& cfg) {
             } while (fa_rc == EINTR);
         }
         if (fa_rc != 0 && fa_rc != EOPNOTSUPP) {
-            ::close(fd_);
-            fd_ = -1;
-            ::shm_unlink(cfg_.shm_name.c_str());
             throw std::runtime_error("PrefixShmPool: posix_fallocate(meta=" + std::to_string(meta_bytes) +
                                      ") failed (no SIGBUS overcommit): " + std::strerror(fa_rc));
         }
     }
     block_backed_.assign(cfg_.max_blocks, 0u);
-    ckpt_backed_.assign(cfg_.max_ckpts, 0u);
+    ckpt_backed_bytes_.assign(cfg_.max_ckpts, 0ull);
     void* p = ::mmap(nullptr, size_t(cfg_.total_bytes), PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
     if (p == MAP_FAILED) {
         const int err = errno;
-        ::close(fd_);
-        fd_ = -1;
-        ::shm_unlink(cfg_.shm_name.c_str());
         throw std::runtime_error(std::string("PrefixShmPool: mmap failed: ") + std::strerror(err));
     }
     base_ = static_cast<uint8_t*>(p);
 
     // Create separate 4 KiB peer lease table (/dev/shm/<name>_lease) so peers map main data+dir strictly PROT_READ!
-    const std::string lname = lease_shm_name(cfg_.shm_name);
     ::shm_unlink(lname.c_str());
     lease_fd_ = ::shm_open(lname.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     if (lease_fd_ >= 0) {
+        rollback.created_lease = true;
         int lfa = 0;
         do {
             lfa = ::posix_fallocate(lease_fd_, 0, 4096);
@@ -664,23 +1359,52 @@ void PrefixShmPool::create_owner(const Config& cfg) {
         if (::ftruncate(lease_fd_, 4096) == 0 && (lfa == 0 || lfa == EOPNOTSUPP)) {
             void* lp = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, lease_fd_, 0);
             if (lp != MAP_FAILED) {
-                std::memset(lp, 0, 4096);
-                lease_base_ = static_cast<PeerLeaseSlot*>(lp);
+                auto* slots = static_cast<PeerLeaseSlot*>(lp);
+                for (uint32_t i = 0; i < kPrefixPeerMaxLeases; ++i) {
+                    new (slots + i) PeerLeaseSlot{};
+                }
+                lease_base_ = slots;
             } else {
+                const int err = errno;
+                std::fprintf(stderr, "[PrefixShmPool] WARNING: lease mmap(%s) failed: %s\n",
+                             lname.c_str(), std::strerror(err));
                 ::close(lease_fd_);
                 lease_fd_ = -1;
                 ::shm_unlink(lname.c_str());
+                rollback.created_lease = false;
             }
         } else {
+            std::fprintf(stderr, "[PrefixShmPool] WARNING: lease backing(%s) failed (fallocate=%d, errno=%d)\n",
+                         lname.c_str(), lfa, errno);
             ::close(lease_fd_);
             lease_fd_ = -1;
             ::shm_unlink(lname.c_str());
+            rollback.created_lease = false;
         }
+    } else {
+        std::fprintf(stderr, "[PrefixShmPool] WARNING: lease shm_open(%s) failed: %s\n",
+                     lname.c_str(), std::strerror(errno));
     }
 
-    // Populate lock-free Peer-RO header (sparse ftruncate already zeroed metadata region).
+    // Begin PrefixPeerHeader and metadata descriptor lifetimes via placement-new (no raw writes over atomics).
     if (cfg_.block_meta_off >= sizeof(PrefixPeerHeader)) {
-        auto* hdr = reinterpret_cast<PrefixPeerHeader*>(base_);
+        if (cfg_.block_meta_off != 0 &&
+            cfg_.block_meta_off <= cfg_.total_bytes &&
+            cfg_.max_blocks <= (cfg_.total_bytes - cfg_.block_meta_off) / sizeof(PeerBlockMeta)) {
+            auto* bmetas = reinterpret_cast<PeerBlockMeta*>(base_ + cfg_.block_meta_off);
+            for (uint32_t i = 0; i < cfg_.max_blocks; ++i) {
+                new (bmetas + i) PeerBlockMeta{};
+            }
+        }
+        if (cfg_.ckpt_meta_off != 0 &&
+            cfg_.ckpt_meta_off <= cfg_.total_bytes &&
+            cfg_.max_ckpts <= (cfg_.total_bytes - cfg_.ckpt_meta_off) / sizeof(PeerCkptMeta)) {
+            auto* cmetas = reinterpret_cast<PeerCkptMeta*>(base_ + cfg_.ckpt_meta_off);
+            for (uint32_t i = 0; i < cfg_.max_ckpts; ++i) {
+                new (cmetas + i) PeerCkptMeta{};
+            }
+        }
+        auto* hdr = new (base_) PrefixPeerHeader{};
         hdr->magic = kPrefixPeerShmMagic;
         hdr->version = kPrefixPeerShmVersion;
         hdr->owner_pid = int32_t(::getpid());
@@ -702,6 +1426,7 @@ void PrefixShmPool::create_owner(const Config& cfg) {
         hdr->dir_epoch.store(1ull, std::memory_order_relaxed);
         hdr->ready.store(1u, std::memory_order_release);
     }
+    rollback.armed = false;
     active_ = true;
 }
 
@@ -739,6 +1464,21 @@ void PrefixShmPool::attach_worker(const Config& cfg) {
     if (fd_ < 0) {
         throw std::runtime_error("PrefixShmPool: worker shm_open(" + cfg_.shm_name + ") failed: " + std::strerror(errno));
     }
+    struct stat st{};
+    if (::fstat(fd_, &st) != 0) {
+        const int err = errno;
+        ::close(fd_);
+        fd_ = -1;
+        throw std::runtime_error("PrefixShmPool: worker fstat(" + cfg_.shm_name + ") failed: " + std::strerror(err));
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || uint64_t(st.st_size) < cfg_.total_bytes) {
+        const long long got = static_cast<long long>(st.st_size);
+        ::close(fd_);
+        fd_ = -1;
+        throw std::runtime_error("PrefixShmPool: worker shm truncated (" + cfg_.shm_name +
+                                 ", size=" + std::to_string(got) +
+                                 " < required=" + std::to_string(cfg_.total_bytes) + ")");
+    }
     void* p = ::mmap(nullptr, size_t(cfg_.total_bytes), PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
     if (p == MAP_FAILED) {
         const int err = errno;
@@ -772,11 +1512,12 @@ void PrefixShmPool::detach() {
         fd_ = -1;
     }
     if (owner_ && cfg_.shm_share && !cfg_.shm_name.empty()) {
-        ::shm_unlink(cfg_.shm_name.c_str());
+        (void)cleanup_dead_shm_orphans("g2m_pfx_", cfg_.shm_name);
+    ::shm_unlink(cfg_.shm_name.c_str());
         ::shm_unlink(lease_shm_name(cfg_.shm_name).c_str());
     }
     block_backed_.clear();
-    ckpt_backed_.clear();
+    ckpt_backed_bytes_.clear();
     local_blocks_.clear();
     local_ckpts_.clear();
     devva_pool_.reset();
@@ -825,19 +1566,36 @@ bool PrefixShmPool::ensure_block_backed(uint32_t slot) noexcept {
     return true;
 }
 
-bool PrefixShmPool::ensure_ckpt_backed(uint32_t slot) noexcept {
+bool PrefixShmPool::ensure_ckpt_backed(uint32_t slot, uint64_t need_bytes) noexcept {
     if (!active_ || slot >= cfg_.max_ckpts) return false;
     if (!cfg_.shm_share) return true;
-    if (slot < ckpt_backed_.size() && ckpt_backed_[slot] != 0u) return true;
     if (fd_ < 0) return false;
-    const off_t off = off_t(ckpt_data_off_ + uint64_t(slot) * cfg_.ckpt_stride);
+    uint64_t target = (need_bytes == 0ull || need_bytes >= cfg_.ckpt_stride)
+                          ? cfg_.ckpt_stride
+                          : align4k(need_bytes);
+    if (target > cfg_.ckpt_stride) target = cfg_.ckpt_stride;
+    const uint64_t already = (slot < ckpt_backed_bytes_.size()) ? ckpt_backed_bytes_[slot] : 0ull;
+    if (already >= target) return true;
+    const off_t off = off_t(ckpt_data_off_ + uint64_t(slot) * cfg_.ckpt_stride + already);
+    const off_t len = off_t(target - already);
     int rc = 0;
     do {
-        rc = ::posix_fallocate(fd_, off, off_t(cfg_.ckpt_stride));
+        rc = ::posix_fallocate(fd_, off, len);
     } while (rc == EINTR);
     if (rc != 0 && rc != EOPNOTSUPP) return false;
-    if (slot < ckpt_backed_.size()) ckpt_backed_[slot] = 1u;
+    if (slot < ckpt_backed_bytes_.size()) ckpt_backed_bytes_[slot] = target;
     return true;
+}
+
+uint64_t PrefixShmPool::ckpt_backed_bytes(uint32_t slot) const noexcept {
+    if (slot >= ckpt_backed_bytes_.size()) return 0ull;
+    return ckpt_backed_bytes_[slot];
+}
+
+uint64_t PrefixShmPool::total_ckpt_backed_bytes() const noexcept {
+    uint64_t sum = 0ull;
+    for (uint64_t b : ckpt_backed_bytes_) sum += b;
+    return sum;
 }
 
 uint8_t* PrefixShmPool::block_ptr(uint32_t slot) {
@@ -894,8 +1652,10 @@ uint8_t* PrefixShmPool::ckpt_ptr(uint32_t slot) {
         throw std::out_of_range("PrefixShmPool::ckpt_ptr slot out of range");
     }
     if (cfg_.shm_share) {
-        if (owner_ && !ensure_ckpt_backed(slot)) {
-            throw std::runtime_error("PrefixShmPool: /dev/shm ENOSPC backing ckpt slot " + std::to_string(slot));
+        if (owner_ && (slot >= ckpt_backed_bytes_.size() || ckpt_backed_bytes_[slot] == 0ull)) {
+            if (!ensure_ckpt_backed(slot, 0ull)) {
+                throw std::runtime_error("PrefixShmPool: /dev/shm ENOSPC backing ckpt slot " + std::to_string(slot));
+            }
         }
         return base_ + ckpt_data_off_ + uint64_t(slot) * cfg_.ckpt_stride;
     }
@@ -918,6 +1678,13 @@ const uint8_t* PrefixShmPool::ckpt_ptr_const(uint32_t slot) const {
 
 void PrefixShmPool::publish_block_meta(uint32_t slot, PrefixHash128 key, uint32_t depth_blocks, uint64_t block_bytes) {
     if (!owner_ || !cfg_.shm_share) return;
+    const uint64_t csum = PrefixHash128::checksum64(block_ptr_const(slot), size_t(block_bytes));
+    publish_block_meta_with_checksum(slot, key, depth_blocks, csum);
+}
+
+void PrefixShmPool::publish_block_meta_with_checksum(uint32_t slot, PrefixHash128 key, uint32_t depth_blocks,
+                                                     uint64_t payload_checksum) {
+    if (!owner_ || !cfg_.shm_share) return;
     PeerBlockMeta* m = block_meta_ptr(slot);
     PrefixPeerHeader* hdr = peer_header();
     if (!m || !hdr) return;
@@ -928,7 +1695,7 @@ void PrefixShmPool::publish_block_meta(uint32_t slot, PrefixHash128 key, uint32_
     m->key_h1 = key.h1;
     m->key_h2 = key.h2;
     m->depth_blocks = depth_blocks;
-    m->payload_checksum = PrefixHash128::checksum64(block_ptr_const(slot), size_t(block_bytes));
+    m->payload_checksum = payload_checksum;
     m->gen.store(odd + 1ull, std::memory_order_release);
     hdr->dir_epoch.fetch_add(1ull, std::memory_order_release);
 }
@@ -945,6 +1712,23 @@ void PrefixShmPool::invalidate_block_meta(uint32_t slot) {
     }
 }
 
+uint64_t PrefixShmPool::prepare_ckpt_peer_payload_checksum(uint32_t slot, uint32_t ckpt_bytes,
+                                                           const std::vector<int32_t>& block_slots) {
+    if (!owner_ || !cfg_.shm_share || slot >= cfg_.max_ckpts) return 0ull;
+    if (block_slots.size() > kPrefixPeerMaxBlockSlots) return 0ull;
+    const uint32_t bs_off = align4_u32(ckpt_bytes);
+    const uint64_t need_end = uint64_t(bs_off) + uint64_t(block_slots.size()) * sizeof(uint32_t);
+    if (need_end > cfg_.ckpt_stride) return 0ull;
+    if (!ensure_ckpt_backed(slot, need_end)) return 0ull;
+    uint8_t* dst = ckpt_ptr(slot);
+    if (bs_off > ckpt_bytes) std::memset(dst + ckpt_bytes, 0, bs_off - ckpt_bytes);
+    uint32_t* bs_dst = reinterpret_cast<uint32_t*>(dst + bs_off);
+    for (size_t i = 0; i < block_slots.size(); ++i) {
+        bs_dst[i] = uint32_t(block_slots[i]);
+    }
+    return PrefixHash128::checksum64(dst, size_t(need_end));
+}
+
 void PrefixShmPool::publish_ckpt_meta(uint32_t slot, PrefixHash128 full_key, PrefixHash128 anchor_key,
                                       int32_t prefix_len, int32_t replay_min_pos, bool full_40l,
                                       uint32_t ckpt_bytes, const std::vector<int32_t>& block_slots) {
@@ -956,6 +1740,7 @@ void PrefixShmPool::publish_ckpt_meta(uint32_t slot, PrefixHash128 full_key, Pre
     const uint32_t bs_off = align4_u32(ckpt_bytes);
     const uint64_t need_end = uint64_t(bs_off) + uint64_t(block_slots.size()) * sizeof(uint32_t);
     if (need_end > cfg_.ckpt_stride) return;
+    if (!ensure_ckpt_backed(slot, need_end)) return;
 
     const uint64_t cur = m->gen.load(std::memory_order_relaxed);
     const uint64_t odd = (cur & 1ull) ? cur : (cur + 1ull);
@@ -978,6 +1763,38 @@ void PrefixShmPool::publish_ckpt_meta(uint32_t slot, PrefixHash128 full_key, Pre
     m->ckpt_bytes = ckpt_bytes;
     m->flags = full_40l ? 1u : 0u;
     m->payload_checksum = PrefixHash128::checksum64(dst, size_t(need_end));
+    m->gen.store(odd + 1ull, std::memory_order_release);
+    hdr->dir_epoch.fetch_add(1ull, std::memory_order_release);
+}
+
+void PrefixShmPool::publish_ckpt_meta_with_checksum(uint32_t slot, PrefixHash128 full_key, PrefixHash128 anchor_key,
+                                                    int32_t prefix_len, int32_t replay_min_pos, bool full_40l,
+                                                    uint32_t ckpt_bytes, uint32_t num_blocks,
+                                                    uint64_t payload_checksum) {
+    if (!owner_ || !cfg_.shm_share) return;
+    PeerCkptMeta* m = ckpt_meta_ptr(slot);
+    PrefixPeerHeader* hdr = peer_header();
+    if (!m || !hdr) return;
+    if (num_blocks > kPrefixPeerMaxBlockSlots) return;
+    const uint32_t bs_off = align4_u32(ckpt_bytes);
+    const uint64_t need_end = uint64_t(bs_off) + uint64_t(num_blocks) * sizeof(uint32_t);
+    if (need_end > cfg_.ckpt_stride) return;
+
+    const uint64_t cur = m->gen.load(std::memory_order_relaxed);
+    const uint64_t odd = (cur & 1ull) ? cur : (cur + 1ull);
+    m->gen.store(odd, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+
+    m->full_h1 = full_key.h1;
+    m->full_h2 = full_key.h2;
+    m->anchor_h1 = anchor_key.h1;
+    m->anchor_h2 = anchor_key.h2;
+    m->prefix_len = prefix_len;
+    m->replay_min_pos = replay_min_pos;
+    m->num_blocks = num_blocks;
+    m->ckpt_bytes = ckpt_bytes;
+    m->flags = full_40l ? 1u : 0u;
+    m->payload_checksum = payload_checksum;
     m->gen.store(odd + 1ull, std::memory_order_release);
     hdr->dir_epoch.fetch_add(1ull, std::memory_order_release);
 }
@@ -1137,7 +1954,7 @@ void PrefixShmPool::release_ckpt_slot(uint32_t slot) {
             (void)::fallocate(fd_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, off_t(cfg_.ckpt_stride));
         }
 #endif
-        if (slot < ckpt_backed_.size()) ckpt_backed_[slot] = 0u;
+        if (slot < ckpt_backed_bytes_.size()) ckpt_backed_bytes_[slot] = 0ull;
     } else {
         std::vector<uint8_t>().swap(local_ckpts_[slot]);
     }
@@ -2839,8 +3656,142 @@ void PrefixRadixDir::init(const PrefixKvLayout& layout, uint64_t budget_bytes,
     free_ckpt_slots_.reserve(max_ckpts);
     for (int32_t s = int32_t(max_ckpts) - 1; s >= 0; --s) free_ckpt_slots_.push_back(s);
 
+    digest_slots_cap_ = max_blocks;
+    digest_slots_ = (max_blocks > 0u) ? std::make_unique<LiveBlockDigestSlot[]>(max_blocks) : nullptr;
+    canon_slots_ = (max_blocks > 0u)
+                       ? std::make_unique<LiveBlockDigestSlot[]>(size_t(max_blocks) * kMaxCanonKeysPerSlot)
+                       : nullptr;
+    digest_high_water_slot_.store(0u, std::memory_order_release);
+    canon_high_water_block_.store(0u, std::memory_order_release);
+    if (digest_initialized_once_) {
+        digest_epoch_.fetch_add(1u, std::memory_order_release);
+        canon_digest_epoch_.fetch_add(1u, std::memory_order_release);
+    } else {
+        digest_epoch_.store(0u, std::memory_order_release);
+        canon_digest_epoch_.store(0u, std::memory_order_release);
+        digest_initialized_once_ = true;
+    }
+
     if (budget_bytes_ > 0 && disk_ && disk_->enabled()) {
         bootstrap_from_disk();
+    }
+}
+
+void PrefixRadixDir::publish_digest_slot(uint32_t slot, PrefixHash128 key, uint64_t tick) noexcept {
+    if (!digest_slots_ || slot >= digest_slots_cap_) return;
+    LiveBlockDigestSlot& s = digest_slots_[slot];
+    const uint64_t g = s.gen.load(std::memory_order_relaxed);
+    const uint64_t w = ((g & ~3ull) + (((g & 3ull) == 0ull) ? 0ull : 4ull)) + 1ull;
+    s.gen.store(w, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+    s.h1.store(key.h1, std::memory_order_relaxed);
+    s.h2.store(key.h2, std::memory_order_relaxed);
+    s.tick.store(tick, std::memory_order_relaxed);
+    s.gen.store(w + 1ull, std::memory_order_release);
+    const uint32_t hi = digest_high_water_slot_.load(std::memory_order_relaxed);
+    if (slot + 1u > hi) digest_high_water_slot_.store(slot + 1u, std::memory_order_release);
+    digest_epoch_.fetch_add(1u, std::memory_order_release);
+}
+
+void PrefixRadixDir::unpublish_digest_slot(uint32_t slot) noexcept {
+    unpublish_canon_slots(slot);
+    if (!digest_slots_ || slot >= digest_slots_cap_) return;
+    LiveBlockDigestSlot& s = digest_slots_[slot];
+    const uint64_t g = s.gen.load(std::memory_order_relaxed);
+    if ((g & 3ull) != 2ull) return;
+    s.gen.store(g + 1ull, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+    s.h1.store(0ull, std::memory_order_relaxed);
+    s.h2.store(0ull, std::memory_order_relaxed);
+    s.tick.store(0ull, std::memory_order_relaxed);
+    s.gen.store(g + 2ull, std::memory_order_release);
+    digest_epoch_.fetch_add(1u, std::memory_order_release);
+}
+
+void PrefixRadixDir::publish_canon_key_on_slot(uint32_t block_slot, PrefixHash128 key, uint64_t tick) noexcept {
+    if (!canon_slots_ || block_slot >= digest_slots_cap_) return;
+    const size_t base = size_t(block_slot) * kMaxCanonKeysPerSlot;
+    size_t empty_idx = kMaxCanonKeysPerSlot;
+    size_t victim_idx = 0u;
+    uint64_t victim_tick = UINT64_MAX;
+    for (size_t k = 0u; k < kMaxCanonKeysPerSlot; ++k) {
+        LiveBlockDigestSlot& cs = canon_slots_[base + k];
+        const uint64_t g = cs.gen.load(std::memory_order_relaxed);
+        const uint64_t st = g & 3ull;
+        if (st == 2ull) {
+            if (cs.h1.load(std::memory_order_relaxed) == key.h1 &&
+                cs.h2.load(std::memory_order_relaxed) == key.h2) {
+                const uint64_t w = (g & ~3ull) + 4ull + 1ull;
+                cs.gen.store(w, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_release);
+                cs.tick.store(tick, std::memory_order_relaxed);
+                cs.gen.store(w + 1ull, std::memory_order_release);
+                return;
+            }
+            const uint64_t t = cs.tick.load(std::memory_order_relaxed);
+            if (t < victim_tick) {
+                victim_tick = t;
+                victim_idx = k;
+            }
+        } else if (empty_idx == kMaxCanonKeysPerSlot) {
+            empty_idx = k;
+        }
+    }
+    const size_t chosen = (empty_idx < kMaxCanonKeysPerSlot) ? empty_idx : victim_idx;
+    LiveBlockDigestSlot& cs = canon_slots_[base + chosen];
+    const uint64_t g = cs.gen.load(std::memory_order_relaxed);
+    const uint64_t w = ((g & ~3ull) + (((g & 3ull) == 0ull) ? 0ull : 4ull)) + 1ull;
+    cs.gen.store(w, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+    cs.h1.store(key.h1, std::memory_order_relaxed);
+    cs.h2.store(key.h2, std::memory_order_relaxed);
+    cs.tick.store(tick, std::memory_order_relaxed);
+    cs.gen.store(w + 1ull, std::memory_order_release);
+    const uint32_t hi = canon_high_water_block_.load(std::memory_order_relaxed);
+    if (block_slot + 1u > hi) canon_high_water_block_.store(block_slot + 1u, std::memory_order_release);
+    canon_digest_epoch_.fetch_add(1u, std::memory_order_release);
+}
+
+void PrefixRadixDir::unpublish_canon_slots(uint32_t block_slot) noexcept {
+    if (!canon_slots_ || block_slot >= digest_slots_cap_) return;
+    const size_t base = size_t(block_slot) * kMaxCanonKeysPerSlot;
+    bool cleared_any = false;
+    for (size_t k = 0u; k < kMaxCanonKeysPerSlot; ++k) {
+        LiveBlockDigestSlot& cs = canon_slots_[base + k];
+        const uint64_t g = cs.gen.load(std::memory_order_relaxed);
+        if ((g & 3ull) != 2ull) continue;
+        cs.gen.store(g + 1ull, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_release);
+        cs.h1.store(0ull, std::memory_order_relaxed);
+        cs.h2.store(0ull, std::memory_order_relaxed);
+        cs.tick.store(0ull, std::memory_order_relaxed);
+        cs.gen.store(g + 2ull, std::memory_order_release);
+        cleared_any = true;
+    }
+    if (cleared_any) canon_digest_epoch_.fetch_add(1u, std::memory_order_release);
+}
+
+void PrefixRadixDir::attach_canon_bindings_to_chain(uint32_t tip_node, int n_blocks,
+                                                    const std::vector<CanonKeyEntry>& bindings) noexcept {
+    if (!canon_slots_ || tip_node == 0u || n_blocks <= 0 || bindings.empty()) return;
+    std::vector<int32_t> chain_slots(size_t(n_blocks), -1);
+    uint32_t u = tip_node;
+    while (u != 0u && u < nodes_.size()) {
+        const auto& n = nodes_[u];
+        if (!n.alive) break;
+        const int b = n.depth_blocks - 1;
+        if (b >= 0 && b < n_blocks && n.block_slot >= 0) {
+            chain_slots[size_t(b)] = n.block_slot;
+        }
+        u = n.parent_id;
+    }
+    for (const auto& cb : bindings) {
+        if (cb.covering_block_idx < uint32_t(n_blocks)) {
+            const int32_t bslot = chain_slots[cb.covering_block_idx];
+            if (bslot >= 0) {
+                publish_canon_key_on_slot(uint32_t(bslot), cb.key, ++use_tick_);
+            }
+        }
     }
 }
 
@@ -2897,6 +3848,7 @@ void PrefixRadixDir::release_ram_chain_if_unused(uint32_t node_id, std::vector<E
         if (!n.alive || n.block_slot < 0 || n.ram_ref_count > 0 || n.lease_cnt > 0 || n.pin_cnt > 0) break;
         const int32_t slot = n.block_slot;
         n.block_slot = -1;
+        unpublish_digest_slot(uint32_t(slot));
         if (pool_) pool_->release_block_slot(uint32_t(slot));
         free_block_slots_.push_back(slot);
         if (out_evicted) out_evicted->push_back({false, slot});
@@ -2917,6 +3869,7 @@ void PrefixRadixDir::free_block_node_if_unused(uint32_t node_id, std::vector<Evi
         if (n.block_slot >= 0) {
             const int32_t slot = n.block_slot;
             n.block_slot = -1;
+            unpublish_digest_slot(uint32_t(slot));
             if (pool_) pool_->release_block_slot(uint32_t(slot));
             free_block_slots_.push_back(slot);
             if (out_evicted) out_evicted->push_back({false, slot});
@@ -3288,9 +4241,11 @@ bool PrefixRadixDir::materialize_ckpt_from_disk(CkptEntry& ckpt, const std::vect
     if (backing_ok && need_ckpt_load) {
         const int32_t cslot = free_ckpt_slots_.back();
         free_ckpt_slots_.pop_back();
-        bool ok_cslot = pool_->ensure_ckpt_backed(uint32_t(cslot));
+        const uint64_t ckpt_slot_need =
+            uint64_t(align4_u32(uint32_t(ckpt.real_bytes))) + uint64_t(chain.size()) * sizeof(uint32_t);
+        bool ok_cslot = pool_->ensure_ckpt_backed(uint32_t(cslot), ckpt_slot_need);
         while (!ok_cslot && evict_one_lru(out_evicted, ckpt.id)) {
-            ok_cslot = pool_->ensure_ckpt_backed(uint32_t(cslot));
+            ok_cslot = pool_->ensure_ckpt_backed(uint32_t(cslot), ckpt_slot_need);
         }
         if (!ok_cslot) {
             free_ckpt_slots_.push_back(cslot);
@@ -3389,6 +4344,7 @@ bool PrefixRadixDir::materialize_ckpt_from_disk(CkptEntry& ckpt, const std::vect
     // Commit loaded blocks & checkpoint into RAM state
     for (const auto& [u, slot] : loaded_blocks) {
         nodes_[u].block_slot = slot;
+        publish_digest_slot(uint32_t(slot), nodes_[u].key, ++use_tick_);
         const uint32_t par = nodes_[u].parent_id;
         if (par != 0) ++nodes_[par].ram_ref_count;
         ++live_blocks_;
@@ -3609,9 +4565,11 @@ PrefixRadixDir::SavePlan PrefixRadixDir::prepare_save(const int32_t* prompt, int
     const int32_t cand_cslot = free_ckpt_slots_.back();
     free_ckpt_slots_.pop_back();
     bool cslot_popped = true;
-    bool slots_backed = !pool_ || pool_->ensure_ckpt_backed(uint32_t(cand_cslot));
+    const uint64_t ckpt_slot_need =
+        uint64_t(align4_u32(uint32_t(ckpt_b))) + uint64_t(n_blocks) * sizeof(uint32_t);
+    bool slots_backed = !pool_ || pool_->ensure_ckpt_backed(uint32_t(cand_cslot), ckpt_slot_need);
     while (!slots_backed && evict_one_lru(&plan.evicted_slots, existing_disk_cid)) {
-        slots_backed = pool_->ensure_ckpt_backed(uint32_t(cand_cslot));
+        slots_backed = pool_->ensure_ckpt_backed(uint32_t(cand_cslot), ckpt_slot_need);
     }
     std::vector<int32_t> picked_bslots;
     if (slots_backed) {
@@ -3693,7 +4651,56 @@ void PrefixRadixDir::abort_save(const SavePlan& plan) {
     }
 }
 
-void PrefixRadixDir::commit_save(const SavePlan& plan, const int32_t* prompt) {
+bool PrefixRadixDir::capture_save_chain(const SavePlan& plan, std::vector<int32_t>& out_slots,
+                                        std::vector<PrefixHash128>& out_keys,
+                                        std::vector<PrefixHash128>& out_salts) const {
+    out_slots.clear();
+    out_keys.clear();
+    out_salts.clear();
+    if (!plan.should_save || plan.prefix_len < PrefixKvLayout::kBlockTokens) return false;
+    const int n_blocks = plan.prefix_len / PrefixKvLayout::kBlockTokens;
+    if (plan.first_new_block < 0 || plan.num_new_blocks < 0 ||
+        plan.first_new_block + plan.num_new_blocks != n_blocks) {
+        return false;
+    }
+    out_slots.assign(size_t(n_blocks), -1);
+    out_keys.resize(size_t(n_blocks));
+    out_salts.resize(size_t(n_blocks));
+
+    uint32_t u = plan.existing_tip_node;
+    for (int b = plan.first_new_block - 1; b >= 0; --b) {
+        if (u == 0 || u >= nodes_.size() || !nodes_[u].alive || nodes_[u].block_slot < 0) {
+            return false;
+        }
+        out_slots[size_t(b)] = nodes_[u].block_slot;
+        out_keys[size_t(b)] = nodes_[u].key;
+        out_salts[size_t(b)] = nodes_[u].mm_salt;
+        u = nodes_[u].parent_id;
+    }
+    if (u != 0) return false;
+    for (int k = 0; k < plan.num_new_blocks; ++k) {
+        const int b = plan.first_new_block + k;
+        if (size_t(k) >= plan.new_block_slots.size() || size_t(k) >= plan.new_block_keys.size()) return false;
+        out_slots[size_t(b)] = plan.new_block_slots[size_t(k)];
+        out_keys[size_t(b)] = plan.new_block_keys[size_t(k)];
+        out_salts[size_t(b)] = (size_t(k) < plan.new_block_mm_salts.size())
+                                   ? plan.new_block_mm_salts[size_t(k)]
+                                   : PrefixHash128{};
+    }
+    return true;
+}
+
+void PrefixRadixDir::commit_save(const SavePlan& plan, const int32_t* prompt,
+                                 const std::vector<CanonKeyEntry>* canon_bindings) {
+    commit_save_precomputed(plan, prompt, nullptr, false, 0ull, nullptr, false, false, canon_bindings);
+}
+
+void PrefixRadixDir::commit_save_precomputed(const SavePlan& plan, const int32_t* prompt,
+                                             const std::vector<uint64_t>* precomputed_block_checksums,
+                                             bool has_precomputed_ckpt_checksum, uint64_t precomputed_ckpt_checksum,
+                                             const std::vector<int32_t>* expected_chain_slots,
+                                             bool disk_already_handled, bool disk_persisted_sync,
+                                             const std::vector<CanonKeyEntry>* canon_bindings) {
     if (!plan.should_save) return;
 
     uint32_t cur = plan.existing_tip_node;
@@ -3705,6 +4712,7 @@ void PrefixRadixDir::commit_save(const SavePlan& plan, const int32_t* prompt) {
                                         ? plan.new_block_mm_salts[size_t(k)]
                                         : PrefixHash128{};
         const int32_t bslot = plan.new_block_slots[size_t(k)];
+        const bool has_bcsum = precomputed_block_checksums && size_t(k) < precomputed_block_checksums->size();
 
         uint32_t child = find_child(cur, bkey, btoks, bsalt);
         if (child == 0) {
@@ -3724,19 +4732,31 @@ void PrefixRadixDir::commit_save(const SavePlan& plan, const int32_t* prompt) {
             }
             ++live_blocks_;
             live_block_bytes_ += layout_.block_bytes;
+            publish_digest_slot(uint32_t(bslot), bkey, ++use_tick_);
             if (pool_ && pool_->is_owner()) {
-                pool_->publish_block_meta(uint32_t(bslot), bkey, uint32_t(b + 1), layout_.block_bytes);
+                if (has_bcsum) {
+                    pool_->publish_block_meta_with_checksum(
+                        uint32_t(bslot), bkey, uint32_t(b + 1), (*precomputed_block_checksums)[size_t(k)]);
+                } else {
+                    pool_->publish_block_meta(uint32_t(bslot), bkey, uint32_t(b + 1), layout_.block_bytes);
+                }
             }
         } else {
-            // Re-attaching RAM slot onto an existing disk-only node
+            // Re-attaching RAM slot onto an existing disk-only node (or deduplicating an overlapping async commit)
             auto& cn = nodes_[child];
             if (cn.block_slot < 0) {
                 cn.block_slot = bslot;
                 if (cur != 0) ++nodes_[cur].ram_ref_count;
                 ++live_blocks_;
                 live_block_bytes_ += layout_.block_bytes;
+                publish_digest_slot(uint32_t(bslot), bkey, ++use_tick_);
                 if (pool_ && pool_->is_owner()) {
-                    pool_->publish_block_meta(uint32_t(bslot), bkey, uint32_t(b + 1), layout_.block_bytes);
+                    if (has_bcsum) {
+                        pool_->publish_block_meta_with_checksum(
+                            uint32_t(bslot), bkey, uint32_t(b + 1), (*precomputed_block_checksums)[size_t(k)]);
+                    } else {
+                        pool_->publish_block_meta(uint32_t(bslot), bkey, uint32_t(b + 1), layout_.block_bytes);
+                    }
                 }
             } else {
                 if (pool_) pool_->release_block_slot(uint32_t(bslot));
@@ -3749,64 +4769,105 @@ void PrefixRadixDir::commit_save(const SavePlan& plan, const int32_t* prompt) {
 
     const int n_blocks = plan.prefix_len / PrefixKvLayout::kBlockTokens;
     const int base_len = n_blocks * PrefixKvLayout::kBlockTokens;
-    bool ckpt_on_disk = false;
 
-    if (disk_ && disk_->enabled() && pool_ && pool_->active()) {
-        // Post-9 L2: batch unpersisted raw V41-FP4 blocks (with VL mm_salt isolation) + checkpoint
-        // to the NVMe L2/L3 store (async background writer when enabled, zero scheduler stall).
-        std::vector<PrefixHash128> bkeys(static_cast<size_t>(n_blocks));
-        std::vector<PrefixHash128> bsalts(static_cast<size_t>(n_blocks));
-        std::vector<PrefixDiskStore::PendingBlockData> pending_blocks;
-        std::vector<uint32_t> pending_nodes;
-        bool chain_complete = true;
-        bool any_vl_salt = (plan.tail_mm_salt.h1 != 0ull || plan.tail_mm_salt.h2 != 0ull);
-        uint32_t u = cur;
-        for (int b = n_blocks - 1; b >= 0; --b) {
-            bkeys[size_t(b)] = nodes_[u].key;
-            bsalts[size_t(b)] = nodes_[u].mm_salt;
-            if (nodes_[u].mm_salt.h1 != 0ull || nodes_[u].mm_salt.h2 != 0ull) any_vl_salt = true;
-            if (!disk_->has_block_verified_or_inflight(nodes_[u].key)) {
-                nodes_[u].on_disk = false;
-                if (nodes_[u].block_slot >= 0) {
-                    PrefixDiskStore::PendingBlockData pbd;
-                    pbd.key = nodes_[u].key;
-                    pbd.mm_salt = nodes_[u].mm_salt;
-                    const uint8_t* src = pool_->block_ptr_const(uint32_t(nodes_[u].block_slot));
-                    pbd.data.assign(src, src + size_t(layout_.block_bytes));
-                    pending_blocks.push_back(std::move(pbd));
-                    pending_nodes.push_back(u);
-                } else {
-                    chain_complete = false;
+    if (canon_bindings && !canon_bindings->empty() && cur != 0u && n_blocks > 0) {
+        attach_canon_bindings_to_chain(cur, n_blocks, *canon_bindings);
+    }
+
+    // Concurrent overlapping async commit dedup guard: if an identical resident checkpoint already landed on `cur`
+    // while this SavePlan was finalizing off-thread, bump its LRU and release the duplicate `plan.ckpt_slot`!
+    if (cur != 0) {
+        for (uint64_t cid : nodes_[cur].ckpt_ids) {
+            auto it = ckpts_.find(cid);
+            if (it == ckpts_.end() || !it->second.alive) continue;
+            auto& ex = it->second;
+            if (ex.ckpt_slot >= 0 && ex.prefix_len == plan.prefix_len && ex.full_40l == plan.full_40l &&
+                ex.full_key == plan.full_key && ex.tail_len == plan.tail_len &&
+                ex.tail_mm_salt == plan.tail_mm_salt &&
+                (plan.tail_len == 0 ||
+                 std::memcmp(ex.tail_tokens.data(), prompt + base_len, size_t(plan.tail_len) * sizeof(int32_t)) == 0)) {
+                ex.last_use = ++use_tick_;
+                if (plan.ckpt_slot >= 0) {
+                    if (pool_) pool_->release_ckpt_slot(uint32_t(plan.ckpt_slot));
+                    free_ckpt_slots_.push_back(plan.ckpt_slot);
                 }
-            } else if (disk_->has_block_verified(nodes_[u].key)) {
-                nodes_[u].on_disk = true;
+                if (plan.existing_tip_pinned && plan.existing_tip_node != 0) {
+                    pin_ram_chain(plan.existing_tip_node, -1);
+                }
+                return;
             }
-            u = nodes_[u].parent_id;
         }
-        if (chain_complete) {
-            PrefixDiskStore::DiskCkptMeta dm;
-            dm.anchor_key = nodes_[cur].key;
-            dm.full_key = plan.full_key;
-            dm.tail_mm_salt = plan.tail_mm_salt;
-            dm.prefix_len = plan.prefix_len;
-            dm.replay_min_pos = plan.replay_min_pos;
-            dm.full_40l = plan.full_40l;
-            dm.has_vl_salts = any_vl_salt;
-            dm.payload_bytes = plan.ckpt_bytes;
-            dm.tokens.assign(prompt, prompt + plan.prefix_len);
-            dm.block_keys = std::move(bkeys);
-            if (any_vl_salt) dm.block_mm_salts = std::move(bsalts);
-            const uint8_t* csrc = pool_->ckpt_ptr_const(uint32_t(plan.ckpt_slot));
-            std::vector<uint8_t> ckpt_copy(csrc, csrc + size_t(plan.ckpt_bytes));
-            const bool queued_or_written =
-                disk_->persist_ckpt_batch(std::move(pending_blocks), std::move(dm), std::move(ckpt_copy));
-            if (queued_or_written && !disk_->async_writes()) {
-                ckpt_on_disk = true;
-                for (uint32_t pn : pending_nodes) nodes_[pn].on_disk = true;
-            } else {
-                ckpt_on_disk = disk_->has_ckpt_verified(plan.full_key, plan.prefix_len, plan.full_40l);
-                for (uint32_t pn : pending_nodes) {
-                    if (disk_->has_block_verified(nodes_[pn].key)) nodes_[pn].on_disk = true;
+    }
+
+    bool ckpt_on_disk = false;
+    if (disk_ && disk_->enabled() && pool_ && pool_->active()) {
+        if (disk_already_handled) {
+            ckpt_on_disk = disk_persisted_sync ||
+                           disk_->has_ckpt_verified(plan.full_key, plan.prefix_len, plan.full_40l);
+            uint32_t u = cur;
+            for (int b = n_blocks - 1; b >= 0 && u != 0; --b) {
+                if (disk_persisted_sync || disk_->has_block_verified(nodes_[u].key)) {
+                    nodes_[u].on_disk = true;
+                }
+                u = nodes_[u].parent_id;
+            }
+        } else {
+            // Post-9 L2: batch unpersisted raw V41-FP4 blocks (with VL mm_salt isolation) + checkpoint
+            // to the NVMe L2/L3 store (async background writer when enabled, zero scheduler stall).
+            std::vector<PrefixHash128> bkeys(static_cast<size_t>(n_blocks));
+            std::vector<PrefixHash128> bsalts(static_cast<size_t>(n_blocks));
+            std::vector<PrefixDiskStore::PendingBlockData> pending_blocks;
+            std::vector<uint32_t> pending_nodes;
+            bool chain_complete = true;
+            bool any_vl_salt = (plan.tail_mm_salt.h1 != 0ull || plan.tail_mm_salt.h2 != 0ull);
+            uint32_t u = cur;
+            for (int b = n_blocks - 1; b >= 0; --b) {
+                bkeys[size_t(b)] = nodes_[u].key;
+                bsalts[size_t(b)] = nodes_[u].mm_salt;
+                if (nodes_[u].mm_salt.h1 != 0ull || nodes_[u].mm_salt.h2 != 0ull) any_vl_salt = true;
+                if (!disk_->has_block_verified_or_inflight(nodes_[u].key)) {
+                    nodes_[u].on_disk = false;
+                    if (nodes_[u].block_slot >= 0) {
+                        PrefixDiskStore::PendingBlockData pbd;
+                        pbd.key = nodes_[u].key;
+                        pbd.mm_salt = nodes_[u].mm_salt;
+                        const uint8_t* src = pool_->block_ptr_const(uint32_t(nodes_[u].block_slot));
+                        pbd.data.assign(src, src + size_t(layout_.block_bytes));
+                        pending_blocks.push_back(std::move(pbd));
+                        pending_nodes.push_back(u);
+                    } else {
+                        chain_complete = false;
+                    }
+                } else if (disk_->has_block_verified(nodes_[u].key)) {
+                    nodes_[u].on_disk = true;
+                }
+                u = nodes_[u].parent_id;
+            }
+            if (chain_complete) {
+                PrefixDiskStore::DiskCkptMeta dm;
+                dm.anchor_key = nodes_[cur].key;
+                dm.full_key = plan.full_key;
+                dm.tail_mm_salt = plan.tail_mm_salt;
+                dm.prefix_len = plan.prefix_len;
+                dm.replay_min_pos = plan.replay_min_pos;
+                dm.full_40l = plan.full_40l;
+                dm.has_vl_salts = any_vl_salt;
+                dm.payload_bytes = plan.ckpt_bytes;
+                dm.tokens.assign(prompt, prompt + plan.prefix_len);
+                dm.block_keys = std::move(bkeys);
+                if (any_vl_salt) dm.block_mm_salts = std::move(bsalts);
+                const uint8_t* csrc = pool_->ckpt_ptr_const(uint32_t(plan.ckpt_slot));
+                std::vector<uint8_t> ckpt_copy(csrc, csrc + size_t(plan.ckpt_bytes));
+                const bool queued_or_written =
+                    disk_->persist_ckpt_batch(std::move(pending_blocks), std::move(dm), std::move(ckpt_copy));
+                if (queued_or_written && !disk_->async_writes()) {
+                    ckpt_on_disk = true;
+                    for (uint32_t pn : pending_nodes) nodes_[pn].on_disk = true;
+                } else {
+                    ckpt_on_disk = disk_->has_ckpt_verified(plan.full_key, plan.prefix_len, plan.full_40l);
+                    for (uint32_t pn : pending_nodes) {
+                        if (disk_->has_block_verified(nodes_[pn].key)) nodes_[pn].on_disk = true;
+                    }
                 }
             }
         }
@@ -3862,9 +4923,18 @@ void PrefixRadixDir::commit_save(const SavePlan& plan, const int32_t* prompt) {
             u = nodes_[u].parent_id;
         }
         if (ok_chain) {
-            pool_->publish_ckpt_meta(uint32_t(plan.ckpt_slot), plan.full_key, nodes_[cur].key,
-                                     plan.prefix_len, plan.replay_min_pos, plan.full_40l,
-                                     uint32_t(plan.ckpt_bytes), bslots);
+            const bool bslots_match =
+                has_precomputed_ckpt_checksum && expected_chain_slots && (*expected_chain_slots == bslots);
+            if (bslots_match) {
+                pool_->publish_ckpt_meta_with_checksum(uint32_t(plan.ckpt_slot), plan.full_key, nodes_[cur].key,
+                                                       plan.prefix_len, plan.replay_min_pos, plan.full_40l,
+                                                       uint32_t(plan.ckpt_bytes), uint32_t(bslots.size()),
+                                                       precomputed_ckpt_checksum);
+            } else {
+                pool_->publish_ckpt_meta(uint32_t(plan.ckpt_slot), plan.full_key, nodes_[cur].key,
+                                         plan.prefix_len, plan.replay_min_pos, plan.full_40l,
+                                         uint32_t(plan.ckpt_bytes), bslots);
+            }
         }
     }
 
@@ -3925,9 +4995,11 @@ bool PrefixRadixDir::attach_interior_ckpt(const int32_t* prompt, int P, int rmin
 
     const int32_t cslot = free_ckpt_slots_.back();
     free_ckpt_slots_.pop_back();
-    bool cslot_backed = !pool_ || pool_->ensure_ckpt_backed(uint32_t(cslot));
+    const uint64_t ckpt_slot_need =
+        uint64_t(align4_u32(uint32_t(expect_b))) + uint64_t(n_blocks) * sizeof(uint32_t);
+    bool cslot_backed = !pool_ || pool_->ensure_ckpt_backed(uint32_t(cslot), ckpt_slot_need);
     while (!cslot_backed && evict_one_lru(out_evicted, existing_disk_cid)) {
-        cslot_backed = pool_->ensure_ckpt_backed(uint32_t(cslot));
+        cslot_backed = pool_->ensure_ckpt_backed(uint32_t(cslot), ckpt_slot_need);
     }
     if (!cslot_backed) {
         free_ckpt_slots_.push_back(cslot);
@@ -4265,6 +5337,168 @@ PrefixRadixStats PrefixRadixDir::stats() const {
     st.pinned_blocks = pinned_blocks_;
     st.skipped_waiting_unpins = skipped_waiting_unpins_;
     return st;
+}
+
+void PrefixRadixDir::export_radix_digest(std::string_view sanitized_tenant,
+                                         RadixDigestSnapshot& out,
+                                         size_t max_hashes,
+                                         bool include_bloom,
+                                         size_t bloom_min_bits,
+                                         uint32_t bloom_hashes) const {
+    out = RadixDigestSnapshot{};
+    out.schema_version = kRadixDigestSchemaVersion;
+    out.hash_scheme = std::string(kHashSchemeTokenV1);
+    out.block_tokens = uint32_t(PrefixKvLayout::kBlockTokens);
+    const uint64_t ep = digest_epoch_.load(std::memory_order_acquire);
+    out.epoch = ep;
+    if (!digest_slots_ || digest_slots_cap_ == 0u) return;
+
+    const uint32_t hi = std::min<uint32_t>(
+        digest_high_water_slot_.load(std::memory_order_acquire), digest_slots_cap_);
+    struct Item {
+        PrefixHash128 key{};
+        uint64_t tick = 0;
+    };
+    std::unordered_map<Hash128Key, uint64_t, Hash128KeyHasher> dedup;
+    dedup.reserve(std::min<size_t>(size_t(hi), 8192u));
+
+    for (uint32_t s = 0u; s < hi; ++s) {
+        const LiveBlockDigestSlot& slot = digest_slots_[s];
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const uint64_t g1 = slot.gen.load(std::memory_order_acquire);
+            if ((g1 & 3ull) != 2ull) break;
+            const uint64_t h1 = slot.h1.load(std::memory_order_relaxed);
+            const uint64_t h2 = slot.h2.load(std::memory_order_relaxed);
+            const uint64_t tick = slot.tick.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t g2 = slot.gen.load(std::memory_order_relaxed);
+            if (g1 == g2) {
+                const PrefixHash128 raw_key{h1, h2};
+                const PrefixHash128 key = sanitized_tenant.empty()
+                                              ? raw_key
+                                              : apply_radix_tenant_domain(raw_key, sanitized_tenant);
+                const Hash128Key hk{key.h1, key.h2};
+                auto it = dedup.find(hk);
+                if (it == dedup.end()) dedup.emplace(hk, tick);
+                else if (tick > it->second) it->second = tick;
+                break;
+            }
+        }
+    }
+
+    if (dedup.empty()) return;
+    std::vector<Item> items;
+    items.reserve(dedup.size());
+    for (const auto& [hk, tick] : dedup) {
+        items.push_back({PrefixHash128{hk.h1, hk.h2}, tick});
+    }
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+        if (a.tick != b.tick) return a.tick > b.tick;
+        if (a.key.h1 != b.key.h1) return a.key.h1 < b.key.h1;
+        return a.key.h2 < b.key.h2;
+    });
+
+    out.total_cached_blocks = uint64_t(items.size());
+    const size_t cap = std::min<size_t>(max_hashes, kRadixDigestMaxPrefixHashes);
+    const size_t take_n = std::min<size_t>(items.size(), cap);
+    out.prefix_hashes.reserve(take_n);
+    for (size_t i = 0u; i < take_n; ++i) {
+        out.prefix_hashes.push_back(items[i].key);
+    }
+
+    if (include_bloom && bloom_hashes >= 1u && bloom_hashes <= kRadixBloomMaxHashes) {
+        const size_t min_b = std::clamp<size_t>(bloom_min_bits, 64u, kRadixBloomMaxBits);
+        const size_t target_b = std::max<size_t>(min_b, items.size() * 10u);
+        const size_t num_bits = next_pow2_clamped_radix(target_b, min_b, kRadixBloomMaxBits);
+        if (RadixBloomFilter::init(out.bloom, num_bits, bloom_hashes)) {
+            for (const auto& it : items) out.bloom.insert(it.key);
+            out.has_bloom = true;
+        }
+    }
+}
+
+// Exports the live canonical v2 digest mirror.
+// Trust-domain declaration (P1-12): canon_slots_ holds shared physical-slot keys without
+// per-slot tenant ownership metadata; X-G2M-Tenant applies post-hoc domain separation for
+// routing isolation within a trusted single-tenant / internal-cluster control plane.
+void PrefixRadixDir::export_radix_digest_canon(std::string_view sanitized_tenant,
+                                               RadixDigestSnapshot& out,
+                                               size_t max_hashes,
+                                               bool include_bloom,
+                                               size_t bloom_min_bits,
+                                               uint32_t bloom_hashes) const {
+    out = RadixDigestSnapshot{};
+    out.schema_version = kRadixDigestSchemaVersionV2;
+    out.hash_scheme = std::string(kHashSchemeUtf8CanonV2);
+    out.canon_spec_version = kCanonSpecVersionV2;
+    out.block_tokens = uint32_t(PrefixKvLayout::kBlockTokens);
+    const uint64_t ep = canon_digest_epoch_.load(std::memory_order_acquire);
+    out.epoch = ep;
+    if (!canon_slots_ || digest_slots_cap_ == 0u) return;
+
+    const uint32_t hi_blk = std::min<uint32_t>(
+        canon_high_water_block_.load(std::memory_order_acquire), digest_slots_cap_);
+    const size_t total_slots = size_t(hi_blk) * kMaxCanonKeysPerSlot;
+    struct Item {
+        PrefixHash128 key{};
+        uint64_t tick = 0;
+    };
+    std::unordered_map<Hash128Key, uint64_t, Hash128KeyHasher> dedup;
+    dedup.reserve(std::min<size_t>(total_slots, 8192u));
+
+    for (size_t s = 0u; s < total_slots; ++s) {
+        const LiveBlockDigestSlot& slot = canon_slots_[s];
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const uint64_t g1 = slot.gen.load(std::memory_order_acquire);
+            if ((g1 & 3ull) != 2ull) break;
+            const uint64_t h1 = slot.h1.load(std::memory_order_relaxed);
+            const uint64_t h2 = slot.h2.load(std::memory_order_relaxed);
+            const uint64_t tick = slot.tick.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t g2 = slot.gen.load(std::memory_order_relaxed);
+            if (g1 == g2) {
+                const PrefixHash128 raw_key{h1, h2};
+                const PrefixHash128 key = sanitized_tenant.empty()
+                                              ? raw_key
+                                              : apply_radix_tenant_domain_v2(raw_key, sanitized_tenant);
+                const Hash128Key hk{key.h1, key.h2};
+                auto it = dedup.find(hk);
+                if (it == dedup.end()) dedup.emplace(hk, tick);
+                else if (tick > it->second) it->second = tick;
+                break;
+            }
+        }
+    }
+
+    if (dedup.empty()) return;
+    std::vector<Item> items;
+    items.reserve(dedup.size());
+    for (const auto& [hk, tick] : dedup) {
+        items.push_back({PrefixHash128{hk.h1, hk.h2}, tick});
+    }
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+        if (a.tick != b.tick) return a.tick > b.tick;
+        if (a.key.h1 != b.key.h1) return a.key.h1 < b.key.h1;
+        return a.key.h2 < b.key.h2;
+    });
+
+    out.total_cached_blocks = uint64_t(items.size());
+    const size_t cap = std::min<size_t>(max_hashes, kRadixDigestMaxPrefixHashes);
+    const size_t take_n = std::min<size_t>(items.size(), cap);
+    out.prefix_hashes.reserve(take_n);
+    for (size_t i = 0u; i < take_n; ++i) {
+        out.prefix_hashes.push_back(items[i].key);
+    }
+
+    if (include_bloom && bloom_hashes >= 1u && bloom_hashes <= kRadixBloomMaxHashes) {
+        const size_t min_b = std::clamp<size_t>(bloom_min_bits, 64u, kRadixBloomMaxBits);
+        const size_t target_b = std::max<size_t>(min_b, items.size() * 10u);
+        const size_t num_bits = next_pow2_clamped_radix(target_b, min_b, kRadixBloomMaxBits);
+        if (RadixBloomFilter::init(out.bloom, num_bits, bloom_hashes)) {
+            for (const auto& it : items) out.bloom.insert(it.key);
+            out.has_bloom = true;
+        }
+    }
 }
 
 std::vector<size_t> PrefixRadixDir::lcp_cluster_order(const std::vector<const std::vector<int32_t>*>& prompts,

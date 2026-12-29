@@ -4,9 +4,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 namespace g2m {
@@ -916,5 +922,570 @@ inline SpecTreeTopology build_lookup_spec_tree(int32_t root_tok, int pos0, int t
     tr.build_derived(pos0);
     return tr;
 }
+
+// =================================================================================================
+// W4.8 E6a-1: Pure Host RAM Super-PromptLookup (36.024 MiB flat ring, async SPSC write, lock-free
+// read, strict Fail-Closed multi-tenant isolation & 1800s TTL zero-erasure; +0 B HBM, +0 B code_pool)
+// =================================================================================================
+
+// Unified local default shared bucket used ONLY when Authorization, X-G2M-Tenant, AND body["user"]
+// are ALL empty/absent (maximizes single-user multi-Agent cross-session reuse).
+inline constexpr uint64_t kDefaultLocalTenantKey = 0x47324D5F4C4F4341ULL;  // fixed non-zero default bucket sentinel
+
+inline uint64_t compute_super_lookup_tenant_key(std::string_view auth,
+                                                std::string_view x_tenant,
+                                                std::string_view user) noexcept {
+    if (auth.empty() && x_tenant.empty() && user.empty()) {
+        return kDefaultLocalTenantKey;
+    }
+    auto mix_bytes = [](uint64_t h, std::string_view s) noexcept -> uint64_t {
+        const uint64_t len = uint64_t(s.size());
+        for (int b = 0; b < 8; ++b) {
+            h ^= (len >> (b * 8)) & 0xffULL;
+            h *= 0x100000001b3ULL;
+        }
+        for (unsigned char c : s) {
+            h ^= uint64_t(c);
+            h *= 0x100000001b3ULL;
+        }
+        h ^= 0xffULL;  // explicit NUL-domain field separator
+        h *= 0x100000001b3ULL;
+        return h;
+    };
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = mix_bytes(h, auth);
+    h = mix_bytes(h, x_tenant);
+    h = mix_bytes(h, user);
+    // SplitMix64 avalanche finalizer
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    if (h == 0ULL || h == kDefaultLocalTenantKey) {
+        h ^= 0x9e3779b97f4a7c15ULL;
+        if (h == 0ULL || h == kDefaultLocalTenantKey) h = 1ULL;
+    }
+    return h;
+}
+
+class SuperPromptLookupPool {
+public:
+    static constexpr size_t kCorpusCap = 4u * 1024u * 1024u;        // 4M int32_t = 16.000 MiB
+    static constexpr size_t kCorpusMask = kCorpusCap - 1u;
+    static constexpr size_t kHeadSize = 1u * 1024u * 1024u;         // 1M uint32_t = 4.000 MiB
+    static constexpr size_t kHeadMask = kHeadSize - 1u;
+    static constexpr size_t kSegTokens = 4096u;                     // 4096 tokens/segment
+    static constexpr size_t kSegShift = 12u;
+    static constexpr size_t kNumSegs = kCorpusCap / kSegTokens;     // 1024 segments
+    static constexpr size_t kSafetyGapTokens = 65536u;              // 64K write-ahead safety gap
+    static constexpr uint32_t kMaxCrossProbe = 64u;                 // <5 us worst-case lock-free probe
+    static constexpr int kMinMatch = 6;
+    static constexpr int kMaxMatch = 16;
+    static constexpr size_t kQueueCap = 64u;                        // bounded SPSC queue, drop-on-full
+    static constexpr uint64_t kDefaultTtlNs = 1800ULL * 1000000000ULL;  // 1800s (30 min)
+    static constexpr uint32_t kNullPos = 0xffffffffu;
+    static constexpr int32_t kEmptyTok = -1;
+
+    struct SegMeta {
+        std::atomic<uint64_t> tenant_key{0};
+        std::atomic<uint64_t> expire_ns{0};
+        std::atomic<uint64_t> session_uid{0};
+    };
+    static_assert(sizeof(SegMeta) == 24u, "SegMeta must remain 24 bytes (24 KiB for 1024 segs)");
+    static_assert(sizeof(std::atomic<int32_t>) == 4u, "atomic<int32_t> must be 4 bytes");
+    static_assert(sizeof(std::atomic<uint32_t>) == 4u, "atomic<uint32_t> must be 4 bytes");
+
+    static constexpr size_t static_memory_bytes() noexcept {
+        return kCorpusCap * sizeof(int32_t) +
+               kHeadSize * sizeof(uint32_t) +
+               kCorpusCap * sizeof(uint32_t) +
+               kNumSegs * sizeof(SegMeta);  // 37,773,312 B = 36.024 MiB
+    }
+
+    static uint64_t monotonic_now_ns() noexcept {
+        return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
+    }
+
+    SuperPromptLookupPool() = default;
+    ~SuperPromptLookupPool() { stop(); }
+
+    SuperPromptLookupPool(const SuperPromptLookupPool&) = delete;
+    SuperPromptLookupPool& operator=(const SuperPromptLookupPool&) = delete;
+
+    bool active() const noexcept { return allocated_.load(std::memory_order_acquire); }
+
+    void start() {
+        ensure_allocated();
+        bool expected = false;
+        if (!running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+        stop_req_.store(false, std::memory_order_release);
+        worker_ = std::thread([this]() { worker_loop(); });
+    }
+
+    void stop() {
+        if (!running_.exchange(false, std::memory_order_acq_rel)) return;
+        {
+            std::lock_guard<std::mutex> lk(wake_mu_);
+            stop_req_.store(true, std::memory_order_release);
+        }
+        wake_cv_.notify_one();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    // Deterministic test initializer (allocates ring without spawning background thread).
+    void init_sync_for_test() {
+        stop();
+        ensure_allocated();
+    }
+
+    // Non-blocking SPSC enqueue: drops immediately when bounded ring (cap=64) is full so
+    // the scheduler loop NEVER stalls or backpressures.
+    bool enqueue_async(uint64_t tenant_key, uint64_t session_uid,
+                       const int32_t* toks, size_t n,
+                       uint64_t ttl_ns = kDefaultTtlNs, uint64_t now_ns = 0) {
+        if (!active() || tenant_key == 0ULL || !toks || n < size_t(kMinMatch + 1)) return false;
+        const uint64_t tail = q_tail_.load(std::memory_order_relaxed);
+        const uint64_t head = q_head_.load(std::memory_order_acquire);
+        if ((tail - head) >= kQueueCap) {
+            dropped_enqueues_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        const size_t max_job_toks = kCorpusCap - kSafetyGapTokens - kSegTokens;
+        const size_t keep = std::min(n, max_job_toks);
+        const int32_t* src = toks + (n - keep);
+
+        EnqueueJob& slot = queue_[size_t(tail % kQueueCap)];
+        slot.tenant_key = tenant_key;
+        slot.session_uid = session_uid;
+        slot.ttl_ns = (ttl_ns > 0ULL) ? ttl_ns : kDefaultTtlNs;
+        slot.enqueue_now_ns = now_ns;
+        slot.tokens.assign(src, src + keep);
+
+        q_tail_.store(tail + 1ULL, std::memory_order_release);
+        enqueued_total_.fetch_add(1, std::memory_order_relaxed);
+        if (running_.load(std::memory_order_relaxed)) {
+            std::lock_guard<std::mutex> lk(wake_mu_);
+            wake_cv_.notify_one();
+        }
+        return true;
+    }
+
+    // Lock-free cross-session 6..16-gram reader (<5 us worst-case, Fail-Closed tenant & TTL).
+    int try_match_candidates(const int32_t* query, size_t query_len, uint64_t tenant_key,
+                             int min_match, int max_k,
+                             PromptLookupCandidate* out_cands, int max_cands,
+                             uint64_t exclude_session_uid = 0ULL,
+                             uint64_t now_ns = 0ULL) const noexcept {
+        if (!active() || tenant_key == 0ULL || !query || query_len < size_t(kMinMatch) ||
+            !out_cands || max_cands <= 0 || max_k <= 0) {
+            return 0;
+        }
+        const uint64_t cur_ns = (now_ns != 0ULL) ? now_ns : monotonic_now_ns();
+        const int req = std::max(min_match, kMinMatch);
+        if (query_len < size_t(req)) return 0;
+
+        const uint64_t pub_tail = published_tail_pos_.load(std::memory_order_acquire);
+        const uint64_t min_valid = min_valid_pos_.load(std::memory_order_acquire);
+        if (pub_tail < min_valid + size_t(req)) return 0;
+
+        const int32_t* q6 = query + (query_len - 6u);
+        for (int i = 0; i < 6; ++i) {
+            if (q6[i] < 0) return 0;
+        }
+        const size_t h6 = hash6(q6[0], q6[1], q6[2], q6[3], q6[4], q6[5]) & kHeadMask;
+        uint32_t p = head6_[h6].load(std::memory_order_acquire);
+        if (p == kNullPos) return 0;
+
+        const int k_clamped = std::min(max_k, PromptLookupDrafter::kMaxDraftK);
+        const int cap = std::min(max_cands, 8);
+        std::array<PromptLookupCandidate, 8> merged{};
+        int count = 0;
+
+        auto seg_ok = [&](uint64_t pos) noexcept -> bool {
+            const size_t seg = size_t((pos >> kSegShift) & (kNumSegs - 1u));
+            const uint64_t tk = seg_meta_[seg].tenant_key.load(std::memory_order_acquire);
+            if (tk != tenant_key) return false;
+            const uint64_t exp = seg_meta_[seg].expire_ns.load(std::memory_order_relaxed);
+            if (cur_ns >= exp) return false;
+            if (exclude_session_uid != 0ULL &&
+                seg_meta_[seg].session_uid.load(std::memory_order_relaxed) == exclude_session_uid) {
+                return false;
+            }
+            return true;
+        };
+
+        uint32_t probes = 0;
+        while (p != kNullPos && probes < kMaxCrossProbe) {
+            ++probes;
+            const uint64_t pos = uint64_t(p);
+            if (pos < min_valid || pos < 5ULL) break;
+
+            const uint32_t nxt = prev6_[size_t(pos & kCorpusMask)].load(std::memory_order_relaxed);
+            if (pos < pub_tail && seg_ok(pos) && seg_ok(pos - 5ULL)) {
+                bool eq6 = true;
+                for (int i = 0; i < 6; ++i) {
+                    const int32_t ct = corpus_ring_[size_t((pos - 5ULL + uint64_t(i)) & kCorpusMask)]
+                                           .load(std::memory_order_relaxed);
+                    if (ct != q6[i]) {
+                        eq6 = false;
+                        break;
+                    }
+                }
+                if (eq6) {
+                    int mlen = 6;
+                    const int max_m = std::min<int>(kMaxMatch, int(query_len));
+                    while (mlen < max_m && pos >= uint64_t(mlen) && (pos - uint64_t(mlen)) >= min_valid) {
+                        const uint64_t bpos = pos - uint64_t(mlen);
+                        if (!seg_ok(bpos)) break;
+                        const int32_t ct = corpus_ring_[size_t(bpos & kCorpusMask)].load(std::memory_order_relaxed);
+                        if (ct < 0 || ct != query[query_len - 1u - size_t(mlen)]) break;
+                        ++mlen;
+                    }
+                    if (mlen >= req) {
+                        PromptLookupCandidate cand{};
+                        cand.match_len = mlen;
+                        cand.match_pos = size_t(pos);
+                        int avail = 0;
+                        for (int d = 0; d < k_clamped; ++d) {
+                            const uint64_t cpos = pos + 1ULL + uint64_t(d);
+                            if (cpos >= pub_tail || !seg_ok(cpos)) break;
+                            const int32_t ct = corpus_ring_[size_t(cpos & kCorpusMask)].load(std::memory_order_relaxed);
+                            if (ct < 0) break;
+                            cand.draft[size_t(d)] = ct;
+                            ++avail;
+                        }
+                        // Re-verify metadata & ring min_valid AFTER reading tokens (atomic against wrap/TTL zero-erase).
+                        const uint64_t min_after = min_valid_pos_.load(std::memory_order_acquire);
+                        const bool still_valid =
+                            (avail > 0) &&
+                            (pos >= min_after + uint64_t(mlen - 1)) &&
+                            seg_ok(pos - uint64_t(mlen - 1)) &&
+                            seg_ok(pos) &&
+                            seg_ok(pos + uint64_t(avail));
+                        if (still_valid) {
+                            cand.avail = avail;
+                            cand.draft_len = avail;
+                            bool dup = false;
+                            for (int i = 0; i < count; ++i) {
+                                if (merged[size_t(i)].draft_len == cand.draft_len) {
+                                    bool same = true;
+                                    for (int k = 0; k < cand.draft_len; ++k) {
+                                        if (merged[size_t(i)].draft[size_t(k)] != cand.draft[size_t(k)]) {
+                                            same = false;
+                                            break;
+                                        }
+                                    }
+                                    if (same) {
+                                        if (cand.match_len > merged[size_t(i)].match_len) merged[size_t(i)] = cand;
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!dup) {
+                                if (count < cap) {
+                                    merged[size_t(count++)] = cand;
+                                } else {
+                                    int worst = 0;
+                                    for (int i = 1; i < count; ++i) {
+                                        if (merged[size_t(i)].match_len < merged[size_t(worst)].match_len ||
+                                            (merged[size_t(i)].match_len == merged[size_t(worst)].match_len &&
+                                             merged[size_t(i)].draft_len < merged[size_t(worst)].draft_len)) {
+                                            worst = i;
+                                        }
+                                    }
+                                    if (cand.match_len > merged[size_t(worst)].match_len ||
+                                        (cand.match_len == merged[size_t(worst)].match_len &&
+                                         cand.draft_len > merged[size_t(worst)].draft_len)) {
+                                        merged[size_t(worst)] = cand;
+                                    }
+                                }
+                            }
+                            if (count >= cap && merged[0].match_len >= kMaxMatch && merged[0].draft_len >= k_clamped) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (nxt == kNullPos || nxt >= p) break;
+            p = nxt;
+        }
+
+        if (count <= 0) return 0;
+        for (int i = 1; i < count; ++i) {
+            PromptLookupCandidate key = merged[size_t(i)];
+            int j = i - 1;
+            while (j >= 0 &&
+                   (key.match_len > merged[size_t(j)].match_len ||
+                    (key.match_len == merged[size_t(j)].match_len && key.draft_len > merged[size_t(j)].draft_len) ||
+                    (key.match_len == merged[size_t(j)].match_len && key.draft_len == merged[size_t(j)].draft_len &&
+                     key.match_pos > merged[size_t(j)].match_pos))) {
+                merged[size_t(j + 1)] = merged[size_t(j)];
+                --j;
+            }
+            merged[size_t(j + 1)] = key;
+        }
+        for (int i = 0; i < count; ++i) out_cands[i] = merged[size_t(i)];
+        return count;
+    }
+
+    // Synchronous test helpers (call only when background thread is stopped via init_sync_for_test()).
+    size_t drain_sync_for_test(uint64_t now_ns = 0ULL) {
+        size_t done = 0;
+        while (drain_one_job(now_ns)) ++done;
+        return done;
+    }
+
+    size_t sweep_expired_for_test(uint64_t now_ns) { return sweep_expired_locked(now_ns); }
+
+    int32_t debug_corpus_at(size_t idx) const noexcept {
+        if (!active() || idx >= kCorpusCap) return kEmptyTok;
+        return corpus_ring_[idx].load(std::memory_order_relaxed);
+    }
+
+    uint64_t debug_seg_tenant(size_t seg) const noexcept {
+        if (seg >= kNumSegs) return 0ULL;
+        return seg_meta_[seg].tenant_key.load(std::memory_order_acquire);
+    }
+
+    uint64_t dropped_enqueues() const noexcept { return dropped_enqueues_.load(std::memory_order_relaxed); }
+    uint64_t enqueued_total() const noexcept { return enqueued_total_.load(std::memory_order_relaxed); }
+    uint64_t expired_erased_segs() const noexcept { return expired_erased_segs_.load(std::memory_order_relaxed); }
+    uint64_t published_tail_pos() const noexcept { return published_tail_pos_.load(std::memory_order_acquire); }
+
+private:
+    struct EnqueueJob {
+        uint64_t tenant_key = 0;
+        uint64_t session_uid = 0;
+        uint64_t ttl_ns = kDefaultTtlNs;
+        uint64_t enqueue_now_ns = 0;
+        std::vector<int32_t> tokens;
+    };
+
+    static inline uint64_t hash6(int32_t t0, int32_t t1, int32_t t2,
+                                 int32_t t3, int32_t t4, int32_t t5) noexcept {
+        uint64_t h = 0x9e3779b97f4a7c15ULL;
+        auto mix = [&](int32_t v) noexcept {
+            h ^= uint64_t(uint32_t(v)) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h *= 0xbf58476d1ce4e5b9ULL;
+        };
+        mix(t0); mix(t1); mix(t2); mix(t3); mix(t4); mix(t5);
+        h ^= h >> 30;
+        h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        return h;
+    }
+
+    void ensure_allocated() {
+        if (allocated_.load(std::memory_order_acquire)) return;
+        corpus_ring_ = std::make_unique<std::atomic<int32_t>[]>(kCorpusCap);
+        head6_ = std::make_unique<std::atomic<uint32_t>[]>(kHeadSize);
+        prev6_ = std::make_unique<std::atomic<uint32_t>[]>(kCorpusCap);
+        for (size_t i = 0; i < kCorpusCap; ++i) {
+            corpus_ring_[i].store(kEmptyTok, std::memory_order_relaxed);
+            prev6_[i].store(kNullPos, std::memory_order_relaxed);
+        }
+        for (size_t i = 0; i < kHeadSize; ++i) {
+            head6_[i].store(kNullPos, std::memory_order_relaxed);
+        }
+        for (size_t s = 0; s < kNumSegs; ++s) {
+            seg_meta_[s].tenant_key.store(0ULL, std::memory_order_relaxed);
+            seg_meta_[s].expire_ns.store(0ULL, std::memory_order_relaxed);
+            seg_meta_[s].session_uid.store(0ULL, std::memory_order_relaxed);
+        }
+        write_pos_ = 0ULL;
+        min_valid_pos_.store(0ULL, std::memory_order_relaxed);
+        published_tail_pos_.store(0ULL, std::memory_order_relaxed);
+        allocated_.store(true, std::memory_order_release);
+    }
+
+    void reset_ring_locked() {
+        for (size_t s = 0; s < kNumSegs; ++s) {
+            seg_meta_[s].tenant_key.store(0ULL, std::memory_order_release);
+            seg_meta_[s].expire_ns.store(0ULL, std::memory_order_release);
+            seg_meta_[s].session_uid.store(0ULL, std::memory_order_relaxed);
+        }
+        published_tail_pos_.store(0ULL, std::memory_order_release);
+        min_valid_pos_.store(0ULL, std::memory_order_release);
+        for (size_t i = 0; i < kHeadSize; ++i) {
+            head6_[i].store(kNullPos, std::memory_order_relaxed);
+        }
+        for (size_t i = 0; i < kCorpusCap; ++i) {
+            corpus_ring_[i].store(kEmptyTok, std::memory_order_relaxed);
+            prev6_[i].store(kNullPos, std::memory_order_relaxed);
+        }
+        write_pos_ = 0ULL;
+    }
+
+    size_t sweep_expired_locked(uint64_t now_ns) {
+        size_t erased = 0;
+        for (size_t s = 0; s < kNumSegs; ++s) {
+            const uint64_t tk = seg_meta_[s].tenant_key.load(std::memory_order_relaxed);
+            if (tk == 0ULL) continue;
+            const uint64_t exp = seg_meta_[s].expire_ns.load(std::memory_order_relaxed);
+            if (now_ns >= exp) {
+                seg_meta_[s].tenant_key.store(0ULL, std::memory_order_release);
+                seg_meta_[s].expire_ns.store(0ULL, std::memory_order_release);
+                seg_meta_[s].session_uid.store(0ULL, std::memory_order_relaxed);
+                const size_t base = s << kSegShift;
+                for (size_t i = 0; i < kSegTokens; ++i) {
+                    corpus_ring_[base + i].store(kEmptyTok, std::memory_order_relaxed);
+                }
+                ++erased;
+            }
+        }
+        if (erased > 0) {
+            expired_erased_segs_.fetch_add(uint64_t(erased), std::memory_order_relaxed);
+        }
+        return erased;
+    }
+
+    bool drain_one_job(uint64_t override_now_ns = 0ULL) {
+        const uint64_t head = q_head_.load(std::memory_order_relaxed);
+        const uint64_t tail = q_tail_.load(std::memory_order_acquire);
+        if (head == tail) return false;
+
+        EnqueueJob job = std::move(queue_[size_t(head % kQueueCap)]);
+        queue_[size_t(head % kQueueCap)].tokens.clear();
+        q_head_.store(head + 1ULL, std::memory_order_release);
+
+        if (job.tenant_key == 0ULL || job.tokens.size() < size_t(kMinMatch + 1)) return true;
+
+        const uint64_t now_ns = (override_now_ns != 0ULL)
+                                    ? override_now_ns
+                                    : ((job.enqueue_now_ns != 0ULL) ? job.enqueue_now_ns : monotonic_now_ns());
+        const uint64_t expire_ns = (job.ttl_ns > UINT64_MAX - now_ns) ? UINT64_MAX : (now_ns + job.ttl_ns);
+
+        const size_t n = job.tokens.size();
+        const size_t padded_len = (n + kSegTokens - 1u) & ~(kSegTokens - 1u);
+        uint64_t seg_base = (write_pos_ + kSegTokens - 1ULL) & ~(uint64_t(kSegTokens) - 1ULL);
+        if (seg_base + uint64_t(padded_len) + uint64_t(kSafetyGapTokens) >= 0xFE000000ULL) {
+            reset_ring_locked();
+            seg_base = 0ULL;
+        }
+
+        for (size_t seg_off = 0; seg_off < padded_len; seg_off += kSegTokens) {
+            const uint64_t s_base = seg_base + uint64_t(seg_off);
+            const uint64_t s_end = s_base + uint64_t(kSegTokens);
+
+            // 1. Advance min_valid_pos_ keeping >=64K write-ahead safety gap from readers.
+            const uint64_t need_min =
+                (s_end + uint64_t(kSafetyGapTokens) > uint64_t(kCorpusCap))
+                    ? (s_end + uint64_t(kSafetyGapTokens) - uint64_t(kCorpusCap))
+                    : 0ULL;
+            const uint64_t prev_min = min_valid_pos_.load(std::memory_order_relaxed);
+            if (need_min > prev_min) {
+                min_valid_pos_.store(need_min, std::memory_order_release);
+                for (uint64_t p = prev_min; p < need_min; p += uint64_t(kSegTokens)) {
+                    const size_t inv_seg = size_t((p >> kSegShift) & (kNumSegs - 1u));
+                    seg_meta_[inv_seg].tenant_key.store(0ULL, std::memory_order_release);
+                    seg_meta_[inv_seg].expire_ns.store(0ULL, std::memory_order_release);
+                    seg_meta_[inv_seg].session_uid.store(0ULL, std::memory_order_relaxed);
+                }
+            }
+
+            // 2. Invalidate target segment before overwriting corpus_ring_ / prev6_.
+            const size_t seg_idx = size_t((s_base >> kSegShift) & (kNumSegs - 1u));
+            seg_meta_[seg_idx].tenant_key.store(0ULL, std::memory_order_release);
+            seg_meta_[seg_idx].expire_ns.store(0ULL, std::memory_order_release);
+            seg_meta_[seg_idx].session_uid.store(0ULL, std::memory_order_relaxed);
+
+            // 3. Populate corpus_ring_ for this segment (pad tail with kEmptyTok).
+            const size_t chunk_len = (seg_off < n) ? std::min<size_t>(kSegTokens, n - seg_off) : 0u;
+            for (size_t i = 0; i < chunk_len; ++i) {
+                const int32_t tk = job.tokens[seg_off + i];
+                corpus_ring_[size_t((s_base + uint64_t(i)) & kCorpusMask)]
+                    .store((tk >= 0) ? tk : kEmptyTok, std::memory_order_relaxed);
+            }
+            for (size_t i = chunk_len; i < kSegTokens; ++i) {
+                corpus_ring_[size_t((s_base + uint64_t(i)) & kCorpusMask)]
+                    .store(kEmptyTok, std::memory_order_relaxed);
+                prev6_[size_t((s_base + uint64_t(i)) & kCorpusMask)]
+                    .store(kNullPos, std::memory_order_relaxed);
+            }
+
+            // 4. Publish segment metadata & published_tail_pos_ BEFORE exposing new head6_ pointers.
+            seg_meta_[seg_idx].session_uid.store(job.session_uid, std::memory_order_relaxed);
+            seg_meta_[seg_idx].expire_ns.store(expire_ns, std::memory_order_relaxed);
+            seg_meta_[seg_idx].tenant_key.store(job.tenant_key, std::memory_order_release);
+            published_tail_pos_.store(s_end, std::memory_order_release);
+
+            // 5. Link 6-gram hash chains for all valid 6-grams ending in this segment.
+            for (size_t i = 0; i < chunk_len; ++i) {
+                const size_t doc_idx = seg_off + i;
+                const uint64_t abs_p = s_base + uint64_t(i);
+                const size_t ring_idx = size_t(abs_p & kCorpusMask);
+                if (doc_idx >= 5u) {
+                    const int32_t t0 = job.tokens[doc_idx - 5u];
+                    const int32_t t1 = job.tokens[doc_idx - 4u];
+                    const int32_t t2 = job.tokens[doc_idx - 3u];
+                    const int32_t t3 = job.tokens[doc_idx - 2u];
+                    const int32_t t4 = job.tokens[doc_idx - 1u];
+                    const int32_t t5 = job.tokens[doc_idx];
+                    if (t0 >= 0 && t1 >= 0 && t2 >= 0 && t3 >= 0 && t4 >= 0 && t5 >= 0) {
+                        const size_t h6 = hash6(t0, t1, t2, t3, t4, t5) & kHeadMask;
+                        const uint32_t old_h = head6_[h6].load(std::memory_order_relaxed);
+                        prev6_[ring_idx].store(old_h, std::memory_order_relaxed);
+                        head6_[h6].store(uint32_t(abs_p), std::memory_order_release);
+                    } else {
+                        prev6_[ring_idx].store(kNullPos, std::memory_order_relaxed);
+                    }
+                } else {
+                    prev6_[ring_idx].store(kNullPos, std::memory_order_relaxed);
+                }
+            }
+            write_pos_ = s_end;
+        }
+        return true;
+    }
+
+    void worker_loop() {
+        uint64_t last_sweep_ns = monotonic_now_ns();
+        for (;;) {
+            while (drain_one_job()) {
+                if (stop_req_.load(std::memory_order_acquire)) break;
+            }
+            const uint64_t now_ns = monotonic_now_ns();
+            if (now_ns - last_sweep_ns >= 1000000000ULL) {  // sweep expired TTL segments every 1s
+                sweep_expired_locked(now_ns);
+                last_sweep_ns = now_ns;
+            }
+            if (stop_req_.load(std::memory_order_acquire)) break;
+            std::unique_lock<std::mutex> lk(wake_mu_);
+            wake_cv_.wait_for(lk, std::chrono::milliseconds(200), [&]() {
+                return stop_req_.load(std::memory_order_acquire) ||
+                       (q_head_.load(std::memory_order_relaxed) != q_tail_.load(std::memory_order_acquire));
+            });
+            if (stop_req_.load(std::memory_order_acquire)) break;
+        }
+    }
+
+    std::unique_ptr<std::atomic<int32_t>[]> corpus_ring_;
+    std::unique_ptr<std::atomic<uint32_t>[]> head6_;
+    std::unique_ptr<std::atomic<uint32_t>[]> prev6_;
+    std::array<SegMeta, kNumSegs> seg_meta_{};
+
+    uint64_t write_pos_ = 0ULL;
+    std::atomic<uint64_t> min_valid_pos_{0ULL};
+    std::atomic<uint64_t> published_tail_pos_{0ULL};
+    std::atomic<bool> allocated_{false};
+
+    std::array<EnqueueJob, kQueueCap> queue_{};
+    std::atomic<uint64_t> q_head_{0ULL};
+    std::atomic<uint64_t> q_tail_{0ULL};
+    std::atomic<uint64_t> dropped_enqueues_{0ULL};
+    std::atomic<uint64_t> enqueued_total_{0ULL};
+    std::atomic<uint64_t> expired_erased_segs_{0ULL};
+
+    std::atomic<bool> running_{false};
+    std::atomic<bool> stop_req_{false};
+    std::mutex wake_mu_;
+    std::condition_variable wake_cv_;
+    std::thread worker_;
+};
 
 }  // namespace g2m

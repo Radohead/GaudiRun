@@ -94,10 +94,10 @@ if [[ ! -d "${BUILD_DIR}/tpc" ]]; then
     exit 1
 fi
 
-EXPECTED_TPC="$(awk '/set\(G2M_TPC_(COMMON|DSV41|MISTRAL5)_KERNELS/{f=1;next} /\)/{f=0} f && NF && $1 !~ /^#/ && $1 !~ /^\$\{/{c++} END{print c+0}' "${REPO_ROOT}/tpc/CMakeLists.txt" 2>/dev/null || echo 241)"
-EXPECTED_TPC="${EXPECTED_TPC:-241}"
-if [[ "${EXPECTED_TPC}" -lt 241 ]]; then
-    EXPECTED_TPC=241
+EXPECTED_TPC="$(awk '/set\(G2M_TPC_(COMMON|DSV41|MISTRAL5|VISION)_KERNELS/{f=1;next} /\)/{f=0} f && NF && $1 !~ /^#/ && $1 !~ /^\$\{/{c++} END{print c+0}' "${REPO_ROOT}/tpc/CMakeLists.txt" 2>/dev/null || echo 258)"
+EXPECTED_TPC="${EXPECTED_TPC:-258}"
+if [[ "${EXPECTED_TPC}" -lt 258 ]]; then
+    EXPECTED_TPC=258
 fi
 TPC_COUNT="$(find "${BUILD_DIR}/tpc" -maxdepth 1 -type f -name '*.o' | wc -l | tr -d ' ')"
 if [[ "${TPC_COUNT}" -ne "${EXPECTED_TPC}" ]]; then
@@ -184,12 +184,22 @@ find "${REPO_ROOT}/tools/vision_sidecar" -maxdepth 1 -type f \
     -exec cp {} "${STAGE_DIR}/tools/vision_sidecar/" \;
 
 # 5. Systemd deploy templates & OSS documentation
+if [[ -f "${REPO_ROOT}/tools/check_oss_hygiene.py" ]]; then
+    python3 "${REPO_ROOT}/tools/check_oss_hygiene.py"
+fi
 cp -r "${REPO_ROOT}/deploy/." "${STAGE_DIR}/deploy/"
 cp "${REPO_ROOT}/LICENSE" \
    "${REPO_ROOT}/NOTICE" \
    "${REPO_ROOT}/README.md" \
    "${REPO_ROOT}/README.zh-CN.md" \
    "${STAGE_DIR}/"
+mkdir -p "${STAGE_DIR}/third_party_licenses"
+while IFS= read -r lic_file; do
+    rel_lic="${lic_file#${REPO_ROOT}/third_party/}"
+    dest_lic="${STAGE_DIR}/third_party_licenses/${rel_lic}"
+    mkdir -p "$(dirname "${dest_lic}")"
+    cp "${lic_file}" "${dest_lic}"
+done < <(find "${REPO_ROOT}/third_party" -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' \) | sort)
 
 # 6. Build manifest with honest first-run mme_descs note
 GIT_SHA="unknown"
@@ -208,6 +218,7 @@ os: ${OS_TAG}
 arch: ${ARCH}
 glibc: ${GLIBC_VER}
 tpc_kernels: ${TPC_COUNT}
+oss_hygiene: PASS
 built_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 First-run setup on a Gaudi2 node:

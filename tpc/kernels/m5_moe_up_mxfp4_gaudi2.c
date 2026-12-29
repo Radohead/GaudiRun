@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Mistral 5 MXFP4 (E2M1 + UE8M0+6, 256-col interleaved) Routed Expert Up GEMV + Clamped Squared-ReLU.
-// LUT-free 5-op M5_FP4_UNPACK_ASH -> FP8_143 + 2-op UE8M0+6 M5_SCALE_ACC (zero inv_4096, 0 VLM spill).
+// Y2-b: 4-op v_u8_shuffle_b low-nibble + ash high-nibble E2M1->FP8 unpack, zero-VPU v_bf16_ld_g_inc_b
+// input broadcast, 4-deep weight prefetch (w0..w3) in rolled 4-row inner loop, row 12/16 uchar256 scale
+// prefetch, hoisted inv_scale, compact 2-half m5_clamped_relu2 (0 LUT, 0 st_g, 0/0 VLM spill).
 // Tensors (TPC dim 0 fastest):
 //   x    bf16 [K=768, T]
 //   idx  i32  [J=10, T]
@@ -11,21 +13,29 @@
 // Index space: [NG * J * T] (1D, split_dim=0, tpcs=min(grid, 24)), NG = N/256.
 #include "m5_math_gaudi2.h"
 
-#define M5_FP4_UNPACK_ASH(WW, LO, HI) do { \
-        const char256 ws_ = *((char256*)&(WW)); \
-        const char256 w4_ = ws_ << 4; \
+static inline uchar256 m5_undef_u256(void) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wuninitialized"
+    uchar256 x;
+    return x;
+#pragma clang diagnostic pop
+}
+
+#define M5_FP4_UNPACK_SHUF(WW, TBL, LO, HI) do { \
+        const char256 ws_ = *((const char256*)&(WW)); \
         const char256 ah_ = v_i8_ash_b(ws_, (char)-2, 0); \
-        const char256 al_ = v_i8_ash_b(w4_, (char)-2, 0); \
-        (LO) = *((uchar256*)&al_) & (uchar256)0x9c; \
-        (HI) = *((uchar256*)&ah_) & (uchar256)0x9c; \
+        (LO) = v_u8_shuffle_b((TBL), (WW) | (unsigned char)0x80, 0, m5_undef_u256()); \
+        (HI) = *((const uchar256*)&ah_) & (uchar256)0x9c; \
     } while (0)
 
+#define M5_LD_BF16_BCAST(XP) v_bf16_ld_g_inc_b(&(XP), 0, (bfloat128){0}, 1, 0)
+
 #define M5_SCALE_ACC(BS_U8, BA, BB, A0, B0) do { \
-        const ushort128 bu_ = *((ushort128*)&(BS_U8)); \
+        const ushort128 bu_ = *((const ushort128*)&(BS_U8)); \
         const ushort128 b0_ = (bu_ & (unsigned short)0x00ff) << 7; \
         const ushort128 b1_ = (bu_ & (unsigned short)0xff00) >> 1; \
-        const float64_pair_t s0_ = v_convert_bf16_to_f32_all_b(*((bfloat128*)&b0_)); \
-        const float64_pair_t s1_ = v_convert_bf16_to_f32_all_b(*((bfloat128*)&b1_)); \
+        const float64_pair_t s0_ = v_convert_bf16_to_f32_all_b(*((const bfloat128*)&b0_)); \
+        const float64_pair_t s1_ = v_convert_bf16_to_f32_all_b(*((const bfloat128*)&b1_)); \
         (A0) = v_f32_mac_x2_b((BA), s0_.v1, s0_.v2, (A0), 0); \
         (B0) = v_f32_mac_x2_b((BB), s1_.v1, s1_.v2, (B0), 0); \
     } while (0)
@@ -37,6 +47,10 @@ void main(tensor x, tensor idx, tensor w, tensor bs, tensor out, float clamp_sca
     const int NB = get_dim_size(bs, 1);  // K / 32 = 24
     const int NG = get_dim_size(out, 0) >> 8;
     const int J = get_dim_size(idx, 0);
+    const float inv_scale = g2m_srecip(clamp_scale);
+
+    const uchar256 idx_b = read_lane_id_1b_b();
+    const uchar256 fp4_tbl = ((idx_b & (unsigned char)7) << 2) | ((idx_b & (unsigned char)8) << 4);
 
     for (int gid = start[0]; gid < end[0]; ++gid) {
         const int ng = gid % NG;
@@ -58,94 +72,63 @@ void main(tensor x, tensor idx, tensor w, tensor bs, tensor out, float clamp_sca
         int5 wc = {n0, 0, e, 0, 0};
         int5 bc = {n0, 0, e, 0, 0};
         int5 xc = {0, t, 0, 0, 0};
-
+        __global__ void* xp = gen_addr(xc, x);
         wc[1] = 0; uchar256 w0 = v_u8_ld_tnsr_b(wc, w, SW_L0CS);
         wc[1] = 1; uchar256 w1 = v_u8_ld_tnsr_b(wc, w, SW_L0CS);
         wc[1] = 2; uchar256 w2 = v_u8_ld_tnsr_b(wc, w, SW_L0CS);
         wc[1] = 3; uchar256 w3 = v_u8_ld_tnsr_b(wc, w, SW_L0CS);
-        bc[1] = 0; uchar256 bs_cur = v_u8_ld_tnsr_b(bc, bs, SW_L0CS);
-        xc[0] = 0; bfloat128 xa = v_bf16_ld_g((__global__ bf16*)gen_addr(xc, x));
-        xc[0] = 1; bfloat128 xb = v_bf16_ld_g((__global__ bf16*)gen_addr(xc, x));
-        xc[0] = 2; bfloat128 xd = v_bf16_ld_g((__global__ bf16*)gen_addr(xc, x));
-        xc[0] = 3; bfloat128 xe = v_bf16_ld_g((__global__ bf16*)gen_addr(xc, x));
+        uchar256 bs_cur = v_u8_ld_tnsr_b(bc, bs, SW_L0CS);
 
-#define PIPE_UP(WW, XA, XB, R_NEXT, K_NEXT, DO_W, DO_X) do { \
+#define M5_UP_ROW(WW, RN, DO_W) do { \
             uchar256 lo_, hi_; \
-            M5_FP4_UNPACK_ASH((WW), lo_, hi_); \
-            if (DO_W) { wc[1] = (R_NEXT); (WW) = v_u8_ld_tnsr_b(wc, w, SW_L0CS); } \
-            const bfloat128_pair_t pl_ = v_convert_f8_to_bf16_all_b(*((minifloat256*)&lo_)); \
-            const bfloat128_pair_t ph_ = v_convert_f8_to_bf16_all_b(*((minifloat256*)&hi_)); \
-            ba = v_bf16_mac_acc32_b(pl_.v1, (XA), ba, 0); \
-            bb = v_bf16_mac_acc32_b(pl_.v2, (XA), bb, 0); \
-            if (DO_X) { xc[0] = (K_NEXT); (XA) = v_bf16_ld_g((__global__ bf16*)gen_addr(xc, x)); } \
-            ba = v_bf16_mac_acc32_b(ph_.v1, (XB), ba, 0); \
-            bb = v_bf16_mac_acc32_b(ph_.v2, (XB), bb, 0); \
-            if (DO_X) { xc[0] = (K_NEXT) + 1; (XB) = v_bf16_ld_g((__global__ bf16*)gen_addr(xc, x)); } \
+            M5_FP4_UNPACK_SHUF((WW), fp4_tbl, lo_, hi_); \
+            if (DO_W) { wc[1] = (RN); (WW) = v_u8_ld_tnsr_b(wc, w, SW_L0CS); } \
+            const bfloat128_pair_t pl_ = v_convert_f8_to_bf16_all_b(*((const minifloat256*)&lo_)); \
+            const bfloat128 xe_ = M5_LD_BF16_BCAST(xp); \
+            ea = v_bf16_mac_acc32_b(pl_.v1, xe_, ea, 0); \
+            eb = v_bf16_mac_acc32_b(pl_.v2, xe_, eb, 0); \
+            const bfloat128_pair_t ph_ = v_convert_f8_to_bf16_all_b(*((const minifloat256*)&hi_)); \
+            const bfloat128 xo_ = M5_LD_BF16_BCAST(xp); \
+            oa = v_bf16_mac_acc32_b(ph_.v1, xo_, oa, 0); \
+            ob = v_bf16_mac_acc32_b(ph_.v2, xo_, ob, 0); \
         } while (0)
 
         #pragma loop_unroll(1)
-        for (int kb = 0; kb < NB - 1; ++kb) {
-            const int r = kb << 4, k = kb << 5;
-            float128 ba = {0}, bb = {0};
-            PIPE_UP(w0, xa, xb, r + 4,  k + 4,  1, 1);
-            PIPE_UP(w1, xd, xe, r + 5,  k + 6,  1, 1);
-            PIPE_UP(w2, xa, xb, r + 6,  k + 8,  1, 1);
-            PIPE_UP(w3, xd, xe, r + 7,  k + 10, 1, 1);
-            PIPE_UP(w0, xa, xb, r + 8,  k + 12, 1, 1);
-            PIPE_UP(w1, xd, xe, r + 9,  k + 14, 1, 1);
-            PIPE_UP(w2, xa, xb, r + 10, k + 16, 1, 1);
-            PIPE_UP(w3, xd, xe, r + 11, k + 18, 1, 1);
-            PIPE_UP(w0, xa, xb, r + 12, k + 20, 1, 1);
-            PIPE_UP(w1, xd, xe, r + 13, k + 22, 1, 1);
-            PIPE_UP(w2, xa, xb, r + 14, k + 24, 1, 1);
-            PIPE_UP(w3, xd, xe, r + 15, k + 26, 1, 1);
-            PIPE_UP(w0, xa, xb, r + 16, k + 28, 1, 1);
-            PIPE_UP(w1, xd, xe, r + 17, k + 30, 1, 1);
-            const uchar256 bs_use = bs_cur;
-            bc[1] = kb + 1; bs_cur = v_u8_ld_tnsr_b(bc, bs, SW_L0CS);
-            PIPE_UP(w2, xa, xb, r + 18, k + 32, 1, 1);
-            PIPE_UP(w3, xd, xe, r + 19, k + 34, 1, 1);
-            M5_SCALE_ACC(bs_use, ba, bb, a0, b0);
+        for (int kb = 0; kb < NB; ++kb) {
+            const int r = kb << 4;
+            const int has_next = (kb + 1 < NB) ? 1 : 0;
+            float128 ea = {0}, eb = {0}, oa = {0}, ob = {0};
+            #pragma loop_unroll(1)
+            for (int sb = 0; sb < 3; ++sb) {
+                const int rs = r + (sb << 2);
+                M5_UP_ROW(w0, rs + 4, 1);
+                M5_UP_ROW(w1, rs + 5, 1);
+                M5_UP_ROW(w2, rs + 6, 1);
+                M5_UP_ROW(w3, rs + 7, 1);
+            }
+            bc[1] = has_next ? (kb + 1) : kb;
+            const uchar256 bs_next = v_u8_ld_tnsr_b(bc, bs, SW_L0CS);
+            M5_UP_ROW(w0, r + 16, has_next);
+            M5_UP_ROW(w1, r + 17, has_next);
+            M5_UP_ROW(w2, r + 18, has_next);
+            M5_UP_ROW(w3, r + 19, has_next);
+            ea.v1 += oa.v1; ea.v2 += oa.v2;
+            eb.v1 += ob.v1; eb.v2 += ob.v2;
+            M5_SCALE_ACC(bs_cur, ea, eb, a0, b0);
+            bs_cur = bs_next;
         }
-        {
-            const int kb = NB - 1, r = kb << 4, k = kb << 5;
-            float128 ba = {0}, bb = {0};
-            PIPE_UP(w0, xa, xb, r + 4,  k + 4,  1, 1);
-            PIPE_UP(w1, xd, xe, r + 5,  k + 6,  1, 1);
-            PIPE_UP(w2, xa, xb, r + 6,  k + 8,  1, 1);
-            PIPE_UP(w3, xd, xe, r + 7,  k + 10, 1, 1);
-            PIPE_UP(w0, xa, xb, r + 8,  k + 12, 1, 1);
-            PIPE_UP(w1, xd, xe, r + 9,  k + 14, 1, 1);
-            PIPE_UP(w2, xa, xb, r + 10, k + 16, 1, 1);
-            PIPE_UP(w3, xd, xe, r + 11, k + 18, 1, 1);
-            PIPE_UP(w0, xa, xb, r + 12, k + 20, 1, 1);
-            PIPE_UP(w1, xd, xe, r + 13, k + 22, 1, 1);
-            PIPE_UP(w2, xa, xb, r + 14, k + 24, 1, 1);
-            PIPE_UP(w3, xd, xe, r + 15, k + 26, 1, 1);
-            PIPE_UP(w0, xa, xb, 0,      k + 28, 0, 1);
-            PIPE_UP(w1, xd, xe, 0,      k + 30, 0, 1);
-            PIPE_UP(w2, xa, xb, 0,      0,      0, 0);
-            PIPE_UP(w3, xd, xe, 0,      0,      0, 0);
-            M5_SCALE_ACC(bs_cur, ba, bb, a0, b0);
-        }
-#undef PIPE_UP
+#undef M5_UP_ROW
 
-        const float inv_scale = g2m_srecip(clamp_scale);
-        {
+        #pragma loop_unroll(1)
+        for (int hf = 0; hf < 2; ++hf) {
             float64_pair_t ov;
-            ov.v1 = m5_clamped_relu2(a0.v1, clamp_scale, inv_scale);
-            ov.v2 = m5_clamped_relu2(a0.v2, clamp_scale, inv_scale);
-            int5 oc = {n0, j, t, 0, 0};
-            v_bf16_st_tnsr(oc, out, v_convert_f32_to_bf16_all_b(ov));
-        }
-        {
-            float64_pair_t ov;
-            ov.v1 = m5_clamped_relu2(b0.v1, clamp_scale, inv_scale);
-            ov.v2 = m5_clamped_relu2(b0.v2, clamp_scale, inv_scale);
-            int5 oc = {n0 + 128, j, t, 0, 0};
+            ov.v1 = m5_clamped_relu2((hf == 0) ? a0.v1 : b0.v1, clamp_scale, inv_scale);
+            ov.v2 = m5_clamped_relu2((hf == 0) ? a0.v2 : b0.v2, clamp_scale, inv_scale);
+            int5 oc = {n0 + (hf << 7), j, t, 0, 0};
             v_bf16_st_tnsr(oc, out, v_convert_f32_to_bf16_all_b(ov));
         }
     }
 }
-#undef M5_FP4_UNPACK_ASH
+#undef M5_FP4_UNPACK_SHUF
+#undef M5_LD_BF16_BCAST
 #undef M5_SCALE_ACC

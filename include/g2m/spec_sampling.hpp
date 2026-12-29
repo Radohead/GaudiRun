@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <limits>
 #include <random>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -34,7 +36,8 @@ struct DraftSparseDist {
     }
 };
 
-// Shared sort + top_k + min_p + top_p truncation over an unnormalized candidate list `{exp((logit-max)/T), token_id}`.
+// Shared min_p + top_k + top_p truncation over an unnormalized candidate list `{exp((logit-max)/T), token_id}`.
+// Strict NC-4 ordering: min_p -> top_k -> top_p (penalties and temperature applied prior to this call).
 inline void finish_filtered_dist(std::vector<std::pair<float, int32_t>>& probs, double sum,
                                  int top_k, float top_p,
                                  double& out_sum, size_t& out_keep,
@@ -43,6 +46,37 @@ inline void finish_filtered_dist(std::vector<std::pair<float, int32_t>>& probs, 
         out_sum = 0.0;
         out_keep = 0;
         return;
+    }
+    if (min_p > 0.0f) {
+        const float clamped_min_p = std::min(min_p, 1.0f);
+        float p_max = 0.0f;
+        for (const auto& pr : probs) {
+            if (pr.first > p_max) p_max = pr.first;
+        }
+        const float min_thr = clamped_min_p * p_max;
+        size_t wr = 0;
+        double new_sum = 0.0;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            if (probs[i].first >= min_thr) {
+                probs[wr++] = probs[i];
+                new_sum += double(probs[i].first);
+            }
+        }
+        if (wr == 0u) {
+            // Defensive tie safety (e.g. NaN/denormal): keep the max element.
+            size_t best_i = 0;
+            for (size_t i = 1; i < probs.size(); ++i) {
+                if (probs[i].first > probs[best_i].first ||
+                    (probs[i].first == probs[best_i].first && probs[i].second < probs[best_i].second)) {
+                    best_i = i;
+                }
+            }
+            probs[0] = probs[best_i];
+            wr = 1u;
+            new_sum = double(probs[0].first);
+        }
+        probs.resize(wr);
+        sum = new_sum;
     }
     auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
         return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
@@ -59,18 +93,6 @@ inline void finish_filtered_dist(std::vector<std::pair<float, int32_t>>& probs, 
         sum = 0.0;
         for (size_t i = 0; i < keep; ++i) sum += probs[i].first;
     }
-    if (min_p > 0.0f && sum > 0.0 && keep > 1) {
-        const double min_thr = double(min_p) * double(probs[0].first);
-        size_t new_keep = 1;
-        double new_sum = double(probs[0].first);
-        for (size_t i = 1; i < keep; ++i) {
-            if (double(probs[i].first) < min_thr) break;
-            new_sum += double(probs[i].first);
-            new_keep = i + 1;
-        }
-        keep = new_keep;
-        sum = new_sum;
-    }
     if (top_p > 0.0f && top_p < 1.0f && sum > 0.0 && keep > 1) {
         double cum = 0.0;
         const double thr = double(top_p) * sum;
@@ -85,6 +107,571 @@ inline void finish_filtered_dist(std::vector<std::pair<float, int32_t>>& probs, 
     out_sum = sum;
     out_keep = keep;
 }
+
+// NC-4: Mathematically exact sparse top-K exemption predicate for partitioned hardware top-K verify.
+// Every omitted token has raw logit <= worst_part_min. When no penalties mutate raw logits:
+//   1. top_k exact exemption: if >= top_k allowed candidates are strictly above worst_part_min,
+//      no omitted token can enter top_k (provably p == 0 for every omitted token).
+//   2. min_p exact exemption: if exp((worst_part_min - ref_max) / T) < min_p * (1 - 1e-6),
+//      every omitted token is strictly below min_p * p_max (provably eliminated by min_p).
+inline bool sparse_topk_exact_exempt(int top_k,
+                                     float min_p,
+                                     bool has_penalties,
+                                     int n_strictly_above,
+                                     double tail_rel) noexcept {
+    if (has_penalties) return false;
+    if (top_k > 0 && n_strictly_above >= top_k) return true;
+    if (min_p > 0.0f && tail_rel < double(min_p) * (1.0 - 1.0e-6)) return true;
+    return false;
+}
+
+// NC-4: Model-agnostic repetition / presence / frequency penalty parameters & per-slot token history (+0 B HBM).
+struct SamplingPenaltyParams {
+    float repetition_penalty = 1.0f;
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+
+    bool has_penalties() const noexcept {
+        return std::fabs(repetition_penalty - 1.0f) > 1e-5f ||
+               std::fabs(presence_penalty) > 1e-5f ||
+               std::fabs(frequency_penalty) > 1e-5f;
+    }
+    // Returns true if any active penalty can increase a token's logit (invalidating raw upper bounds).
+    bool can_boost_logits() const noexcept {
+        return (repetition_penalty < 1.0f - 1e-5f) ||
+               (presence_penalty < -1e-5f) ||
+               (frequency_penalty < -1e-5f);
+    }
+};
+
+struct SamplingPenaltyHistory {
+    std::unordered_set<int32_t> prompt_set;
+    std::unordered_map<int32_t, int> gen_counts;
+
+    void clear() {
+        prompt_set.clear();
+        gen_counts.clear();
+    }
+    void add_prompt_tokens(const int32_t* ids, size_t n) {
+        if (!ids || n == 0u) return;
+        if (prompt_set.empty()) prompt_set.reserve(std::min<size_t>(n, 4096u));
+        for (size_t i = 0; i < n; ++i) prompt_set.insert(ids[i]);
+    }
+    void reset_with_prompt(const int32_t* ids, size_t n) {
+        clear();
+        add_prompt_tokens(ids, n);
+    }
+    void add_gen(int32_t tok) {
+        if (tok >= 0) ++gen_counts[tok];
+    }
+    bool empty() const noexcept { return prompt_set.empty() && gen_counts.empty(); }
+};
+
+inline float apply_penalty_to_token(float v,
+                                    int32_t tid,
+                                    const SamplingPenaltyParams& pen,
+                                    const SamplingPenaltyHistory* hist,
+                                    const int32_t* extra_toks = nullptr,
+                                    size_t n_extra = 0u) {
+    if (!hist || !pen.has_penalties() || !std::isfinite(v)) return v;
+    const bool do_rp = std::fabs(pen.repetition_penalty - 1.0f) > 1e-5f;
+    const bool do_pf = std::fabs(pen.presence_penalty) > 1e-5f || std::fabs(pen.frequency_penalty) > 1e-5f;
+    int extra_cnt = 0;
+    for (size_t k = 0; k < n_extra; ++k) {
+        if (extra_toks[k] == tid) ++extra_cnt;
+    }
+    auto git = hist->gen_counts.find(tid);
+    const int gen_cnt = (git != hist->gen_counts.end()) ? git->second : 0;
+    if (do_rp) {
+        if (gen_cnt > 0 || extra_cnt > 0 || hist->prompt_set.find(tid) != hist->prompt_set.end()) {
+            v = (v > 0.0f) ? (v / pen.repetition_penalty) : (v * pen.repetition_penalty);
+        }
+    }
+    if (do_pf && (gen_cnt + extra_cnt > 0)) {
+        v -= pen.frequency_penalty * float(gen_cnt + extra_cnt) + pen.presence_penalty;
+    }
+    return v;
+}
+
+inline void apply_penalties_to_span(float* logits,
+                                    size_t vocab_size,
+                                    const SamplingPenaltyParams& pen,
+                                    const SamplingPenaltyHistory* hist,
+                                    const int32_t* extra_toks = nullptr,
+                                    size_t n_extra = 0u) {
+    if (!logits || !hist || !pen.has_penalties()) return;
+    const bool do_rp = std::fabs(pen.repetition_penalty - 1.0f) > 1e-5f;
+    const bool do_pf = std::fabs(pen.presence_penalty) > 1e-5f || std::fabs(pen.frequency_penalty) > 1e-5f;
+
+    auto apply_rp_one = [&](int32_t tid) {
+        if (tid < 0 || size_t(tid) >= vocab_size) return;
+        float& v = logits[size_t(tid)];
+        if (std::isfinite(v)) {
+            v = (v > 0.0f) ? (v / pen.repetition_penalty) : (v * pen.repetition_penalty);
+        }
+    };
+
+    if (do_rp) {
+        for (int32_t tid : hist->prompt_set) apply_rp_one(tid);
+        for (const auto& kv : hist->gen_counts) {
+            if (kv.second > 0 && hist->prompt_set.find(kv.first) == hist->prompt_set.end()) {
+                apply_rp_one(kv.first);
+            }
+        }
+        for (size_t k = 0; k < n_extra; ++k) {
+            const int32_t tid = extra_toks[k];
+            bool dup = (hist->prompt_set.find(tid) != hist->prompt_set.end()) ||
+                       (hist->gen_counts.find(tid) != hist->gen_counts.end());
+            for (size_t j = 0; !dup && j < k; ++j) {
+                if (extra_toks[j] == tid) dup = true;
+            }
+            if (!dup) apply_rp_one(tid);
+        }
+    }
+
+    if (do_pf) {
+        for (const auto& kv : hist->gen_counts) {
+            const int32_t tid = kv.first;
+            if (kv.second <= 0 || tid < 0 || size_t(tid) >= vocab_size) continue;
+            int total = kv.second;
+            for (size_t k = 0; k < n_extra; ++k) {
+                if (extra_toks[k] == tid) ++total;
+            }
+            float& v = logits[size_t(tid)];
+            if (std::isfinite(v)) v -= pen.frequency_penalty * float(total) + pen.presence_penalty;
+        }
+        for (size_t k = 0; k < n_extra; ++k) {
+            const int32_t tid = extra_toks[k];
+            if (tid < 0 || size_t(tid) >= vocab_size) continue;
+            if (hist->gen_counts.find(tid) != hist->gen_counts.end()) continue;
+            bool seen_prev = false;
+            for (size_t j = 0; j < k; ++j) {
+                if (extra_toks[j] == tid) { seen_prev = true; break; }
+            }
+            if (seen_prev) continue;
+            int cnt = 1;
+            for (size_t j = k + 1; j < n_extra; ++j) {
+                if (extra_toks[j] == tid) ++cnt;
+            }
+            float& v = logits[size_t(tid)];
+            if (std::isfinite(v)) v -= pen.frequency_penalty * float(cnt) + pen.presence_penalty;
+        }
+    }
+}
+
+// NC-4: Mathematically lossless two-pass exact sparse sampler (`ATTEMPTS = [false, true]`).
+// Pass 0 (`collect_all = false`): collects only candidates with exp((v - mx)/T) >= kFloor (1e-5),
+// skips exp() on the ~99.8% low tail while maintaining an exact upper bound `omitted_cnt * kFloor`,
+// and incrementally partial-sorts HEAD = 256 -> 1024 -> 4096 -> ...
+// Returns `Pick::Certain` iff the cutoff / sampled token is mathematically invariant across the
+// entire `[total_lo, total_hi]` interval; otherwise returns `Pick::Unsure` and retries Pass 1
+// (`collect_all = true`), guaranteeing 100% bit-exact equivalence with full-vocab softmax + sort.
+struct ExactTwoPassSampler {
+    static constexpr float kFloor = 1.0e-5f;
+    static constexpr float kFloorLogitSpan = 11.52f;  // > -ln(1e-5) = 11.512925f
+    static constexpr float kZeroExpSpan = 88.5f;      // float32 exp(-88.5f) == 0.0f
+    static constexpr size_t kInitialHead = 256u;
+
+    enum class PickStatus : uint8_t { Certain, Unsure };
+
+    struct Pick {
+        PickStatus status = PickStatus::Unsure;
+        int32_t token = 0;
+    };
+
+    static bool cand_cmp(const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) noexcept {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    }
+
+    // Exact incremental HEAD partial-sort: extends sorted prefix `cands[0..sorted_end-1]` to `target_end`.
+    static size_t ensure_sorted_prefix(std::vector<std::pair<float, int32_t>>& cands,
+                                       size_t sorted_end,
+                                       size_t target_end) {
+        const size_t m = cands.size();
+        if (target_end > m) target_end = m;
+        if (target_end <= sorted_end) return sorted_end;
+        if (target_end < m) {
+            std::nth_element(cands.begin() + ptrdiff_t(sorted_end),
+                             cands.begin() + ptrdiff_t(target_end),
+                             cands.end(), cand_cmp);
+        }
+        std::sort(cands.begin() + ptrdiff_t(sorted_end),
+                  cands.begin() + ptrdiff_t(target_end), cand_cmp);
+        return target_end;
+    }
+
+    static bool build_filtered_dist(const float* logits,
+                                    size_t n,
+                                    float temperature,
+                                    float min_p,
+                                    int top_k,
+                                    float top_p,
+                                    std::vector<std::pair<float, int32_t>>& cands,
+                                    double& out_sum,
+                                    size_t& out_keep,
+                                    bool* out_used_pass2 = nullptr) {
+        cands.clear();
+        out_sum = 0.0;
+        out_keep = 0;
+        if (out_used_pass2) *out_used_pass2 = false;
+        if (!logits || n == 0u) return false;
+
+        float mx = -std::numeric_limits<float>::infinity();
+        int32_t best_id = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const float v = logits[i];
+            if (std::isfinite(v) && v > mx) {
+                mx = v;
+                best_id = int32_t(i);
+            }
+        }
+        if (!std::isfinite(mx)) return false;
+
+        if (temperature <= 1e-4f) {
+            cands.emplace_back(1.0f, best_id);
+            out_sum = 1.0;
+            out_keep = 1u;
+            return true;
+        }
+
+        const float inv_t = 1.0f / temperature;
+        const float floor_cut = mx - kFloorLogitSpan * temperature;
+        const float zero_cut = mx - kZeroExpSpan * temperature;
+        const float clamped_min_p = (min_p > 0.0f) ? std::min(min_p, 1.0f) : 0.0f;
+
+        static constexpr bool kAttempts[2] = {false, true};
+        for (bool collect_all : kAttempts) {
+            if (collect_all && out_used_pass2) *out_used_pass2 = true;
+            cands.clear();
+            double kept_sum = 0.0;
+            size_t omitted_cnt = 0u;
+
+            if (!collect_all) {
+                for (size_t i = 0; i < n; ++i) {
+                    const float v = logits[i];
+                    if (v >= floor_cut) {
+                        if (std::isfinite(v)) {
+                            const float p = std::exp((v - mx) * inv_t);
+                            if (p >= kFloor) {
+                                cands.emplace_back(p, int32_t(i));
+                                kept_sum += double(p);
+                            } else if (p > 0.0f) {
+                                ++omitted_cnt;
+                            }
+                        }
+                    } else if (v >= zero_cut && std::isfinite(v)) {
+                        ++omitted_cnt;
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    const float v = logits[i];
+                    if (v >= zero_cut && std::isfinite(v)) {
+                        const float p = std::exp((v - mx) * inv_t);
+                        if (p > 0.0f) {
+                            cands.emplace_back(p, int32_t(i));
+                            kept_sum += double(p);
+                        }
+                    }
+                }
+            }
+
+            if (cands.empty() || kept_sum <= 0.0) {
+                if (!collect_all) continue;
+                cands.emplace_back(1.0f, best_id);
+                out_sum = 1.0;
+                out_keep = 1u;
+                return true;
+            }
+
+            // Stage 1: min_p (strictly before top_k and top_p).
+            if (clamped_min_p > 0.0f) {
+                if (!collect_all && omitted_cnt > 0u && clamped_min_p < kFloor) {
+                    continue;  // Pick::Unsure: omitted tail could satisfy p >= min_p
+                }
+                size_t wr = 0u;
+                double new_sum = 0.0;
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    if (cands[i].first >= clamped_min_p) {
+                        cands[wr++] = cands[i];
+                        new_sum += double(cands[i].first);
+                    }
+                }
+                if (wr == 0u) {
+                    cands.emplace_back(1.0f, best_id);
+                    wr = 1u;
+                    new_sum = 1.0;
+                }
+                cands.resize(wr);
+                kept_sum = new_sum;
+                omitted_cnt = 0u;  // min_p >= kFloor eliminates every omitted token!
+            }
+
+            // Stage 2: top_k.
+            if (top_k > 0) {
+                if (!collect_all && omitted_cnt > 0u && cands.size() < size_t(top_k)) {
+                    continue;  // Pick::Unsure: omitted tokens belong in top_k
+                }
+                if (cands.size() > size_t(top_k)) {
+                    std::nth_element(cands.begin(), cands.begin() + ptrdiff_t(top_k), cands.end(), cand_cmp);
+                    cands.resize(size_t(top_k));
+                }
+                std::sort(cands.begin(), cands.end(), cand_cmp);
+                kept_sum = 0.0;
+                for (const auto& pr : cands) kept_sum += double(pr.first);
+                omitted_cnt = 0u;
+            }
+
+            // Stage 3: top_p with incremental HEAD = 256 -> 1024 -> 4096 -> ...
+            if (top_p > 0.0f && top_p < 1.0f && cands.size() > 1u) {
+                const double omitted_ub = double(omitted_cnt) * double(kFloor);
+                const double total_lo = (omitted_cnt > 0u) ? (kept_sum * (1.0 - 1.0e-11)) : kept_sum;
+                const double total_hi = (omitted_cnt > 0u) ? ((kept_sum + omitted_ub) * (1.0 + 1.0e-11)) : kept_sum;
+                const double thr_lo = double(top_p) * total_lo;
+                const double thr_hi = double(top_p) * total_hi;
+
+                size_t sorted_end = (top_k > 0) ? cands.size() : 0u;
+                size_t head = kInitialHead;
+                size_t scanned = 0u;
+                double cum = 0.0;
+                size_t m_lo = 0u;
+                size_t m_hi = 0u;
+
+                for (;;) {
+                    if (sorted_end < cands.size()) {
+                        sorted_end = ensure_sorted_prefix(cands, sorted_end, head);
+                    }
+                    while (scanned < sorted_end) {
+                        cum += double(cands[scanned].first);
+                        ++scanned;
+                        if (m_lo == 0u && cum >= thr_lo) m_lo = scanned;
+                        if (m_hi == 0u && cum >= thr_hi) { m_hi = scanned; break; }
+                    }
+                    if (m_hi != 0u) break;
+                    if (sorted_end >= cands.size()) break;
+                    head = (head <= cands.size() / 4u) ? (head * 4u) : cands.size();
+                }
+
+                if (!collect_all && omitted_cnt > 0u) {
+                    if (m_lo == 0u || m_hi == 0u || m_lo != m_hi) {
+                        continue;  // Pick::Unsure: cutoff straddles omitted tail mass
+                    }
+                }
+                const size_t keep = (m_hi != 0u) ? m_hi : cands.size();
+                out_keep = keep;
+                out_sum = cum;
+                return true;
+            }
+
+            // top_p >= 1.0f: full distribution requested -> Pass 0 only exact if omitted_cnt == 0.
+            if (!collect_all && omitted_cnt > 0u) {
+                continue;  // Pick::Unsure: caller needs complete support when top_p==1, top_k==0, min_p==0
+            }
+            if (top_k <= 0) {
+                std::sort(cands.begin(), cands.end(), cand_cmp);
+            }
+            out_keep = cands.size();
+            out_sum = kept_sum;
+            return true;
+        }
+        return false;
+    }
+
+    static int32_t sample(const float* logits,
+                          size_t n,
+                          float temperature,
+                          float min_p,
+                          int top_k,
+                          float top_p,
+                          double u,
+                          std::vector<std::pair<float, int32_t>>& cands,
+                          bool* out_used_pass2 = nullptr) {
+        if (out_used_pass2) *out_used_pass2 = false;
+        if (!logits || n == 0u) return 0;
+
+        float mx = -std::numeric_limits<float>::infinity();
+        int32_t best_id = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const float v = logits[i];
+            if (std::isfinite(v) && v > mx) {
+                mx = v;
+                best_id = int32_t(i);
+            }
+        }
+        if (!std::isfinite(mx) || temperature <= 1e-4f) return best_id;
+
+        const double u_clamped = std::clamp(u, 0.0, 1.0 - 1.0e-16);
+        const float inv_t = 1.0f / temperature;
+        const float floor_cut = mx - kFloorLogitSpan * temperature;
+        const float zero_cut = mx - kZeroExpSpan * temperature;
+        const float clamped_min_p = (min_p > 0.0f) ? std::min(min_p, 1.0f) : 0.0f;
+
+        static constexpr bool kAttempts[2] = {false, true};
+        for (bool collect_all : kAttempts) {
+            if (collect_all && out_used_pass2) *out_used_pass2 = true;
+            cands.clear();
+            double kept_sum = 0.0;
+            size_t omitted_cnt = 0u;
+
+            if (!collect_all) {
+                for (size_t i = 0; i < n; ++i) {
+                    const float v = logits[i];
+                    if (v >= floor_cut) {
+                        if (std::isfinite(v)) {
+                            const float p = std::exp((v - mx) * inv_t);
+                            if (p >= kFloor) {
+                                cands.emplace_back(p, int32_t(i));
+                                kept_sum += double(p);
+                            } else if (p > 0.0f) {
+                                ++omitted_cnt;
+                            }
+                        }
+                    } else if (v >= zero_cut && std::isfinite(v)) {
+                        ++omitted_cnt;
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    const float v = logits[i];
+                    if (v >= zero_cut && std::isfinite(v)) {
+                        const float p = std::exp((v - mx) * inv_t);
+                        if (p > 0.0f) {
+                            cands.emplace_back(p, int32_t(i));
+                            kept_sum += double(p);
+                        }
+                    }
+                }
+            }
+
+            if (cands.empty() || kept_sum <= 0.0) {
+                if (!collect_all) continue;
+                return best_id;
+            }
+
+            // Stage 1: min_p.
+            if (clamped_min_p > 0.0f) {
+                if (!collect_all && omitted_cnt > 0u && clamped_min_p < kFloor) {
+                    continue;  // Pick::Unsure
+                }
+                size_t wr = 0u;
+                double new_sum = 0.0;
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    if (cands[i].first >= clamped_min_p) {
+                        cands[wr++] = cands[i];
+                        new_sum += double(cands[i].first);
+                    }
+                }
+                if (wr == 0u) return best_id;
+                cands.resize(wr);
+                kept_sum = new_sum;
+                omitted_cnt = 0u;
+            }
+
+            // Stage 2: top_k.
+            if (top_k > 0) {
+                if (!collect_all && omitted_cnt > 0u && cands.size() < size_t(top_k)) {
+                    continue;  // Pick::Unsure
+                }
+                if (cands.size() > size_t(top_k)) {
+                    std::nth_element(cands.begin(), cands.begin() + ptrdiff_t(top_k), cands.end(), cand_cmp);
+                    cands.resize(size_t(top_k));
+                }
+                std::sort(cands.begin(), cands.end(), cand_cmp);
+                kept_sum = 0.0;
+                for (const auto& pr : cands) kept_sum += double(pr.first);
+                omitted_cnt = 0u;
+            }
+
+            // Stage 3: top_p (or direct u-draw when top_p >= 1.0f) with incremental HEAD = 256 -> 1024 -> ...
+            if (top_p > 0.0f && top_p < 1.0f && cands.size() > 1u) {
+                const double omitted_ub = double(omitted_cnt) * double(kFloor);
+                const double total_lo = (omitted_cnt > 0u) ? (kept_sum * (1.0 - 1.0e-11)) : kept_sum;
+                const double total_hi = (omitted_cnt > 0u) ? ((kept_sum + omitted_ub) * (1.0 + 1.0e-11)) : kept_sum;
+                const double thr_lo = double(top_p) * total_lo;
+                const double thr_hi = double(top_p) * total_hi;
+
+                size_t sorted_end = (top_k > 0) ? cands.size() : 0u;
+                size_t head = kInitialHead;
+                size_t scanned = 0u;
+                double cum = 0.0;
+                size_t m_lo = 0u;
+                size_t m_hi = 0u;
+
+                for (;;) {
+                    if (sorted_end < cands.size()) {
+                        sorted_end = ensure_sorted_prefix(cands, sorted_end, head);
+                    }
+                    while (scanned < sorted_end) {
+                        cum += double(cands[scanned].first);
+                        ++scanned;
+                        if (m_lo == 0u && cum >= thr_lo) m_lo = scanned;
+                        if (m_hi == 0u && cum >= thr_hi) { m_hi = scanned; break; }
+                    }
+                    if (m_hi != 0u) break;
+                    if (sorted_end >= cands.size()) break;
+                    head = (head <= cands.size() / 4u) ? (head * 4u) : cands.size();
+                }
+
+                if (!collect_all && omitted_cnt > 0u) {
+                    if (m_lo == 0u || m_hi == 0u || m_lo != m_hi) {
+                        continue;  // Pick::Unsure -> Pass 1
+                    }
+                }
+                const size_t keep = (m_hi != 0u) ? m_hi : cands.size();
+                double target = u_clamped * cum;
+                int32_t picked = cands[0].second;
+                for (size_t i = 0; i < keep; ++i) {
+                    picked = cands[i].second;
+                    target -= double(cands[i].first);
+                    if (target <= 0.0) break;
+                }
+                return picked;
+            }
+
+            // Stage 3b: top_p >= 1.0f direct draw with exact Pick::Certain / Pick::Unsure interval test!
+            const double omitted_ub = double(omitted_cnt) * double(kFloor);
+            const double total_lo = (omitted_cnt > 0u) ? (kept_sum * (1.0 - 1.0e-11)) : kept_sum;
+            const double total_hi = (omitted_cnt > 0u) ? ((kept_sum + omitted_ub) * (1.0 + 1.0e-11)) : kept_sum;
+            const double target_lo = u_clamped * total_lo;
+            const double target_hi = u_clamped * total_hi;
+
+            size_t sorted_end = (top_k > 0) ? cands.size() : 0u;
+            size_t head = kInitialHead;
+            size_t scanned = 0u;
+            double cum = 0.0;
+            size_t idx_lo = SIZE_MAX;
+            size_t idx_hi = SIZE_MAX;
+
+            for (;;) {
+                if (sorted_end < cands.size()) {
+                    sorted_end = ensure_sorted_prefix(cands, sorted_end, head);
+                }
+                while (scanned < sorted_end) {
+                    cum += double(cands[scanned].first);
+                    if (idx_lo == SIZE_MAX && target_lo <= cum) idx_lo = scanned;
+                    if (idx_hi == SIZE_MAX && target_hi <= cum) { idx_hi = scanned; break; }
+                    ++scanned;
+                }
+                if (idx_hi != SIZE_MAX) break;
+                if (sorted_end >= cands.size()) break;
+                head = (head <= cands.size() / 4u) ? (head * 4u) : cands.size();
+            }
+
+            Pick pick{};
+            if (omitted_cnt == 0u) {
+                const size_t idx = (idx_hi != SIZE_MAX) ? idx_hi : (cands.size() - 1u);
+                pick = Pick{PickStatus::Certain, cands[idx].second};
+            } else if (idx_lo != SIZE_MAX && idx_hi != SIZE_MAX && idx_lo == idx_hi) {
+                pick = Pick{PickStatus::Certain, cands[idx_lo].second};
+            } else {
+                pick = Pick{PickStatus::Unsure, 0};
+            }
+            if (pick.status == PickStatus::Certain) return pick.token;
+            // Pick::Unsure (e.g. u landed in the < 1e-5 tail or straddled a boundary) -> Pass 1!
+        }
+        return best_id;
+    }
+};
 
 // Exact lossless Leviathan et al. residual verification step given filtered target
 // probabilities probs[0..keep-1] (unnormalized total `sum`) and proposed draft token `dk`.
@@ -533,8 +1120,8 @@ inline int leviathan_verify_tree_node_eq11(const std::vector<std::pair<float, in
     return -1;
 }
 
-// Wave P5.4: Build filtered target probability distribution directly from raw F32 logits.
-// Mirrors server sampling semantics (cut = max - 20*T, exp((v - max)/T), top_k, min_p, top_p).
+// Wave P5.4 + NC-4: Build filtered target probability distribution directly from raw F32 logits.
+// Mirrors server sampling semantics (cut = max - 12*T, exp((v - max)/T), min_p -> top_k -> top_p).
 inline void build_filtered_dist_from_logits(const float* logits, size_t n,
                                             float temperature, int top_k, float top_p,
                                             std::vector<std::pair<float, int32_t>>& probs,
@@ -625,9 +1212,43 @@ inline int32_t argmax_from_cert(const M5TopKCert& cert) {
     return best_i;
 }
 
+// NC-4: Exact penalty-aware greedy argmax from M5TopKCert.
+// Returns true iff `out_tok` is mathematically proven to be the global penalized argmax (all
+// penalties non-boosting so omitted tokens stay <= cert.max_bound, and the best penalized captured
+// candidate remains strictly > cert.max_bound); returns false when full logits fallback is required.
+inline bool argmax_from_cert_with_penalties(const M5TopKCert& cert,
+                                            const SamplingPenaltyParams& pen,
+                                            const SamplingPenaltyHistory* hist,
+                                            const int32_t* extra_toks,
+                                            size_t n_extra,
+                                            int32_t& out_tok) {
+    if (!pen.has_penalties() || !hist || hist->empty()) {
+        if (cert.n_cands == 0u) return false;
+        out_tok = argmax_from_cert(cert);
+        return true;
+    }
+    if (pen.can_boost_logits()) return false;
+    const uint32_t n_cands = std::min(cert.n_cands, M5TopKCert::kMaxCands);
+    float best_v = -std::numeric_limits<float>::infinity();
+    int32_t best_i = -1;
+    for (uint32_t i = 0u; i < n_cands; ++i) {
+        const float raw_v = cert.val[i];
+        if (!std::isfinite(raw_v) || !(raw_v > cert.max_bound)) continue;
+        const int32_t id = cert.idx[i];
+        const float v = apply_penalty_to_token(raw_v, id, pen, hist, extra_toks, n_extra);
+        if (v > cert.max_bound && (best_i < 0 || v > best_v || (v == best_v && id < best_i))) {
+            best_v = v;
+            best_i = id;
+        }
+    }
+    if (best_i < 0) return false;
+    out_tok = best_i;
+    return true;
+}
+
 // Build exact filtered target distribution from M5TopKCert, matching
-// build_filtered_dist_from_logits semantics bit-for-bit (cut = mx - 12.0f * T,
-// pre_cap = top_k > 0 ? top_k : 2048, finish_filtered_dist).
+// build_filtered_dist_from_logits semantics bit-for-bit (penalties -> T -> min_p -> top_k -> top_p,
+// cut = mx - 12.0f * T, pre_cap = top_k > 0 ? top_k : 2048, finish_filtered_dist).
 // Returns true iff the certificate mathematically guarantees exactness; returns false when the
 // caller must fall back to full HBM logits.
 inline bool build_filtered_dist_from_cert(const M5TopKCert& cert,
@@ -638,26 +1259,43 @@ inline bool build_filtered_dist_from_cert(const M5TopKCert& cert,
                                           std::vector<std::pair<float, int32_t>>& probs,
                                           double& out_sum,
                                           size_t& out_keep,
-                                          float min_p = 0.0f) {
+                                          float min_p = 0.0f,
+                                          const SamplingPenaltyParams* pen = nullptr,
+                                          const SamplingPenaltyHistory* hist = nullptr,
+                                          const int32_t* extra_toks = nullptr,
+                                          size_t n_extra = 0u) {
     probs.clear();
     out_sum = 0.0;
     out_keep = 0;
+    const bool apply_pen = (pen != nullptr && pen->has_penalties() && hist != nullptr && !hist->empty());
+    if (apply_pen && pen->can_boost_logits()) return false;
+
     if (temperature <= 1e-4f) {
-        if (cert.n_cands == 0u) return false;
-        probs.emplace_back(1.0f, argmax_from_cert(cert));
+        int32_t best = 0;
+        if (apply_pen) {
+            if (!argmax_from_cert_with_penalties(cert, *pen, hist, extra_toks, n_extra, best)) return false;
+        } else {
+            if (cert.n_cands == 0u) return false;
+            best = argmax_from_cert(cert);
+        }
+        probs.emplace_back(1.0f, best);
         out_sum = 1.0;
         out_keep = 1;
         return true;
     }
 
-    // Keep only candidates strictly above `max_bound`: every other token is <= max_bound, so
-    // equal ties at the bound are dropped and each retained candidate is strictly greater.
+    // Keep only candidates strictly above `max_bound`: since penalties are non-boosting, every
+    // omitted token remains <= max_bound, so any surviving penalized candidate strictly > max_bound
+    // is strictly greater than every omitted token in the vocabulary.
     std::vector<std::pair<float, int32_t>> items;
     const uint32_t n_cands = std::min(cert.n_cands, M5TopKCert::kMaxCands);
     items.reserve(size_t(n_cands));
     for (uint32_t i = 0u; i < n_cands; ++i) {
-        const float v = cert.val[i];
-        if (std::isfinite(v) && v > cert.max_bound) items.emplace_back(v, cert.idx[i]);
+        const float raw_v = cert.val[i];
+        if (!std::isfinite(raw_v) || !(raw_v > cert.max_bound)) continue;
+        const int32_t id = cert.idx[i];
+        const float v = apply_pen ? apply_penalty_to_token(raw_v, id, *pen, hist, extra_toks, n_extra) : raw_v;
+        if (std::isfinite(v) && v > cert.max_bound) items.emplace_back(v, id);
     }
     if (items.empty()) return false;
     std::sort(items.begin(), items.end(),
@@ -665,22 +1303,28 @@ inline bool build_filtered_dist_from_cert(const M5TopKCert& cert,
                   return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
               });
     const float mx = items[0].first;
+    const float inv_t = 1.0f / temperature;
     const float cut = mx - 12.0f * temperature;
     const size_t pre_cap = (top_k > 0) ? size_t(top_k) : 2048u;
 
-    // Exactness: either enough strictly-greater candidates were captured to fully determine
-    // the top-K set (every dropped token is <= max_bound < every captured candidate), or
-    // everything not captured is provably below `cut` and would be filtered out anyway.
-    if (top_k > 0) {
-        if (items.size() < std::min<size_t>(size_t(top_k), vocab_size) && !(cert.max_bound < cut)) {
-            return false;
+    // Exactness: every omitted token has penalized logit <= cert.max_bound, so exactness holds iff:
+    //   - min_p > 0 and exp((max_bound - mx)/T) < min_p (every omitted token is filtered by min_p), OR
+    //   - enough strictly-greater candidates were captured to determine the top-K/pre_cap set, OR
+    //   - every omitted token is provably below `cut`.
+    const float clamped_min_p = (min_p > 0.0f) ? std::min(min_p, 1.0f) : 0.0f;
+    const bool min_p_covers_tail =
+        (clamped_min_p > 0.0f) && (std::exp((cert.max_bound - mx) * inv_t) < clamped_min_p);
+    if (!min_p_covers_tail) {
+        if (top_k > 0) {
+            if (items.size() < std::min<size_t>(size_t(top_k), vocab_size) && !(cert.max_bound < cut)) {
+                return false;
+            }
+        } else {
+            if (items.size() < 2048u && !(cert.max_bound < cut)) return false;
         }
-    } else {
-        if (items.size() < 2048u && !(cert.max_bound < cut)) return false;
     }
 
     probs.reserve(std::min(items.size(), pre_cap));
-    const float inv_t = 1.0f / temperature;
     double sum = 0.0;
     for (size_t i = 0; i < items.size() && i < pre_cap; ++i) {
         if (items[i].first < cut) break;
@@ -722,8 +1366,7 @@ inline uint32_t leviathan_verify_linear_chain(const float* const* target_logits,
                                               int top_k,
                                               float top_p,
                                               std::mt19937_64& rng,
-                                              std::vector<int32_t>& out_tokens,
-                                              float min_p = 0.0f) {
+                                              std::vector<int32_t>& out_tokens) {
     out_tokens.clear();
     out_tokens.reserve(k_drafts + 1u);
     std::vector<std::pair<float, int32_t>> probs;
@@ -750,7 +1393,7 @@ inline uint32_t leviathan_verify_linear_chain(const float* const* target_logits,
         double sum = 0.0;
         size_t keep = 0;
         build_filtered_dist_from_logits(target_logits[j], vocab_size, temperature, top_k, top_p,
-                                        probs, sum, keep, min_p);
+                                        probs, sum, keep);
         if (keep == 0 || sum <= 0.0) {
             out_tokens.push_back(draft_toks[j]);
             return uint32_t(j + 1u);
@@ -765,7 +1408,7 @@ inline uint32_t leviathan_verify_linear_chain(const float* const* target_logits,
     double sum = 0.0;
     size_t keep = 0;
     build_filtered_dist_from_logits(target_logits[k_drafts], vocab_size, temperature, top_k, top_p,
-                                    probs, sum, keep, min_p);
+                                    probs, sum, keep);
     out_tokens.push_back(sample_filtered_dist(probs, sum, keep, rng));
     return uint32_t(k_drafts + 1u);
 }

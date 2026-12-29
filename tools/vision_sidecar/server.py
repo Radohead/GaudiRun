@@ -48,6 +48,7 @@ from video_pipeline import (  # noqa: E402
     MAX_VIDEO_FRAMES,
     VideoPipelineError,
     extract_video_frames,
+    extract_video_frames_raw,
 )
 from pixtral_model import (  # noqa: E402
     PIXTRAL_MAX_TOKENS_CAP,
@@ -544,6 +545,72 @@ class VisionSidecarEngine:
             "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
         }
 
+    def extract_video_frames_req(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Zero-PNG-reencode frame extraction: writes raw RGB24 bytes directly to /dev/shm."""
+        url = body.get("url")
+        if not url:
+            raise ValueError("Missing required 'url' field for /extract_video_frames")
+        transport = str(body.get("transport", "shm"))
+        if transport not in ("shm", "inline"):
+            raise ValueError(f"Unsupported transport={transport!r} (expected 'shm' or 'inline')")
+        max_frames = max(1, min(MAX_VIDEO_FRAMES, int(body.get("max_frames", 20))))
+        target_total_tokens = body.get("target_total_tokens")
+        if target_total_tokens is not None:
+            target_total_tokens = int(target_total_tokens)
+
+        t0 = time.monotonic()
+        raw_video = decode_media_url(
+            str(url), expected_kind="video", max_bytes=self.max_video_bytes, timeout_s=max(self.fetch_timeout, 20.0)
+        )
+        plan = extract_video_frames_raw(
+            raw_video,
+            max_frames=max_frames,
+            target_total_tokens=target_total_tokens,
+            max_duration_sec=MAX_VIDEO_DURATION_SEC,
+        )
+        out_frames: List[dict[str, Any]] = []
+        written_paths: List[str] = []
+        try:
+            for fr in plan.frames:
+                sha_hex = hashlib.sha256(fr.rgb24).hexdigest()
+                meta: dict[str, Any] = {
+                    "index": fr.index,
+                    "timestamp_sec": round(fr.timestamp_sec, 2),
+                    "label": fr.label,
+                    "is_scene_cut": bool(fr.is_scene_cut),
+                    "diff_score": round(fr.diff_score, 4),
+                    "width": fr.width,
+                    "height": fr.height,
+                    "channels": 3,
+                    "dtype": "uint8",
+                    "n_bytes": len(fr.rgb24),
+                    "sha256": sha_hex,
+                }
+                if transport == "inline":
+                    meta["shm_path"] = ""
+                    meta["rgb_b64"] = base64.b64encode(fr.rgb24).decode("ascii")
+                else:
+                    shm_path, n_bytes = self.shm_pool.write_span(fr.rgb24)
+                    written_paths.append(shm_path)
+                    meta["shm_path"] = shm_path
+                    meta["n_bytes"] = n_bytes
+                out_frames.append(meta)
+        except Exception:
+            if written_paths:
+                self.shm_pool.release(written_paths)
+            raise
+
+        return {
+            "ok": True,
+            "duration_sec": round(plan.duration_sec, 2),
+            "source_fps": round(plan.source_fps, 2),
+            "candidates_scanned": plan.total_candidates_scanned,
+            "per_frame_max_tokens": plan.per_frame_max_tokens,
+            "target_total_tokens": plan.target_total_tokens,
+            "frames": out_frames,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+        }
+
     def health(self) -> dict[str, Any]:
         rss_mb = 0.0
         open_fds = 0
@@ -610,7 +677,7 @@ def _make_handler(engine: VisionSidecarEngine):
             paths: list[str] = []
             if isinstance(resp.get("shm_path"), str) and resp["shm_path"]:
                 paths.append(resp["shm_path"])
-            for sp in resp.get("spans", []) or []:
+            for sp in (resp.get("spans", []) or []) + (resp.get("frames", []) or []):
                 if isinstance(sp, dict) and isinstance(sp.get("shm_path"), str) and sp["shm_path"]:
                     paths.append(sp["shm_path"])
             return paths
@@ -657,6 +724,13 @@ def _make_handler(engine: VisionSidecarEngine):
                     return
                 if route == "/encode_video":
                     resp = engine.encode_video_req(body)
+                    if not self._send_json(200, resp):
+                        paths = self._extract_shm_paths(resp)
+                        if paths:
+                            engine.shm_pool.release(paths)
+                    return
+                if route == "/extract_video_frames":
+                    resp = engine.extract_video_frames_req(body)
                     if not self._send_json(200, resp):
                         paths = self._extract_shm_paths(resp)
                         if paths:
@@ -712,7 +786,7 @@ def main() -> int:
     ap.add_argument("--unix-socket", default="/tmp/g2m_vision.sock")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8091)
-    ap.add_argument("--cache-mb", type=int, default=1024)
+    ap.add_argument("--cache-mb", type=int, default=512)
     ap.add_argument("--shm-dir", default="/dev/shm")
     ap.add_argument("--shm-ttl", type=float, default=600.0)
     ap.add_argument("--shm-cap-mb", type=int, default=2048)

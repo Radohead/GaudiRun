@@ -113,8 +113,8 @@ std::vector<HbmSeg> build_prefix_tail_hbm_segs(const Dsv41KvCache& kv, int slot,
                 // Emit all data page slices first, then all scale page slices (bit-identical wire layout vs unpaged!).
                 for (int pg = 0; pg < n_pg; ++pg) {
                     const int phys = kv.idx_pool.phys_frame(s, slot, pg);
-                    if (phys < 0) {
-                        throw std::runtime_error("dsv41: prefix seg paged idx_k frame unmapped (src=" +
+                    if (phys < 0 || kv.idx_pool.allocator().is_sink_frame(phys)) {
+                        throw std::runtime_error("dsv41: prefix seg paged idx_k frame unmapped or sink (src=" +
                                                  std::to_string(s) + ", slot=" + std::to_string(slot) +
                                                  ", pg=" + std::to_string(pg) + ")");
                     }
@@ -299,8 +299,25 @@ PrefixHash128 Dsv41Engine::prefix_model_fingerprint() const {
     if (kv_.compact_win) flags |= (1ull << 18);
     if (use_prefix_compact_swa_) flags |= (1ull << 19);
     if (bias_vl_loaded()) flags |= (1ull << 20);
+    if (use_hbm_fp8_dense_ && (pf_hilo_mask_ & 63) != 63) flags |= (uint64_t((~pf_hilo_mask_) & 63) << 21);
+    if (use_pf_w2_1pass_) flags |= (1ull << 27);
     mix(flags);
     mix(uint64_t(hbm_fp8_layers_));
+    if (layer_wht64_mask_ != 0ull) {
+        mix((layer_wht_rot_ == WhtRotBlockSize::Wht32) ? 0x5748543332ull : 0x5748543634ull);  // "WHT32" / "WHT64"
+        mix(layer_wht64_mask_);
+    }
+    if (use_sym_dense_hilo_) {
+        mix(0x4448494c4full);  // "DHILO"
+        mix(PrefixHash128::checksum64(layer_hilo_mask_.data(), layer_hilo_mask_.size()));
+    }
+    if (!sq_calib_sha256_.empty()) {
+        mix(0x535143414cull);  // "SQCAL"
+        mix(PrefixHash128::checksum64(sq_calib_sha256_.data(), sq_calib_sha256_.size()));
+    }
+    if (cfg_.epilogue_f8_fuse) {
+        mix(0x4550494638ull);  // "EPIF8"
+    }
     // 3. Weight pack header JSON, sizes, and head/tail content samples (independent of rank)
     if (shared_w_) {
         const auto& hj = shared_w_->header_json();
@@ -394,6 +411,11 @@ void Dsv41Engine::copy_kv_slot(int src_slot, int dst_slot, int seq_len) {
             if (!kv_.idx_pool.copy_slot_pages(rt_, syn_st_, src_slot, dst_slot, seq_len)) {
                 throw std::runtime_error("dsv41: copy_kv_slot paged idx_k pool exhausted");
             }
+        }
+        // P0-8: Invalidate destination Route 1C sidecar pages copied into dst_slot.
+        for (int s = 0; s < 4; ++s) {
+            const int ratio = (s < 3) ? 2 : 1;
+            r1c_invalidate_slot_pages(s, dst_slot, 0, (seq_len + ratio - 1) / ratio);
         }
     }
     comp_hist_[size_t(dst_slot)] = comp_hist_[size_t(src_slot)];
@@ -850,8 +872,8 @@ void Dsv41Engine::snapshot_kv_radix(int slot, int prefix_len, bool full_40l,
                     const int in_pg_blk = b_abs % blks_per_pg;
                     take = std::min(take, blks_per_pg - in_pg_blk);
                     const int phys = kv_.idx_pool.phys_frame(sp.paged_src, slot, pg);
-                    if (phys < 0) {
-                        throw std::runtime_error("dsv41: snapshot_kv_radix paged frame unmapped (src=" +
+                    if (phys < 0 || kv_.idx_pool.allocator().is_sink_frame(phys)) {
+                        throw std::runtime_error("dsv41: snapshot_kv_radix paged frame unmapped or sink (src=" +
                                                  std::to_string(sp.paged_src) + ", slot=" + std::to_string(slot) +
                                                  ", pg=" + std::to_string(pg) + ")");
                     }
@@ -875,8 +897,8 @@ void Dsv41Engine::snapshot_kv_radix(int slot, int prefix_len, bool full_40l,
                     const int pg = total_full_blocks / blks_per_pg;
                     const int in_pg_blk = total_full_blocks % blks_per_pg;
                     const int phys = kv_.idx_pool.phys_frame(sp.paged_src, slot, pg);
-                    if (phys < 0) {
-                        throw std::runtime_error("dsv41: snapshot_kv_radix tail paged frame unmapped");
+                    if (phys < 0 || kv_.idx_pool.allocator().is_sink_frame(phys)) {
+                        throw std::runtime_error("dsv41: snapshot_kv_radix tail paged frame unmapped or sink");
                     }
                     const uint64_t foff = sp.paged_sc ? kv_.idx_pool.frame_sc_off(phys)
                                                       : kv_.idx_pool.frame_data_off(phys);
@@ -1700,6 +1722,8 @@ void Dsv41Engine::seed_long_ctx_kv_for_bench(int kv_slot, int prefix_len, int ta
                              uint64_t(take) * 4ull);
                 dst_r += take;
             }
+            // P0-8: Invalidate Route 1C sidecar pages overwritten by seeded benchmark KV rows.
+            r1c_invalidate_slot_pages(s, kv_slot, src_n, dst_n);
         } else {
             tile_d2d(kv_.idx_addr(s, kv_slot), src_n, dst_n, kv_.idx_row_bytes());
             if (kv_.compact_idx) {

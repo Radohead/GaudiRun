@@ -12,7 +12,9 @@
 // (T in {512, 2048, 4096} unsharded + sharded TP=1/2/4) and larger Rolling-SRAM MoE
 // tiles (m in {96, 128, 192, 256}). Wave M5-P0.2 appends 12 natively synthesized draft
 // FP8->F32 lm_head specs (M in {1, 2, 4, 8}, K=3072, N=131072 TP=1/2 and N=65536 TP=4),
-// giving 555 text templates. Zero-loss FP8 policy:
+// giving 555 text templates. Wave Y3 (Commit 1) appends 5 natively synthesized fused MoE
+// gate+down BF16->F32 specs (M in {1, 2, 4, 8, 32}, K=3072, N=1280), giving 560 text
+// templates. Zero-loss FP8 policy:
 // ONLY gdp_qkvg_f8 / dense_w1_f8 / sh_w1_f8 / *_lmhead_f8 use DType::F8 (bias 7/7).
 // All specs request MmeGeometry::Auto so V2.1 can A/B the analytic geometry against
 // Synapse offline dumps on module 0.
@@ -669,8 +671,40 @@ inline void synthesize_m5_p02_draft_lmhead_templates(std::unordered_map<std::str
     }
 }
 
-// Synthesize all 555 Mistral 5 text MME templates (432 manifest/V2.1b + 111 Wave M5-P0.1
-// + 12 Wave M5-P0.2).
+// Wave Y3 (Commit 1): 5 native fused MoE gate+down templates (DType::BF16 -> DType::F32,
+// trans_b=true, K=3072, N=1280 = 512 gate logits + 768 latent cols, bias 7/7/7,
+// M in {1, 2, 4, 8, 32}). One MME activation per token group replaces the separate
+// moe_gate (N=512) and moe_down (N=768) projections for the fused gd buffer.
+// Names already present in `out` are skipped so existing specs are never clobbered.
+inline void synthesize_m5_y3_gate_down_templates(std::unordered_map<std::string, MmeTemplate>& out) {
+    constexpr uint32_t kMs[] = {1u, 2u, 4u, 8u, 32u};
+
+    auto emit = [&out](const std::string& name, uint32_t M) {
+        if (out.find(name) != out.end()) return;  // never duplicate / clobber an existing spec
+        GemmParams gp;
+        gp.M = M;
+        gp.N = 1280u;
+        gp.K = 3072u;
+        gp.dtype_in = kM5Bf16;
+        gp.dtype_out = kM5F32;
+        gp.trans_a = false;
+        gp.trans_b = true;
+        gp.batch = 1u;
+        gp.fp8_bias_a = 7;
+        gp.fp8_bias_b = 7;
+        gp.fp8_bias_out = 7;
+        gp.geometry = MmeGeometry::Auto;
+        gp.name = name;
+        out.emplace(name, MmeTemplate::synthesize(gp));
+    };
+
+    for (uint32_t m : kMs) {
+        emit("m5_t" + std::to_string(m) + "_moe_gate_down", m);
+    }
+}
+
+// Synthesize all 560 Mistral 5 text MME templates (432 manifest/V2.1b + 111 Wave M5-P0.1
+// + 12 Wave M5-P0.2 + 5 Wave Y3).
 inline void synthesize_m5_text_mme_templates(std::unordered_map<std::string, MmeTemplate>& out) {
     synthesize_m5_mme_table(out, kM5MmeTextMain);
     synthesize_m5_mme_table(out, kM5MmeTextTp);
@@ -681,6 +715,7 @@ inline void synthesize_m5_text_mme_templates(std::unordered_map<std::string, Mme
     synthesize_m5_mme_table(out, kM5MmeTextV21b);
     synthesize_m5_p01_prefill_templates(out);
     synthesize_m5_p02_draft_lmhead_templates(out);
+    synthesize_m5_y3_gate_down_templates(out);
 }
 
 

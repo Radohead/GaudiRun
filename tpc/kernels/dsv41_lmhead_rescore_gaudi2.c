@@ -78,7 +78,10 @@ void main(tensor h_norm, tensor head_w, tensor cand_ids, tensor logits, tensor m
             bi = v_i32_sel_grt_f32_b(sc, ov, tid_v, bi_eq);
         }
 
+        int5 ubc = {63, p, t, 0, 0};
+        const float ub_p = as_float(s_i32_ld_g((__global__ int*)gen_addr(ubc, cand_ids)));
         rv = v_f32_sel_eq_i32_b(lane_id, 0, bv, rv);
+        rv = v_f32_sel_eq_i32_b(lane_id, 63, (float64)ub_p, rv);
         ri = v_i32_sel_eq_i32_b(lane_id, 0, bi, ri);
         int5 oc = {0, p, t, 0, 0};
         v_f32_st_tnsr(oc, max_val, rv);

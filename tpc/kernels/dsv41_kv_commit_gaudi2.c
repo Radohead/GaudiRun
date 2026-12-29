@@ -157,7 +157,7 @@ void main(tensor src, tensor cache, tensor pos_buf, int qmode, int mod_cap, int 
     }
 
     for (int t = start[0]; t < end[0]; ++t) {
-        int slot;
+        int slot = 0;
         if (slot_mode == 2) {
             slot = t;
         } else if (multi_pos) {

@@ -16,14 +16,36 @@ __local__ float64 acc_buf[4][4];
     acc_buf[M][2] = (float64)0.0f; acc_buf[M][3] = (float64)0.0f; \
 } while (0)
 
-#define REDUCE_ACC(M, BG, BU, SC1, SC2) do { \
-    float128 og_, ou_; \
-    og_.v1 = acc_buf[M][0]; og_.v2 = acc_buf[M][1]; \
-    ou_.v1 = acc_buf[M][2]; ou_.v2 = acc_buf[M][3]; \
-    og_ = v_f32_mac_x2_b((BG), (SC1).v1, (SC1).v2, og_, 0); \
-    ou_ = v_f32_mac_x2_b((BU), (SC2).v1, (SC2).v2, ou_, 0); \
-    acc_buf[M][0] = og_.v1; acc_buf[M][1] = og_.v2; \
-    acc_buf[M][2] = ou_.v1; acc_buf[M][3] = ou_.v2; \
+#define REDUCE_M4_SPLIT(BS, BA0, BA1, BA2, BA3, BB0, BB1, BB2, BB3) do { \
+    { float64_pair_t p_; G2M_E8M0_P1_A((BS), p_); \
+      (BA0).v1 *= p_.v1; (BA0).v2 *= p_.v2; (BA1).v1 *= p_.v1; (BA1).v2 *= p_.v2; \
+      (BA2).v1 *= p_.v1; (BA2).v2 *= p_.v2; (BA3).v1 *= p_.v1; (BA3).v2 *= p_.v2; } \
+    { float64_pair_t p_; G2M_E8M0_P2_A((BS), p_); \
+      acc_buf[0][0] = v_f32_mac_b((BA0).v1, p_.v1, acc_buf[0][0]); acc_buf[0][1] = v_f32_mac_b((BA0).v2, p_.v2, acc_buf[0][1]); \
+      acc_buf[1][0] = v_f32_mac_b((BA1).v1, p_.v1, acc_buf[1][0]); acc_buf[1][1] = v_f32_mac_b((BA1).v2, p_.v2, acc_buf[1][1]); \
+      acc_buf[2][0] = v_f32_mac_b((BA2).v1, p_.v1, acc_buf[2][0]); acc_buf[2][1] = v_f32_mac_b((BA2).v2, p_.v2, acc_buf[2][1]); \
+      acc_buf[3][0] = v_f32_mac_b((BA3).v1, p_.v1, acc_buf[3][0]); acc_buf[3][1] = v_f32_mac_b((BA3).v2, p_.v2, acc_buf[3][1]); } \
+    { float64_pair_t p_; G2M_E8M0_P1_B((BS), p_); \
+      (BB0).v1 *= p_.v1; (BB0).v2 *= p_.v2; (BB1).v1 *= p_.v1; (BB1).v2 *= p_.v2; \
+      (BB2).v1 *= p_.v1; (BB2).v2 *= p_.v2; (BB3).v1 *= p_.v1; (BB3).v2 *= p_.v2; } \
+    { float64_pair_t p_; G2M_E8M0_P2_B((BS), p_); \
+      acc_buf[0][2] = v_f32_mac_b((BB0).v1, p_.v1, acc_buf[0][2]); acc_buf[0][3] = v_f32_mac_b((BB0).v2, p_.v2, acc_buf[0][3]); \
+      acc_buf[1][2] = v_f32_mac_b((BB1).v1, p_.v1, acc_buf[1][2]); acc_buf[1][3] = v_f32_mac_b((BB1).v2, p_.v2, acc_buf[1][3]); \
+      acc_buf[2][2] = v_f32_mac_b((BB2).v1, p_.v1, acc_buf[2][2]); acc_buf[2][3] = v_f32_mac_b((BB2).v2, p_.v2, acc_buf[2][3]); \
+      acc_buf[3][2] = v_f32_mac_b((BB3).v1, p_.v1, acc_buf[3][2]); acc_buf[3][3] = v_f32_mac_b((BB3).v2, p_.v2, acc_buf[3][3]); } \
+} while (0)
+
+#define REDUCE_M2_SPLIT(BS, A0, A1, B0, B1, BA0, BA1, BB0, BB1) do { \
+    { float64_pair_t p_; G2M_E8M0_P1_A((BS), p_); \
+      (BA0).v1 *= p_.v1; (BA0).v2 *= p_.v2; (BA1).v1 *= p_.v1; (BA1).v2 *= p_.v2; } \
+    { float64_pair_t p_; G2M_E8M0_P2_A((BS), p_); \
+      (A0) = v_f32_mac_x2_b((BA0), p_.v1, p_.v2, (A0), 0); \
+      (A1) = v_f32_mac_x2_b((BA1), p_.v1, p_.v2, (A1), 0); } \
+    { float64_pair_t p_; G2M_E8M0_P1_B((BS), p_); \
+      (BB0).v1 *= p_.v1; (BB0).v2 *= p_.v2; (BB1).v1 *= p_.v1; (BB1).v2 *= p_.v2; } \
+    { float64_pair_t p_; G2M_E8M0_P2_B((BS), p_); \
+      (B0) = v_f32_mac_x2_b((BB0), p_.v1, p_.v2, (B0), 0); \
+      (B1) = v_f32_mac_x2_b((BB1), p_.v1, p_.v2, (B1), 0); } \
 } while (0)
 
 static inline bfloat128 clamped_swiglu_v(float64 gv1, float64 gv2, float64 uv1, float64 uv2, float limit) {
@@ -86,8 +108,9 @@ void main(tensor x, tensor w, tensor bs, tensor act, float limit)
             } while (0)
 
 #pragma loop_unroll(1)
-            for (int kb = 0; kb < NB - 1; ++kb) {
+            for (int kb = 0; kb < NB; ++kb) {
                 const int k0 = kb << 5;
+                const int has_next = (kb + 1 < NB);
                 float128 bg0 = {0}, bu0 = {0}, bg1 = {0}, bu1 = {0};
                 float128 bg2 = {0}, bu2 = {0}, bg3 = {0}, bu3 = {0};
 #pragma loop_unroll(1)
@@ -98,40 +121,16 @@ void main(tensor x, tensor w, tensor bs, tensor act, float limit)
                     STEP_SH4(w2, ks + 2, ks + 6, 1);
                     STEP_SH4(w3, ks + 3, ks + 7, 1);
                 }
-                float64_pair_t sc1, sc2;
-                G2M_E8M0_TO_F32_PAIR(bs_cur, sc1, sc2);
-                bc[1] = kb + 1; bs_cur = v_u8_ld_tnsr_b(bc, bs, SW_L0CS);
-                STEP_SH4(w0, k0 + 28, k0 + 32, 1);
-                STEP_SH4(w1, k0 + 29, k0 + 33, 1);
-                STEP_SH4(w2, k0 + 30, k0 + 34, 1);
-                STEP_SH4(w3, k0 + 31, k0 + 35, 1);
-                REDUCE_ACC(0, bg0, bu0, sc1, sc2);
-                REDUCE_ACC(1, bg1, bu1, sc1, sc2);
-                REDUCE_ACC(2, bg2, bu2, sc1, sc2);
-                REDUCE_ACC(3, bg3, bu3, sc1, sc2);
-            }
-            {
-                const int k0 = (NB - 1) << 5;
-                float128 bg0 = {0}, bu0 = {0}, bg1 = {0}, bu1 = {0};
-                float128 bg2 = {0}, bu2 = {0}, bg3 = {0}, bu3 = {0};
-#pragma loop_unroll(1)
-                for (int sub = 0; sub < 7; ++sub) {
-                    const int ks = k0 + (sub << 2);
-                    STEP_SH4(w0, ks,     ks + 4, 1);
-                    STEP_SH4(w1, ks + 1, ks + 5, 1);
-                    STEP_SH4(w2, ks + 2, ks + 6, 1);
-                    STEP_SH4(w3, ks + 3, ks + 7, 1);
+                const uchar256 bs_prev = bs_cur;
+                if (has_next) {
+                    bc[1] = kb + 1;
+                    bs_cur = v_u8_ld_tnsr_b(bc, bs, SW_L0CS);
                 }
-                float64_pair_t sc1, sc2;
-                G2M_E8M0_TO_F32_PAIR(bs_cur, sc1, sc2);
-                STEP_SH4(w0, k0 + 28, 0, 0);
-                STEP_SH4(w1, k0 + 29, 0, 0);
-                STEP_SH4(w2, k0 + 30, 0, 0);
-                STEP_SH4(w3, k0 + 31, 0, 0);
-                REDUCE_ACC(0, bg0, bu0, sc1, sc2);
-                REDUCE_ACC(1, bg1, bu1, sc1, sc2);
-                REDUCE_ACC(2, bg2, bu2, sc1, sc2);
-                REDUCE_ACC(3, bg3, bu3, sc1, sc2);
+                STEP_SH4(w0, k0 + 28, k0 + 32, has_next);
+                STEP_SH4(w1, k0 + 29, k0 + 33, has_next);
+                STEP_SH4(w2, k0 + 30, k0 + 34, has_next);
+                STEP_SH4(w3, k0 + 31, k0 + 35, has_next);
+                REDUCE_M4_SPLIT(bs_prev, bg0, bg1, bg2, bg3, bu0, bu1, bu2, bu3);
             }
 #undef STEP_SH4
 
@@ -166,8 +165,9 @@ void main(tensor x, tensor w, tensor bs, tensor act, float limit)
             } while (0)
 
 #pragma loop_unroll(1)
-            for (int kb = 0; kb < NB - 1; ++kb) {
+            for (int kb = 0; kb < NB; ++kb) {
                 const int k0 = kb << 5;
+                const int has_next = (kb + 1 < NB);
                 float128 bg0 = {0}, bu0 = {0}, bg1 = {0}, bu1 = {0};
 #pragma loop_unroll(1)
                 for (int sub = 0; sub < 7; ++sub) {
@@ -177,35 +177,16 @@ void main(tensor x, tensor w, tensor bs, tensor act, float limit)
                     STEP_SH2(w2, ks + 2, ks + 6, 1);
                     STEP_SH2(w3, ks + 3, ks + 7, 1);
                 }
-                float64_pair_t sc1, sc2;
-                G2M_E8M0_TO_F32_PAIR(bs_cur, sc1, sc2);
-                bc[1] = kb + 1; bs_cur = v_u8_ld_tnsr_b(bc, bs, SW_L0CS);
-                STEP_SH2(w0, k0 + 28, k0 + 32, 1);
-                STEP_SH2(w1, k0 + 29, k0 + 33, 1);
-                STEP_SH2(w2, k0 + 30, k0 + 34, 1);
-                STEP_SH2(w3, k0 + 31, k0 + 35, 1);
-                g0 = v_f32_mac_x2_b(bg0, sc1.v1, sc1.v2, g0, 0); u0 = v_f32_mac_x2_b(bu0, sc2.v1, sc2.v2, u0, 0);
-                g1 = v_f32_mac_x2_b(bg1, sc1.v1, sc1.v2, g1, 0); u1 = v_f32_mac_x2_b(bu1, sc2.v1, sc2.v2, u1, 0);
-            }
-            {
-                const int k0 = (NB - 1) << 5;
-                float128 bg0 = {0}, bu0 = {0}, bg1 = {0}, bu1 = {0};
-#pragma loop_unroll(1)
-                for (int sub = 0; sub < 7; ++sub) {
-                    const int ks = k0 + (sub << 2);
-                    STEP_SH2(w0, ks,     ks + 4, 1);
-                    STEP_SH2(w1, ks + 1, ks + 5, 1);
-                    STEP_SH2(w2, ks + 2, ks + 6, 1);
-                    STEP_SH2(w3, ks + 3, ks + 7, 1);
+                const uchar256 bs_prev = bs_cur;
+                if (has_next) {
+                    bc[1] = kb + 1;
+                    bs_cur = v_u8_ld_tnsr_b(bc, bs, SW_L0CS);
                 }
-                float64_pair_t sc1, sc2;
-                G2M_E8M0_TO_F32_PAIR(bs_cur, sc1, sc2);
-                STEP_SH2(w0, k0 + 28, 0, 0);
-                STEP_SH2(w1, k0 + 29, 0, 0);
-                STEP_SH2(w2, k0 + 30, 0, 0);
-                STEP_SH2(w3, k0 + 31, 0, 0);
-                g0 = v_f32_mac_x2_b(bg0, sc1.v1, sc1.v2, g0, 0); u0 = v_f32_mac_x2_b(bu0, sc2.v1, sc2.v2, u0, 0);
-                g1 = v_f32_mac_x2_b(bg1, sc1.v1, sc1.v2, g1, 0); u1 = v_f32_mac_x2_b(bu1, sc2.v1, sc2.v2, u1, 0);
+                STEP_SH2(w0, k0 + 28, k0 + 32, has_next);
+                STEP_SH2(w1, k0 + 29, k0 + 33, has_next);
+                STEP_SH2(w2, k0 + 30, k0 + 34, has_next);
+                STEP_SH2(w3, k0 + 31, k0 + 35, has_next);
+                REDUCE_M2_SPLIT(bs_prev, g0, g1, u0, u1, bg0, bg1, bu0, bu1);
             }
 #undef STEP_SH2
 

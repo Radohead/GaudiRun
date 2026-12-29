@@ -93,21 +93,32 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_c1(int32_t anchor_tok, int next_pos, 
                 const auto ev_att = comm_->record_long_so();
 
                 uint64_t seq_ffn = 0;
-                if (dl.shared && !g1) {
-                    DirectPlan* ffn_ch[2] = {dc.draft_post_attn[m].get(), dl.shared.get()};
+                DirectPlan* ffn_ch[3];
+                int n_ffn = 0;
+                ffn_ch[n_ffn++] = dc.draft_post_attn[m].get();
+                if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) ffn_ch[n_ffn++] = dc.draft_tp_mme_exec.get();
+                if (dl.shared && !g1) ffn_ch[n_ffn++] = dl.shared.get();
+                if (n_ffn > 1) {
                     rt_.submit_overlap_chain_after_hcl(nullptr, uint32_t(ev_att.long_so_index), ev_att.target_value,
-                                                        ffn_ch, /*signal_host=*/false, &seq_ffn, /*also_fence63=*/true);
+                                                        std::span<DirectPlan* const>(ffn_ch, size_t(n_ffn)),
+                                                        /*signal_host=*/false, &seq_ffn, /*also_fence63=*/true);
                 } else {
                     rt_.submit_plan_after_hcl(uint32_t(ev_att.long_so_index), ev_att.target_value,
                                               *dc.draft_post_attn[m], /*signal_host=*/false, &seq_ffn, /*also_fence63=*/true);
                 }
                 comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ffn);
+                HclSyncInfo ev_ffn{};
                 if (use_ag) {
-                    comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16);
+                    // Pre-union sc_.y_moe_ag; separated every layer by attn_out AG/AR on comm_.
+                    CommStreamDesc ag_desc{};
+                    ag_desc.allow_rtr_elision = true;
+                    const CommToken tok = comm_->all_gather_async(
+                        sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16, ag_desc);
+                    ev_ffn = HclSyncInfo{uint64_t(tok.sm3_long_so_idx), tok.target_value, nullptr};
                 } else {
                     comm_->all_reduce(sc_.y_moe_part, sc_.y_moe_sum, size_t(kBlockSize) * kDim, hcclBfloat16, hcclSum);
+                    ev_ffn = comm_->record_long_so();
                 }
-                const auto ev_ffn = comm_->record_long_so();
                 if (m < 2) {
                     pend_drf_so = uint32_t(ev_ffn.long_so_index);
                     pend_drf_val = ev_ffn.target_value;
@@ -131,6 +142,7 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_c1(int32_t anchor_tok, int next_pos, 
                     comm_->synchronize();
                 }
                 dc.draft_post_attn[m]->run();
+                if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) dc.draft_tp_mme_exec->run();
                 if (dl.shared && !g1) dl.shared->run();
                 if (cfg_.world_size > 1 && comm_) {
                     if (use_ag) {
@@ -178,6 +190,13 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_c1(int32_t anchor_tok, int next_pos, 
         rt_.pdma_d2h_sync(sc_.dfly_out_toks, out6, uint32_t(sizeof(out6)));
         for (int k = 0; k < kBlockSize; ++k) res.draft_tokens[size_t(k)] = out6[k];
         res.is_tree = (out6[5] != 0);
+        if (cfg_.engram_l1_prelaunch && !g1) {
+            const int32_t vtoks6[6] = {anchor_tok, out6[0], out6[1], out6[2], out6[3], out6[4]};
+            const SpecTreeTopology pre_tr = res.is_tree
+                ? SpecTreeTopology::make_legacy_s6_tree(vtoks6, next_pos)
+                : SpecTreeTopology::make_linear(vtoks6, kVerifyK, next_pos);
+            prelaunch_c1_engram(pre_tr, next_pos, kVerifyK, g1);
+        }
         finish_draft_conf(rt_, sc_.mtp_conf, false,
                           (mtp2_conf_proj_addr_ != 0 && k_.conf_head != 0),
                           mtp_conf_debug_, cfg_.rank, 1, res.conf_probs);
@@ -191,9 +210,14 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_c1(int32_t anchor_tok, int next_pos, 
         for (int m = 0; m < 3; ++m) {
             auto& dl = dc.draft_layers[m];
             uint64_t seq = 0;
-            if (m == 0) {
-                DirectPlan* pre0[2] = {dc.draft_embed.get(), dl.pre_moe[0].get()};
-                seq = rt_.submit_chain_signal_hcl(pre0, /*also_fence63=*/true, /*also_host=*/false);
+            DirectPlan* pre_ch[3];
+            int n_pre = 0;
+            if (m == 0) pre_ch[n_pre++] = dc.draft_embed.get();
+            pre_ch[n_pre++] = dl.pre_moe[0].get();
+            if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) pre_ch[n_pre++] = dc.draft_tp_mme_exec.get();
+            if (n_pre > 1) {
+                seq = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(pre_ch, size_t(n_pre)),
+                                                  /*also_fence63=*/true, /*also_host=*/false);
             } else {
                 seq = rt_.submit_plan_signal_hcl(*dl.pre_moe[0], /*also_fence63=*/true, /*also_host=*/false);
             }
@@ -216,6 +240,13 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_c1(int32_t anchor_tok, int next_pos, 
         for (int k = 0; k < kBlockSize; ++k) res.draft_tokens[size_t(k)] = out6[k];
         res.is_tree = (out6[5] != 0);
         c1_commit_pending_ = false;
+        if (cfg_.engram_l1_prelaunch && !g1) {
+            const int32_t vtoks6[6] = {anchor_tok, out6[0], out6[1], out6[2], out6[3], out6[4]};
+            const SpecTreeTopology pre_tr = res.is_tree
+                ? SpecTreeTopology::make_legacy_s6_tree(vtoks6, next_pos)
+                : SpecTreeTopology::make_linear(vtoks6, kVerifyK, next_pos);
+            prelaunch_c1_engram(pre_tr, next_pos, kVerifyK, g1);
+        }
         finish_draft_conf(rt_, sc_.mtp_conf, false,
                           (mtp2_conf_proj_addr_ != 0 && k_.conf_head != 0),
                           mtp_conf_debug_, cfg_.rank, 1, res.conf_probs);
@@ -231,7 +262,14 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_c1(int32_t anchor_tok, int next_pos, 
         for (int m = 0; m < 3; ++m) {
             auto& dl = dc.draft_layers[m];
             const bool is_last = (m == 2);
-            const uint64_t seq = rt_.submit_plan_signal_hcl(*dl.pre_moe[0], /*also_fence63=*/true, /*also_host=*/false);
+            uint64_t seq = 0;
+            if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) {
+                DirectPlan* pre_ch[2] = {dl.pre_moe[0].get(), dc.draft_tp_mme_exec.get()};
+                seq = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(pre_ch, 2),
+                                                  /*also_fence63=*/true, /*also_host=*/false);
+            } else {
+                seq = rt_.submit_plan_signal_hcl(*dl.pre_moe[0], /*also_fence63=*/true, /*also_host=*/false);
+            }
             comm_->wait_long_so(rt_.hcl_out_long_so(), seq);
             if (use_ag) {
                 comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16);
@@ -247,6 +285,7 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_c1(int32_t anchor_tok, int next_pos, 
         for (int m = 0; m < 3; ++m) {
             auto& dl = dc.draft_layers[m];
             dl.pre_moe[0]->run();
+            if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) dc.draft_tp_mme_exec->run();
             if (cfg_.world_size > 1 && comm_) {
                 if (use_ag) {
                     comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16);
@@ -273,6 +312,14 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_c1(int32_t anchor_tok, int next_pos, 
         rt_.run_chain(mk_chain);
         rt_.pdma_d2h_sync(sc_.dfly_out_toks, res.draft_tokens.data(), uint32_t(kBlockSize * 4));
     }
+    if (cfg_.engram_l1_prelaunch && !g1) {
+        const int32_t vtoks6[6] = {anchor_tok, res.draft_tokens[0], res.draft_tokens[1],
+                                   res.draft_tokens[2], res.draft_tokens[3], res.draft_tokens[4]};
+        const SpecTreeTopology pre_tr = res.is_tree
+            ? SpecTreeTopology::make_legacy_s6_tree(vtoks6, next_pos)
+            : SpecTreeTopology::make_linear(vtoks6, kVerifyK, next_pos);
+        prelaunch_c1_engram(pre_tr, next_pos, kVerifyK, g1);
+    }
     finish_draft_conf(rt_, sc_.mtp_conf, false,
                       (mtp2_conf_proj_addr_ != 0 && k_.conf_head != 0),
                       mtp_conf_debug_, cfg_.rank, 1, res.conf_probs);
@@ -281,6 +328,7 @@ Dsv41DraftResult Dsv41Engine::dspark_draft_c1(int32_t anchor_tok, int next_pos, 
 }
 
 void Dsv41Engine::dspark_draft_c1_backbone(int32_t anchor_tok, int next_pos) {
+    drain_c1_engram_prelaunch();
     prepare_dspark_c1();
     auto& dc = dspark_c1_;
 
@@ -330,21 +378,31 @@ void Dsv41Engine::dspark_draft_c1_backbone(int32_t anchor_tok, int next_pos) {
                 const auto ev_att = comm_->record_long_so();
 
                 uint64_t seq_ffn = 0;
-                if (dl.shared && !g1) {
-                    DirectPlan* ffn_ch[2] = {dc.draft_post_attn[m].get(), dl.shared.get()};
+                DirectPlan* ffn_ch[3];
+                int n_ffn = 0;
+                ffn_ch[n_ffn++] = dc.draft_post_attn[m].get();
+                if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) ffn_ch[n_ffn++] = dc.draft_tp_mme_exec.get();
+                if (dl.shared && !g1) ffn_ch[n_ffn++] = dl.shared.get();
+                if (n_ffn > 1) {
                     rt_.submit_overlap_chain_after_hcl(nullptr, uint32_t(ev_att.long_so_index), ev_att.target_value,
-                                                        ffn_ch, /*signal_host=*/false, &seq_ffn, /*also_fence63=*/true);
+                                                        std::span<DirectPlan* const>(ffn_ch, size_t(n_ffn)),
+                                                        /*signal_host=*/false, &seq_ffn, /*also_fence63=*/true);
                 } else {
                     rt_.submit_plan_after_hcl(uint32_t(ev_att.long_so_index), ev_att.target_value,
                                               *dc.draft_post_attn[m], /*signal_host=*/false, &seq_ffn, /*also_fence63=*/true);
                 }
                 comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ffn);
+                HclSyncInfo ev_ffn{};
                 if (use_ag) {
-                    comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16);
+                    CommStreamDesc ag_desc{};
+                    ag_desc.allow_rtr_elision = true;
+                    const CommToken tok = comm_->all_gather_async(
+                        sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16, ag_desc);
+                    ev_ffn = HclSyncInfo{uint64_t(tok.sm3_long_so_idx), tok.target_value, nullptr};
                 } else {
                     comm_->all_reduce(sc_.y_moe_part, sc_.y_moe_sum, size_t(kBlockSize) * kDim, hcclBfloat16, hcclSum);
+                    ev_ffn = comm_->record_long_so();
                 }
-                const auto ev_ffn = comm_->record_long_so();
                 rt_.submit_plan_after_hcl(uint32_t(ev_ffn.long_so_index), ev_ffn.target_value,
                                           *dc.draft_post_moe, /*signal_host=*/(m == 2), nullptr, /*also_fence63=*/true);
             } else {
@@ -358,6 +416,7 @@ void Dsv41Engine::dspark_draft_c1_backbone(int32_t anchor_tok, int next_pos) {
                     comm_->synchronize();
                 }
                 dc.draft_post_attn[m]->run();
+                if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) dc.draft_tp_mme_exec->run();
                 if (dl.shared && !g1) dl.shared->run();
                 if (cfg_.world_size > 1 && comm_) {
                     if (use_ag) {
@@ -384,9 +443,14 @@ void Dsv41Engine::dspark_draft_c1_backbone(int32_t anchor_tok, int next_pos) {
         for (int m = 0; m < 3; ++m) {
             auto& dl = dc.draft_layers[m];
             uint64_t seq = 0;
-            if (m == 0) {
-                DirectPlan* pre0[2] = {dc.draft_embed.get(), dl.pre_moe[0].get()};
-                seq = rt_.submit_chain_signal_hcl(pre0, /*also_fence63=*/true, /*also_host=*/false);
+            DirectPlan* pre_ch[3];
+            int n_pre = 0;
+            if (m == 0) pre_ch[n_pre++] = dc.draft_embed.get();
+            pre_ch[n_pre++] = dl.pre_moe[0].get();
+            if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) pre_ch[n_pre++] = dc.draft_tp_mme_exec.get();
+            if (n_pre > 1) {
+                seq = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(pre_ch, size_t(n_pre)),
+                                                  /*also_fence63=*/true, /*also_host=*/false);
             } else {
                 seq = rt_.submit_plan_signal_hcl(*dl.pre_moe[0], /*also_fence63=*/true, /*also_host=*/false);
             }
@@ -410,7 +474,13 @@ void Dsv41Engine::dspark_draft_c1_backbone(int32_t anchor_tok, int next_pos) {
         if (use_t2) {
             for (int m = 0; m < 3; ++m) {
                 auto& dl = dc.draft_layers[m];
-                const uint64_t seq = rt_.submit_plan_signal_hcl(*dl.pre_moe[0], /*also_fence63=*/true, /*also_host=*/false);
+                uint64_t seq = 0;
+                if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) {
+                    DirectPlan* pre_ch[2] = {dl.pre_moe[0].get(), dc.draft_tp_mme_exec.get()};
+                    seq = rt_.submit_chain_signal_hcl(pre_ch, /*also_fence63=*/true, /*also_host=*/false);
+                } else {
+                    seq = rt_.submit_plan_signal_hcl(*dl.pre_moe[0], /*also_fence63=*/true, /*also_host=*/false);
+                }
                 comm_->wait_long_so(rt_.hcl_out_long_so(), seq);
                 if (use_ag) {
                     comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16);
@@ -426,6 +496,7 @@ void Dsv41Engine::dspark_draft_c1_backbone(int32_t anchor_tok, int next_pos) {
             for (int m = 0; m < 3; ++m) {
                 auto& dl = dc.draft_layers[m];
                 dl.pre_moe[0]->run();
+                if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) dc.draft_tp_mme_exec->run();
                 if (cfg_.world_size > 1 && comm_) {
                     if (use_ag) {
                         comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16);
@@ -523,21 +594,31 @@ void Dsv41Engine::dspark_draft_c1_stochastic(int32_t anchor_tok, int next_pos,
                 const auto ev_att = comm_->record_long_so();
 
                 uint64_t seq_ffn = 0;
-                if (dl.shared && !g1) {
-                    DirectPlan* ffn_ch[2] = {dc.draft_post_attn[m].get(), dl.shared.get()};
+                DirectPlan* ffn_ch[3];
+                int n_ffn = 0;
+                ffn_ch[n_ffn++] = dc.draft_post_attn[m].get();
+                if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) ffn_ch[n_ffn++] = dc.draft_tp_mme_exec.get();
+                if (dl.shared && !g1) ffn_ch[n_ffn++] = dl.shared.get();
+                if (n_ffn > 1) {
                     rt_.submit_overlap_chain_after_hcl(nullptr, uint32_t(ev_att.long_so_index), ev_att.target_value,
-                                                        ffn_ch, /*signal_host=*/false, &seq_ffn, /*also_fence63=*/true);
+                                                        std::span<DirectPlan* const>(ffn_ch, size_t(n_ffn)),
+                                                        /*signal_host=*/false, &seq_ffn, /*also_fence63=*/true);
                 } else {
                     rt_.submit_plan_after_hcl(uint32_t(ev_att.long_so_index), ev_att.target_value,
                                               *dc.draft_post_attn[m], /*signal_host=*/false, &seq_ffn, /*also_fence63=*/true);
                 }
                 comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ffn);
+                HclSyncInfo ev_ffn{};
                 if (use_ag) {
-                    comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16);
+                    CommStreamDesc ag_desc{};
+                    ag_desc.allow_rtr_elision = true;
+                    const CommToken tok = comm_->all_gather_async(
+                        sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16, ag_desc);
+                    ev_ffn = HclSyncInfo{uint64_t(tok.sm3_long_so_idx), tok.target_value, nullptr};
                 } else {
                     comm_->all_reduce(sc_.y_moe_part, sc_.y_moe_sum, size_t(kBlockSize) * kDim, hcclBfloat16, hcclSum);
+                    ev_ffn = comm_->record_long_so();
                 }
-                const auto ev_ffn = comm_->record_long_so();
                 if (m == 2 && use_t2_tp) {
                     DirectPlan* tail[2] = {dc.draft_post_moe.get(), dc.draft_head_stoch_step0.get()};
                     rt_.submit_overlap_chain_after_hcl(nullptr, uint32_t(ev_ffn.long_so_index), ev_ffn.target_value,
@@ -557,6 +638,7 @@ void Dsv41Engine::dspark_draft_c1_stochastic(int32_t anchor_tok, int next_pos,
                     comm_->synchronize();
                 }
                 dc.draft_post_attn[m]->run();
+                if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) dc.draft_tp_mme_exec->run();
                 if (dl.shared && !g1) dl.shared->run();
                 if (cfg_.world_size > 1 && comm_) {
                     if (use_ag) {
@@ -621,9 +703,14 @@ void Dsv41Engine::dspark_draft_c1_stochastic(int32_t anchor_tok, int next_pos,
         for (int m = 0; m < 3; ++m) {
             auto& dl = dc.draft_layers[m];
             uint64_t seq = 0;
-            if (m == 0) {
-                DirectPlan* pre0[2] = {dc.draft_embed.get(), dl.pre_moe[0].get()};
-                seq = rt_.submit_chain_signal_hcl(pre0, /*also_fence63=*/true, /*also_host=*/false);
+            DirectPlan* pre_ch[3];
+            int n_pre = 0;
+            if (m == 0) pre_ch[n_pre++] = dc.draft_embed.get();
+            pre_ch[n_pre++] = dl.pre_moe[0].get();
+            if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) pre_ch[n_pre++] = dc.draft_tp_mme_exec.get();
+            if (n_pre > 1) {
+                seq = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(pre_ch, size_t(n_pre)),
+                                                  /*also_fence63=*/true, /*also_host=*/false);
             } else {
                 seq = rt_.submit_plan_signal_hcl(*dl.pre_moe[0], /*also_fence63=*/true, /*also_host=*/false);
             }
@@ -655,7 +742,13 @@ void Dsv41Engine::dspark_draft_c1_stochastic(int32_t anchor_tok, int next_pos,
         if (use_t2) {
             for (int m = 0; m < 3; ++m) {
                 auto& dl = dc.draft_layers[m];
-                const uint64_t seq = rt_.submit_plan_signal_hcl(*dl.pre_moe[0], /*also_fence63=*/true, /*also_host=*/false);
+                uint64_t seq = 0;
+                if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) {
+                    DirectPlan* pre_ch[2] = {dl.pre_moe[0].get(), dc.draft_tp_mme_exec.get()};
+                    seq = rt_.submit_chain_signal_hcl(pre_ch, /*also_fence63=*/true, /*also_host=*/false);
+                } else {
+                    seq = rt_.submit_plan_signal_hcl(*dl.pre_moe[0], /*also_fence63=*/true, /*also_host=*/false);
+                }
                 comm_->wait_long_so(rt_.hcl_out_long_so(), seq);
                 if (use_ag) {
                     comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16);
@@ -671,6 +764,7 @@ void Dsv41Engine::dspark_draft_c1_stochastic(int32_t anchor_tok, int next_pos,
             for (int m = 0; m < 3; ++m) {
                 auto& dl = dc.draft_layers[m];
                 dl.pre_moe[0]->run();
+                if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) dc.draft_tp_mme_exec->run();
                 if (cfg_.world_size > 1 && comm_) {
                     if (use_ag) {
                         comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16);
@@ -850,21 +944,31 @@ void Dsv41Engine::dspark_draft_c1_gen_tree(int32_t anchor_tok, int next_pos, int
                 const auto ev_att = comm_->record_long_so();
 
                 uint64_t seq_ffn = 0;
-                if (dl.shared && !g1) {
-                    DirectPlan* ffn_ch[2] = {dc.draft_post_attn[m].get(), dl.shared.get()};
+                DirectPlan* ffn_ch[3];
+                int n_ffn = 0;
+                ffn_ch[n_ffn++] = dc.draft_post_attn[m].get();
+                if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) ffn_ch[n_ffn++] = dc.draft_tp_mme_exec.get();
+                if (dl.shared && !g1) ffn_ch[n_ffn++] = dl.shared.get();
+                if (n_ffn > 1) {
                     rt_.submit_overlap_chain_after_hcl(nullptr, uint32_t(ev_att.long_so_index), ev_att.target_value,
-                                                        ffn_ch, /*signal_host=*/false, &seq_ffn, /*also_fence63=*/true);
+                                                        std::span<DirectPlan* const>(ffn_ch, size_t(n_ffn)),
+                                                        /*signal_host=*/false, &seq_ffn, /*also_fence63=*/true);
                 } else {
                     rt_.submit_plan_after_hcl(uint32_t(ev_att.long_so_index), ev_att.target_value,
                                               *dc.draft_post_attn[m], /*signal_host=*/false, &seq_ffn, /*also_fence63=*/true);
                 }
                 comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ffn);
+                HclSyncInfo ev_ffn{};
                 if (use_ag) {
-                    comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16);
+                    CommStreamDesc ag_desc{};
+                    ag_desc.allow_rtr_elision = true;
+                    const CommToken tok = comm_->all_gather_async(
+                        sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16, ag_desc);
+                    ev_ffn = HclSyncInfo{uint64_t(tok.sm3_long_so_idx), tok.target_value, nullptr};
                 } else {
                     comm_->all_reduce(sc_.y_moe_part, sc_.y_moe_sum, size_t(kBlockSize) * kDim, hcclBfloat16, hcclSum);
+                    ev_ffn = comm_->record_long_so();
                 }
-                const auto ev_ffn = comm_->record_long_so();
                 if (m < 2) {
                     pend_drf_so = uint32_t(ev_ffn.long_so_index);
                     pend_drf_val = ev_ffn.target_value;
@@ -888,6 +992,7 @@ void Dsv41Engine::dspark_draft_c1_gen_tree(int32_t anchor_tok, int next_pos, int
                     comm_->synchronize();
                 }
                 dc.draft_post_attn[m]->run();
+                if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) dc.draft_tp_mme_exec->run();
                 if (dl.shared && !g1) dl.shared->run();
                 if (cfg_.world_size > 1 && comm_) {
                     if (use_ag) {
@@ -936,9 +1041,14 @@ void Dsv41Engine::dspark_draft_c1_gen_tree(int32_t anchor_tok, int next_pos, int
         for (int m = 0; m < 3; ++m) {
             auto& dl = dc.draft_layers[m];
             uint64_t seq = 0;
-            if (m == 0) {
-                DirectPlan* pre0[2] = {dc.draft_embed.get(), dl.pre_moe[0].get()};
-                seq = rt_.submit_chain_signal_hcl(pre0, /*also_fence63=*/true, /*also_host=*/false);
+            DirectPlan* pre_ch[3];
+            int n_pre = 0;
+            if (m == 0) pre_ch[n_pre++] = dc.draft_embed.get();
+            pre_ch[n_pre++] = dl.pre_moe[0].get();
+            if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) pre_ch[n_pre++] = dc.draft_tp_mme_exec.get();
+            if (n_pre > 1) {
+                seq = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(pre_ch, size_t(n_pre)),
+                                                  /*also_fence63=*/true, /*also_host=*/false);
             } else {
                 seq = rt_.submit_plan_signal_hcl(*dl.pre_moe[0], /*also_fence63=*/true, /*also_host=*/false);
             }
@@ -997,6 +1107,9 @@ void Dsv41Engine::dspark_draft_c1_gen_tree(int32_t anchor_tok, int next_pos, int
                 }
             }
         }
+        if (cfg_.engram_l1_prelaunch && !g1) {
+            prelaunch_c1_engram(out_tree, next_pos, out_tree.target_n, g1);
+        }
         return;
     } else {
         drain_c1_commit();
@@ -1006,7 +1119,13 @@ void Dsv41Engine::dspark_draft_c1_gen_tree(int32_t anchor_tok, int next_pos, int
             for (int m = 0; m < 3; ++m) {
                 auto& dl = dc.draft_layers[m];
                 const bool is_last = (m == 2);
-                const uint64_t seq = rt_.submit_plan_signal_hcl(*dl.pre_moe[0], /*also_fence63=*/true, /*also_host=*/false);
+                uint64_t seq = 0;
+                if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) {
+                    DirectPlan* pre_ch[2] = {dl.pre_moe[0].get(), dc.draft_tp_mme_exec.get()};
+                    seq = rt_.submit_chain_signal_hcl(pre_ch, /*also_fence63=*/true, /*also_host=*/false);
+                } else {
+                    seq = rt_.submit_plan_signal_hcl(*dl.pre_moe[0], /*also_fence63=*/true, /*also_host=*/false);
+                }
                 comm_->wait_long_so(rt_.hcl_out_long_so(), seq);
                 if (use_ag) {
                     comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16);
@@ -1022,6 +1141,7 @@ void Dsv41Engine::dspark_draft_c1_gen_tree(int32_t anchor_tok, int next_pos, int
             for (int m = 0; m < 3; ++m) {
                 auto& dl = dc.draft_layers[m];
                 dl.pre_moe[0]->run();
+                if (dc.use_draft_tp_mme && dc.draft_tp_mme_exec) dc.draft_tp_mme_exec->run();
                 if (cfg_.world_size > 1 && comm_) {
                     if (use_ag) {
                         comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, size_t(kBlockSize) * kDim, hcclBfloat16);
@@ -1081,6 +1201,98 @@ void Dsv41Engine::dspark_draft_c1_gen_tree(int32_t anchor_tok, int next_pos, int
             }
         }
     }
+    if (cfg_.engram_l1_prelaunch && !g1) {
+        prelaunch_c1_engram(out_tree, next_pos, out_tree.target_n, g1);
+    }
+}
+
+void Dsv41Engine::drain_c1_engram_prelaunch() {
+    c1_engram_prelaunch_.reset_and_drain([&]() {
+        if (engram_) engram_->wait_async_l14();
+    });
+}
+
+void Dsv41Engine::prelaunch_c1_engram(const SpecTreeTopology& tree_in, int start_pos, int K, bool g1) {
+    if (!cfg_.engram_l1_prelaunch || g1 || !engram_ || !h_engram_l1_ || !h_engram_l14_) return;
+    if (K <= 0 || K > 12 || start_pos < 0) return;
+    drain_c1_engram_prelaunch();
+    // Mirror dspark_verify_c1_gen_tree normalization (pad toks[n_nodes..K-1] and build_derived)
+    // so gen_tree/stochastic trees with n_nodes < K match the consumer's C1EngramPrelaunchKey!
+    SpecTreeTopology tree = tree_in;
+    if (K > kVerifyK) {
+        tree.is_gen_tree = true;
+        tree.target_n = K;
+    }
+    for (int t = tree.n_nodes; t < K; ++t) tree.tok[t] = tree.tok[0];
+    tree.build_derived(start_pos);
+    const auto& hist = comp_hist_[0];
+    C1EngramPrelaunchKey key{};
+    key.g1 = g1;
+    key.start_pos = start_pos;
+    key.K = K;
+    key.is_tree = tree.is_gen_tree;
+    key.n_nodes = tree.n_nodes;
+    for (int k = 0; k < 3; ++k) {
+        const int p = start_pos - 3 + k;
+        key.hist_prev3[size_t(k)] = (p >= 0 && p < int(hist.size())) ? hist[size_t(p)] : -1;
+    }
+    for (int i = 0; i < K; ++i) {
+        key.toks[size_t(i)] = tree.tok[i];
+        key.par[size_t(i)] = tree.par[i];
+        key.dep[size_t(i)] = int8_t(tree.dep[i]);
+    }
+    int64_t* const h_l1 = c1_engram_prelaunch_.h_l1_buf();
+    int64_t* const h_l14 = c1_engram_prelaunch_.h_l14_buf();
+    const auto& emeta = engram_->meta();
+    std::vector<int32_t> mini;
+    mini.reserve(4);
+    if (tree.is_gen_tree) {
+        for (int t = 0; t < K; ++t) {
+            if (t >= tree.n_nodes) {
+                std::memcpy(h_l1 + size_t(t) * 24, h_l1, 24 * sizeof(int64_t));
+                std::memcpy(h_l14 + size_t(t) * 24, h_l14, 24 * sizeof(int64_t));
+                continue;
+            }
+            const int pos_t = start_pos + int(tree.dep[t]);
+            const int win_len = std::min(4, pos_t + 1);
+            mini.resize(size_t(win_len));
+            int cur = t;
+            int steps_above_root = 0;
+            for (int shift = 0; shift < win_len; ++shift) {
+                int32_t cid = int32_t(emeta.pad_id);
+                if (cur >= 0) {
+                    cid = engram_->compress_token(tree.tok[cur]);
+                    cur = int(tree.par[cur]);
+                } else {
+                    ++steps_above_root;
+                    const int src_p = start_pos - steps_above_root;
+                    cid = (src_p >= 0 && src_p < int(hist.size())) ? hist[size_t(src_p)] : -1;
+                }
+                mini[size_t(win_len - 1 - shift)] = cid;
+            }
+            engram_->compute_hashes(0, mini, win_len - 1, 1, h_l1 + size_t(t) * 24);
+            engram_->compute_hashes(1, mini, win_len - 1, 1, h_l14 + size_t(t) * 24);
+        }
+    } else {
+        // Compute linear window hashes WITHOUT mutating comp_hist_[0] (verify still pushes tokens!).
+        std::vector<int32_t> lin;
+        lin.resize(size_t(3 + K), -1);
+        for (int k = 0; k < 3; ++k) lin[size_t(k)] = key.hist_prev3[size_t(k)];
+        for (int t = 0; t < K; ++t) lin[size_t(3 + t)] = engram_->compress_token(tree.tok[t]);
+        for (int t = 0; t < K; ++t) {
+            const int pos_t = start_pos + t;
+            const int win_len = std::min(4, pos_t + 1);
+            mini.resize(size_t(win_len));
+            for (int shift = 0; shift < win_len; ++shift) {
+                mini[size_t(win_len - 1 - shift)] = lin[size_t(3 + t - shift)];
+            }
+            engram_->compute_hashes(0, mini, win_len - 1, 1, h_l1 + size_t(t) * 24);
+            engram_->compute_hashes(1, mini, win_len - 1, 1, h_l14 + size_t(t) * 24);
+        }
+    }
+    engram_->start_async_pair(h_l1, h_engram_l1_->as<uint16_t>(),
+                              h_l14, h_engram_l14_->as<uint16_t>(), K);
+    c1_engram_prelaunch_.mark_launched(key);
 }
 
 Dsv41VerifyResult Dsv41Engine::dspark_verify_c1(const int32_t toks6[6], int start_pos,
@@ -1122,16 +1334,6 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                                      std::to_string(start_pos) + ")");
         }
     }
-    auto sync_c1_all_ranks = [&](bool local_ok) -> bool {
-        if (!comm_) return local_ok;
-        const float f_loc = local_ok ? 1.0f : 0.0f;
-        rt_.pdma_h2d_sync(&f_loc, sc_.tp4_ag_part, 4u);
-        comm_->all_reduce(sc_.tp4_ag_part, sc_.tp4_ag_recv, 1u, hcclFloat32, hcclMin);
-        comm_->synchronize();
-        float f_all = 0.0f;
-        rt_.pdma_d2h_sync(sc_.tp4_ag_recv, &f_all, 4u);
-        return f_all >= 0.5f;
-    };
     if (host_kv_.enabled()) {
         if (kv_.has_solo_region()) {
             bool solo_ok = g1
@@ -1139,7 +1341,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 : (host_kv_.ensure_slot_region(rt_, syn_st_, kv_, 0, KvHbmRegion::Solo, 0, /*active_slots=*/1) &&
                    kv_.solo_region_active());
             if (is_dp2_tp4()) {
-                solo_ok = sync_c1_all_ranks(solo_ok);
+                solo_ok = all_ranks_agree_and(solo_ok);
             }
             if (!solo_ok) {
                 if (is_tree || is_dp2_tp4()) {
@@ -1148,6 +1350,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                         : "dsv41: DP2xTP4 C1 verify requires SoloRegion (synchronized abort across all 8 ranks)");
                 }
                 // CL-3 cooldown or active PrefillStage denied SoloRegion -> route linear K=5 cleanly via Decode-region B=1 verify!
+                drain_c1_engram_prelaunch();
                 const int32_t sp = int32_t(start_pos);
                 return dspark_verify_batch_impl(toks6, &sp, /*B_local=*/1, nullptr, nullptr,
                                                 /*single_slot_t12=*/false, gather_sparse_topk);
@@ -1170,11 +1373,13 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
     // per-layer logical-row ingest + Host-RAM relocate_committed_rows (+0 B HBM, +0 B code_pool).
     // Wide buckets (K > 6) still require defer_c1_ingest (linear SoloRegion or Decode slot 0).
     // On DP2xTP4 under host_offload, broadcast tree_hw_ok across all 8 ranks so Group 1 never diverges on Engram hashes!
-    bool tree_hw_ok = start_pos >= 0 && start_pos <= c1_tree_max_pos() &&
+    // Also require c1_tree_enabled_: when G2M_C1_TREE=0 compiled linear-only c1_attn_short_4k into L0/L1,
+    // fail-closed rather than running linear softmax over a branching tree pos_buf!
+    bool tree_hw_ok = c1_tree_enabled_ && start_pos >= 0 && start_pos <= c1_tree_max_pos() &&
                       (g1 || !host_kv_.enabled() ||
                        (K == kVerifyK ? kv_.c1_linear_region_active() : defer_c1_ingest));
     if (is_tree && is_dp2_tp4() && host_kv_.enabled()) {
-        tree_hw_ok = sync_c1_all_ranks(tree_hw_ok);
+        tree_hw_ok = all_ranks_agree_and(tree_hw_ok);
     }
     if (is_tree && !tree_hw_ok) {
         if (K > kVerifyK || !tree.is_linear_chain()) {
@@ -1185,11 +1390,8 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
     }
     if (dfly2_enabled_) std::memcpy(dfly_verify_toks_, toks6, sizeof(int32_t) * size_t(K));
     if (use_c6_journal_) c6_journal_.begin(0, start_pos, g1 ? c1_g1_hist_.size() : comp_hist_[0].size(), toks6);
-    // Phase 4B W1.3 (#2A) + Phase 6 W1.3/W2.0 + Phase 7 W1.1: Unify 4-card host_offload and 8-card (DP8 & DP2xTP4)
-    // onto cb=3 (exact superset for all pos>=0, identical to FB96/FB128) to reclaim ~15.5 MiB (0 evict).
-    int cb = (K > kVerifyK || cfg_.world_size == 8 || !use_tp4_dense_ || kv_.host_offload || c1_tree_enabled_)
-        ? 3
-        : ((start_pos <= 116) ? 0 : ((start_pos <= 240) ? 1 : ((start_pos <= 500) ? 2 : 3)));
+    // W7.0 FG3b: Unify C1 verify onto canonical cb=3 bounded joint plan (0 redundant cb0..cb2 builds).
+    int cb = 3;
     auto& dc = dspark_c1_;
     DsparkC1Plans::C1WideBucket* wb = nullptr;
     if (K > kVerifyK) {
@@ -1203,8 +1405,16 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
     const double t0 = now_ms();
     c1_deferred_ingest_pending_ = defer_c1_ingest;
     last_verify_has_sparse_ = use_two_stage_lmhead_ && (fp8_head_addr_ != 0);
+    if (K == 6) cov_verify_t6_steps_.fetch_add(1, std::memory_order_relaxed);
+    else if (K == 12) cov_verify_t12_steps_.fetch_add(1, std::memory_order_relaxed);
+    if (!g1) {
+        const bool c1_head_two_stage = wb ? wb->verify_head_is_two_stage : dc.verify_head_is_two_stage;
+        if (c1_head_two_stage) cov_two_stage_lmhead_calls_.fetch_add(1, std::memory_order_relaxed);
+        else cov_bf16_full_lmhead_calls_.fetch_add(1, std::memory_order_relaxed);
+    }
 
     // 1. Compute Engram hashes immediately (~10 us) and launch L1 gather ASYNC overlapping with verify_embed + L0!
+    // Wave 4A Blade 3c: Reuse Draft->Verify pre-launched L1/L14 gather on exact key+hist match; drain on miss!
     auto& hist = g1 ? c1_g1_hist_ : comp_hist_[0];
     if (g1 && c1_g1_prev_pos_ == start_pos && start_pos > 0) {
         if (int(hist.size()) < start_pos) hist.resize(size_t(start_pos), -1);
@@ -1213,94 +1423,129 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
             if (p >= 0) hist[size_t(p)] = c1_g1_prev3_[k];
         }
     }
-    int64_t h_l1[12 * 24], h_l14[12 * 24];
+    C1EngramPrelaunchKey eng_req{};
+    eng_req.g1 = g1;
+    eng_req.start_pos = start_pos;
+    eng_req.K = K;
+    eng_req.is_tree = is_tree;
+    eng_req.n_nodes = tree.n_nodes;
+    for (int k = 0; k < 3; ++k) {
+        const int p = start_pos - 3 + k;
+        eng_req.hist_prev3[size_t(k)] = (p >= 0 && p < int(hist.size())) ? hist[size_t(p)] : -1;
+    }
+    for (int i = 0; i < K && i < 12; ++i) {
+        eng_req.toks[size_t(i)] = tree.tok[i];
+        eng_req.par[size_t(i)] = tree.par[i];
+        eng_req.dep[size_t(i)] = int8_t(tree.dep[i]);
+    }
+    const bool engram_prelaunch_hit = (!g1 && cfg_.engram_l1_prelaunch)
+                                          ? c1_engram_prelaunch_.try_consume_match(eng_req)
+                                          : false;
+    if (!engram_prelaunch_hit) {
+        drain_c1_engram_prelaunch();
+    }
+    int64_t* const h_l1 = c1_engram_prelaunch_.h_l1_buf();
+    int64_t* const h_l14 = c1_engram_prelaunch_.h_l14_buf();
     if (is_tree) {
         last_tree_b_toks_[0] = toks6[4];
         last_tree_b_toks_[1] = toks6[5];
-        const auto& emeta = engram_->meta();
-        std::vector<int32_t> mini;
-        mini.reserve(4);
-        for (int t = 0; t < K; ++t) {
-            if (t >= tree.n_nodes) {
-                std::memcpy(h_l1 + size_t(t) * 24, h_l1, 24 * sizeof(int64_t));
-                std::memcpy(h_l14 + size_t(t) * 24, h_l14, 24 * sizeof(int64_t));
-                continue;
-            }
-            const int pos_t = start_pos + int(tree.dep[t]);
-            const int win_len = std::min(4, pos_t + 1);
-            mini.resize(size_t(win_len));
-            int cur = t;
-            int steps_above_root = 0;
-            for (int shift = 0; shift < win_len; ++shift) {
-                int32_t cid = int32_t(emeta.pad_id);
-                if (cur >= 0) {
-                    cid = engram_->compress_token(tree.tok[cur]);
-                    cur = int(tree.par[cur]);
-                } else {
-                    ++steps_above_root;
-                    const int src_p = start_pos - steps_above_root;
-                    cid = (src_p >= 0 && src_p < int(hist.size())) ? hist[size_t(src_p)] : -1;
+        if (!engram_prelaunch_hit) {
+            const auto& emeta = engram_->meta();
+            std::vector<int32_t> mini;
+            mini.reserve(4);
+            for (int t = 0; t < K; ++t) {
+                if (t >= tree.n_nodes) {
+                    std::memcpy(h_l1 + size_t(t) * 24, h_l1, 24 * sizeof(int64_t));
+                    std::memcpy(h_l14 + size_t(t) * 24, h_l14, 24 * sizeof(int64_t));
+                    continue;
                 }
-                mini[size_t(win_len - 1 - shift)] = cid;
+                const int pos_t = start_pos + int(tree.dep[t]);
+                const int win_len = std::min(4, pos_t + 1);
+                mini.resize(size_t(win_len));
+                int cur = t;
+                int steps_above_root = 0;
+                for (int shift = 0; shift < win_len; ++shift) {
+                    int32_t cid = int32_t(emeta.pad_id);
+                    if (cur >= 0) {
+                        cid = engram_->compress_token(tree.tok[cur]);
+                        cur = int(tree.par[cur]);
+                    } else {
+                        ++steps_above_root;
+                        const int src_p = start_pos - steps_above_root;
+                        cid = (src_p >= 0 && src_p < int(hist.size())) ? hist[size_t(src_p)] : -1;
+                    }
+                    mini[size_t(win_len - 1 - shift)] = cid;
+                }
+                engram_->compute_hashes(0, mini, win_len - 1, 1, h_l1 + size_t(t) * 24);
+                engram_->compute_hashes(1, mini, win_len - 1, 1, h_l14 + size_t(t) * 24);
             }
-            engram_->compute_hashes(0, mini, win_len - 1, 1, h_l1 + size_t(t) * 24);
-            engram_->compute_hashes(1, mini, win_len - 1, 1, h_l14 + size_t(t) * 24);
         }
         // Keep root (+ Branch A prefix) in hist so legacy dspark_commit_c1_tree(branch=0/1) sees hist[start_pos]==anchor;
         // dspark_commit_c1_gen_tree overwrites [start_pos .. start_pos + committed - 1] with the exact winning path!
         engram_->push_tokens(hist, start_pos, toks6, std::min(tree.n_nodes, 4));
     } else {
         engram_->push_tokens(hist, start_pos, toks6, K);
-        engram_->compute_hashes(0, hist, start_pos, K, h_l1);
-        engram_->compute_hashes(1, hist, start_pos, K, h_l14);
+        if (!engram_prelaunch_hit) {
+            engram_->compute_hashes(0, hist, start_pos, K, h_l1);
+            engram_->compute_hashes(1, hist, start_pos, K, h_l14);
+        }
     }
     EpCommunicator* const tpc = tp_comm_eff();
     const bool use_t2 = (cfg_.world_size > 1 && comm_ && comm_->tier() == 2 && comm_->hw_chain_supported());
     const bool use_t2_tp = (tpc && tpc->tier() == 2 && tpc->hw_chain_supported());
     const bool c1_ag = dc.c1_ver_ag;
     const bool c1_att_ag = is_dp2_tp4() ? c1_use_ep8_ag() : tp4_use_ag(K);
-    // Phase 8 W2.3: Zero-spawn persistent async L1->L14 Engram gather (eliminates per-step pthread_create!)
-    engram_->start_async_pair(h_l1, h_engram_l1_->as<uint16_t>(),
-                              h_l14, h_engram_l14_->as<uint16_t>(), K);
+    // Phase 8 W2.3 + Wave 4A Blade 3c: Persistent async L1->L14 Engram gather (reused on Draft pre-launch hit!).
+    if (!engram_prelaunch_hit) {
+        engram_->start_async_pair(h_l1, h_engram_l1_->as<uint16_t>(),
+                                  h_l14, h_engram_l14_->as<uint16_t>(), K);
+    }
     struct EngramAsyncGuard {
         const EngramTable* eng;
         ~EngramAsyncGuard() { if (eng) eng->wait_async_l14(); }
     } engram_async_guard{engram_.get()};
 
-    int32_t pos64[64];
-    tree.pack_pos_buf_desc(start_pos, pos64);
-    const int32_t* const pos6 = pos64;
+    int32_t pos65[65]{};
+    tree.pack_pos_buf_desc(start_pos, pos65);
+    pos65[64] = 0;
+    const int32_t* const pos6 = pos65;
+    const uint64_t active_pos_buf = is_tree ? sc_.tree_pos_buf : sc_.pos_buf;
+    const uint32_t pos_upload_bytes = is_tree ? uint32_t(sizeof(pos65)) : uint32_t(K * 4);
     auto idx_clen = [&](int ratio) -> int {
         return (ratio == 2) ? (is_tree ? ((start_pos >> 1) + tree.n_r2) : ((start_pos + K) >> 1))
                             : (start_pos + K);
     };
     static constexpr int32_t kAllOnes12[12] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
     static const uint16_t kZeroAttnVer[12 * kDim] = {};
-    DirectRuntime::PdmaH2D h2ds[4] = {
+    const bool l1_engram_uploaded = engram_prelaunch_hit && !g1 && engram_->is_async_l1_ready();
+    DirectRuntime::PdmaH2D h2ds[5] = {
         {toks6, sc_.tok_ids, uint32_t(K * 4)},
-        {pos64, sc_.pos_buf, uint32_t(sizeof(pos64))},
+        {pos65, active_pos_buf, pos_upload_bytes},
         {kAllOnes12, sc_.tok_active, uint32_t(K * 4)},
-        {kZeroAttnVer, sc_.attn_out_part, uint32_t(K * kDim * 2)},
+        {nullptr, 0ull, 0u},
+        {nullptr, 0ull, 0u},
     };
-    const std::span<const DirectRuntime::PdmaH2D> h2ds_sp(h2ds, g1 ? 4u : 3u);
+    size_t n_h2ds = 3u;
+    if (g1) {
+        h2ds[n_h2ds++] = {kZeroAttnVer, sc_.attn_out_part, uint32_t(K * kDim * 2)};
+    }
+    if (l1_engram_uploaded) {
+        h2ds[n_h2ds++] = {h_engram_l1_->data(), sc_.engram_emb_l1, uint32_t(K) * 6144u * 2u};
+    }
+    const std::span<const DirectRuntime::PdmaH2D> h2ds_sp(h2ds, n_h2ds);
 
     const bool use_solo_c1 = kv_.has_solo_region();
     const uint64_t kWoaGrpW_c1 = uint64_t(kOLora) * 4096ull * (use_hbm_fp8_dense_ ? 1ull : 2ull);
     const int c1_sram_l0_all = c1_zb_sram_start();
-    auto pl_embed       = [&]() -> DirectPlan* { return wb ? wb->verify_embed.get() : dc.verify_embed.get(); };
-    auto pl_pre         = [&](int l) -> DirectPlan* {
-        if (!wb) return dc.verify_pre[l][cb].get();
-        if (wb->verify_pre[l]) return wb->verify_pre[l].get();
-        const int ratio_l = Dsv41KvCache::compress_ratio(l);
-        DirectPlan* p = (ratio_l == 2) ? wb->verify_pre_r2_db[l & 1].get() : wb->verify_pre_r1_db[l & 1].get();
-        if (p) {
-            const auto& la = laddr_[l];
-            const int kv_owner = Dsv41KvCache::kv_owner_slot(l);
-            const bool use_hc_bf16_pre = false;
+    auto patch_c1_pre_common = [&](DirectPlan* p, int l, bool with_idx_a, bool with_attn_o) {
+        if (!p) return;
+        const auto& la = laddr_[l];
+        const int kv_owner = Dsv41KvCache::kv_owner_slot(l);
+        if (with_idx_a || !with_attn_o) {
             p->patch_addr(0, la.attn_norm);
             p->patch_addr(1, bf16_wqa_addr_[l]);
             p->patch_addr(2, bf16_wkv_addr_[l]);
-            p->patch_addr(3, use_hc_bf16_pre ? bf16_hc_attn_fn_[l] : la.hc_attn_fn);
+            p->patch_addr(3, la.hc_attn_fn);
             p->patch_addr(4, f8_wqa_scale_addr_[l]);
             p->patch_addr(5, la.q_norm);
             p->patch_addr(6, bf16_wqb_addr_[l]);
@@ -1311,6 +1556,15 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
             p->patch_addr(11, la.hc_attn_scale);
             p->patch_addr(12, la.hc_attn_base);
             p->patch_addr(13, f8_wqb_scale_addr_[l]);
+        }
+        if (with_idx_a) {
+            p->patch_addr(32, bf16_idxqb_addr_[l]);
+            p->patch_addr(33, f8_idxqb_scale_addr_[l]);
+            p->patch_addr(34, la.idx_wproj);
+        }
+        if (with_attn_o) {
+            p->patch_addr(9, kv_.win_kv_addr[l]);
+            if (kv_.compact_win) p->patch_addr(10, kv_.win_kv_sc_addr[l]);
             p->patch_addr(14, use_solo_c1 ? kv_.solo_cmp_addr(kv_owner) : kv_.cmp_kv_addr[kv_owner]);
             p->patch_addr(15, use_solo_c1 ? kv_.solo_cmp_sc_addr(kv_owner) : kv_.cmp_kv_sc_addr[kv_owner]);
             p->patch_addr(16, la.attn_sink);
@@ -1319,19 +1573,136 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
             p->patch_addr(19, f8_woa_scale_addr_[l]);
             p->patch_addr(20, bf16_wob_addr_[l]);
             p->patch_addr(21, f8_wob_scale_addr_[l]);
-            if (rt_.device_tick_enabled()) p->rebind_tick_slots("c1w_pre_L" + std::to_string(l));
+            if (!use_tp4_dense_) {
+                for (int gr = 2; gr < tp4_woa_grps(); ++gr) {
+                    p->patch_addr(20 + gr, bf16_woa_addr_[l] + uint64_t(gr) * kWoaGrpW_c1);
+                }
+                p->patch_addr(28, la.hc_ffn_fn);
+                p->patch_addr(29, la.hc_ffn_scale);
+                p->patch_addr(30, la.hc_ffn_base);
+                p->patch_addr(31, la.ffn_norm);
+                p->patch_addr(35, la.gate_w);
+                p->patch_addr(36, la.gate_bias);
+                if (ep4_eplb_active_) {
+                    p->patch_addr(37, eplb_lut_addr(l));
+                    p->patch_srf(10, eplb_route_e_start(l, K, uint32_t(ep_e_start_default())));
+                }
+                if (l >= c1_sram_l0_all) {
+                    p->patch_srf(11, uint32_t((l - c1_sram_l0_all) * ep_local_experts()));
+                } else if (fp8_w13_addr_[l] != 0) {
+                    p->patch_addr(38, bf16_sh13_addr_[l]);
+                    p->patch_addr(39, fp8_w13_addr_[l]);
+                    p->patch_addr(41, fp8_w2_addr_[l]);
+                    if (use_moe_fp8_143_) {
+                        if (layer_wht_rot(l) == WhtRotBlockSize::Wht32) {
+                            throw std::logic_error("dsv41: fail-closed: C1 DB f8_vmoe_up patch does not support WHT-32 (rot=2)");
+                        }
+                        p->patch_addr(40, w13_c_scale_addr_[l]);
+                        p->patch_addr(42, w2_c_scale_addr_[l]);
+                        p->patch_srf(12, f32_bits(layer_uses_wht64(l) ? -kSwigluLimit : kSwigluLimit));
+                    }
+                }
+            }
+        }
+    };
+    static constexpr int kIdxSrcOrdToLayer[8] = {2, 8, 14, 20, 24, 28, 32, 36};
+    auto pl_embed       = [&]() -> DirectPlan* { return wb ? wb->verify_embed.get() : dc.verify_embed.get(); };
+    auto pl_pre         = [&](int l) -> DirectPlan* {
+        DirectPlan* p_static = wb ? wb->verify_pre[l].get() : dc.verify_pre[l][cb].get();
+        if (p_static) {
+            patch_plan_pos_buf(p_static, active_pos_buf);
+            return p_static;
+        }
+        const int ratio_l = Dsv41KvCache::compress_ratio(l);
+        DirectPlan* p = wb
+            ? ((ratio_l == 2) ? wb->verify_pre_r2_db[l & 1].get() : wb->verify_pre_r1_db[l & 1].get())
+            : ((ratio_l == 2) ? dc.verify_pre_r2_db[l & 1].get() : dc.verify_pre_r1_db[l & 1].get());
+        if (p) {
+            patch_c1_pre_common(p, l, /*with_idx_a=*/false, /*with_attn_o=*/true);
+            p->patch_addr(0, laddr_[l].attn_norm);
+            p->patch_addr(1, bf16_wqa_addr_[l]);
+            p->patch_addr(2, bf16_wkv_addr_[l]);
+            p->patch_addr(3, laddr_[l].hc_attn_fn);
+            p->patch_addr(4, f8_wqa_scale_addr_[l]);
+            p->patch_addr(5, laddr_[l].q_norm);
+            p->patch_addr(6, bf16_wqb_addr_[l]);
+            p->patch_addr(7, f8_wkv_scale_addr_[l]);
+            p->patch_addr(8, laddr_[l].kv_norm);
+            p->patch_addr(11, laddr_[l].hc_attn_scale);
+            p->patch_addr(12, laddr_[l].hc_attn_base);
+            p->patch_addr(13, f8_wqb_scale_addr_[l]);
+            patch_plan_pos_buf(p, active_pos_buf);
+            if (rt_.device_tick_enabled()) p->rebind_tick_slots((wb ? "c1w_pre_L" : "c1_pre_L") + std::to_string(l));
         }
         return p;
     };
-    auto pl_pre_g1      = [&](int l) -> DirectPlan* { return wb ? wb->verify_pre_g1[l].get() : dc.verify_pre_g1[l].get(); };
-    auto pl_idx_a       = [&](int ii) -> DirectPlan* { return wb ? wb->verify_pre_idx_a[ii].get() : dc.verify_pre_idx_a[ii].get(); };
-    auto pl_idx_topk    = [&](int ii) -> DirectPlan* { return wb ? wb->verify_pre_idx_topk[ii].get() : dc.verify_pre_idx_topk[ii].get(); };
-    auto pl_idx_b       = [&](int ii) -> DirectPlan* { return wb ? wb->verify_pre_idx_b[ii].get() : dc.verify_pre_idx_b[ii].get(); };
-    auto pl_idx_4096    = [&](int ii) -> DirectPlan* { return wb ? wb->idx_mme_4096[ii].get() : dc.idx_mme_t6_4096[ii].get(); };
-    auto pl_idx_64k     = [&](int sl) -> DirectPlan* { return wb ? wb->idx_mme_64k[sl].get() : dc.idx_mme_t6_64k[sl].get(); };
-    auto pl_idx_pruned  = [&]() -> DirectPlan* { return wb ? wb->idx_mme_pruned.get() : dc.idx_mme_t6_pruned.get(); };
-    auto pl_idx_tail    = [&](int sl) -> DirectPlan* { return wb ? wb->idx_tail[sl].get() : dc.idx_tail_t6[sl].get(); };
-    auto pl_idx_strm    = [&](int sl) -> DirectPlan* { return wb ? wb->idx_topk_stream[sl].get() : dc.idx_topk_stream_t6[sl].get(); };
+    auto pl_pre_g1      = [&](int l) -> DirectPlan* {
+        DirectPlan* p = wb ? wb->verify_pre_g1[l].get() : dc.verify_pre_g1[l].get();
+        patch_plan_pos_buf(p, active_pos_buf);
+        return p;
+    };
+    auto pl_idx_a       = [&](int ii) -> DirectPlan* {
+        DirectPlan* p_static = wb ? wb->verify_pre_idx_a[ii].get() : dc.verify_pre_idx_a[ii].get();
+        if (p_static) {
+            patch_plan_pos_buf(p_static, active_pos_buf);
+            return p_static;
+        }
+        DirectPlan* p = wb ? wb->verify_pre_idx_a_r1_db[ii & 1].get() : dc.verify_pre_idx_a_r1_db[ii & 1].get();
+        if (p && ii >= 0 && ii < 8) {
+            const int l = kIdxSrcOrdToLayer[ii];
+            patch_c1_pre_common(p, l, /*with_idx_a=*/true, /*with_attn_o=*/false);
+            patch_plan_pos_buf(p, active_pos_buf);
+            if (rt_.device_tick_enabled()) p->rebind_tick_slots((wb ? "c1w_idx_a_L" : "c1_idx_a_L") + std::to_string(l));
+        }
+        return p;
+    };
+    auto pl_idx_topk    = [&](int ii) -> DirectPlan* {
+        DirectPlan* p = wb ? wb->verify_pre_idx_topk[ii].get() : dc.verify_pre_idx_topk[ii].get();
+        patch_plan_pos_buf(p, active_pos_buf);
+        return p;
+    };
+    auto pl_idx_b       = [&](int ii) -> DirectPlan* {
+        DirectPlan* p_static = wb ? wb->verify_pre_idx_b[ii].get() : dc.verify_pre_idx_b[ii].get();
+        if (p_static) {
+            patch_plan_pos_buf(p_static, active_pos_buf);
+            return p_static;
+        }
+        DirectPlan* p = wb
+            ? ((ii < 3) ? wb->verify_pre_idx_b_r2_db[ii & 1].get() : wb->verify_pre_idx_b_r1_db[ii & 1].get())
+            : ((ii < 3) ? dc.verify_pre_idx_b_r2_db[ii & 1].get() : dc.verify_pre_idx_b_r1_db[ii & 1].get());
+        if (p && ii >= 0 && ii < 8) {
+            const int l = kIdxSrcOrdToLayer[ii];
+            patch_c1_pre_common(p, l, /*with_idx_a=*/false, /*with_attn_o=*/true);
+            patch_plan_pos_buf(p, active_pos_buf);
+            if (rt_.device_tick_enabled()) p->rebind_tick_slots((wb ? "c1w_idx_b_L" : "c1_idx_b_L") + std::to_string(l));
+        }
+        return p;
+    };
+    auto pl_idx_4096    = [&](int ii) -> DirectPlan* {
+        DirectPlan* p = wb ? wb->idx_mme_4096[ii].get() : dc.idx_mme_t6_4096[ii].get();
+        patch_plan_pos_buf(p, active_pos_buf);
+        return p;
+    };
+    auto pl_idx_64k     = [&](int sl) -> DirectPlan* {
+        DirectPlan* p = wb ? wb->idx_mme_64k[sl].get() : dc.idx_mme_t6_64k[sl].get();
+        patch_plan_pos_buf(p, active_pos_buf);
+        return p;
+    };
+    auto pl_idx_pruned  = [&]() -> DirectPlan* {
+        DirectPlan* p = wb ? wb->idx_mme_pruned.get() : dc.idx_mme_t6_pruned.get();
+        patch_plan_pos_buf(p, active_pos_buf);
+        return p;
+    };
+    auto pl_idx_tail    = [&](int sl) -> DirectPlan* {
+        DirectPlan* p = wb ? wb->idx_tail[sl].get() : dc.idx_tail_t6[sl].get();
+        patch_plan_pos_buf(p, active_pos_buf);
+        return p;
+    };
+    auto pl_idx_strm    = [&](int sl) -> DirectPlan* {
+        DirectPlan* p = wb ? wb->idx_topk_stream[sl].get() : dc.idx_topk_stream_t6[sl].get();
+        patch_plan_pos_buf(p, active_pos_buf);
+        return p;
+    };
     auto pl_post_attn   = [&](int l) -> DirectPlan* {
         DirectPlan* p_static = wb ? wb->verify_post_attn[l].get() : dc.verify_post_attn[l].get();
         if (p_static) return p_static;
@@ -1354,6 +1725,17 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
             if (c1_direct_sh_owner()) p->patch_addr(5, bf16_sh2_addr_[l]);
             p->patch_srf(0, eplb_route_e_start(l, K, uint32_t(ep_e_start_default())));
             p->patch_srf(1, srf1);
+            if (l < hbm_fp8_layers_) {
+                if (wb && wb->c1_zb_mme_exec_wht64) {
+                    const bool l_wht = layer_uses_wht64(l);
+                    p->patch_addr(8, l_wht ? wb->c1_zb_qman_addr_wht64 : wb->c1_zb_qman_addr);
+                    p->patch_addr(9, l_wht ? wb->c1_zb_cfg_addr_wht64  : wb->c1_zb_cfg_addr);
+                } else if (!wb && dc.c1_zb_mme_exec_wht64) {
+                    const bool l_wht = layer_uses_wht64(l);
+                    p->patch_addr(8, l_wht ? dc.c1_zb_qman_addr_wht64 : dc.c1_zb_qman_addr);
+                    p->patch_addr(9, l_wht ? dc.c1_zb_cfg_addr_wht64  : dc.c1_zb_cfg_addr);
+                }
+            }
             if (rt_.device_tick_enabled()) p->rebind_tick_slots((wb ? "c1w_pa_L" : "c1_post_attn_L") + std::to_string(l));
         }
         return p;
@@ -1363,8 +1745,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
         const bool is_db = p && (wb ? !wb->verify_hc_ffn[l] : !dc.verify_hc_ffn[l]);
         if (is_db) {
             const auto& la = laddr_[l];
-            const bool use_hc_bf16_ffn = false;
-            p->patch_addr(0, use_hc_bf16_ffn ? bf16_hc_ffn_fn_[l] : la.hc_ffn_fn);
+            p->patch_addr(0, la.hc_ffn_fn);
             p->patch_addr(1, la.hc_ffn_scale);
             p->patch_addr(2, la.hc_ffn_base);
             if (rt_.device_tick_enabled()) {
@@ -1374,8 +1755,14 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
         return p;
     };
     auto pl_shared_dn   = [&](int l) -> DirectPlan* { return wb ? wb->verify_shared_dn[l].get() : dc.verify_shared_dn[l].get(); };
-    auto pl_zb_mme      = [&]() -> DirectPlan* { return wb ? wb->c1_zb_mme_exec.get() : dc.c1_zb_mme_exec.get(); };
-    auto pl_zb_w13      = [&]() -> DirectPlan* { return wb ? wb->c1_zb_w13.get() : dc.c1_zb_w13.get(); };
+    auto pl_zb_mme      = [&](int l) -> DirectPlan* {
+        if (wb) return (layer_uses_wht64(l) && wb->c1_zb_mme_exec_wht64) ? wb->c1_zb_mme_exec_wht64.get() : wb->c1_zb_mme_exec.get();
+        return (layer_uses_wht64(l) && dc.c1_zb_mme_exec_wht64) ? dc.c1_zb_mme_exec_wht64.get() : dc.c1_zb_mme_exec.get();
+    };
+    auto pl_zb_w13      = [&](int l) -> DirectPlan* {
+        if (wb) return (layer_uses_wht64(l) && wb->c1_zb_w13_wht64) ? wb->c1_zb_w13_wht64.get() : wb->c1_zb_w13.get();
+        return (layer_uses_wht64(l) && dc.c1_zb_w13_wht64) ? dc.c1_zb_w13_wht64.get() : dc.c1_zb_w13.get();
+    };
     auto pl_post_moe    = [&](int l) -> DirectPlan* {
         DirectPlan* p = wb ? wb->verify_post_moe_for(l) : dc.verify_post_moe_for(l);
         if (wb && p && !wb->verify_post_moe_l[l] && wb->verify_post_moe_db[0] &&
@@ -1389,15 +1776,19 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
     auto pl_argmax      = [&]() -> DirectPlan* { return wb ? wb->verify_argmax_reduce.get() : dc.verify_argmax_reduce.get(); };
 
     const bool use_t6_mme = !g1 && (cb == 3) && (pl_idx_a(0) != nullptr);
-    if (wb && use_t6_mme && (start_pos + K > 4096) && !wb->idx_mme_64k[0]) {
+    if (wb && use_t6_mme && ((start_pos + K > 4096) || (use_route1c_ && !wb->idx_mme_4096[0])) && !wb->idx_mme_64k[0]) {
         ensure_c1_wide_mme_idx_plans((K == 8) ? 0 : 1, K, /*need_long=*/true);
     }
     if (use_t6_mme && kv_.index_mirror) {
         ensure_idx_mirror(0, start_pos);
     }
-    const bool fast_4k_mme = use_t6_mme && !kv_.stream_idx_mirror && (start_pos + K <= 4096);
+    const uint32_t c1_isc_st = dsv41_c1_idx_scores_stride(use_route3b_, sc_.idx_scores_stride, sc_.idx_scores_stride_dp);
+    const bool c1_has_r3b = dsv41_c1_has_r3b_tail(use_route3b_, sc_.idx_scores_stride_dp);
+    const uint32_t c1_strm_cap = dsv41_c1_stream_idx_seg_cap(kv_.stream_idx_mirror, c1_isc_st, c1_has_r3b);
+    const bool fast_4k_mme = use_t6_mme && !kv_.stream_idx_mirror && !use_route1c_ && (start_pos + K <= 4096);
     auto patch_t6_128k = [&](int slot, uint64_t ik_base, int ratio, uint32_t base_k, uint32_t n_tiles, uint32_t max_cmp_l,
-                             bool local_mir = false) {
+                             bool local_mir = false, int kv_owner = 3, int kv_slot = 0, int layer_l = 20,
+                             bool do_stream = false) {
         auto& pl = *pl_idx_64k(slot);
         uint64_t mask = (n_tiles >= 64u) ? ~uint64_t(0) : ((1ull << n_tiles) - 1ull);
         const uint32_t lim = std::min<uint32_t>(n_tiles, 14u);
@@ -1406,6 +1797,20 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
             else                   mask |= (1ull << (32u + ti));
         }
         pl.set_opt_mask(mask);
+        pl.patch_srf(66, dsv41_c1_idx_reduce_flags(use_route3b_, use_route1c_, cfg_.route3b_l20_only,
+                                                   sc_.idx_scores_stride_dp, layer_l, do_stream));
+        if (use_route1c_) {
+            for (uint32_t ti = 0; ti < n_tiles; ++ti) {
+                const uint32_t ko = base_k + ti * 8192u;
+                const int phys = kv_.idx_pool.phys_frame(kv_owner, kv_slot, int(ko >> 13));
+                pl.patch_addr(int(ti), r1c_f8_addr(phys));
+                pl.patch_addr(16 + int(ti), r1c_ksc_addr(phys));
+                pl.patch_srf(int(ti), ko);
+            }
+            pl.patch_addr(32, kv_.idx_pool.pt_dev_addr(kv_owner));
+            pl.patch_srf(16, uint32_t(ratio));
+            return;
+        }
         for (uint32_t ti = 0; ti < n_tiles; ++ti) {
             const uint32_t k_loc = ti * 8192u;
             const uint32_t ko = base_k + k_loc;
@@ -1423,18 +1828,72 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
         pl.patch_srf(0, uint32_t(ratio));
         pl.patch_srf(2, j_start << 2);
     };
+    auto patch_r1c_4096 = [&](int ii, int kv_owner, int phys, int l) {
+        DirectPlan* p4k = pl_idx_4096(ii);
+        p4k->patch_addr(0, r1c_f8_addr(phys));
+        p4k->patch_addr(1, r1c_ksc_addr(phys));
+        if (kv_.paged_idx) p4k->patch_addr(2, kv_.idx_pool.pt_dev_addr(kv_owner));
+        p4k->patch_srf(66, dsv41_c1_idx_reduce_flags(
+                               use_route3b_, /*use_route1c=*/true, cfg_.route3b_l20_only,
+                               sc_.idx_scores_stride_dp, l, /*do_stream=*/false));
+    };
+    int r1c_l20_1p_phys = -1, r1c_l20_1p_clen = -1;
+    int r1c_l20_2p_p0 = -1, r1c_l20_2p_p1 = -1, r1c_l20_2p_clen = -1;
     auto run_t6_stream_idx = [&](DirectPlan* pl_a, int l, int kv_owner, int ratio, int clen,
                                  uint64_t ik_base, uint32_t max_cmp_l,
                                  DirectPlan** out_arr, int& out_n, bool use_f63_patch = false) -> bool {
-        const bool do_stream = use_pf_stream_idx_ && (clen > 65536);
+        const bool do_stream = use_pf_stream_idx_ && (clen > int(c1_strm_cap));
+        const uint32_t seg_sz = do_stream ? 65536u : c1_strm_cap;
         const uint32_t n_segs = do_stream ? ((uint32_t(clen) + 65535u) >> 16) : 1u;
+        if (use_route1c_) {
+            if (pl_a) pl_a->run();
+            const int p0_now = kv_.idx_pool.phys_frame(kv_owner, 0, 0);
+            const int p1_now = (clen > 8192) ? kv_.idx_pool.phys_frame(kv_owner, 0, 1) : -1;
+            const bool skip_l24_unpack = (l > 20) && (clen <= 16384) &&
+                                         (r1c_l20_2p_clen == clen) && (r1c_l20_2p_p0 == p0_now) &&
+                                         (r1c_l20_2p_p1 == p1_now) && (p0_now >= 0);
+            for (uint32_t seg = 0u; seg < n_segs; ++seg) {
+                const uint32_t k_seg = seg << 16;
+                const uint32_t seg_len = std::min<uint32_t>(seg_sz, uint32_t(clen) - k_seg);
+                const uint32_t n_tiles = (seg_len + 8191u) / 8192u;
+                if (skip_l24_unpack) {
+                    if (seg == 0u) {
+                        if (DirectPlan* iq_p = r1c_ensure_iq_plan(K)) iq_p->run();
+                    }
+                } else {
+                    r1c_run_c1_prepare(kv_owner, 0, k_seg, n_tiles, clen, ratio, /*run_iq=*/(seg == 0u), /*T_iq=*/K);
+                }
+                patch_t6_128k(0, ik_base, ratio, k_seg, n_tiles, max_cmp_l, true, kv_owner, 0, l, do_stream);
+                const bool is_last = (seg + 1u == n_segs);
+                DirectPlan* local_arr[4];
+                DirectPlan** dst = is_last ? out_arr : local_arr;
+                int n_loc = 0;
+                int& n_ref = is_last ? out_n : n_loc;
+                dst[n_ref++] = pl_idx_64k(0);
+                if (do_stream) {
+                    const uint32_t nf_flag = (is_last && n_segs > 1u) ? 0x400u : 0u;
+                    pl_idx_strm(0)->patch_srf(0, uint32_t(ratio));
+                    pl_idx_strm(0)->patch_srf(1, ((l == 20) ? 1u : 0u) | 0x200u | nf_flag | (seg << 16));
+                    dst[n_ref++] = pl_idx_strm(0);
+                }
+                if (!is_last) {
+                    rt_.run_chain(std::span<DirectPlan* const>(local_arr, size_t(n_loc)));
+                }
+            }
+            if (l == 20 && clen <= 16384 && kv_.paged_idx && r1c_pool_ && p0_now >= 0) {
+                r1c_l20_2p_p0 = p0_now;
+                r1c_l20_2p_p1 = p1_now;
+                r1c_l20_2p_clen = clen;
+            }
+            return do_stream;
+        }
         if (kv_.stream_idx_mirror) {
             // idx_unpack_seg_ is single-buffered; stream segments sequentially and chain the final one into out_arr.
             for (uint32_t seg = 0u; seg < n_segs; ++seg) {
                 const uint32_t k_seg = seg << 16;
                 const uint32_t seg_len = std::min<uint32_t>(65536u, uint32_t(clen) - k_seg);
                 const uint32_t mme_end_loc = ((seg_len + 8191u) / 8192u) * 8192u;
-                patch_t6_128k(0, ik_base, ratio, k_seg, mme_end_loc / 8192u, max_cmp_l, true);
+                patch_t6_128k(0, ik_base, ratio, k_seg, mme_end_loc / 8192u, max_cmp_l, true, kv_owner, 0, l, do_stream);
                 patch_idx_unpack_seg(kv_owner, 0, int(k_seg), int(seg_len), ratio, /*zero_base_dst=*/true);
                 const bool is_last = (seg + 1u == n_segs);
                 DirectPlan* local_arr[5];
@@ -1461,9 +1920,9 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
         for (uint32_t seg = 0u; seg < n_segs; seg += 2u) {
             auto patch_seg = [&](int slot, uint32_t s_idx) {
                 const uint32_t k_seg = s_idx << 16;
-                const uint32_t seg_len = std::min<uint32_t>(65536u, uint32_t(clen) - k_seg);
+                const uint32_t seg_len = std::min<uint32_t>(seg_sz, uint32_t(clen) - k_seg);
                 const uint32_t mme_end_loc = ((seg_len + 8191u) / 8192u) * 8192u;
-                patch_t6_128k(slot, ik_base, ratio, k_seg, mme_end_loc / 8192u, max_cmp_l, false);
+                patch_t6_128k(slot, ik_base, ratio, k_seg, mme_end_loc / 8192u, max_cmp_l, false, kv_owner, 0, l, do_stream);
                 if (do_stream) {
                     const uint32_t nf_flag = (s_idx + 1u == n_segs && n_segs > 1u) ? 0x400u : 0u;
                     pl_idx_strm(slot)->patch_srf(0, uint32_t(ratio));
@@ -1511,11 +1970,20 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
         const int clen = idx_clen(ratio);
         if (clen <= kIdxTopK) return;
         if (l > 20 && clen > 16384) return;
-        const bool use_mir_slice = kv_.stream_idx_mirror && (clen <= Dsv41KvCache::kStreamMirSliceRows);
-        const bool need_mir_stream = (use_pf_stream_idx_ && clen > 65536) || (kv_.stream_idx_mirror && !use_mir_slice);
-        // Phase 8 W2.3: When !stream_idx_mirror && clen <= 131072 && chain_enabled, L14 & L20 patch via
-        // device-ordered flush_patches_fence63 (zero host drain_ring stall!).
-        if (rt_.chain_enabled() && !kv_.stream_idx_mirror && clen <= 131072) return;
+        const bool use_mir_slice = !use_route1c_ && kv_.stream_idx_mirror && (clen <= Dsv41KvCache::kStreamMirSliceRows);
+        const bool need_mir_stream = use_route1c_ || (use_pf_stream_idx_ && clen > int(c1_strm_cap)) || (kv_.stream_idx_mirror && !use_mir_slice);
+        // Lane B18: Single-page Route 1C (clen <= 8192) chains pl_a -> iq -> unpack_c1 -> idx_{4096,64k}
+        // via device-ordered flush_patches_fence63 with ZERO synchronous DirectPlan::run() or host drain_ring!
+        if (use_route1c_ && clen <= 8192) {
+            if (dsv41_c1_route1c_single_page_chain_eligible(use_route1c_, rt_.chain_enabled(), clen)) return;
+            if (l > 20 || clen <= 4096) return;
+            mme_m = (1u << (ii & 1));
+            return;
+        }
+        // Phase 8 W2.3 + Wave 4A SSOT: When !stream_idx_mirror && !use_route1c_ && clen <= 131072 && chain_enabled,
+        // L14 & L20 patch via device-ordered flush_patches_fence63 (zero host drain_ring stall!).
+        // Route 1C (>8192) uses synchronous DirectPlan::run() inside run_t6_stream_idx so it MUST drain_ring().
+        if (dsv41_c1_f63_idx_patch_eligible(rt_.chain_enabled(), kv_.stream_idx_mirror, use_route1c_, clen)) return;
         if (need_mir_stream) {
             mme_m = 3u;
             tail_m = 3u;
@@ -1570,8 +2038,8 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
         if (use_t6_mme) {
             const uint32_t max_cmp_l = uint32_t((ratio == 2) ? kv_.max_cmp_r2 : kv_.max_cmp_r1);
             const int clen = idx_clen(ratio);
-            const bool use_mir_slice = kv_.stream_idx_mirror && (clen <= Dsv41KvCache::kStreamMirSliceRows);
-            const bool need_mir_stream = (use_pf_stream_idx_ && clen > 65536) || (kv_.stream_idx_mirror && !use_mir_slice);
+            const bool use_mir_slice = !use_route1c_ && kv_.stream_idx_mirror && (clen <= Dsv41KvCache::kStreamMirSliceRows);
+            const bool need_mir_stream = use_route1c_ || (use_pf_stream_idx_ && clen > int(c1_strm_cap)) || (kv_.stream_idx_mirror && !use_mir_slice);
             const uint64_t ik_base = kv_.index_mirror
                                          ? (use_mir_slice ? kv_.idx_mirror_slice(kv_owner) : kv_.idx_mirror(kv_owner))
                                          : (kv_.paged_idx ? kv_.idx_pool.pool_base_addr() : kv_.idx_addr(kv_owner, 0));
@@ -1585,6 +2053,45 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 DirectPlan* arr[3] = {pl_idx_a(ii_raw), pl_idx_pruned(),
                                       pl_idx_topk(ii_raw)};
                 rt_.run_chain(arr);
+            } else if (use_route1c_ && clen <= 8192) {
+                const bool use_4k = dsv41_c1_route1c_use_4k_fast_path(use_route1c_, clen, pl_idx_4096(ii_raw) != nullptr);
+                DirectPlan* iq_p = r1c_ensure_iq_plan(K);
+                DirectPlan* unp_p = nullptr;
+                const int slot = (l > 20) ? 1 : (ii_raw & 1);
+                const int phys = kv_.idx_pool.phys_frame(kv_owner, 0, 0);
+                const bool need_unpack = (l <= 20) || (phys < 0) || (phys != r1c_l20_1p_phys) || (clen != r1c_l20_1p_clen);
+                if (need_unpack) {
+                    unp_p = r1c_prepare_unpack_c1_plan(kv_owner, 0, 0u, clen, phys, ratio, active_pos_buf);
+                    if (unp_p != nullptr) {
+                        r1c_cache_.mark_invalid(phys);
+                        ++r1c_tail_unpacks_;
+                        ++r1c_c1_calls_;
+                        if (l == 20 && phys >= 0) {
+                            r1c_l20_1p_phys = phys;
+                            r1c_l20_1p_clen = clen;
+                        }
+                    }
+                }
+                DirectPlan* dirty[2];
+                size_t nd = 0;
+                if (unp_p) dirty[nd++] = unp_p;
+                if (use_4k) {
+                    patch_r1c_4096(ii_raw, kv_owner, phys, l);
+                    dirty[nd++] = pl_idx_4096(ii_raw);
+                } else {
+                    patch_t6_128k(slot, ik_base, ratio, 0u, 1u, max_cmp_l, true, kv_owner, 0, l, false);
+                    dirty[nd++] = pl_idx_64k(slot);
+                }
+                if (nd > 0) rt_.flush_patches(std::span<DirectPlan* const>(dirty, nd));
+                pl_idx_topk(ii_raw)->set_opt_mask(~uint64_t(0));
+                DirectPlan* arr[6];
+                int na = 0;
+                arr[na++] = pl_idx_a(ii_raw);
+                if (iq_p) arr[na++] = iq_p;
+                if (unp_p) arr[na++] = unp_p;
+                arr[na++] = use_4k ? pl_idx_4096(ii_raw) : pl_idx_64k(slot);
+                arr[na++] = pl_idx_topk(ii_raw);
+                rt_.run_chain(std::span<DirectPlan* const>(arr, size_t(na)));
             } else if (need_mir_stream) {
                 DirectPlan* hk_arr[8];
                 int hk_n = 0;
@@ -1632,11 +2139,11 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 bool first_pair = true;
                 for (uint32_t bk = 0u; bk < mme_end; bk += 262144u) {
                     const uint32_t nt0 = std::min<uint32_t>(16u, (mme_end - bk) / 8192u);
-                    patch_t6_128k(0, ik_base, ratio, bk, nt0, max_cmp_l, /*local_mir=*/use_mir_slice);
+                    patch_t6_128k(0, ik_base, ratio, bk, nt0, max_cmp_l, /*local_mir=*/use_mir_slice, kv_owner, 0, l);
                     const bool has1 = (bk + 131072u < mme_end);
                     if (has1) {
                         const uint32_t nt1 = std::min<uint32_t>(16u, (mme_end - (bk + 131072u)) / 8192u);
-                        patch_t6_128k(1, ik_base, ratio, bk + 131072u, nt1, max_cmp_l, /*local_mir=*/use_mir_slice);
+                        patch_t6_128k(1, ik_base, ratio, bk + 131072u, nt1, max_cmp_l, /*local_mir=*/use_mir_slice, kv_owner, 0, l);
                     }
                     const bool is_last = (bk + 262144u >= mme_end);
                     DirectPlan* p_arr[6];
@@ -1687,10 +2194,16 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
             }
         };
         if (!defer_c1_ingest) {
+            uint32_t ing_c = 0u;
             if (kv_src_l >= 0) {
-                ingest_c1_rows(kv_src_l, ratio);
+                if (is_tree) {
+                    // Tree commits relocate logical rows (host logical-row ingest, 0 host_sob D2H credits).
+                    ingest_c1_rows(kv_src_l, ratio);
+                } else {
+                    ing_c = host_kv_.ingest_positions_batch_async(rt_, kv_, kv_src_l, 0, nullptr, pos6, 1, K, ratio);
+                }
             }
-            host_kv_.sync_and_remap_c_idxs(rt_, syn_st_, kv_, kv_owner, kSlot0_12, K, sc_.c_idxs, l);
+            host_kv_.sync_and_remap_c_idxs_fence63(rt_, syn_st_, kv_, kv_owner, kSlot0_12, K, sc_.c_idxs, l, ing_c);
         }
         if (kv_trace_.kv_file_open()) {
             int32_t comm_s[12], comm_r[12];
@@ -1761,7 +2274,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
         }
         // Phase 4B W1.2 (#2B): Pre-patch & coalesce-flush idx_unpack_seg_[0..3] (4x4 MiB slices of stream_idx_mirror)
         // and non-colliding idx_tail_t6/idx_mme_t6_64k slots BEFORE l=0 while ring_credits==0 (zero host_sob collision!).
-        if (use_t6_mme && !need_hk_cb3_host) {
+        if (use_t6_mme && !need_hk_cb3_host && !use_route1c_) {
             DirectPlan* pre_flush[10];
             int n_pf = 0;
             uint32_t pre_mme_m = 0u, pre_tail_m = 0u;
@@ -1773,8 +2286,8 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 const int kv_owner = Dsv41KvCache::kv_owner_slot(sl);
                 const int clen = idx_clen(ratio);
                 if (clen <= kIdxTopK) continue;
-                const bool use_mir_slice = kv_.stream_idx_mirror && (clen <= Dsv41KvCache::kStreamMirSliceRows);
-                const bool need_mir_stream = (use_pf_stream_idx_ && clen > 65536) || (kv_.stream_idx_mirror && !use_mir_slice);
+                const bool use_mir_slice = !use_route1c_ && kv_.stream_idx_mirror && (clen <= Dsv41KvCache::kStreamMirSliceRows);
+                const bool need_mir_stream = use_route1c_ || (use_pf_stream_idx_ && clen > int(c1_strm_cap)) || (kv_.stream_idx_mirror && !use_mir_slice);
                 if (need_mir_stream) continue;
                 const uint64_t ik_base = kv_.index_mirror
                                              ? (use_mir_slice ? kv_.idx_mirror_slice(kv_owner) : kv_.idx_mirror(kv_owner))
@@ -1803,7 +2316,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                     }
                     if (mme_end <= 131072u && ((pre_mme_m & (1u << slot)) == 0u) &&
                         (rem == 0u || (pre_tail_m & (1u << slot)) == 0u)) {
-                        patch_t6_128k(slot, ik_base, ratio, 0u, mme_end / 8192u, max_cmp_l, /*local_mir=*/use_mir_slice);
+                        patch_t6_128k(slot, ik_base, ratio, 0u, mme_end / 8192u, max_cmp_l, /*local_mir=*/use_mir_slice, kv_owner, 0, sl);
                         pre_flush[n_pf++] = pl_idx_64k(slot);
                         pre_mme_m |= (1u << slot);
                         if (rem > 0u) {
@@ -1830,6 +2343,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
         DirectPlan* pend_pm_p = nullptr;
         uint32_t pend_hcl_so = 0u;
         uint64_t pend_hcl_val = 0ull;
+        bool has_unwaited_f63 = (use_c1_chain_commit_ && rt_.chain_enabled());
         auto flush_pend_post = [&](bool sync_f63 = false) {
             if (!has_pend_post) return;
             if (!pend_pm_p) {
@@ -1842,7 +2356,11 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                                           *pend_pm_p, /*signal_host=*/false, nullptr, /*also_fence63=*/true);
             }
             has_pend_post = false;
-            if (sync_f63) rt_.drain_fence63_sync();
+            has_unwaited_f63 = true;
+            if (sync_f63) {
+                rt_.drain_fence63_sync();
+                has_unwaited_f63 = false;
+            }
         };
         auto drain_ring = [&]() {
             const bool had_pend = has_pend_post;
@@ -1858,25 +2376,33 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 used_mme_m = 0u;
                 used_tail_m = 0u;
             }
-            if (had_pend) rt_.drain_fence63_sync();
+            if (had_pend || has_unwaited_f63) {
+                rt_.drain_fence63_sync();
+                has_unwaited_f63 = false;
+                used_mme_m = 0u;
+                used_tail_m = 0u;
+            }
         };
 
         for (int l = 0; l < 40; ++l) {
             if (l == 1) {
-                const double te0 = (prof_c1 || prof_c1_deep) ? now_ms() : 0.0;
-                engram_->wait_async_l1();
-                if (use_c1_async_engram_ && rt_.chain_enabled()) {
-                    const DirectRuntime::PdmaH2D eng_l1[1] = {
-                        {h_engram_l1_->data(), sc_.engram_emb_l1, uint32_t(K) * 6144u * 2u},
-                    };
-                    rt_.submit_pdma_h2d_scatter_fence63(eng_l1);
-                } else {
-                    syn_st_.upload(*h_engram_l1_, 0, *sc_.arena, sc_.engram_emb_l1 - sc_.arena->address(),
-                                   uint64_t(K) * 6144ull * 2ull);
-                    syn_st_.synchronize();
+                if (!l1_engram_uploaded) {
+                    const double te0 = (prof_c1 || prof_c1_deep) ? now_ms() : 0.0;
+                    engram_->wait_async_l1();
+                    if (use_c1_async_engram_ && rt_.chain_enabled()) {
+                        const DirectRuntime::PdmaH2D eng_l1[1] = {
+                            {h_engram_l1_->data(), sc_.engram_emb_l1, uint32_t(K) * 6144u * 2u},
+                        };
+                        rt_.submit_pdma_h2d_scatter_fence63(eng_l1);
+                        has_unwaited_f63 = true;
+                    } else {
+                        syn_st_.upload(*h_engram_l1_, 0, *sc_.arena, sc_.engram_emb_l1 - sc_.arena->address(),
+                                       uint64_t(K) * 6144ull * 2ull);
+                        syn_st_.synchronize();
+                    }
+                    if (prof_c1) p_eng_us += (now_ms() - te0) * 1000.0;
+                    if (prof_c1_deep) dp_eng1_us += (now_ms() - te0) * 1000.0;
                 }
-                if (prof_c1) p_eng_us += (now_ms() - te0) * 1000.0;
-                if (prof_c1_deep) dp_eng1_us += (now_ms() - te0) * 1000.0;
             } else if (l == 14) {
                 const double te0 = (prof_c1 || prof_c1_deep) ? now_ms() : 0.0;
                 // Phase 8 W2.3: L14 Engram already gathered asynchronously on persistent worker -> 0 us CPU stall!
@@ -1886,6 +2412,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                         {h_engram_l14_->data(), sc_.engram_emb_l14, uint32_t(K) * 6144u * 2u},
                     };
                     rt_.submit_pdma_h2d_scatter_fence63(eng_l14);
+                    has_unwaited_f63 = true;
                 } else {
                     syn_st_.upload(*h_engram_l14_, 0, *sc_.arena, sc_.engram_emb_l14 - sc_.arena->address(),
                                    uint64_t(K) * 6144ull * 2ull);
@@ -1911,14 +2438,18 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 const double thk0 = prof_c1 ? now_ms() : 0.0;
                 run_hk_cb3_stage(l, ii_raw);
                 if (prof_c1) p_hk_us += (now_ms() - thk0) * 1000.0;
-                pre_arr[np++] = pl_idx_b(ii_raw);
+                DirectPlan* ib_p = pl_idx_b(ii_raw);
+                if (ib_p && (wb ? !wb->verify_pre_idx_b[ii_raw] : !dc.verify_pre_idx_b[ii_raw])) {
+                    rt_.flush_patches_fence63(std::span<DirectPlan* const>(&ib_p, 1));
+                }
+                pre_arr[np++] = ib_p;
             } else if (ii >= 0) {
                 const int ratio = Dsv41KvCache::compress_ratio(l);
                 const int kv_owner = Dsv41KvCache::kv_owner_slot(l);
                 const uint32_t max_cmp_l = uint32_t((ratio == 2) ? kv_.max_cmp_r2 : kv_.max_cmp_r1);
                 const int clen = idx_clen(ratio);
-                const bool use_mir_slice = kv_.stream_idx_mirror && (clen <= Dsv41KvCache::kStreamMirSliceRows);
-                const bool need_mir_stream = (use_pf_stream_idx_ && clen > 65536) || (kv_.stream_idx_mirror && !use_mir_slice);
+                const bool use_mir_slice = !use_route1c_ && kv_.stream_idx_mirror && (clen <= Dsv41KvCache::kStreamMirSliceRows);
+                const bool need_mir_stream = use_route1c_ || (use_pf_stream_idx_ && clen > int(c1_strm_cap)) || (kv_.stream_idx_mirror && !use_mir_slice);
                 const uint64_t ik_base = kv_.index_mirror
                                              ? (use_mir_slice ? kv_.idx_mirror_slice(kv_owner) : kv_.idx_mirror(kv_owner))
                                              : (kv_.paged_idx ? kv_.idx_pool.pool_base_addr() : kv_.idx_addr(kv_owner, 0));
@@ -1931,8 +2462,57 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                     pre_arr[np++] = pl_idx_a(ii);
                     pre_arr[np++] = pl_idx_pruned();
                     push_idx_tail(pre_arr, np, ii, l, false);
+                } else if (use_route1c_ && clen <= 8192) {
+                    // Lane B18: Single-page Route 1C fast path:
+                    //   - clen <= 4096 short-circuits to N=4096 pl_idx_4096(ii)
+                    //   - clen <= 8192 chains pl_a -> iq_p -> [unp_p on l<=20] -> idx_{4096,64k} via Fence 63
+                    //     with ZERO host drain_ring, ZERO synchronous DirectPlan::run(), and ZERO L24..36 re-unpacks!
+                    const bool use_4k = dsv41_c1_route1c_use_4k_fast_path(use_route1c_, clen, pl_idx_4096(ii) != nullptr);
+                    const bool use_f63 = dsv41_c1_route1c_single_page_chain_eligible(use_route1c_, rt_.chain_enabled(), clen);
+                    DirectPlan* iq_p = r1c_ensure_iq_plan(K);
+                    DirectPlan* unp_p = nullptr;
+                    const int phys = kv_.idx_pool.phys_frame(kv_owner, 0, 0);
+                    const bool need_unpack = (l <= 20) || (phys < 0) || (phys != r1c_l20_1p_phys) || (clen != r1c_l20_1p_clen);
+                    if (need_unpack) {
+                        unp_p = r1c_prepare_unpack_c1_plan(kv_owner, 0, 0u, clen, phys, ratio, active_pos_buf);
+                        if (unp_p != nullptr) {
+                            r1c_cache_.mark_invalid(phys);
+                            ++r1c_tail_unpacks_;
+                            ++r1c_c1_calls_;
+                            if (r1c_c1_calls_ == 1 || r1c_c1_calls_ == 8 || r1c_c1_calls_ == 64 || (r1c_c1_calls_ % 256) == 0) {
+                                print_r1c_stats();
+                            }
+                            if (l == 20 && phys >= 0) {
+                                r1c_l20_1p_phys = phys;
+                                r1c_l20_1p_clen = clen;
+                            }
+                            if (prof_c1) ++p_unpack_cnt;
+                        }
+                    }
+                    if (use_f63) flush_pend_post(false);
+                    else drain_ring();
+                    DirectPlan* dirty[2];
+                    size_t nd = 0;
+                    if (unp_p) dirty[nd++] = unp_p;
+                    if (use_4k) {
+                        patch_r1c_4096(ii, kv_owner, phys, l);
+                        dirty[nd++] = pl_idx_4096(ii);
+                    } else {
+                        patch_t6_128k(slot, ik_base, ratio, 0u, 1u, max_cmp_l, true, kv_owner, 0, l, false);
+                        dirty[nd++] = pl_idx_64k(slot);
+                        if (!use_f63) used_mme_m |= (1u << slot);
+                    }
+                    if (nd > 0) {
+                        if (use_f63) rt_.flush_patches_fence63(std::span<DirectPlan* const>(dirty, nd));
+                        else         rt_.flush_patches(std::span<DirectPlan* const>(dirty, nd));
+                    }
+                    pre_arr[np++] = pl_idx_a(ii);
+                    if (iq_p) pre_arr[np++] = iq_p;
+                    if (unp_p) pre_arr[np++] = unp_p;
+                    pre_arr[np++] = use_4k ? pl_idx_4096(ii) : pl_idx_64k(slot);
+                    push_idx_tail(pre_arr, np, ii, l, false);
                 } else if (need_mir_stream) {
-                    const bool f63_strm = rt_.chain_enabled() && !kv_.stream_idx_mirror && (clen <= 131072);
+                    const bool f63_strm = dsv41_c1_f63_idx_patch_eligible(rt_.chain_enabled(), kv_.stream_idx_mirror, use_route1c_, clen);
                     if (!f63_strm) drain_ring();
                     else flush_pend_post(false);
                     const double ts0 = prof_c1 ? now_ms() : 0.0;
@@ -1980,11 +2560,11 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                     if (rem > 512u || mme_end == 0u) { mme_end = ((uint32_t(clen) + 8191u) / 8192u) * 8192u; rem = 0u; }
                     if (mme_end <= 131072u) {
                         if (l <= 20) {
-                            const bool f63_64 = rt_.chain_enabled() && !kv_.stream_idx_mirror && (clen <= 131072);
+                            const bool f63_64 = dsv41_c1_f63_idx_patch_eligible(rt_.chain_enabled(), kv_.stream_idx_mirror, use_route1c_, clen);
                             if (!pre_patched_scorer[kv_owner]) {
                                 if (!f63_64) drain_ring();
                                 else flush_pend_post(false);
-                                patch_t6_128k(slot, ik_base, ratio, 0u, mme_end / 8192u, max_cmp_l, /*local_mir=*/use_mir_slice);
+                                patch_t6_128k(slot, ik_base, ratio, 0u, mme_end / 8192u, max_cmp_l, /*local_mir=*/use_mir_slice, kv_owner, 0, l);
                                 if (rem > 0u) patch_t6_tail(slot, ik_base, ratio, mme_end);
                                 if (f63_64) {
                                     DirectPlan* dirty[2];
@@ -2012,11 +2592,11 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                         bool first_pair = true;
                         for (uint32_t bk = 0u; bk < mme_end; bk += 262144u) {
                             const uint32_t nt0 = std::min<uint32_t>(16u, (mme_end - bk) / 8192u);
-                            patch_t6_128k(0, ik_base, ratio, bk, nt0, max_cmp_l);
+                            patch_t6_128k(0, ik_base, ratio, bk, nt0, max_cmp_l, false, kv_owner, 0, l);
                             const bool has1 = (bk + 131072u < mme_end);
                             if (has1) {
                                 const uint32_t nt1 = std::min<uint32_t>(16u, (mme_end - (bk + 131072u)) / 8192u);
-                                patch_t6_128k(1, ik_base, ratio, bk + 131072u, nt1, max_cmp_l);
+                                patch_t6_128k(1, ik_base, ratio, bk + 131072u, nt1, max_cmp_l, false, kv_owner, 0, l);
                             }
                             const bool is_last = (bk + 262144u >= mme_end);
                             if (is_last) {
@@ -2043,16 +2623,31 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 }
             } else {
                 DirectPlan* pre_p = pl_pre(l);
-                if (wb && pre_p && !wb->verify_pre[l]) {
-                    flush_pend_post(false);
+                if (pre_p && (wb ? !wb->verify_pre[l] : !dc.verify_pre[l][cb]) && !has_pend_post) {
                     rt_.flush_patches_fence63(std::span<DirectPlan* const>(&pre_p, 1));
                 }
                 pre_arr[np++] = pre_p;
             }
 
+            if (!g1 && !hk_cb3 && ii >= 0 && !has_pend_post && np > 0) {
+                DirectPlan* db_fl[2];
+                size_t ndf = 0;
+                if (wb ? !wb->verify_pre_idx_a[ii] : !dc.verify_pre_idx_a[ii]) {
+                    db_fl[ndf++] = wb ? wb->verify_pre_idx_a_r1_db[ii & 1].get() : dc.verify_pre_idx_a_r1_db[ii & 1].get();
+                }
+                if (wb ? !wb->verify_pre_idx_b[ii] : !dc.verify_pre_idx_b[ii]) {
+                    db_fl[ndf++] = wb
+                        ? ((ii < 3) ? wb->verify_pre_idx_b_r2_db[ii & 1].get() : wb->verify_pre_idx_b_r1_db[ii & 1].get())
+                        : ((ii < 3) ? dc.verify_pre_idx_b_r2_db[ii & 1].get() : dc.verify_pre_idx_b_r1_db[ii & 1].get());
+                }
+                if (ndf > 0) {
+                    rt_.flush_patches_fence63(std::span<DirectPlan* const>(db_fl, ndf));
+                }
+            }
+
             const int c1_sram_l0 = c1_zb_sram_start();
-            if (!use_tp4_dense_ && l >= c1_sram_l0 && pl_zb_w13()) {
-                pre_arr[np++] = pl_zb_w13();
+            if (!use_tp4_dense_ && l >= c1_sram_l0 && pl_zb_w13(l)) {
+                pre_arr[np++] = pl_zb_w13(l);
                 if (!wb && dc.c1_zb_w2) pre_arr[np++] = dc.c1_zb_w2.get();
                 if (!wb && dc.c1_zb_reduce_ovf) pre_arr[np++] = dc.c1_zb_reduce_ovf.get();
             }
@@ -2084,7 +2679,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
             const bool next_conflicts = ((used_mme_m & nm) != 0u) || ((used_tail_m & nt) != 0u);
             const bool next_hk_cb3 = need_hk_cb3_host && (cb == 3) && (l + 1 < 40) &&
                                      (index_source_ordinal(l + 1) >= 0);
-            const bool kcap_sample_l = c1_kcap_stats_.enabled && (l >= c1_sram_l0) && (pl_zb_w13() != nullptr);
+            const bool kcap_sample_l = c1_kcap_stats_.enabled && (l >= c1_sram_l0) && (pl_zb_w13(l) != nullptr);
             const bool want_host = prof_c1_deep || next_conflicts || next_hk_cb3 || hk_short || kcap_sample_l ||
                                    (prof_c1 && l == 39) ||
                                    (((l + 1) % credit_stride == 0) && (l < 39));
@@ -2111,9 +2706,9 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 DirectPlan* ffn_arr[5];
                 int nf = 0;
                 ffn_arr[nf++] = pa_p;
-                if (l < hbm_fp8_layers_ && pl_zb_mme()) ffn_arr[nf++] = pl_zb_mme();
-                if (l >= c1_sram_l0 && pl_zb_w13()) {
-                    ffn_arr[nf++] = pl_zb_w13();
+                if (l < hbm_fp8_layers_ && pl_zb_mme(l)) ffn_arr[nf++] = pl_zb_mme(l);
+                if (l >= c1_sram_l0 && pl_zb_w13(l)) {
+                    ffn_arr[nf++] = pl_zb_w13(l);
                     if (!wb && dc.c1_zb_w2) ffn_arr[nf++] = dc.c1_zb_w2.get();
                     if (!wb && dc.c1_zb_reduce_ovf) ffn_arr[nf++] = dc.c1_zb_reduce_ovf.get();
                 }
@@ -2133,13 +2728,19 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 }
                 const double tag20 = prof_c1_deep ? now_ms() : 0.0;
                 comm_->wait_long_so(rt_.hcl_out_long_so(), seq_ffn);
+                HclSyncInfo ev_ffn{};
                 if (c1_ag) {
+                    // Pre-union sc_.y_moe_ag; separated every layer by attn_out AG/AR on comm_.
                     const size_t ag2_rows = (is_dp2_tp4() && dc.use_c1_zb_mme && c1_use_ep8_ag()) ? size_t(2 * K) : size_t(K);
-                    comm_->all_gather(sc_.y_moe_part, sc_.y_moe_ag, ag2_rows * kDim, hcclBfloat16);
+                    CommStreamDesc ag_desc{};
+                    ag_desc.allow_rtr_elision = true;
+                    const CommToken tok =
+                        comm_->all_gather_async(sc_.y_moe_part, sc_.y_moe_ag, ag2_rows * kDim, hcclBfloat16, ag_desc);
+                    ev_ffn = HclSyncInfo{uint64_t(tok.sm3_long_so_idx), tok.target_value, nullptr};
                 } else {
                     comm_->all_reduce(sc_.y_moe_part, sc_.y_moe_sum, size_t(K) * kDim, hcclBfloat16, hcclSum);
+                    ev_ffn = comm_->record_long_so();
                 }
-                const auto ev_ffn = comm_->record_long_so();
                 DirectPlan* hc_p = pl_hc_ffn(l);
                 const bool next_fused = fused_pm && (l < 39) && (l + 1 != 1) && (l + 1 != 14);
                 DirectPlan* pm_p = next_fused ? nullptr : pl_post_moe(l);
@@ -2195,6 +2796,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
             }
             if (prof_c1) p_sub_us += (now_ms() - tsub0) * 1000.0;
             if (want_host && !prof_c1_deep) {
+                has_unwaited_f63 = false;
                 ++ring_credits;
                 if (next_conflicts || next_hk_cb3 || hk_short || kcap_sample_l) {
                     drain_ring();
@@ -2224,6 +2826,8 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                     rt_.wait_host_credits(1);
                     --ring_credits;
                 }
+            } else if (!prof_c1_deep) {
+                has_unwaited_f63 = true;
             }
         }
 
@@ -2245,6 +2849,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 drain_ring();
             }
             const double thead0 = prof_c1 ? now_ms() : 0.0;
+            tp4_sparse_rows_ = 0;
             const bool fast_sparse_ag = gather_sparse_topk && use_two_stage_lmhead_ &&
                                         fp8_head_addr_ != 0 && lmhead_k_part_ > 0 && lmhead_k_part_ <= 63;
             if (fast_sparse_ag) {
@@ -2260,7 +2865,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 tpc->all_gather(sc_.argmax_idx, sc_.tp4_ag_idx, n_elems, hcclInt32);
                 if (ring_credits > 0) rt_.wait_host_credits(ring_credits);
                 tpc->synchronize();
-                last_verify_has_sparse_ = true;
+                tp4_sparse_rows_ = K;
                 Dsv41VerifyResult res;
                 res.target_tokens.assign(size_t(K), 0);
                 c1_kcap_stats_.step_done();
@@ -2296,7 +2901,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
             Dsv41VerifyResult res;
             res.target_tokens.resize(size_t(K));
             rt_.pdma_d2h_sync(sc_.dfly_out_toks, res.target_tokens.data(), uint32_t(K * 4));
-            last_verify_has_sparse_ = false;
+            resolve_bounded_lmhead_fallbacks(K, res.target_tokens);
             if (gather_sparse_topk) gather_tp4_verify_topk(K);
             c1_kcap_stats_.step_done();
             c1_commit_pending_ = false;
@@ -2353,8 +2958,10 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
         for (int ci = 0; ci < 4; ++ci) {
             const int l0 = chunks[ci][0], l1 = chunks[ci][1];
             if (l0 == 1) {
-                engram_->wait_async_l1();
-                rt_.pdma_h2d_sync(h_engram_l1_->data(), sc_.engram_emb_l1, uint32_t(kVerifyK * 6144 * 2));
+                if (!l1_engram_uploaded) {
+                    engram_->wait_async_l1();
+                    rt_.pdma_h2d_sync(h_engram_l1_->data(), sc_.engram_emb_l1, uint32_t(kVerifyK * 6144 * 2));
+                }
             } else if (l0 == 14) {
                 engram_->wait_async_l14();
                 rt_.pdma_h2d_sync(h_engram_l14_->data(), sc_.engram_emb_l14, uint32_t(kVerifyK * 6144 * 2));
@@ -2363,7 +2970,6 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
             if (use_t2 && dc.use_sram_moe) {
             const int e_loc = ep_local_experts();
             const uint32_t m_cap = 8u;
-            const uint32_t m_cap_w2 = use_moe_w2_hilo_ ? 16u : 8u;
             const uint64_t sb = align4k_u(rt_.sram_base());
             constexpr uint64_t kW13Bytes = uint64_t(2 * kInterDim) * uint64_t(kDim);
             constexpr uint64_t kW2Bytes  = uint64_t(kDim) * uint64_t(kInterDim);
@@ -2372,13 +2978,14 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
             const uint64_t x_stride   = uint64_t(m_cap) * uint64_t(kDim);
             const uint64_t w13_stride = uint64_t(2 * kInterDim) * uint64_t(kDim);
             const uint64_t y13_stride = uint64_t(m_cap) * uint64_t(2 * kInterDim) * 2ull;
-            const uint64_t a_stride   = uint64_t(m_cap_w2) * uint64_t(kInterDim);
             const uint64_t w2_stride  = uint64_t(kDim) * uint64_t(kInterDim);
-            const uint64_t y2_stride  = uint64_t(m_cap_w2) * uint64_t(kDim) * 2ull;
-            const uint32_t join_credits = 24u +
-                (use_fp8_shared_expert_
-                     ? pick_ver_f8_sh(use_tp4_dense_ ? f8_sh13_tp4_ : f8_sh13_, kVerifyK, c1_sh_hilo(kVerifyK)).signal_count
-                     : (use_tp4_dense_ ? mme_sh13_tp4_t6_.signal_count : mme_sh13_t6_.signal_count));
+            auto join_credits_for = [&](int l) -> uint32_t {
+                return 24u + (use_fp8_shared_expert_
+                                  ? pick_ver_f8_sh(use_tp4_dense_ ? f8_sh13_tp4_ : f8_sh13_, kVerifyK,
+                                                   layer_sh_hilo(l, kVerifyK))
+                                        .signal_count
+                                  : (use_tp4_dense_ ? mme_sh13_tp4_t6_.signal_count : mme_sh13_t6_.signal_count));
+            };
             int32_t raw_cnt[128];
             int32_t active_e[128];
             int32_t meta_host[260] = {};
@@ -2413,7 +3020,42 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                         pre_arr[np++] = dc.verify_pre_idx_a[ii].get();
                         pre_arr[np++] = dc.idx_mme_t6_pruned.get();
                         push_idx_tail(pre_arr, np, ii, l, false);
-                    } else if ((use_pf_stream_idx_ && clen > 65536) || kv_.stream_idx_mirror) {
+                    } else if (use_route1c_ && clen <= 8192) {
+                        const bool use_4k = dsv41_c1_route1c_use_4k_fast_path(use_route1c_, clen, dc.idx_mme_t6_4096[ii] != nullptr);
+                        DirectPlan* iq_p = r1c_ensure_iq_plan(kVerifyK);
+                        DirectPlan* unp_p = nullptr;
+                        const int phys = kv_.idx_pool.phys_frame(kv_owner, 0, 0);
+                        const bool need_unpack = (l <= 20) || (phys < 0) || (phys != r1c_l20_1p_phys) || (clen != r1c_l20_1p_clen);
+                        if (need_unpack) {
+                            unp_p = r1c_prepare_unpack_c1_plan(kv_owner, 0, 0u, clen, phys, ratio, active_pos_buf);
+                            if (unp_p != nullptr) {
+                                r1c_cache_.mark_invalid(phys);
+                                ++r1c_tail_unpacks_;
+                                ++r1c_c1_calls_;
+                                if (l == 20 && phys >= 0) {
+                                    r1c_l20_1p_phys = phys;
+                                    r1c_l20_1p_clen = clen;
+                                }
+                            }
+                        }
+                        DirectPlan* dirty[2];
+                        size_t nd = 0;
+                        if (unp_p) dirty[nd++] = unp_p;
+                        if (use_4k) {
+                            patch_r1c_4096(ii, kv_owner, phys, l);
+                            dirty[nd++] = dc.idx_mme_t6_4096[ii].get();
+                        } else {
+                            patch_t6_128k(slot, ik_base, ratio, 0u, 1u, max_cmp_l, true, kv_owner, 0, l, false);
+                            dirty[nd++] = dc.idx_mme_t6_64k[slot].get();
+                            used_mme_m |= (1u << slot);
+                        }
+                        if (nd > 0) rt_.flush_patches(std::span<DirectPlan* const>(dirty, nd));
+                        pre_arr[np++] = dc.verify_pre_idx_a[ii].get();
+                        if (iq_p) pre_arr[np++] = iq_p;
+                        if (unp_p) pre_arr[np++] = unp_p;
+                        pre_arr[np++] = use_4k ? dc.idx_mme_t6_4096[ii].get() : dc.idx_mme_t6_64k[slot].get();
+                        push_idx_tail(pre_arr, np, ii, l, false);
+                    } else if ((use_pf_stream_idx_ && clen > int(c1_strm_cap)) || kv_.stream_idx_mirror || use_route1c_) {
                         const bool did_topk = run_t6_stream_idx(dc.verify_pre_idx_a[ii].get(), l, kv_owner, ratio, clen, ik_base, max_cmp_l, pre_arr, np);
                         push_idx_tail(pre_arr, np, ii, l, did_topk);
                         used_mme_m |= 3u; used_tail_m |= 1u;
@@ -2433,7 +3075,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                         if (rem > 512u || mme_end == 0u) { mme_end = ((uint32_t(clen) + 8191u) / 8192u) * 8192u; rem = 0u; }
                         if (mme_end <= 131072u) {
                             if (l <= 20) {
-                                patch_t6_128k(slot, ik_base, ratio, 0u, mme_end / 8192u, max_cmp_l);
+                                patch_t6_128k(slot, ik_base, ratio, 0u, mme_end / 8192u, max_cmp_l, false, kv_owner, 0, l);
                                 used_mme_m |= (1u << slot);
                                 if (rem > 0u) { patch_t6_tail(slot, ik_base, ratio, mme_end); used_tail_m |= (1u << slot); }
                             }
@@ -2445,11 +3087,11 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                             bool first_pair = true;
                             for (uint32_t bk = 0u; bk < mme_end; bk += 262144u) {
                                 const uint32_t nt0 = std::min<uint32_t>(16u, (mme_end - bk) / 8192u);
-                                patch_t6_128k(0, ik_base, ratio, bk, nt0, max_cmp_l);
+                                patch_t6_128k(0, ik_base, ratio, bk, nt0, max_cmp_l, false, kv_owner, 0, l);
                                 const bool has1 = (bk + 131072u < mme_end);
                                 if (has1) {
                                     const uint32_t nt1 = std::min<uint32_t>(16u, (mme_end - (bk + 131072u)) / 8192u);
-                                    patch_t6_128k(1, ik_base, ratio, bk + 131072u, nt1, max_cmp_l);
+                                    patch_t6_128k(1, ik_base, ratio, bk + 131072u, nt1, max_cmp_l, false, kv_owner, 0, l);
                                 }
                                 const bool is_last = (bk + 262144u >= mme_end);
                                 if (is_last) {
@@ -2475,7 +3117,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                         }
                     }
                 } else {
-                    pre_arr[np++] = dc.verify_pre[l][cb].get();
+                    pre_arr[np++] = pl_pre(l);
                 }
 
                 const uint32_t rcnt_stride_c1 = use_tp_moe() ? 384u : 128u;
@@ -2483,6 +3125,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                                                    sc_.moe_route_cnt, rcnt_stride_c1 * 24u * 4u,
                                                    *dc.moe_gather, *dc.verify_shared_up_g[l]);
                 rt_.wait_host_credits(1);
+                host_kv_.mark_fence63_drained();
 
                 const int32_t* rcnt = static_cast<const int32_t*>(rt_.pdma_rx_data());
                 for (int e = 0; e < e_loc; ++e) raw_cnt[e] = 0;
@@ -2494,6 +3137,12 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                     kv_trace_.record_moe_counts(l, raw_cnt, e_loc, kVerifyK, /*is_decode=*/true);
                 }
 
+                const bool layer_wht64 = layer_uses_wht64(l);
+                const bool layer_w2_hilo = layer_uses_w2_hilo(l, /*is_prefill=*/false);
+                const uint32_t m_cap_w2_l = layer_w2_hilo ? 16u : 8u;
+                const uint64_t a_stride_l  = uint64_t(m_cap_w2_l) * uint64_t(kInterDim);
+                const uint64_t y2_stride_l = uint64_t(m_cap_w2_l) * uint64_t(kDim) * 2ull;
+
                 uint64_t seq = 0;
                 if (fp8_w13_addr_[l] != 0) {
                     const MmeTemplate& tm13_p = use_moe_fp8_143_ ? mme_moe13_f8_t8_ : mme_moe13_fp8_t8_;
@@ -2504,18 +3153,18 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                         j13.push_back({&tm13_p, sc_.moe_x_exp + uint64_t(e) * x_stride,
                                        fp8_w13_addr_[l] + uint64_t(e) * w13_stride,
                                        sc_.moe_y_w13 + uint64_t(e) * y13_stride, 0});
-                        if (!use_moe_w2_hilo_ || raw_cnt[e] <= 4) {
-                            j2.push_back({&tm2_p, sc_.moe_act_exp + uint64_t(e) * a_stride,
+                        if (!layer_w2_hilo || raw_cnt[e] <= 4) {
+                            j2.push_back({&tm2_p, sc_.moe_act_exp + uint64_t(e) * a_stride_l,
                                           fp8_w2_addr_[l] + uint64_t(e) * w2_stride,
-                                          sc_.moe_y_w2 + uint64_t(e) * y2_stride, 0});
+                                          sc_.moe_y_w2 + uint64_t(e) * y2_stride_l, 0});
                         }
                     }
-                    if (use_moe_w2_hilo_) {
+                    if (layer_w2_hilo) {
                         for (int e = 0; e < e_loc; ++e) {
                             if (raw_cnt[e] <= 4) continue;
-                            j2.push_back({&mme_moe2_f8_t16_, sc_.moe_act_exp + uint64_t(e) * a_stride,
+                            j2.push_back({&mme_moe2_f8_t16_, sc_.moe_act_exp + uint64_t(e) * a_stride_l,
                                           fp8_w2_addr_[l] + uint64_t(e) * w2_stride,
-                                          sc_.moe_y_w2 + uint64_t(e) * y2_stride, 0});
+                                          sc_.moe_y_w2 + uint64_t(e) * y2_stride_l, 0});
                         }
                     }
                     if (j13.empty()) {
@@ -2525,18 +3174,19 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                     dc.dyn_moe_set->reset();
                     const uint32_t c13 = dc.dyn_moe_set->set_stage(0u, j13, /*has_wait=*/false, 0u, 3u, rt_.sob_base() + 0u);
                     const uint32_t c2  = dc.dyn_moe_set->set_stage(1u, j2,  /*has_wait=*/true, 24u, 3u, rt_.sob_base() + 2u);
-                    dc.dyn_moe_exec->set_dyn_wait(0, c13);
-                    dc.dyn_moe_exec->set_dyn_wait(1, c2);
+                    DirectPlan* ep = (layer_wht64 && dc.dyn_moe_exec_wht64) ? dc.dyn_moe_exec_wht64.get() : dc.dyn_moe_exec.get();
+                    ep->set_dyn_wait(0, c13);
+                    ep->set_dyn_wait(1, c2);
+                    const uint32_t join_credits = join_credits_for(l);
                     if (use_moe_fp8_143_) {
                         const int32_t eb = l * e_loc;
-                        DirectPlan* ep = dc.dyn_moe_exec.get();
                         seq = rt_.submit_dyn_upload_join_gather_chain_signal_hcl(
                             dc.dyn_moe_set.get(), &eb, sc_.moe_meta + 256ull * 4ull, 4u,
                             join_credits, std::span<DirectPlan* const>(&ep, 1),
                             /*also_fence63=*/true, /*also_host=*/false);
                     } else {
                         seq = rt_.submit_dyn_upload_join_gather_signal_hcl(dc.dyn_moe_set.get(), join_credits,
-                                                                            *dc.dyn_moe_exec, /*also_fence63=*/true, /*also_host=*/false);
+                                                                            *ep, /*also_fence63=*/true, /*also_host=*/false);
                     }
                 } else {
                     int n_act = 0;
@@ -2556,11 +3206,14 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                     dc.sram_dyn_set->reset();
                     const auto& tm13_c1 = use_moe_fp8_143_ ? mme_moe13_f8_t8_ : mme_moe13_fp8_t8_;
                     const auto& tm2_c1  = use_moe_fp8_143_ ? mme_moe2_f8_t8_  : mme_moe2_fp8_t8_;
+                    const bool use_wht_sram_l = layer_wht64 && (dc.sram_reduce_wht64 != nullptr);
+                    const uint32_t w2_deq_wait = use_wht_sram_l ? 48u : 24u;
+                    DirectPlan* sram_red_l = use_wht_sram_l ? dc.sram_reduce_wht64.get() : dc.sram_reduce.get();
+                    const uint32_t join_credits = join_credits_for(l);
                     if (n_act == 0) {
-                        DirectPlan* red_pl = dc.sram_reduce.get();
                         seq = rt_.submit_dyn_upload_join_gather_chain_signal_hcl(
                             nullptr, nullptr, 0, 0u, join_credits,
-                            std::span<DirectPlan* const>(&red_pl, 1), /*also_fence63=*/true, /*also_host=*/false);
+                            std::span<DirectPlan* const>(&sram_red_l, 1), /*also_fence63=*/true, /*also_host=*/false);
                     } else {
                         constexpr uint32_t kChunkC1 = 24u;
                         constexpr uint32_t kPairsC1 = kChunkC1 / 2u;
@@ -2570,8 +3223,8 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                         for (int c = 0; c < n_chunks; ++c) {
                             const uint32_t base = uint32_t(c) * kChunkC1;
                             const uint32_t n_c = uint32_t(std::min<int>(int(kChunkC1), n_act - int(base)));
-                            auto& p13 = *dc.sram_w13[c];
-                            auto& p2  = *dc.sram_w2[c];
+                            auto& p13 = *(use_wht_sram_l ? dc.sram_w13_wht64[c] : dc.sram_w13[c]);
+                            auto& p2  = *(use_wht_sram_l ? dc.sram_w2_wht64[c]  : dc.sram_w2[c]);
                             p13.set_opt_mask((n_c == 64u) ? ~0ull : ((1ull << n_c) - 1ull));
                             uint32_t tail13_sigs = 0;
                             for (uint32_t k = 0; k < n_c; ++k) {
@@ -2597,21 +3250,21 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                                 const uint64_t sb_pair = s_w2_pair[buf];
                                 DirectMmeJob jobs2[2];
                                 size_t nj = 1;
-                                const MmeTemplate* tm2_0 = (use_moe_w2_hilo_ && raw_cnt[e0] > 4) ? &mme_moe2_f8_t16_ : &tm2_c1;
-                                jobs2[0] = {tm2_0, sc_.moe_act_exp + uint64_t(e0) * a_stride,
-                                            sb_pair, sc_.moe_y_w2 + uint64_t(e0) * y2_stride, 0};
+                                const MmeTemplate* tm2_0 = (layer_w2_hilo && raw_cnt[e0] > 4) ? &mme_moe2_f8_t16_ : &tm2_c1;
+                                jobs2[0] = {tm2_0, sc_.moe_act_exp + uint64_t(e0) * a_stride_l,
+                                            sb_pair, sc_.moe_y_w2 + uint64_t(e0) * y2_stride_l, 0};
                                 if (k0 + 1u < n_c) {
                                     const uint32_t e1 = uint32_t(active_e[base + k0 + 1u]);
-                                    const MmeTemplate* tm2_1 = (use_moe_w2_hilo_ && raw_cnt[e1] > 4) ? &mme_moe2_f8_t16_ : &tm2_c1;
-                                    jobs2[1] = {tm2_1, sc_.moe_act_exp + uint64_t(e1) * a_stride,
-                                                sb_pair + kW2Bytes, sc_.moe_y_w2 + uint64_t(e1) * y2_stride, 0};
+                                    const MmeTemplate* tm2_1 = (layer_w2_hilo && raw_cnt[e1] > 4) ? &mme_moe2_f8_t16_ : &tm2_c1;
+                                    jobs2[1] = {tm2_1, sc_.moe_act_exp + uint64_t(e1) * a_stride_l,
+                                                sb_pair + kW2Bytes, sc_.moe_y_w2 + uint64_t(e1) * y2_stride_l, 0};
                                     nj = 2;
                                 }
                                 const bool is_tail = (p + 2u >= n_pairs);
                                 const uint32_t sob2 = is_tail ? rt_.chain_sob() : (rt_.sob_base() + 24u + p);
                                 const uint32_t sig2 = dc.sram_dyn_set->set_stage(uint32_t(e_loc) + uint32_t(c) * kPairsC1 + p,
                                                                                  std::span<const DirectMmeJob>(jobs2, nj),
-                                                                                 /*has_wait=*/true, 24u, buf ? 2u : 3u, sob2);
+                                                                                 /*has_wait=*/true, w2_deq_wait, buf ? 2u : 3u, sob2);
                                 if (is_tail) tail2_sigs += sig2;
                                 else         p2.set_dyn_wait(int(p), sig2);
                             }
@@ -2619,7 +3272,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                             chain[n_plans++] = &p13;
                             chain[n_plans++] = &p2;
                         }
-                        chain[n_plans++] = dc.sram_reduce.get();
+                        chain[n_plans++] = sram_red_l;
                         seq = rt_.submit_dyn_upload_join_gather_chain_signal_hcl(
                             dc.sram_dyn_set.get(), meta_host, sc_.moe_meta, uint32_t(sizeof(meta_host)),
                             join_credits, std::span<DirectPlan* const>(chain, size_t(n_plans)),
@@ -2647,6 +3300,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                                                  *dc.verify_post_moe_for(l), /*signal_host=*/is_chunk_end, nullptr, /*also_fence63=*/true);
                 if (is_chunk_end) {
                     rt_.wait_host_credits(1);
+                    host_kv_.mark_fence63_drained();
                     used_mme_m = 0u; used_tail_m = 0u;
                     if (hk_short) ingest_c1_short_rows(kv_src_l, ratio_l, kVerifyK);
                 }
@@ -2689,7 +3343,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                         arr[na++] = dc.idx_mme_t6_pruned.get();
                         push_idx_tail(arr, na, ii, l, false);
                         seq = rt_.submit_chain_signal_hcl(std::span<DirectPlan* const>(arr, size_t(na)), /*also_fence63=*/true, /*also_host=*/false);
-                    } else if ((use_pf_stream_idx_ && clen > 65536) || kv_.stream_idx_mirror) {
+                    } else if ((use_pf_stream_idx_ && clen > int(c1_strm_cap)) || kv_.stream_idx_mirror || use_route1c_) {
                         DirectPlan* arr[10];
                         int na = 0;
                         const bool did_topk = run_t6_stream_idx(dc.verify_pre_idx_a[ii].get(), l, kv_owner, ratio, clen, ik_base, max_cmp_l, arr, na);
@@ -2718,7 +3372,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                         if (rem > 512u || mme_end == 0u) { mme_end = ((uint32_t(clen) + 8191u) / 8192u) * 8192u; rem = 0u; }
                         if (mme_end <= 131072u) {
                             if (l <= 20) {
-                                patch_t6_128k(slot, ik_base, ratio, 0u, mme_end / 8192u, max_cmp_l);
+                                patch_t6_128k(slot, ik_base, ratio, 0u, mme_end / 8192u, max_cmp_l, false, kv_owner, 0, l);
                                 used_mme_m |= (1u << slot);
                                 if (rem > 0u) { patch_t6_tail(slot, ik_base, ratio, mme_end); used_tail_m |= (1u << slot); }
                             }
@@ -2733,11 +3387,11 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                             bool first_pair = true;
                             for (uint32_t bk = 0u; bk < mme_end; bk += 262144u) {
                                 const uint32_t nt0 = std::min<uint32_t>(16u, (mme_end - bk) / 8192u);
-                                patch_t6_128k(0, ik_base, ratio, bk, nt0, max_cmp_l);
+                                patch_t6_128k(0, ik_base, ratio, bk, nt0, max_cmp_l, false, kv_owner, 0, l);
                                 const bool has1 = (bk + 131072u < mme_end);
                                 if (has1) {
                                     const uint32_t nt1 = std::min<uint32_t>(16u, (mme_end - (bk + 131072u)) / 8192u);
-                                    patch_t6_128k(1, ik_base, ratio, bk + 131072u, nt1, max_cmp_l);
+                                    patch_t6_128k(1, ik_base, ratio, bk + 131072u, nt1, max_cmp_l, false, kv_owner, 0, l);
                                 }
                                 const bool is_last = (bk + 262144u >= mme_end);
                                 DirectPlan* arr[7];
@@ -2760,7 +3414,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                         }
                     }
                 } else {
-                    seq = rt_.submit_plan_signal_hcl(*dc.verify_pre[l][cb], /*also_fence63=*/true, /*also_host=*/false);
+                    seq = rt_.submit_plan_signal_hcl(*pl_pre(l), /*also_fence63=*/true, /*also_host=*/false);
                 }
 
                 uint32_t nm = 0u, nt = 0u;
@@ -2794,8 +3448,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                     if (DirectPlan* hcp = dc.verify_hc_ffn_for(l)) {
                         if (!dc.verify_hc_ffn[l]) {
                             const auto& la = laddr_[l];
-                            const bool use_hc_bf16_ffn = false;
-                            hcp->patch_addr(0, use_hc_bf16_ffn ? bf16_hc_ffn_fn_[l] : la.hc_ffn_fn);
+                            hcp->patch_addr(0, la.hc_ffn_fn);
                             hcp->patch_addr(1, la.hc_ffn_scale);
                             hcp->patch_addr(2, la.hc_ffn_base);
                             rt_.flush_patches_fence63(std::span<DirectPlan* const>(&hcp, 1));
@@ -2819,6 +3472,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 }
                 if (is_chunk_end) {
                     rt_.wait_host_credits(1);
+                    host_kv_.mark_fence63_drained();
                     used_mme_m = 0u; used_tail_m = 0u;
                     if (hk_short) ingest_c1_short_rows(kv_src_l, ratio_l, kVerifyK);
                 }
@@ -2831,14 +3485,15 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 const int kv_src_l = Dsv41KvCache::kv_src_slot(l);
                 const int ratio_l = Dsv41KvCache::compress_ratio(l);
                 if (g1) {
-                    dc.verify_pre_g1[l]->run();
+                    pl_pre_g1(l)->run();
                 } else if (need_hk_cb3_host && cb == 3 && ii_raw >= 0) {
                     run_hk_cb3_stage(l, ii_raw);
-                    dc.verify_pre_idx_b[ii_raw]->run();
+                    pl_idx_b(ii_raw)->run();
+                    host_kv_.mark_fence63_drained();
                 } else if (ii >= 0) {
                     if (fast_4k_mme) {
-                        dc.verify_pre_idx_a[ii]->run();
-                        dc.idx_mme_t6_4096[ii]->run();
+                        pl_idx_a(ii)->run();
+                        pl_idx_4096(ii)->run();
                         run_idx_tail(ii);
                     } else {
                         const int ratio = Dsv41KvCache::compress_ratio(l);
@@ -2847,35 +3502,35 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                         const uint32_t max_cmp_l = uint32_t((ratio == 2) ? kv_.max_cmp_r2 : kv_.max_cmp_r1);
                         const int clen = idx_clen(ratio);
                         if (l > 20 && clen > 16384) {
-                            dc.verify_pre_idx_a[ii]->run();
-                            dc.idx_mme_t6_pruned->run();
+                            pl_idx_a(ii)->run();
+                            pl_idx_pruned()->run();
                             run_idx_tail(ii);
-                        } else if (clen > kIdxTopK && ((use_pf_stream_idx_ && clen > 65536) || kv_.stream_idx_mirror)) {
+                        } else if (clen > kIdxTopK && ((use_pf_stream_idx_ && clen > int(c1_strm_cap)) || kv_.stream_idx_mirror || use_route1c_)) {
                             DirectPlan* arr[10];
                             int na = 0;
-                            const bool did_topk = run_t6_stream_idx(dc.verify_pre_idx_a[ii].get(), l, kv_owner, ratio, clen, ik_base, max_cmp_l, arr, na);
+                            const bool did_topk = run_t6_stream_idx(pl_idx_a(ii), l, kv_owner, ratio, clen, ik_base, max_cmp_l, arr, na);
                             push_idx_tail(arr, na, ii, l, did_topk);
                             rt_.run_chain(std::span<DirectPlan* const>(arr, size_t(na)));
                         } else {
-                            dc.verify_pre_idx_a[ii]->run();
+                            pl_idx_a(ii)->run();
                             if (clen > kIdxTopK) {
                                 uint32_t mme_end = (uint32_t(clen) / 8192u) * 8192u;
                                 uint32_t rem = uint32_t(clen) - mme_end;
                                 if (rem > 512u || mme_end == 0u) { mme_end = ((uint32_t(clen) + 8191u) / 8192u) * 8192u; rem = 0u; }
                                 for (uint32_t bk = 0u; bk < mme_end; bk += 131072u) {
-                                    patch_t6_128k(0, ik_base, ratio, bk, std::min<uint32_t>(16u, (mme_end - bk) / 8192u), max_cmp_l);
-                                    dc.idx_mme_t6_64k[0]->run();
+                                    patch_t6_128k(0, ik_base, ratio, bk, std::min<uint32_t>(16u, (mme_end - bk) / 8192u), max_cmp_l, false, kv_owner, 0, l);
+                                    pl_idx_64k(0)->run();
                                 }
                                 if (rem > 0u) {
                                     patch_t6_tail(0, ik_base, ratio, mme_end);
-                                    dc.idx_tail_t6[0]->run();
+                                    pl_idx_tail(0)->run();
                                 }
                             }
                             run_idx_tail(ii);
                         }
                     }
                 } else {
-                    dc.verify_pre[l][cb]->run();
+                    pl_pre(l)->run();
                     if (host_kv_.enabled() && !defer_c1_ingest && cb < 3 && kv_src_l >= 0) {
                         ingest_c1_short_rows(kv_src_l, ratio_l, kVerifyK);
                     }
@@ -2894,8 +3549,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                     if (DirectPlan* hcp = dc.verify_hc_ffn_for(l)) {
                         if (!dc.verify_hc_ffn[l]) {
                             const auto& la = laddr_[l];
-                            const bool use_hc_bf16_ffn = false;
-                            hcp->patch_addr(0, use_hc_bf16_ffn ? bf16_hc_ffn_fn_[l] : la.hc_ffn_fn);
+                            hcp->patch_addr(0, la.hc_ffn_fn);
                             hcp->patch_addr(1, la.hc_ffn_scale);
                             hcp->patch_addr(2, la.hc_ffn_base);
                         }
@@ -2928,6 +3582,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
     }
 
     if (use_tp4_dense_ && tpc) {
+        tp4_sparse_rows_ = 0;
         const bool fast_sparse_ag = gather_sparse_topk && use_two_stage_lmhead_ &&
                                     fp8_head_addr_ != 0 && lmhead_k_part_ > 0 && lmhead_k_part_ <= 63;
         if (fast_sparse_ag) {
@@ -2941,7 +3596,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
             tpc->all_gather(sc_.argmax_val, sc_.tp4_ag_val, n_elems, hcclFloat32);
             tpc->all_gather(sc_.argmax_idx, sc_.tp4_ag_idx, n_elems, hcclInt32);
             tpc->synchronize();
-            last_verify_has_sparse_ = true;
+            tp4_sparse_rows_ = kVerifyK;
             Dsv41VerifyResult res;
             res.target_tokens.assign(kVerifyK, 0);
             res.verify_ms = now_ms() - t0;
@@ -2964,7 +3619,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
         Dsv41VerifyResult res;
         res.target_tokens.resize(kVerifyK);
         rt_.pdma_d2h_sync(sc_.dfly_out_toks, res.target_tokens.data(), uint32_t(kVerifyK * 4));
-        last_verify_has_sparse_ = false;
+        resolve_bounded_lmhead_fallbacks(kVerifyK, res.target_tokens);
         if (gather_sparse_topk) gather_tp4_verify_topk(kVerifyK);
         res.verify_ms = now_ms() - t0;
         return res;
@@ -3121,6 +3776,10 @@ void Dsv41Engine::dspark_commit_c1_tree(int start_pos, int committed, int branch
     const uint64_t pos_a  = use_c1_bufs ? sc_.commit_pos_buf      : sc_.pos_buf;
     const uint64_t npos_a = use_c1_bufs ? sc_.commit_next_pos_buf : sc_.next_pos_buf;
     const uint64_t comm_a = use_c1_bufs ? sc_.commit_cnt_buf      : sc_.committed_buf;
+    if (!use_c1_bufs) {
+        patch_plan_pos_buf(dspark_c1_.c1_tree_fixup_b.get(), sc_.pos_buf);
+        patch_plan_pos_buf(dspark_c1_.commit_plan.get(), sc_.pos_buf);
+    }
     DirectRuntime::PdmaH2D h2ds[3] = {
         {&npos, npos_a, 4u},
         {&comm_rb, comm_a, 4u},
@@ -3250,6 +3909,10 @@ void Dsv41Engine::dspark_commit_c1_gen_tree(int start_pos, const SpecTreeTopolog
     const uint64_t npos_a = use_c1_bufs ? sc_.commit_next_pos_buf : sc_.next_pos_buf;
     const uint64_t comm_a = use_c1_bufs ? sc_.commit_cnt_buf      : sc_.committed_buf;
     DirectPlan* const commit_pl = wb ? wb->commit_plan.get() : dspark_c1_.commit_plan.get();
+    if (!use_c1_bufs) {
+        patch_plan_pos_buf(dspark_c1_.c1_tree_fixup_b.get(), sc_.pos_buf);
+        patch_plan_pos_buf(commit_pl, sc_.pos_buf);
+    }
     if (!need_r1_fix && !need_r2_fix && use_c1_chain_commit_ && rt_.chain_enabled()) {
         DirectRuntime::PdmaH2D h2ds[3] = {
             {&npos, sc_.commit_next_pos_buf, 4u},

@@ -8,6 +8,8 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "g2m/mistral_chat_codec.hpp"
+#include "g2m/pyjson.hpp"
 #include "g2m/tokenizer.hpp"
 #include "g2m/weights.hpp"
 
@@ -628,6 +630,173 @@ void run_real_deepseek_test(const std::string& tokenizer_path) {
     }
 }
 
+// NC-3: Exact byte-level checks for pyjson (Python json.dumps ensure_ascii=False),
+// Mistral v15 InstructRequestNormalizerV15 + [MODEL_SETTINGS] + [CALL_ID] compat policy,
+// and 4-state incremental streaming Delta::ToolArgs FSM.
+void run_nc3_pyjson_and_v15_codec_tests() {
+    using namespace mistral_codec;
+
+    // 1. pyjson exact parity with Python `json.dumps(..., ensure_ascii=False)` & yage `pyjson.rs`.
+    {
+        const ojson v = ojson::parse(
+            R"({"b": [1, 2.5, 1e-7, 1e16, 100.0, 0.0001, true, null], "a": "é\n\u0001"})");
+        const std::string got = pyjson::dumps(v);
+        const std::string want =
+            R"({"b": [1, 2.5, 1e-07, 1e+16, 100.0, 0.0001, true, null], "a": "é\n\u0001"})";
+        assert(got == want);
+
+        // Additional float boundaries: 0.0, -0.0, 1e-4, 9.9999e-5, 1e15, -1.5e-7, 1e100.
+        ojson fb = ojson::array({0.0, -0.0, 1e-4, 9e-5, 1e15, -1.5e-7, 1e100});
+        assert(pyjson::dumps(fb) == "[0.0, -0.0, 0.0001, 9e-05, 1000000000000000.0, -1.5e-07, 1e+100]");
+
+        // Strict UTF-8 validation: valid multi-byte passes; invalid continuation/overlong/surrogate fails.
+        assert(pyjson::is_valid_utf8("Hello 世界 🚀 café"));
+        assert(!pyjson::is_valid_utf8(std::string("\x80", 1)));
+        assert(!pyjson::is_valid_utf8(std::string("\xC0\xAF", 2)));       // overlong '/'
+        assert(!pyjson::is_valid_utf8(std::string("\xED\xA0\x80", 3)));   // UTF-16 surrogate
+        bool threw = false;
+        try {
+            ojson bad_s = std::string("bad\xFF", 4);
+            (void)pyjson::dumps(bad_s, /*strict_utf8=*/true);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        assert(threw);
+
+        // first_json_value: strips trailing garbage & normalizes with pyjson; empty -> "{}".
+        assert(pyjson::first_json_value(R"(  {"city":"Paris","t":100.0} trailing junk )") ==
+               R"({"city": "Paris", "t": 100.0})");
+        assert(pyjson::first_json_value("   \n\t ") == "{}");
+        assert(pyjson::first_json_value("not_json  ") == "not_json");
+    }
+
+    // 2. InstructRequestNormalizerV15: consecutive same-role merge, tool schema defaults,
+    //    tool results reorder to assistant call order, [MODEL_SETTINGS], NO [CALL_ID] on encode, prefix:true.
+    {
+        const ojson tools = ojson::array({
+            {{"type", "function"}, {"function", {{"name", "get_weather"}}}},
+        });
+        const ojson rf = {
+            {"type", "json_schema"},
+            {"json_schema",
+             {{"name", "res"},
+              {"schema", {{"type", "object"}, {"properties", {{"temp", {{"type", "number"}, {"default", 20.0}}}}}}}}},
+        };
+        const ojson msgs = ojson::array({
+            {{"role", "system"}, {"content", "Sys1"}},
+            {{"role", "developer"}, {"content", "Sys2"}},
+            {{"role", "user"}, {"content", "U1"}},
+            {{"role", "user"}, {"content", "U2"}},
+            {{"role", "assistant"},
+             {"reasoning_content", "Check two cities."},
+             {"content", nullptr},
+             {"tool_calls", ojson::array({
+                                {{"id", "c_first"},
+                                 {"type", "function"},
+                                 {"function", {{"name", "get_weather"}, {"arguments", R"({"city":"Paris","n":1e-7})"}}}},
+                                {{"id", "c_second"},
+                                 {"type", "function"},
+                                 {"function", {{"name", "get_weather"}, {"arguments", R"({"city":"Lyon"})"}}}},
+                            })}},
+            // Deliberately reversed tool result order -> normalizer must reorder to c_first then c_second!
+            {{"role", "tool"}, {"tool_call_id", "c_second"}, {"content", "18C"}},
+            {{"role", "tool"}, {"tool_call_id", "c_first"}, {"content", "22C"}},
+            {{"role", "assistant"}, {"content", "Summary:   "}, {"prefix", true}},
+        });
+        ChatEncodeOptions opt;
+        opt.add_bos = true;
+        opt.enable_thinking = true;
+        opt.reasoning_effort = "max";
+        const std::string p = encode_mistral_chat(msgs, &tools, &rf, opt);
+        // Consecutive system+developer merged with "\n\n"
+        assert(p.find("[SYSTEM_PROMPT]Sys1\n\nSys2[/SYSTEM_PROMPT]") != std::string::npos);
+        // Tool schema auto-filled description="" and parameters={} via pyjson
+        assert(p.find(R"([AVAILABLE_TOOLS][{"type": "function", "function": {"name": "get_weather", "description": "", "parameters": {}}}][/AVAILABLE_TOOLS])") !=
+               std::string::npos);
+        // [MODEL_SETTINGS] includes json_schema (with pyjson 20.0) + reasoning_effort="max"
+        assert(p.find(R"([MODEL_SETTINGS]{"json_schema": {"type": "object", "properties": {"temp": {"type": "number", "default": 20.0}}}, "reasoning_effort": "max"}[/MODEL_SETTINGS])") !=
+               std::string::npos);
+        // Consecutive user messages merged with "\n\n"
+        assert(p.find("[INST]U1\n\nU2[/INST]") != std::string::npos);
+        // Encode side STOPS emitting [CALL_ID]!
+        assert(p.find("[CALL_ID]") == std::string::npos);
+        assert(p.find(R"([TOOL_CALLS]get_weather[ARGS]{"city": "Paris", "n": 1e-07}[TOOL_CALLS]get_weather[ARGS]{"city": "Lyon"}</s>)") !=
+               std::string::npos);
+        // Tool results reordered: 22C (c_first) BEFORE 18C (c_second)
+        assert(p.find("[TOOL_RESULTS]22C[/TOOL_RESULTS][TOOL_RESULTS]18C[/TOOL_RESULTS]") != std::string::npos);
+        // Final prefix:true assistant trims trailing spaces, emits NO </s>, and NO trailing [THINK]
+        assert(p.size() >= 8u && p.substr(p.size() - 8u) == "Summary:");
+        // VL text-only parity
+        const auto vl = encode_mistral_chat_vl(msgs, &tools, &rf, opt);
+        assert(vl.error.empty() && vl.text_parts.size() == 1u && vl.text_parts[0] == p);
+    }
+
+    // 3. 4-State Incremental Streaming FSM: chunk-by-chunk Delta::ToolArgs BEFORE finish(),
+    //    omitted [ARGS] `{` fallback, trailing-whitespace hold-back drop, and legacy [CALL_ID] compat!
+    {
+        std::string r_acc, c_acc;
+        std::vector<std::pair<std::string, std::string>> starts;
+        std::vector<std::vector<std::string>> arg_chunks;
+        MistralStreamParser sp(
+            /*enable_thinking=*/true, /*parse_tools=*/true, /*req_id=*/42u,
+            {
+                [&](const std::string& d) { r_acc += d; return true; },
+                [&](const std::string& d) { c_acc += d; return true; },
+                [&](size_t idx, const std::string& id, const std::string& name) {
+                    if (idx >= starts.size()) {
+                        starts.resize(idx + 1u);
+                        arg_chunks.resize(idx + 1u);
+                    }
+                    starts[idx] = {id, name};
+                    return true;
+                },
+                [&](size_t idx, const std::string& delta) {
+                    if (idx < arg_chunks.size()) arg_chunks[idx].push_back(delta);
+                    return true;
+                },
+            });
+        // Feed reasoning with trailing ws + [/THINK] + ws-only gap + tool1 (with [ARGS] split across chunks)
+        // + tool2 (omitted [ARGS] `{` fallback) + tool3 (legacy [CALL_ID] compat).
+        sp.push("[THINK]need weather ");
+        sp.push("\n[/THINK]\n\n[TOOL_CALLS]get_weather[ARGS]");
+        assert(r_acc == "need weather");
+        assert(c_acc.empty());
+        assert(starts.size() == 1u && starts[0].second == "get_weather");
+        // Incremental chunks MUST arrive BEFORE finish()!
+        sp.push("{\"city\":");
+        assert(arg_chunks[0].size() == 1u && arg_chunks[0][0] == "{\"city\":");
+        sp.push(" \"Paris\"}");
+        assert(arg_chunks[0].size() == 2u && arg_chunks[0][1] == " \"Paris\"}");
+        // Tool 2 omits [ARGS] -> `{` triggers start_call and feeds `{` into ToolArgs immediately!
+        sp.push("[TOOL_CALLS]get_weather{\"city\": \"Lyon\"}");
+        assert(starts.size() == 2u && starts[1].second == "get_weather");
+        // Tool 3 uses legacy [CALL_ID] -> backward-compat read!
+        sp.push("[TOOL_CALLS]ping[CALL_ID]legacy_99[ARGS]{\"ok\":true}</s>");
+        assert(starts.size() == 3u && starts[2].first == "legacy_99" && starts[2].second == "ping");
+        sp.finish();
+        assert(sp.saw_tool_calls() && sp.calls_closed());
+        assert(r_acc == "need weather" && c_acc.empty());
+    }
+
+    // 4. Non-streaming parse_mistral_completion: trailing garbage stripped + `{` fallback + ws drop.
+    {
+        const std::string raw =
+            "[THINK]need weather \n[/THINK]\n\n"
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"} trailing"
+            "[TOOL_CALLS]get_weather{\"city\":\"Lyon\"}";
+        const auto m = parse_mistral_completion(raw, /*enable_thinking=*/true, /*parse_tools=*/true, 7u);
+        assert(m.reasoning_content == "need weather");
+        assert(m.content.empty());
+        assert(m.tool_calls.size() == 2u);
+        assert(m.tool_calls[0].name == "get_weather");
+        assert(m.tool_calls[0].arguments_json == R"({"city": "Paris"})");
+        assert(m.tool_calls[1].name == "get_weather");
+        assert(m.tool_calls[1].arguments_json == R"({"city": "Lyon"})");
+    }
+
+    std::printf("[PASS] NC-3 pyjson + Mistral v15 normalizer + [MODEL_SETTINGS] + incremental Delta::ToolArgs FSM\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -642,6 +811,7 @@ int main(int argc, char** argv) {
     run_synthetic_tests();
     run_synthetic_slice_tests();
     run_deepseek_tokenizer_regression_tests();
+    run_nc3_pyjson_and_v15_codec_tests();
     if (argc >= 2) run_real_tekken_test(argv[1]);
     if (argc >= 3) run_real_pack_test(argv[2]);
     std::printf("[PASS] ALL test_tekken_and_m5_pack checks passed.\n");

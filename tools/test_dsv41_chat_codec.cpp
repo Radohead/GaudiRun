@@ -22,11 +22,13 @@ static void test_streaming_chunk_sizes(const std::string& full_text,
         Dsv41StreamParser parser(enable_thinking, /*parse_tools=*/true, /*req_id=*/42, {
             [&](const std::string& d) { got_r += d; return true; },
             [&](const std::string& d) { got_c += d; return true; },
-            [&](size_t idx, const ParsedToolCall& tc) {
+            [&]([[maybe_unused]] size_t idx, const ParsedToolCall& tc) {
                 assert(idx == got_calls.size());
                 got_calls.push_back(tc);
                 return true;
             },
+            nullptr,
+            nullptr,
         });
         for (size_t off = 0; off < full_text.size(); off += step) {
             parser.push(std::string_view(full_text).substr(off, std::min(step, full_text.size() - off)));
@@ -132,6 +134,8 @@ int main(int argc, char** argv) {
             [](const std::string&) { return true; },
             [&](const std::string& d) { got_c += d; return true; },
             [](size_t, const ParsedToolCall&) { return true; },
+            nullptr,
+            nullptr,
         });
         p.push("prefix\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"broken");
         p.finish();
@@ -148,6 +152,8 @@ int main(int argc, char** argv) {
             [](const std::string&) { return true; },
             [&](const std::string& d) { got_c += d; return true; },
             [&](size_t, const ParsedToolCall&) { ++tc_cnt; return true; },
+            nullptr,
+            nullptr,
         });
         for (size_t off = 0; off < bad_closed.size(); off += step) {
             p.push(std::string_view(bad_closed).substr(off, std::min(step, bad_closed.size() - off)));
@@ -189,14 +195,14 @@ int main(int argc, char** argv) {
                 [](const std::string&) { return true; },
                 [&](const std::string& d) { got_c += d; return true; },
                 nullptr,
-                [&](size_t idx, const std::string& id, const std::string& name) {
+                [&]([[maybe_unused]] size_t idx, const std::string& id, const std::string& name) {
                     assert(idx == 0);
                     got_id = id;
                     got_name = name;
                     ++start_cnt;
                     return true;
                 },
-                [&](size_t idx, const std::string& delta) {
+                [&]([[maybe_unused]] size_t idx, const std::string& delta) {
                     assert(idx == 0);
                     got_args += delta;
                     ++arg_chunks;

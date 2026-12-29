@@ -34,6 +34,13 @@ struct QpLink {
   uint64_t db_lbu = 0;
 };
 
+struct UsrFifoHandle {
+  void* uf = nullptr;
+  uint32_t hw_port = 0;
+  uint64_t db_lbu = 0;
+  bool owned = false;
+};
+
 // Device-shared thread-safe bare-metal Gaudi2 RDMA transport.
 // Lazily owned by the runtime so arbitrary overlapping Comm instances on the
 // same card share ONE ibv_context/ibv_pd/per-port CQ+USR_FIFO while each Comm
@@ -63,8 +70,17 @@ class HblTransport {
   uint32_t allowed_card_mask() const noexcept;
 
   uint32_t hw_to_ib_port(uint32_t hw_port) const;
+  // Returns 24-bit bitmask of IBV_PORT_ACTIVE scale-up ports (falls back to hw_ports_mask_).
+  uint32_t query_active_hw_ports_mask() const;
 
-  void create_init_qp(QpLink& out_qp, uint32_t hw_port, uint32_t wq_size = 512u);
+  // Per-Comm dedicated doorbell usr_fifo allocation (gracefully falls back to shared
+  // port_db_lbu_[hw_port] with owned=false if disabled or kernel returns null/ENOSPC/EBUSY).
+  UsrFifoHandle alloc_port_usr_fifo(uint32_t hw_port, bool prefer_dedicated,
+                                    uint32_t wq_size = 2048u);
+  void release_port_usr_fifo(UsrFifoHandle& handle) noexcept;
+
+  void create_init_qp(QpLink& out_qp, uint32_t hw_port, uint32_t wq_size = 512u,
+                      uint64_t override_db_lbu = 0u);
   void connect_qp_scaleup(QpLink& ql, uint32_t remote_qpn);
   void destroy_qp(QpLink& ql) noexcept;
 
@@ -96,5 +112,18 @@ class HblTransport {
 HblTransport& get_process_hbl_transport(int core_fd, uint32_t local_module_id,
                                         uint32_t allowed_card_mask,
                                         bool allow_all_modules = false);
+
+// Refcounted process-wide transport acquisition with subset mask reuse: reuses an
+// already open transport when local_module_id matches and
+// (allowed_card_mask & ~existing.allowed_card_mask()) == 0u; throws
+// std::invalid_argument on widening or module mismatch.
+HblTransport& acquire_process_hbl_transport(int core_fd, uint32_t local_module_id,
+                                            uint32_t allowed_card_mask,
+                                            bool allow_all_modules = false);
+
+// Decrements active_comms (and increments quarantined_comms if quarantined). When
+// active_comms == 0 && quarantined_comms == 0, closes and erases the transport so
+// RDMA resources are torn down strictly before synDeviceRelease().
+void release_process_hbl_transport(int core_fd, bool quarantined) noexcept;
 
 }  // namespace g2m::comm_detail

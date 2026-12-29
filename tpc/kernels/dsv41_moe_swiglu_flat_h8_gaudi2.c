@@ -86,7 +86,7 @@ void main(tensor y_w13_flat, tensor exp_tw_flat, tensor exp_meta, tensor act_exp
                 const int r = row_base + m;
                 const int ry = y13_base + m;
                 int5 rc = {0, r, 0, 0, 0};
-                const float tw = s_f32_ld_g((__global__ float*)gen_addr(rc, exp_tw_flat));
+                const float64 tw = v_f32_ld_tnsr_b(rc, exp_tw_flat, SW_L0CS);
                 int5 ic = {0, ry, 0, 0, 0};
                 int5 oc = {0, r, 0, 0, 0};
                 bfloat128 lo_bf = (bfloat128)0;

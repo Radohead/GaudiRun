@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "g2m/runtime.hpp"
+#include "g2m/dtype.hpp"
 
 namespace g2m::ops {
 
@@ -149,7 +149,7 @@ struct MoePlan {
   bool fits_in_sram = false;        // True when complete workspace fits in SRAM (0 HBM workspace needed)
   bool uses_split_sram = false;     // True when !fits_in_sram and Phase 2 hot buffers reside in SRAM while cold T-scaling buffers use hbm_workspace
 
-  static MoePlan plan(const MoeConfig& cfg,
+  [[nodiscard]] static MoePlan plan(const MoeConfig& cfg,
                       size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull);
 };
 

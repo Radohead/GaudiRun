@@ -76,6 +76,10 @@ struct alignas(64) M5ServerRpc {
     double rank_hbm_kv_mib[8]{};
     double rank_hbm_free_mib[8]{};
     double rank_code_pool_mib[8]{};
+    uint64_t rank_code_pool_cap_bytes[8]{};
+    uint64_t rank_code_pool_evictions[8]{};
+    uint64_t rank_kv_pages_used[8]{};
+    uint64_t rank_kv_pages_total[8]{};
     std::atomic<uint32_t> rank_hbm_valid[8]{};
     uint32_t pf_vl_span_count = 0;
     RpcVlSpan pf_vl_spans[kFrontendMaxRpcVlSpans]{};
@@ -144,6 +148,7 @@ public:
     bool encode_vision(const VisionEncodeRequest& req, VisionEncodeResult& out) override;
 
     // Telemetry extensions.
+    const char* comm_backend_name() const noexcept override { return engine_.comm_backend_name(); }
     void populate_backend_health(nlohmann::ordered_json& j) const override;
     void append_backend_metrics(std::string& out) const override;
 
@@ -153,6 +158,8 @@ public:
 private:
     void rpc_begin(uint32_t cmd);
     void rpc_wait();
+    void clear_pending_junction(int slot) noexcept;
+    void save_pending_junction(int slot);
 
     Mistral5Engine& engine_;
     int tp_rank_ = 0;
@@ -166,6 +173,10 @@ private:
     bool rpc_in_flight_ = false;
     bool quit_sent_ = false;
     ModelCapabilities caps_{};
+    // Y4: per-slot 64-tok grid junction snapshot captured during prefill_chunk when crossing `pos`.
+    uint32_t pending_junction_pos_[8]{};
+    std::vector<int32_t> pending_junction_prompt_[8];
+    std::vector<VlPrefixSpan> pending_junction_vl_[8];
 };
 
 }  // namespace g2m

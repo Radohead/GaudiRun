@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import math
 import pathlib
@@ -45,6 +46,163 @@ def http_json(base_url: str, path: str, payload: dict[str, Any] | None = None,
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
         return e.code, raw, time.perf_counter() - t0
+
+
+def get_health(base_url: str) -> dict[str, Any]:
+    st, data, _ = http_json(base_url, "/health", timeout=30.0)
+    if st != 200 or not isinstance(data, dict):
+        raise RuntimeError(f"GET /health failed: status={st} body={data}")
+    return data
+
+
+def _sha256_file(path: str | None) -> str | None:
+    if not path:
+        return None
+    p = pathlib.Path(path)
+    if not p.is_file():
+        return None
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _canonical_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def build_fingerprint_4tuple(
+    health: dict[str, Any],
+    oracle_path: str | None,
+    ppl_res: dict[str, Any] | None,
+) -> dict[str, Any]:
+    manifest = health.get("effective_manifest") if isinstance(health.get("effective_manifest"), dict) else {}
+    oracle_info: dict[str, Any] = {
+        "path": oracle_path or "",
+        "sha256": _sha256_file(oracle_path),
+    }
+    if isinstance(ppl_res, dict) and isinstance(ppl_res.get("vs_bf16_oracle"), dict):
+        oracle_info["tokens"] = ppl_res["vs_bf16_oracle"].get("tokens")
+        oracle_info["oracle_ppl"] = ppl_res["vs_bf16_oracle"].get("oracle_ppl")
+    return {
+        "commit": str(manifest.get("git_commit", "unknown")),
+        "weight_artifact": {
+            "weight_dir": str(manifest.get("weight_dir", "")),
+            "ckpt_dir": str(manifest.get("ckpt_dir", "")),
+            "weight_fingerprint": str(manifest.get("weight_fingerprint", "")),
+        },
+        "oracle": oracle_info,
+        "effective_manifest": manifest,
+        "effective_manifest_sha256": _canonical_sha256(manifest),
+    }
+
+
+def evaluate_path_coverage(
+    health_before: dict[str, Any],
+    health_after: dict[str, Any],
+) -> dict[str, Any]:
+    cb = health_before.get("path_coverage") if isinstance(health_before.get("path_coverage"), dict) else {}
+    ca = health_after.get("path_coverage") if isinstance(health_after.get("path_coverage"), dict) else {}
+    app = ca.get("applicable") if isinstance(ca.get("applicable"), dict) else {}
+
+    def _delta(k: str) -> int:
+        return max(0, int(ca.get(k, 0)) - int(cb.get(k, 0)))
+
+    deltas = {
+        "verify_b6_steps": _delta("verify_b6_steps"),
+        "verify_b12_steps": _delta("verify_b12_steps"),
+        "verify_t6_steps": _delta("verify_t6_steps"),
+        "verify_t12_steps": _delta("verify_t12_steps"),
+        "verify_t24p_steps": _delta("verify_t24p_steps"),
+        "pf_attn_fp8_sp_calls": _delta("pf_attn_fp8_sp_calls"),
+        "two_stage_lmhead_calls": _delta("two_stage_lmhead_calls"),
+        "bf16_full_lmhead_calls": _delta("bf16_full_lmhead_calls"),
+    }
+    gated_map = [
+        ("verify_b6", "verify_b6_steps"),
+        ("verify_b12", "verify_b12_steps"),
+        ("verify_t6", "verify_t6_steps"),
+        ("verify_t12", "verify_t12_steps"),
+        ("pf_attn_fp8_sp", "pf_attn_fp8_sp_calls"),
+        ("two_stage_lmhead", "two_stage_lmhead_calls"),
+    ]
+    statuses: dict[str, str] = {}
+    uncovered: list[str] = []
+    if not ca:
+        for name, _ in gated_map:
+            statuses[name] = "UNCOVERED"
+            uncovered.append(name)
+        return {
+            "passed": False,
+            "present": False,
+            "deltas": deltas,
+            "statuses": statuses,
+            "uncovered_paths": uncovered,
+        }
+
+    for name, key in gated_map:
+        is_app = bool(app.get(name, False))
+        if not is_app:
+            statuses[name] = "N/A"
+        elif deltas[key] > 0:
+            statuses[name] = "COVERED"
+        else:
+            statuses[name] = "UNCOVERED"
+            uncovered.append(name)
+
+    return {
+        "passed": len(uncovered) == 0,
+        "present": True,
+        "deltas": deltas,
+        "statuses": statuses,
+        "uncovered_paths": uncovered,
+    }
+
+
+def make_sp_probe_ids(base_url: str, target_len: int) -> list[int]:
+    if target_len <= 0:
+        return []
+    # Build a unique, non-cached open-ended technical prompt >= target_len tokens that reliably generates >= 48 tokens.
+    lines = [
+        "SP_COVERAGE_PROBE_HEADER: Review the following distributed systems log entries and architecture notes.\n"
+    ]
+    approx_chars = int(target_len * 4.4)
+    idx = 0
+    while sum(len(x) for x in lines) < approx_chars:
+        lines.append(
+            f"[entry {idx:04d}] ring_slot={idx % 64} page_id={(idx * 37 + 11) % 4096} "
+            f"status=active throughput_mbps={900 + (idx * 13) % 300} checksum=0x{(idx * 2654435761) & 0xffffffff:08x}\n"
+        )
+        idx += 1
+    lines.append(
+        "\nQuestion: Based on the log pattern above, write a clear 150-word technical explanation of how "
+        "paged KV cache allocation, sequence-parallel attention, and speculative verification interact."
+    )
+    ids = tokenize_chat(base_url, "".join(lines))
+    # Ensure exact >= target_len length while preserving the chat suffix (last 64 tokens).
+    if len(ids) < target_len:
+        pad_toks = tokenize_chat(
+            base_url,
+            "".join(
+                f"[extra {k:04d}] kv_block={k % 512} epoch={k // 16} ok=1\n"
+                for k in range(max(64, (target_len - len(ids)) // 8 + 16))
+            ),
+        )
+        keep_tail = min(64, len(ids))
+        head = ids[:-keep_tail]
+        tail = ids[-keep_tail:]
+        need = target_len - len(ids)
+        mid = (pad_toks[1:-1] if len(pad_toks) > 2 else pad_toks)
+        while len(head) + len(tail) < target_len and mid:
+            take = min(len(mid), target_len - len(head) - len(tail))
+            head.extend(mid[:take])
+        ids = head + tail
+    elif len(ids) > target_len + 128:
+        keep_tail = min(64, len(ids))
+        ids = ids[: target_len - keep_tail] + ids[-keep_tail:]
+    return ids
 
 
 def get_model_name(base_url: str) -> str:
@@ -230,7 +388,7 @@ def eval_decode_vs_prefill(base_url: str, model: str, prompt_ids_list: list[list
         p_ids = prompt_ids_list[i]
         pl = score_prompt_logprobs(base_url, model, p_ids + gen_ids, level=1)
         diffs: list[float] = []
-        bad: list[tuple[int, int, float]] = []
+        bad: list[tuple[int, int, float, int, int]] = []
         for k, (tid, dlp) in enumerate(zip(gen_ids, dec_lps)):
             entry = pl[len(p_ids) + k]
             if not entry or str(tid) not in entry:
@@ -238,12 +396,13 @@ def eval_decode_vs_prefill(base_url: str, model: str, prompt_ids_list: list[list
             info = entry[str(tid)]
             plp = float(info["logprob"])
             rk = int(info["rank"])
+            top1_tok = int(min(entry.items(), key=lambda kv: (int(kv[1].get("rank", 1 << 30)), int(kv[0])))[0])
             top_lp = max(float(v["logprob"]) for v in entry.values())
             gap = max(0.0, top_lp - plp)
             d = abs(dlp - plp)
             diffs.append(d)
             if rk != 1:
-                bad.append((k, rk, round(gap, 4)))
+                bad.append((k, rk, round(gap, 4), int(tid), top1_tok))
                 max_gap = max(max_gap, gap)
         total += len(gen_ids)
         off_top += len(bad)
@@ -255,7 +414,7 @@ def eval_decode_vs_prefill(base_url: str, model: str, prompt_ids_list: list[list
             "gen_tokens": len(gen_ids),
             "mean_abs_dlp": round(sum(diffs) / max(1, len(diffs)), 6),
             "off_argmax": len(bad),
-            "sample_off_argmax": bad[:5],
+            "sample_off_argmax": bad[:10],
         })
 
     mean_dlp = sum_d / max(1, total)
@@ -350,9 +509,118 @@ def score_offline_report(report_path: str, oracle_path: str, oracle_mxfp8_path: 
     return 0 if rep["passed"] else 1
 
 
+def run_self_test() -> int:
+    base_h = {
+        "effective_manifest": {
+            "git_commit": "abc1234",
+            "topology": "DP2xTP4xEP8",
+            "comm_backend": "hcl",
+            "pf_attn_fp8": 2,
+            "use_two_stage_lmhead": True,
+            "weight_dir": "/dev/shm/g2m/dsv41_ep8",
+            "ckpt_dir": "/mnt/dsv41/DeepSeek-V4.1-Flash",
+            "weight_fingerprint": "0123456789abcdef",
+        },
+        "path_coverage": {
+            "verify_b6_steps": 0,
+            "verify_b12_steps": 0,
+            "verify_t6_steps": 10,
+            "verify_t12_steps": 5,
+            "verify_t24p_steps": 2,
+            "pf_attn_fp8_sp_calls": 0,
+            "two_stage_lmhead_calls": 15,
+            "bf16_full_lmhead_calls": 4,
+            "applicable": {
+                "verify_b6": True,
+                "verify_b12": True,
+                "verify_t6": True,
+                "verify_t12": True,
+                "pf_attn_fp8_sp": True,
+                "two_stage_lmhead": True,
+            },
+        },
+    }
+    # 1. Prove-RED: 0-hit pf_attn_fp8_sp must fail with [UNCOVERED]
+    after_uncov = json.loads(json.dumps(base_h))
+    after_uncov["path_coverage"]["verify_b6_steps"] = 4
+    after_uncov["path_coverage"]["verify_b12_steps"] = 3
+    after_uncov["path_coverage"]["verify_t6_steps"] = 20
+    after_uncov["path_coverage"]["verify_t12_steps"] = 8
+    after_uncov["path_coverage"]["two_stage_lmhead_calls"] = 28
+    rec = evaluate_path_coverage(base_h, after_uncov)
+    assert not rec["passed"], f"expected RED on 0-hit pf_attn_fp8_sp, got {rec}"
+    assert rec["statuses"]["pf_attn_fp8_sp"] == "UNCOVERED"
+    assert "pf_attn_fp8_sp" in rec["uncovered_paths"]
+    print("  [PASS] self-test 1: 0-hit pf_attn_fp8_sp -> [UNCOVERED] RED")
+
+    # 2. Prove-RED: 0-hit verify_t12 (8c DP8 C=4 B_local=1 blindspot) must fail with [UNCOVERED]
+    after_t12 = json.loads(json.dumps(after_uncov))
+    after_t12["path_coverage"]["verify_t12_steps"] = 5  # delta == 0
+    after_t12["path_coverage"]["pf_attn_fp8_sp_calls"] = 16
+    rec = evaluate_path_coverage(base_h, after_t12)
+    assert not rec["passed"] and "verify_t12" in rec["uncovered_paths"]
+    print("  [PASS] self-test 2: 0-hit verify_t12 -> [UNCOVERED] RED")
+
+    # 3. Prove-RED: 0-hit two_stage_lmhead must fail with [UNCOVERED]
+    after_lm2 = json.loads(json.dumps(after_uncov))
+    after_lm2["path_coverage"]["pf_attn_fp8_sp_calls"] = 16
+    after_lm2["path_coverage"]["two_stage_lmhead_calls"] = 15  # delta == 0
+    rec = evaluate_path_coverage(base_h, after_lm2)
+    assert not rec["passed"] and "two_stage_lmhead" in rec["uncovered_paths"]
+    print("  [PASS] self-test 3: 0-hit two_stage_lmhead -> [UNCOVERED] RED")
+
+    # 4. Prove-RED: 0-hit verify_b6 / verify_b12 on TP4 must fail with [UNCOVERED]
+    after_b6 = json.loads(json.dumps(after_uncov))
+    after_b6["path_coverage"]["pf_attn_fp8_sp_calls"] = 16
+    after_b6["path_coverage"]["verify_b6_steps"] = 0
+    rec = evaluate_path_coverage(base_h, after_b6)
+    assert not rec["passed"] and "verify_b6" in rec["uncovered_paths"]
+    print("  [PASS] self-test 4: 0-hit verify_b6 -> [UNCOVERED] RED")
+
+    after_b12 = json.loads(json.dumps(after_uncov))
+    after_b12["path_coverage"]["pf_attn_fp8_sp_calls"] = 16
+    after_b12["path_coverage"]["verify_b12_steps"] = 0
+    rec = evaluate_path_coverage(base_h, after_b12)
+    assert not rec["passed"] and "verify_b12" in rec["uncovered_paths"]
+    print("  [PASS] self-test 5: 0-hit verify_b12 -> [UNCOVERED] RED")
+
+    # 6. Prove-GREEN: all applicable paths hit -> PASS
+    after_ok = json.loads(json.dumps(after_uncov))
+    after_ok["path_coverage"]["pf_attn_fp8_sp_calls"] = 16
+    rec = evaluate_path_coverage(base_h, after_ok)
+    assert rec["passed"] and rec["uncovered_paths"] == []
+    print("  [PASS] self-test 6: all applicable fast paths hit -> COVERED GREEN")
+
+    # 7. Non-applicable path with 0 hits -> N/A GREEN
+    after_na = json.loads(json.dumps(after_uncov))
+    after_na["path_coverage"]["applicable"]["pf_attn_fp8_sp"] = False
+    rec = evaluate_path_coverage(base_h, after_na)
+    assert rec["passed"] and rec["statuses"]["pf_attn_fp8_sp"] == "N/A"
+    print("  [PASS] self-test 7: non-applicable path with 0 hits -> N/A GREEN")
+
+    # 8. Prove-RED: single-scalar PPL cancellation trap (delta_ppl ~= 0 but mean|dlp| > 0.045) must FAIL!
+    oracle_syn = {"nll": [0.5] * 20, "argmax_ids": list(range(20))}
+    server_nll_cancel = [0.5 + (0.08 if i % 2 == 0 else -0.08) for i in range(20)]
+    cmp = compare_against_oracle(server_nll_cancel, list(range(20)), oracle_syn, 0.015, 0.045, 2.0)
+    assert abs(cmp["delta_ppl"]) < 0.001 and not cmp["passed"], f"cancellation trap must fail RED: {cmp}"
+    print("  [PASS] self-test 8: PPL sign-cancellation trap (delta_ppl=0, mean|dlp|=0.08) -> RED")
+
+    # 9. 4-tuple fingerprint stability
+    fp1 = build_fingerprint_4tuple(base_h, "", None)
+    fp2 = build_fingerprint_4tuple(base_h, "", None)
+    assert fp1["commit"] == "abc1234"
+    assert fp1["effective_manifest_sha256"] == fp2["effective_manifest_sha256"]
+    assert len(fp1["effective_manifest_sha256"]) == 64
+    print("  [PASS] self-test 9: 4-tuple fingerprint canonical hash stable")
+
+    print("[ALL PASS] eval_ppl_logprob.py --self-test (9/9 cases verified!)")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", default="http://127.0.0.1:8081")
+    ap.add_argument("--self-test", action="store_true", help="Run offline prove-RED/GREEN coverage & oracle self-tests")
+    ap.add_argument("--url", default="http://127.0.0.1:18081")
     ap.add_argument("--oracle", default="/dev/shm/g2m/oracle_ppl_bf16_v41.json")
     ap.add_argument("--oracle-mxfp8", default="/dev/shm/g2m/oracle_ppl_mxfp8_v41.json")
     ap.add_argument("--ids-only", default="", help="Score prompt_logprobs on ids JSON without CPU oracle")
@@ -361,6 +629,17 @@ def main() -> int:
     ap.add_argument("--max-tokens", type=int, default=200)
     ap.add_argument("--long-prefix", type=int, default=540)
     ap.add_argument("--long-gen", type=int, default=160)
+    ap.add_argument("--sp-probe-len", type=int, default=0,
+                    help="Optional >=4096-token SP4/SP8 pf_attn_fp8_=2 decode-vs-prefill probe length (e.g. 4608)")
+    ap.add_argument("--sp-probe-gen", type=int, default=48, help="Generated tokens for --sp-probe-len (default 48)")
+    ap.add_argument("--t12-probe", action="store_true",
+                    help="Run a short 2*dp_size concurrent decode probe if verify_t12_steps_delta==0")
+    ap.add_argument("--b6-b12-probe", action="store_true",
+                    help="Run short 6*dp_size and 12*dp_size concurrent decode waves if verify_b6/b12 are applicable & 0-hit")
+    ap.add_argument("--check-coverage", action="store_true",
+                    help="Fail RED if any enabled applicable fast path has 0 runtime hits ([UNCOVERED])")
+    ap.add_argument("--dump-decode-diffs", action="store_true",
+                    help="Print per-prompt off-argmax token details for DECODE-TF")
     ap.add_argument("--tol-ppl", type=float, default=0.015)
     ap.add_argument("--tol-ppl-dlp", type=float, default=0.045)
     ap.add_argument("--tol-dlp", type=float, default=0.025)
@@ -372,12 +651,15 @@ def main() -> int:
     ap.add_argument("--compare", nargs=2, metavar=("A_JSON", "B_JSON"))
     args = ap.parse_args()
 
+    if args.self_test:
+        return run_self_test()
     if args.compare:
         return compare_reports(args.compare[0], args.compare[1])
     if args.score_offline:
         return score_offline_report(args.score_offline, args.oracle, args.oracle_mxfp8,
                                     args.tol_ppl, args.tol_ppl_dlp, args.tol_argmax_pct)
 
+    health_before = get_health(args.url)
     model = get_model_name(args.url)
     print(f"[eval_ppl_logprob] target={args.url} model={model}", flush=True)
 
@@ -419,10 +701,18 @@ def main() -> int:
         f"max_gap={decode_tf_res['max_gap']:.4f} -> {'PASS' if decode_tf_res['passed'] else 'FAIL'}",
         flush=True,
     )
+    if args.dump_decode_diffs:
+        for pp in decode_tf_res["per_prompt"]:
+            print(
+                f"    p{pp['prompt_idx']}: ptok={pp['prompt_tokens']} gen={pp['gen_tokens']} "
+                f"mean|dlp|={pp['mean_abs_dlp']:.6f} off={pp['off_argmax']} sample={pp['sample_off_argmax']}",
+                flush=True,
+            )
 
     long_src_path = ids_only_path if ids_only_path else args.oracle
     with open(long_src_path, "r", encoding="utf-8") as f:
-        long_src = [int(x) for x in json.load(f)["ids"][: args.long_prefix]]
+        full_ids = [int(x) for x in json.load(f)["ids"]]
+    long_src = full_ids[: args.long_prefix]
     long_tf_res = eval_decode_vs_prefill(
         args.url, model, [long_src], args.long_gen, 1,
         args.tol_long_dlp, args.tol_long_argmax_pct, args.tol_max_gap,
@@ -435,15 +725,117 @@ def main() -> int:
         flush=True,
     )
 
+    sp_tf_res: dict[str, Any] | None = None
+    if args.sp_probe_len > 0:
+        sp_ids = make_sp_probe_ids(args.url, args.sp_probe_len)
+        sp_tf_res = eval_decode_vs_prefill(
+            args.url, model, [sp_ids], args.sp_probe_gen, 1,
+            args.tol_long_dlp, args.tol_long_argmax_pct, args.tol_max_gap,
+        )
+        print(
+            f"  [SP-TF pos={len(sp_ids)}..{len(sp_ids) + args.sp_probe_gen}] "
+            f"tokens={sp_tf_res['tokens']} mean|dlp|={sp_tf_res['mean_abs_dlp']:.6f} "
+            f"off_argmax={sp_tf_res['off_argmax_count']}/{sp_tf_res['tokens']} ({sp_tf_res['off_argmax_pct']}%) "
+            f"max_gap={sp_tf_res['max_gap']:.4f} -> {'PASS' if sp_tf_res['passed'] else 'FAIL'}",
+            flush=True,
+        )
+
+    b6_b12_res: dict[str, Any] = {}
+    if args.b6_b12_probe:
+        for b_target, key_name in ((6, "verify_b6"), (12, "verify_b12")):
+            h_mid = get_health(args.url)
+            mid_cov = evaluate_path_coverage(health_before, h_mid)
+            if mid_cov["statuses"].get(key_name) == "UNCOVERED":
+                em = h_mid.get("effective_manifest") if isinstance(h_mid.get("effective_manifest"), dict) else {}
+                dp_sz = max(1, int(em.get("dp_size", h_mid.get("dp_size", 1))))
+                n_conc = b_target * dp_sz
+                # Balanced DECODE_TF_PROMPTS mix (with tiny unique tag only when n_conc > len(DECODE_TF_PROMPTS)
+                # so B=6/12/24 never dedup-coalesce and all B slots overlap in pure decode with max_tokens=48).
+                b_prompts = [
+                    tokenize_chat(
+                        args.url,
+                        DECODE_TF_PROMPTS[i % len(DECODE_TF_PROMPTS)]
+                        if i < len(DECODE_TF_PROMPTS)
+                        else f"[Case #{i + 1}] {DECODE_TF_PROMPTS[i % len(DECODE_TF_PROMPTS)]}",
+                    )
+                    for i in range(n_conc)
+                ]
+                bres = eval_decode_vs_prefill(
+                    args.url, model, b_prompts, 48, n_conc,
+                    args.tol_dlp, args.tol_argmax_pct, args.tol_max_gap,
+                )
+                b6_b12_res[key_name] = bres
+                print(
+                    f"  [B{b_target}-PROBE conc={n_conc} ({b_target}*dp={dp_sz})] "
+                    f"tokens={bres['tokens']} mean|dlp|={bres['mean_abs_dlp']:.6f} "
+                    f"off_argmax={bres['off_argmax_count']}/{bres['tokens']} ({bres['off_argmax_pct']}%) "
+                    f"max_gap={bres['max_gap']:.4f} -> {'PASS' if bres['passed'] else 'FAIL'}",
+                    flush=True,
+                )
+
+    t12_tf_res: dict[str, Any] | None = None
+    if args.t12_probe:
+        h_mid = get_health(args.url)
+        mid_cov = evaluate_path_coverage(health_before, h_mid)
+        if mid_cov["statuses"].get("verify_t12") == "UNCOVERED":
+            em = h_mid.get("effective_manifest") if isinstance(h_mid.get("effective_manifest"), dict) else {}
+            dp_sz = max(1, int(em.get("dp_size", h_mid.get("dp_size", 1))))
+            n_conc = max(2, 2 * dp_sz)
+            t12_prompts = [prompt_ids_list[i % len(prompt_ids_list)] for i in range(n_conc)]
+            t12_tf_res = eval_decode_vs_prefill(
+                args.url, model, t12_prompts, 24, n_conc,
+                args.tol_dlp, args.tol_argmax_pct, args.tol_max_gap,
+            )
+            print(
+                f"  [T12-PROBE conc={n_conc} (2*dp={dp_sz})] "
+                f"tokens={t12_tf_res['tokens']} mean|dlp|={t12_tf_res['mean_abs_dlp']:.6f} "
+                f"off_argmax={t12_tf_res['off_argmax_count']}/{t12_tf_res['tokens']} ({t12_tf_res['off_argmax_pct']}%) "
+                f"max_gap={t12_tf_res['max_gap']:.4f} -> {'PASS' if t12_tf_res['passed'] else 'FAIL'}",
+                flush=True,
+            )
+
+    health_after = get_health(args.url)
+    fp_4tuple = build_fingerprint_4tuple(health_after, None if ids_only_path else args.oracle, ppl_res)
+    cov_receipt = evaluate_path_coverage(health_before, health_after)
+    print(
+        f"  [COVERAGE] b6={cov_receipt['deltas']['verify_b6_steps']}({cov_receipt['statuses']['verify_b6']}) "
+        f"b12={cov_receipt['deltas']['verify_b12_steps']}({cov_receipt['statuses']['verify_b12']}) "
+        f"t6={cov_receipt['deltas']['verify_t6_steps']}({cov_receipt['statuses']['verify_t6']}) "
+        f"t12={cov_receipt['deltas']['verify_t12_steps']}({cov_receipt['statuses']['verify_t12']}) "
+        f"t24p={cov_receipt['deltas']['verify_t24p_steps']} "
+        f"pf_attn_fp8_sp={cov_receipt['deltas']['pf_attn_fp8_sp_calls']}({cov_receipt['statuses']['pf_attn_fp8_sp']}) "
+        f"two_stage_lmhead={cov_receipt['deltas']['two_stage_lmhead_calls']}({cov_receipt['statuses']['two_stage_lmhead']}) "
+        f"bf16_lmhead={cov_receipt['deltas']['bf16_full_lmhead_calls']} "
+        f"-> {'COVERED' if cov_receipt['passed'] else '[UNCOVERED] ' + ','.join(cov_receipt['uncovered_paths'])}",
+        flush=True,
+    )
+
     overall = ppl_res["passed"] and decode_tf_res["passed"] and long_tf_res["passed"]
-    report = {
+    if sp_tf_res is not None:
+        overall = overall and sp_tf_res["passed"]
+    for bres in b6_b12_res.values():
+        overall = overall and bres["passed"]
+    if t12_tf_res is not None:
+        overall = overall and t12_tf_res["passed"]
+    if args.check_coverage:
+        overall = overall and cov_receipt["passed"]
+
+    report: dict[str, Any] = {
         "url": args.url,
         "model": model,
         "passed": overall,
+        "fingerprint_4tuple": fp_4tuple,
+        "path_coverage_receipt": cov_receipt,
         "ppl": ppl_res,
         "decode_tf": decode_tf_res,
         "long_tf": long_tf_res,
     }
+    if sp_tf_res is not None:
+        report["sp_tf"] = sp_tf_res
+    if b6_b12_res:
+        report["b6_b12_probe_tf"] = b6_b12_res
+    if t12_tf_res is not None:
+        report["t12_probe_tf"] = t12_tf_res
     if args.out:
         pathlib.Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         with open(args.out, "w", encoding="utf-8") as f:

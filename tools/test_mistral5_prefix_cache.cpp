@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <malloc.h>
 #include <vector>
 
 using namespace g2m;
@@ -328,7 +329,267 @@ int main() {
         std::cout << "[PASS] 8. Zero-copy PCIe slab DevVA staging & balanced map/unmap\n";
     }
 
+    // 9. M5-Serve P2: Single-copy host RAM verification (zero decoded_snaps_ duplicate, zero leak across restores/eviction).
+    {
+        M5PrefixLayout hlay;
+        hlay.n_mqa = 2u;
+        hlay.has_mtp = 1u;
+        hlay.n_gdp = 4u;
+        hlay.head_dim = 8u;
+        hlay.index_head_dim = 4u;
+        hlay.hidden = 16u;
+        hlay.gdp_conv_layer_bytes = 1024u;
+        hlay.gdp_ssm_layer_bytes = 1u << 20;  // 4 MiB SSM state per checkpoint
+        hlay.tp_rank = 0u;
+        hlay.tp_world = 1u;
+
+        M5PrefixCacheConfig hcfg;
+        hcfg.ram_budget_bytes = 64ull << 20;
+        const uint64_t expected_single_snap =
+            hlay.gdp_conv_bytes() + hlay.gdp_ssm_bytes() + hlay.last_h_bytes() + 40u;
+
+        const auto m0 = mallinfo2();
+        Mistral5PrefixCache hpc(hlay, hcfg);
+        std::vector<M5PrefixKeys> hkeys;
+        for (int i = 0; i < 6; ++i) {
+            std::vector<int32_t> toks(256u);
+            for (size_t k = 0u; k < 256u; ++k) toks[k] = int32_t(100 + i * 500 + int(k));
+            auto keys = compute_m5_prefix_keys(toks.data(), 256u);
+            hkeys.push_back(keys);
+            M5BoundarySnapshot snap;
+            snap.prefix_len = 256u;
+            snap.gdp_conv.assign(size_t(hlay.gdp_conv_bytes()), uint8_t(i + 1));
+            snap.gdp_ssm.assign(size_t(hlay.gdp_ssm_bytes()), uint8_t(i + 2));
+            snap.last_h.assign(hlay.hidden, uint16_t(0x3C00u + i));
+            std::vector<std::vector<uint8_t>> blk = {
+                std::vector<uint8_t>(size_t(hlay.block_bytes()), uint8_t(i + 3))};
+            hpc.insert_checkpoint(keys, {0u}, std::move(blk), std::move(snap));
+        }
+        const auto m1 = mallinfo2();
+        const uint64_t heap_delta = (m1.uordblks >= m0.uordblks) ? uint64_t(m1.uordblks - m0.uordblks) : 0ull;
+        const uint64_t mmap_delta = (m1.hblkhd >= m0.hblkhd) ? uint64_t(m1.hblkhd - m0.hblkhd) : 0ull;
+        const uint64_t total_live = heap_delta + mmap_delta;
+        const uint64_t expected_snaps_only = 6ull * expected_single_snap;
+        CHECK(hpc.stats().decoded_resident_bytes == 0u);
+        CHECK(total_live <= expected_snaps_only + (4ull << 20));
+
+        // Repeated on-demand restores must stay bit-exact and free transient decoded snapshot immediately.
+        for (int r = 0; r < 10; ++r) {
+            M5RestoreBundle rb;
+            CHECK(hpc.prepare_restore(hkeys[size_t(r % 6)], rb));
+            CHECK(rb.snap != nullptr && rb.snap->gdp_ssm[0] == uint8_t((r % 6) + 2));
+            CHECK(rb.snap.use_count() == 1);  // owned solely by caller bundle!
+        }
+        CHECK(hpc.stats().decoded_resident_bytes == 0u);
+        std::cout << "[PASS] 9. Single-copy snapshot host RAM (total_live=" << total_live
+                  << " vs 1x=" << expected_snaps_only << ", decoded_resident=0, use_count=1)\n";
+    }
+
+    // 10. Y4: 64-tok grid Junction Snapshot discovery, VL-span isolation, non-256 restore, & eviction zero-leak.
+    {
+        M5PrefixCacheConfig jcfg;
+        auto toks_a = make_tokens(4096u, 11);
+        auto k_end = compute_m5_prefix_keys(toks_a.data(), 4096u);
+        auto s_end = make_snap(lay, 4096u, 5);
+        const uint64_t blk_b = lay.block_bytes();
+        // Budget holds ~2 checkpoints (~2 * 16 blks + snaps); force eviction of junction checkpoint at the end.
+        jcfg.ram_budget_bytes = uint64_t(20u) * blk_b + 65536u;
+        Mistral5PrefixCache jpc(lay, jcfg);
+
+        // Prompt A runs [0..4096), records grid, saves only at 4096 (no checkpoint at 1664 yet).
+        jpc.record_prompt_grid(toks_a.data(), toks_a.size());
+        std::vector<std::vector<uint8_t>> blks_a(k_end.block_keys.size());
+        for (size_t i = 0; i < blks_a.size(); ++i) blks_a[i] = fill_pattern(size_t(blk_b), uint8_t(i + 1));
+        jpc.insert_checkpoint(k_end, {0u,1u,2u,3u,4u,5u,6u,7u,8u,9u,10u,11u,12u,13u,14u,15u},
+                              std::move(blks_a), std::move(s_end));
+
+        // Prompt B shares [0..1700) with A then diverges at 1700 -> normal match_longest is 0,
+        // Y4 suggest_junction MUST snap down to floor(1700, 64) == 1664 (6 * 256 + 128).
+        std::vector<int32_t> toks_b = toks_a;
+        for (size_t i = 1700u; i < toks_b.size(); ++i) toks_b[i] += 77777;
+        M5PrefixMatch m;
+        CHECK(!jpc.match_longest(toks_b.data(), toks_b.size() - 1u, nullptr, m));
+        const uint32_t jpos = jpc.suggest_junction(toks_b.data(), toks_b.size() - 1u, nullptr, 0u);
+        CHECK(jpos == 1664u && M5PrefixLayout::is_junction_aligned(jpos));
+        // Min-gain gate: restored_len=1024 leaves only 640 < 1024 gain -> returns 0.
+        CHECK(jpc.suggest_junction(toks_b.data(), toks_b.size() - 1u, nullptr, 1024u) == 0u);
+
+        // Save the 64-tok junction checkpoint at 1664 (6 full blocks + 128-row tail_kv) marked is_junction=true.
+        auto kj = compute_m5_prefix_keys(toks_b.data(), jpos);
+        auto miss_j = jpc.missing_block_indices(kj);
+        CHECK(miss_j.empty());  // All 6 full blocks already reused from Prompt A!
+        auto sj_ref = make_snap(lay, jpos, 77);
+        auto sj_ins = sj_ref;
+        jpc.insert_checkpoint(kj, miss_j, {}, std::move(sj_ins), /*is_junction=*/true);
+        CHECK(jpc.is_junction(kj.full_key));
+        CHECK(jpc.stats().junction_ckpts == 1u);
+        // Once saved, suggest_junction MUST return 0 (no duplicate save).
+        CHECK(jpc.suggest_junction(toks_b.data(), toks_b.size() - 1u, nullptr, 0u) == 0u);
+
+        // Prompt C shares [0..1664) -> match_longest hits 1664 and prepare_restore recovers exact 128-row tail_kv!
+        std::vector<int32_t> toks_c(toks_b.begin(), toks_b.begin() + 2000);
+        for (size_t i = 1664u; i < toks_c.size(); ++i) toks_c[i] += 55555;
+        CHECK(jpc.match_longest(toks_c.data(), toks_c.size() - 1u, nullptr, m));
+        CHECK(m.prefix_len == 1664u && m.block_keys.size() == 6u);
+        M5RestoreBundle rbj;
+        CHECK(jpc.prepare_restore(kj, rbj));
+        CHECK(rbj.snap && rbj.snap->prefix_len == 1664u);
+        CHECK(rbj.snap->tail_kv == sj_ref.tail_kv);
+        CHECK(rbj.snap->gdp_ssm == sj_ref.gdp_ssm);
+        CHECK(rbj.snap->last_h == sj_ref.last_h);
+
+        // VL-span boundary guard: image spanning [1600, 1792) must NOT be split at 1664; floors safely to 1600!
+        VlPrefixSpan vl_img{};
+        vl_img.start_pos = 1600;
+        vl_img.n_tokens = 192;
+        vl_img.sha256.fill(0x5Au);
+        std::vector<VlPrefixSpan> vls = {vl_img};
+        jpc.record_prompt_grid(toks_a.data(), toks_a.size(), &vls);
+        const uint32_t j_vl = jpc.suggest_junction(toks_b.data(), toks_b.size() - 1u, &vls, 0u);
+        CHECK(j_vl == 1600u && M5PrefixLayout::is_junction_aligned(j_vl));
+
+        // Eviction must drop junction_keys_ cleanly (zero leak).
+        for (int i = 0; i < 6; ++i) {
+            auto td = make_tokens(2560u, 300 + i);
+            auto kd = compute_m5_prefix_keys(td.data(), 2560u);
+            auto missd = jpc.missing_block_indices(kd);
+            std::vector<std::vector<uint8_t>> bds(missd.size(), fill_pattern(size_t(blk_b), uint8_t(i + 9)));
+            jpc.insert_checkpoint(kd, missd, std::move(bds), make_snap(lay, 2560u, uint8_t(i + 9)));
+        }
+        CHECK(!jpc.has_checkpoint(kj.full_key));
+        CHECK(!jpc.is_junction(kj.full_key));
+        CHECK(jpc.stats().junction_ckpts == 0u);
+        CHECK(jpc.stats().used_bytes <= jcfg.ram_budget_bytes);
+        std::cout << "[PASS] 10. Y4 64-tok Junction discovery, VL non-split, non-256 restore & eviction cleanup\n";
+    }
+
+    // 11. Y4: Pure-function snapshot retention policy (thin(): 64-tok junctions + 32K spacing + last 4 recent).
+    {
+        const std::vector<uint32_t> pos = {0u, 4096u, 1664u, 8192u, 1664u, 32768u, 40960u,
+                                           45056u, 49152u, 53248u, 57344u, 65536u, 70000u};
+        const std::vector<uint32_t> junctions = {1664u, 8192u};
+        const auto kept = Mistral5PrefixCache::plan_retained_snapshots(pos, 65536u, junctions);
+        // Expected: 1664 (junction), 8192 (junction), 40960 (8192+32768), and last 4 (49152,53248,57344,65536).
+        const std::vector<uint32_t> exp = {1664u, 8192u, 40960u, 49152u, 53248u, 57344u, 65536u};
+        CHECK(kept == exp);
+        std::cout << "[PASS] 11. Y4 plan_retained_snapshots thin() exact retention truth table\n";
+    }
+
+    // 12. Y4 P2-1: Unified 256-tok mm_salt granularity between record_prompt_grid / suggest_junction
+    // and compute_m5_prefix_keys / has_checkpoint (previously 64-tok mm_salt failed has_checkpoint!).
+    {
+        M5PrefixCacheConfig pcfg;
+        pcfg.ram_budget_bytes = 64ull << 20;
+        Mistral5PrefixCache ppc(lay, pcfg);
+
+        auto toks_a = make_tokens(4096u, 51);
+        VlPrefixSpan img_early{};
+        img_early.start_pos = 10;
+        img_early.n_tokens = 256;  // spans [10, 266) -> crosses 64/128/192 AND 256 boundaries!
+        img_early.sha256.fill(0x3Cu);
+        std::vector<VlPrefixSpan> vls_a = {img_early};
+
+        ppc.record_prompt_grid(toks_a.data(), toks_a.size(), &vls_a);
+        auto k_end = compute_m5_prefix_keys(toks_a.data(), 4096u, &vls_a);
+        std::vector<std::vector<uint8_t>> blks_end(k_end.block_keys.size(),
+                                                   fill_pattern(size_t(lay.block_bytes()), 61));
+        ppc.insert_checkpoint(k_end, {0u,1u,2u,3u,4u,5u,6u,7u,8u,9u,10u,11u,12u,13u,14u,15u},
+                              std::move(blks_end), make_snap(lay, 4096u, 61));
+
+        // Divergent prompt with SAME early VL image -> must discover unsaved junction at 1664.
+        std::vector<int32_t> toks_b = toks_a;
+        for (size_t i = 1700u; i < toks_b.size(); ++i) toks_b[i] += 33333;
+        const uint32_t j_before = ppc.suggest_junction(toks_b.data(), toks_b.size() - 1u, &vls_a, 0u);
+        CHECK(j_before == 1664u);
+
+        // Different VL image SHA-256 -> must NOT match prompt A's grid!
+        VlPrefixSpan img_other = img_early;
+        img_other.sha256.fill(0x7Eu);
+        std::vector<VlPrefixSpan> vls_other = {img_other};
+        CHECK(ppc.suggest_junction(toks_b.data(), toks_b.size() - 1u, &vls_other, 0u) == 0u);
+
+        // Save checkpoint at 1664 using standard 256-tok compute_m5_prefix_keys -> suggest_junction MUST now return 0!
+        // (Proves RED before P2-1 fix where 64-tok mm_salt != 256-tok mm_salt caused has_checkpoint miss.)
+        auto kj = compute_m5_prefix_keys(toks_b.data(), j_before, &vls_a);
+        auto miss_j = ppc.missing_block_indices(kj);
+        CHECK(miss_j.empty());
+        ppc.insert_checkpoint(kj, miss_j, {}, make_snap(lay, j_before, 62), /*is_junction=*/true);
+        CHECK(ppc.has_checkpoint(kj.full_key));
+        const uint32_t j_after = ppc.suggest_junction(toks_b.data(), toks_b.size() - 1u, &vls_a, 0u);
+        CHECK(j_after == 0u);
+
+        // Also test a VL span ending inside the final <256 tail [1536, 1664): e.g. [1550, 1620).
+        VlPrefixSpan img_tail{};
+        img_tail.start_pos = 1550;
+        img_tail.n_tokens = 70;
+        img_tail.sha256.fill(0x91u);
+        std::vector<VlPrefixSpan> vls_tail = {img_early, img_tail};
+        ppc.record_prompt_grid(toks_a.data(), toks_a.size(), &vls_tail);
+        CHECK(ppc.suggest_junction(toks_b.data(), toks_b.size() - 1u, &vls_tail, 0u) == 1664u);
+        auto kj2 = compute_m5_prefix_keys(toks_b.data(), 1664u, &vls_tail);
+        auto miss_j2 = ppc.missing_block_indices(kj2);
+        std::vector<std::vector<uint8_t>> b2(miss_j2.size(), fill_pattern(size_t(lay.block_bytes()), 63));
+        ppc.insert_checkpoint(kj2, miss_j2, std::move(b2), make_snap(lay, 1664u, 63), /*is_junction=*/true);
+        CHECK(ppc.suggest_junction(toks_b.data(), toks_b.size() - 1u, &vls_tail, 0u) == 0u);
+        std::cout << "[PASS] 12. Y4 P2-1 unified 256-tok mm_salt parity in record_prompt_grid & suggest_junction\n";
+    }
+
+    // 13. Y4 P2-1: VL span crossing jpos boundary retreats jpos = s0 with 100% span conservation (zero drops).
+    {
+        // (a) Single crossing span [1600, 1792) vs jpos=1664 -> retreats to 1600, span preserved in tail.
+        const M5VlSpanRange s_single[3] = {
+            {100, 256},    // [100, 356) -> head
+            {1600, 192},   // [1600, 1792) crosses 1664 -> retreats jpos to 1600 -> tail
+            {1900, 128},   // [1900, 2028) -> tail
+        };
+        const auto sp_a = plan_m5_junction_vl_split(1664u, 0u, s_single, 3u);
+        CHECK(sp_a.retreated && sp_a.aligned_jpos == 1600u);
+        CHECK(sp_a.head_indices.size() == 1u && sp_a.head_indices[0] == 0u);
+        CHECK(sp_a.tail_indices.size() == 2u && sp_a.tail_indices[0] == 1u && sp_a.tail_indices[1] == 2u);
+        CHECK(sp_a.head_indices.size() + sp_a.tail_indices.size() == 3u);
+
+        // (b) Non-64-aligned crossing span [1590, 1782) vs jpos=1664 -> retreats to 1590.
+        const M5VlSpanRange s_unaligned[1] = {{1590, 192}};
+        const auto sp_b = plan_m5_junction_vl_split(1664u, 0u, s_unaligned, 1u);
+        CHECK(sp_b.retreated && sp_b.aligned_jpos == 1590u);
+        CHECK(sp_b.head_indices.empty() && sp_b.tail_indices.size() == 1u && sp_b.tail_indices[0] == 0u);
+
+        // (c) Chained overlapping spans [1500, 1620) + [1600, 1792) -> fixed-point retreat 1664 -> 1600 -> 1500.
+        const M5VlSpanRange s_chain[3] = {
+            {1600, 192},
+            {1500, 120},
+            {200, 100},
+        };
+        const auto sp_c = plan_m5_junction_vl_split(1664u, 0u, s_chain, 3u);
+        CHECK(sp_c.retreated && sp_c.aligned_jpos == 1500u);
+        CHECK(sp_c.head_indices.size() == 1u && sp_c.head_indices[0] == 2u);
+        CHECK(sp_c.tail_indices.size() == 2u);
+        CHECK(sp_c.head_indices.size() + sp_c.tail_indices.size() == 3u);
+
+        // (d) Span starting <= cur_pos crosses jpos -> aligned_jpos == 0 (caller clears junction, runs unsplit).
+        const M5VlSpanRange s_at_cur[1] = {{0, 256}};
+        const auto sp_d1 = plan_m5_junction_vl_split(64u, 0u, s_at_cur, 1u);
+        CHECK(sp_d1.aligned_jpos == 0u && sp_d1.retreated);
+        const M5VlSpanRange s_before_cur[1] = {{100, 200}};
+        const auto sp_d2 = plan_m5_junction_vl_split(192u, 128u, s_before_cur, 1u);
+        CHECK(sp_d2.aligned_jpos == 0u && sp_d2.retreated);
+
+        // (e) Exact boundary touches (s1 == jpos -> head, s0 == jpos -> tail) -> no retreat, 100% preserved.
+        const M5VlSpanRange s_touch[2] = {{1408, 256}, {1664, 256}};
+        const auto sp_e = plan_m5_junction_vl_split(1664u, 0u, s_touch, 2u);
+        CHECK(!sp_e.retreated && sp_e.aligned_jpos == 1664u);
+        CHECK(sp_e.head_indices.size() == 1u && sp_e.head_indices[0] == 0u);
+        CHECK(sp_e.tail_indices.size() == 1u && sp_e.tail_indices[0] == 1u);
+
+        // (f) Degenerate negative start_pos does not right-shift s1 past jpos ([-20, 84) -> [0, 64) <= 64).
+        const M5VlSpanRange s_neg[1] = {{-20, 84}};
+        const auto sp_f = plan_m5_junction_vl_split(64u, 0u, s_neg, 1u);
+        CHECK(!sp_f.retreated && sp_f.aligned_jpos == 64u);
+        CHECK(sp_f.head_indices.size() == 1u && sp_f.tail_indices.empty());
+        std::cout << "[PASS] 13. Y4 P2-1 VL-span crossing jpos retreat & 100% conservation\n";
+    }
+
     fs::remove_all(tmp_dir, ec);
-    std::cout << "[PASS] test_mistral5_prefix_cache: all 8 invariants passed.\n";
+    std::cout << "[PASS] test_mistral5_prefix_cache: all 13 invariants passed.\n";
     return 0;
 }

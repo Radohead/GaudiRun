@@ -17,19 +17,10 @@ dist/
 *.log
 *.tmp
 
-# Internal tooling, monitoring, and research docs
+# Local tooling and Rust gateway build cache
 monitor/
 .codegraph/
-eat/
-docs/phase4*
-docs/phase5*
-docs/phase6*
-docs/phase7*
-docs/phase8*
-docs/phase9*
-docs/guadi_dev_*
-docs/inference_optimization_*
-docs/mflashkv_*
+gateway/target/
 docs/*.json
 docs/*.txt
 

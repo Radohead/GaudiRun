@@ -6,19 +6,99 @@
 #include "g2m/prefix_radix_cache.hpp"
 #include "g2m/unified_prefix_cache.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace g2m {
 
+struct M5VlSpanRange {
+    int32_t start_pos = 0;
+    int32_t n_tokens = 0;
+};
+
+struct M5JunctionVlSplit {
+    uint32_t aligned_jpos = 0u;  // 0 => cannot split safely (clear pending junction, run unsplit)
+    bool retreated = false;
+    std::vector<size_t> head_indices;
+    std::vector<size_t> tail_indices;
+};
+
+// Pure helper (Y4 P2-1): retreat `jpos` to `s0` whenever any VL span crosses `jpos` (s0 < jpos < s1)
+// until fixed point, then partition all spans into head (s1 <= aligned_jpos) vs tail (s0 >= aligned_jpos)
+// with 100% span conservation (head.size() + tail.size() == n_spans, zero silent image drops).
+// Returns aligned_jpos == 0 if retreat drops jpos <= cur_pos (caller clears pending junction & runs unsplit).
+inline M5JunctionVlSplit plan_m5_junction_vl_split(uint32_t jpos,
+                                                   uint32_t cur_pos,
+                                                   const M5VlSpanRange* spans,
+                                                   size_t n_spans) {
+    M5JunctionVlSplit out{};
+    if (jpos <= cur_pos) return out;
+    auto span_bounds = [](const M5VlSpanRange& sp) noexcept -> std::pair<uint64_t, uint64_t> {
+        const int64_t raw_s0 = int64_t(sp.start_pos);
+        const int64_t raw_n = std::max<int64_t>(0, int64_t(sp.n_tokens));
+        const int64_t clamped_s0 = std::max<int64_t>(0, raw_s0);
+        const int64_t clamped_s1 = std::max<int64_t>(clamped_s0, raw_s0 + raw_n);
+        return {uint64_t(clamped_s0), uint64_t(clamped_s1)};
+    };
+    uint32_t adj = jpos;
+    if (spans && n_spans > 0u) {
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (size_t i = 0u; i < n_spans; ++i) {
+                if (spans[i].n_tokens <= 0) continue;
+                const auto [s0, s1] = span_bounds(spans[i]);
+                if (s0 < uint64_t(adj) && s1 > uint64_t(adj)) {
+                    adj = uint32_t(s0);
+                    out.retreated = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (adj <= cur_pos) {
+        out.aligned_jpos = 0u;
+        return out;
+    }
+    out.aligned_jpos = adj;
+    if (spans && n_spans > 0u) {
+        out.head_indices.reserve(n_spans);
+        out.tail_indices.reserve(n_spans);
+        for (size_t i = 0u; i < n_spans; ++i) {
+            const auto [s0, s1] = span_bounds(spans[i]);
+            (void)s0;
+            if (s1 <= uint64_t(adj)) {
+                out.head_indices.push_back(i);
+            } else {
+                out.tail_indices.push_back(i);
+            }
+        }
+    }
+    return out;
+}
+
 struct M5PrefixLayout {
     static constexpr uint32_t kBlockTokens = 256u;
+    // Y4 64-token grid Junction Snapshot policy constants (0 B extra HBM).
+    static constexpr uint32_t kJunctionGridTokens = 64u;
+    static constexpr uint32_t kJunctionMinGainTokens = 1024u;
+    static constexpr uint32_t kSnapshotSpacingTokens = 32768u;
+    static constexpr uint32_t kRecentSnapshotsKeep = 4u;
+    static constexpr size_t kMaxJunctionGridEntries = 16384u;
+
+    static constexpr bool is_junction_aligned(uint32_t pos) noexcept {
+        return pos > 0u && (pos % kJunctionGridTokens) == 0u;
+    }
+
     uint32_t n_mqa = 8u;
     uint32_t has_mtp = 0u;
     uint32_t n_gdp = 32u;
@@ -123,6 +203,10 @@ struct M5PrefixCacheStats {
     uint64_t disk_hits = 0u;
     uint64_t disk_writes = 0u;
     uint64_t disk_corrupt_rejects = 0u;
+    // M5-Serve P2: single-copy host RAM verification (always 0 once decoded_snaps_ is removed) + Y4 stats.
+    uint64_t decoded_resident_bytes = 0u;
+    uint64_t junction_ckpts = 0u;
+    uint64_t junction_grid_entries = 0u;
 };
 
 class Mistral5PrefixCache {
@@ -153,13 +237,30 @@ public:
     void commit_checkpoint(const M5PrefixKeys& keys,
                            const std::vector<uint32_t>& new_blk_indices,
                            std::vector<M5BlockSlotBuf>&& new_blks,
-                           M5BoundarySnapshot&& snap);
+                           M5BoundarySnapshot&& snap,
+                           bool is_junction = false);
 
     // Host-vector convenience wrapper (delegates through UnifiedRadixPrefixCache slab pool).
     void insert_checkpoint(const M5PrefixKeys& keys,
                            const std::vector<uint32_t>& new_blk_indices,
                            std::vector<std::vector<uint8_t>>&& new_blk_data,
-                           M5BoundarySnapshot&& snap);
+                           M5BoundarySnapshot&& snap,
+                           bool is_junction = false);
+
+    // Y4: 64-token grid Junction Snapshot discovery & retention policy (zero duplicate RAM).
+    void record_prompt_grid(const int32_t* tokens,
+                            size_t len,
+                            const std::vector<VlPrefixSpan>* vl_spans = nullptr);
+    uint32_t suggest_junction(const int32_t* tokens,
+                              size_t max_len,
+                              const std::vector<VlPrefixSpan>* vl_spans = nullptr,
+                              uint32_t restored_len = 0u,
+                              uint32_t min_gain_tokens = M5PrefixLayout::kJunctionMinGainTokens) const;
+    void mark_junction(PrefixHash128 full_key);
+    bool is_junction(PrefixHash128 full_key) const noexcept;
+    static std::vector<uint32_t> plan_retained_snapshots(const std::vector<uint32_t>& positions,
+                                                           uint32_t total_len,
+                                                           const std::vector<uint32_t>& junctions) noexcept;
 
     void record_hit(uint32_t cached_tokens) noexcept;
     void record_miss() noexcept;
@@ -183,11 +284,15 @@ private:
         }
     };
 
+    // Strict lock order: core_op_mu_ -> core_->mu_ -> jkey_mu_ (leaf lock; never hold jkey_mu_ when calling core_).
     M5PrefixLayout layout_{};
     M5PrefixCacheConfig cfg_{};
     std::unique_ptr<UnifiedRadixPrefixCache> core_;
-    mutable std::mutex snap_mu_;
-    std::unordered_map<HashKey, std::shared_ptr<const M5BoundarySnapshot>, HashKeyHasher> decoded_snaps_;
+    mutable std::mutex core_op_mu_;
+    mutable std::mutex jkey_mu_;
+    std::unordered_set<HashKey, HashKeyHasher> junction_keys_;
+    std::unordered_set<HashKey, HashKeyHasher> junction_grid_;
+    std::deque<HashKey> junction_grid_fifo_;
 };
 
 }  // namespace g2m
