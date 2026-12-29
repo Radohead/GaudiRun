@@ -20,8 +20,8 @@
   <a href="#快速上手">快速上手</a> ·
   <a href="#可选-rust-异步边车网关gateway">可选网关</a> ·
   <a href="#架构与核心思路">架构与思路</a> ·
-  <a href="#v210-主要更新按重要性排序">V2.1.0 更新</a> ·
-  <a href="docs/RELEASE_NOTES_v2.1.md">发行说明</a> ·
+  <a href="#v210-主要更新按重要性排序">V2.1.x 更新</a> ·
+  <a href="docs/RELEASE_NOTES_v2.1.1.md">发行说明 (v2.1.1)</a> ·
   <a href="#致谢与开源许可">致谢与许可</a> ·
   <a href="https://www.bilibili.com/video/BV1yJULzsE8J/">B 站演示</a>
 </p>
@@ -235,7 +235,7 @@ v2.1.0 新增独立 Rust/Axum 异步 L7 边车网关（位于 [`gateway/`](gatew
 
 两款模型在省略参数时均默认 **`temperature = 1.0`、`top_p = 1.0`**（对齐 OpenAI 并避免 DeepSeek-V4.1 贪心复读），可通过 `G2M_DEFAULT_TEMPERATURE` / `G2M_DEFAULT_TOP_P` 调整默认值；请求支持 `min_p`、`repetition_penalty`（兼容别名 `repeat_penalty`）、`top_k`、`presence_penalty`、`frequency_penalty` 与 `seed`。确定性评测请显式传 `"temperature": 0.0`。
 
-> **采样吞吐说明（Issue #10）**：默认随机采样 `temperature = 1.0` 下，因输出分布更发散（`SmartDynK` 会动态下调验证深度 `K`）且当前 `T > 0` 仍经宿主机 CPU 校验 logits，吞吐会低于纯贪心 `temperature = 0.0`。如需定深度复现对比，可传 `--smart-dyn-k fixed3` / `fixed6`；真实多流 `T = 1.0` 实测见 [`docs/PROD_FASTPATH_GUIDELINES.md`](docs/PROD_FASTPATH_GUIDELINES.md)。
+> **采样吞吐说明（Issue #10，`Refs #10`）**：**v2.1.1** 已发布面向 Issue #10 的阶段性临时快修（`+0 B` 显存、零新增环境变量），通过 HPU 多路并行随机草稿（`B <= 16`）、贪心/随机双轨独立 `SmartDynK` 校准、混合长短文有效上下文估价、TP4 最小区间回退拉取以及常驻多核并行 CPU 校验，将 4 卡 1M DeepSeek-V4.1-Flash 在 `C16 (1×520K + 15×4K)` 下的随机采样（`temperature = 1.0`）解码吞吐从贪心（`temperature = 0.0`）的 `~51%` 提升至 **`~93.7%`**（`16×4K` 达 `95.0%`），并同步修复无损残差验收中的空分布表边界保护。**Issue #10 保持开启**，后续将推进彻底根治（将单次并行随机草稿上限扩宽至 `B = 64/128`，并在芯片端精确计算全局归一化因子 `Z` 与 `logit[x_draft]`，最终将 `T > 0` 采样与无损 Eq.11 验收整体迁回 HPU）；详见 [`docs/RELEASE_NOTES_v2.1.1.md`](docs/RELEASE_NOTES_v2.1.1.md)。如需定深度复现对比，仍可传 `--smart-dyn-k fixed3` / `fixed6`。
 
 ```bash
 curl -s http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
@@ -271,7 +271,14 @@ systemd 模板、全量 CLI 参数与新模型接入指南见 [`deploy/README.md
 
 ## V2.1.0 主要更新（按重要性排序）
 
-完整发行说明与升级指南见 [`docs/RELEASE_NOTES_v2.1.md`](docs/RELEASE_NOTES_v2.1.md)，可选网关详见 [`gateway/README.md`](gateway/README.md)。
+完整发行说明与升级指南：**[`v2.1.1` 热修说明](docs/RELEASE_NOTES_v2.1.1.md)**（`Refs #10`） · [`v2.1.0` 发行说明](docs/RELEASE_NOTES_v2.1.md)，可选网关详见 [`gateway/README.md`](gateway/README.md)。
+
+### v2.1.1 热修亮点（阶段性临时快修 · Refs #10）
+- **高并发 `T = 1.0` 随机解码追近满速（`+0 B` 显存）**：4 卡 1M DeepSeek-V4.1-Flash 在 `C16 (1×520K + 15×4K)` 下 `T=1.0 / T=0.0` 从 `~51%` 跃升至 **`93.7%`**（`16×4K` 达 `95.0%`、`1×4K` 达 `87.0%`），同时保持 Gold Oracle `PPL`（`6/6 PASS + COVERED`）与 `128K` 捞针（`8/8 PASS`）零回退。
+- **跨温度零串味与 TP4 最小区间回退**：`T = 0` 与 `T > 0` 计时表彻底分轨，随机切回贪心首步即恢复满速（冷启贪心的 `104.0%`）；稀疏校验未命中时 TP4 仅按需拉取必要行（节省 **`92.6%`** 回传行数），并在 `/health` 与 `/metrics` 完整暴露稀疏校验可观测指标。
+- **无损验收边界加固与后续彻底根治路线**：同步修复无损残差验收空分布表退化保护；Issue #10 保持开启，后续排期推进 `B = 64/128` 批量草稿扩宽与全芯片端 `T > 0` 采样验收（[详见路线图](docs/RELEASE_NOTES_v2.1.1.md#4-known-boundaries-and-long-term-root-fix-roadmap)）。
+
+### v2.1.0 核心更新
 
 1. **4 卡 1M 真实生产连续烤机验证**：`12 小时 30 分钟+` 无间断运行（`2,230` 次请求、`560 万` 输出词），全程 `0` 崩溃、`0` 代码池驱逐、`0` 空闲显存帧泄漏，100% 原生通信快路径。
 2. **原生 ScaleUpArc RDMA 集合通信**：`--comm-backend auto` 默认在 4/8 卡 DeepSeek-V4.1 与 TP4 Mistral 5 启用 `native`（保留 `--comm-backend hcl` 回退）；4 卡 1M 净增 `+125~127` 个 KV 帧（满配 `3,855/3,855`）与 `+197.5 MiB/卡` 空闲显存（合计 `+265 MiB/卡`）；HumanEval 164 达 `160/164（97.56%）`、`0` 语法/缩进错误。

@@ -21,7 +21,7 @@ Standalone multi-model C++20 inference engine for **DeepSeek-V4.1-Flash** & **Mi
   <a href="#optional-rust-async-sidecar-gateway-gateway">Rust Gateway</a> ·
   <a href="#architecture-and-key-ideas">Architecture</a> ·
   <a href="#whats-new-in-v210-ranked-by-impact">What's New</a> ·
-  <a href="docs/RELEASE_NOTES_v2.1.md">Release Notes</a> ·
+  <a href="docs/RELEASE_NOTES_v2.1.1.md">Release Notes (v2.1.1)</a> ·
   <a href="#acknowledgements-and-license">Acknowledgements</a> ·
   <a href="https://www.bilibili.com/video/BV1yJULzsE8J/">Demo Video</a>
 </p>
@@ -239,7 +239,7 @@ To eliminate partial prefix-cache TTFT cliffs above 64K and expose per-phase tim
 
 Both models default to **`temperature = 1.0`, `top_p = 1.0`** when omitted (matching OpenAI and avoiding greedy loops on DeepSeek-V4.1); override with `G2M_DEFAULT_TEMPERATURE` / `G2M_DEFAULT_TOP_P`. Requests also accept `min_p`, `repetition_penalty` (or `repeat_penalty`), `top_k`, `presence_penalty`, `frequency_penalty`, and `seed`. Pass `"temperature": 0.0` for deterministic evals.
 
-> **Sampling throughput note (Issue #10)**: Under stochastic `temperature = 1.0`, `SmartDynK` adapts verify depth (`K`) to higher-entropy output and `T > 0` currently verifies logits on host CPU, so raw throughput is lower than greedy `temperature = 0.0`. Use `--smart-dyn-k fixed3` / `fixed6` for fixed-depth A/B benchmarks; see [`docs/PROD_FASTPATH_GUIDELINES.md`](docs/PROD_FASTPATH_GUIDELINES.md) for measured multi-stream `T = 1.0` results.
+> **Sampling throughput note (Issue #10, `Refs #10`)**: **v2.1.1** ships an interim hotfix (`+0 B` HBM, zero new env vars) that raises 4-card 1M DeepSeek-V4.1-Flash `C16 (1×520K + 15×4K)` stochastic (`temperature = 1.0`) decode throughput from `~51%` to **`~93.7%`** of greedy (`temperature = 0.0`) (`95.0%` on `16×4K`) via HPU-parallel batched stochastic drafting (`B <= 16`), isolated greedy/stochastic `SmartDynK` calibration, mixed-context latency modeling, minimal-span TP4 fallback gathers, and persistent multi-threaded CPU verification — while also fixing an empty proposal-table edge case in lossless verification. **Issue #10 remains open** for the long-term root fix (widening single-pass batched stochastic drafting to `B = 64/128` and moving exact on-chip normalizer `Z`, target sampling, and lossless Eq.11 verification fully onto the HPU); see [`docs/RELEASE_NOTES_v2.1.1.md`](docs/RELEASE_NOTES_v2.1.1.md). Use `--smart-dyn-k fixed3` / `fixed6` for fixed-depth A/B benchmarks.
 
 ```bash
 curl -s http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
@@ -276,7 +276,14 @@ For systemd templates, CLI flags, and onboarding new models, see [`deploy/README
 
 ## What's New in v2.1.0 (Ranked by Impact)
 
-Full release notes and upgrade guide: [`docs/RELEASE_NOTES_v2.1.md`](docs/RELEASE_NOTES_v2.1.md).
+Release notes and upgrade guides: **[`v2.1.1` Hotfix Notes](docs/RELEASE_NOTES_v2.1.1.md)** (`Refs #10`) · [`v2.1.0` Release Notes](docs/RELEASE_NOTES_v2.1.md).
+
+### v2.1.1 Hotfix Highlights (Interim Fix — Refs #10)
+- **Near-greedy concurrent `T = 1.0` decode (`+0 B` HBM)**: lifts 4-card 1M DeepSeek-V4.1-Flash `C16 (1×520K + 15×4K)` stochastic decode throughput from `~51%` to **`93.7%`** of greedy (`95.0%` on `16×4K`, `87.0%` on `1×4K`), while keeping Gold Oracle `PPL` (`6/6 PASS + COVERED`) and `128K` Needle (`8/8 PASS`) intact.
+- **Zero-pollution temperature switching & minimal-span TP4 fallback**: isolates `T = 0` vs `T > 0` `SmartDynK` calibration so switching back to greedy recovers full speed (`104.0%` of cold `T = 0.0`) on step 1, cuts TP4 sparse-miss gather traffic by **`92.6%`**, and adds `/health` & `/metrics` sparse-verification telemetry.
+- **Lossless verification edge-case hardening & open roadmap**: fixes empty sparse proposal-table degradation in lossless residual verification; Issue #10 stays open while we complete `B = 64/128` batch drafting and full on-HPU `T > 0` verification ([details](docs/RELEASE_NOTES_v2.1.1.md#4-known-boundaries-and-long-term-root-fix-roadmap)).
+
+### v2.1.0 Foundation Highlights
 
 1. **12h+ Production Soak Reliability**: continuously validated for `12h30m+` on 4-card 1M real coding-agent traffic (`2,230` requests, `5.60M` output tokens, `0` crashes, `0` code-pool evictions, `0` idle KV audit violations, `100%` native collective fast path).
 2. **ScaleUpArc Native RDMA Collectives**: `--comm-backend auto` now defaults to `native` on 4c/8c DeepSeek-V4.1 and TP4 Mistral 5 (`--comm-backend hcl` preserved), freeing `+125–127` KV frames (`3,855/3,855`) and `+197.5 MiB/card` HBM (`+265 MiB/card` total) on 4c 1M while reaching `160/164 (97.56%)` on HumanEval 164 with `0` `SyntaxError`.
